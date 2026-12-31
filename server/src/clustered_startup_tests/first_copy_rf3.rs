@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::received_progress_rf3::{
-    create, eventually, gate_lineages, holds_all, leads, progress, shut_down,
+    create, eventually, gate_lineages, holds_all, hosted_progress, leads, progress, shut_down,
 };
 use super::*;
 
@@ -60,11 +60,11 @@ impl Cluster {
         all.push(leader);
         for _ in 0..500 {
             self.tick(&all).await;
-            let has = progress(&self.nodes[leader]);
-            let mut whole = has.0 == has.1;
+            let has = hosted_progress(&self.nodes[leader]);
+            let mut whole = has.is_some_and(|has| has.0 == has.1);
             for &n in followers {
                 whole = whole
-                    && progress(&self.nodes[n]) == has
+                    && hosted_progress(&self.nodes[n]) == has
                     && holds_all(&self.nodes[n], &self.keys).await
                     && self.caught_up(n).await;
             }
@@ -98,6 +98,12 @@ impl Cluster {
         old.crash().await.expect("a crash");
         drop(old);
         node.raft_registry().remove_for_test(0);
+        self.host_empty(n).await;
+    }
+
+    /// Hosts an empty member on node `n`, as a boot does that holds nothing.
+    async fn host_empty(&self, n: usize) {
+        let node = &self.nodes[n];
         let engine = node.rebuild_engine_for_receiver(0).await.expect("engine");
         let transport = node.raft_transport_for_start().await;
         let part =
@@ -157,6 +163,9 @@ impl Cluster {
             }
         }
         node.read_lineages_at_boot(|_| false).await;
+        if !node.lineage_held(0) {
+            self.host_empty(n).await;
+        }
         node.settle_lineage_peers();
     }
 
@@ -172,6 +181,18 @@ impl Cluster {
             "node {leader} does not lead: {}",
             self.nodes[leader].held_lineage_debug()
         );
+    }
+
+    /// Ticks until one of `running` leads, and returns it.
+    async fn wait_failover(&mut self, running: &[usize]) -> usize {
+        for _ in 0..500 {
+            self.tick(running).await;
+            if let Some(&n) = running.iter().find(|&&n| leads(&self.nodes[n], n as u64)) {
+                return n;
+            }
+            tokio::time::sleep(WAIT).await;
+        }
+        panic!("none of the nodes {running:?} leads");
     }
 
     async fn end(self) {
@@ -384,5 +405,165 @@ async fn a_new_leader_starts_the_first_copy_over() {
     c.cut(1, None);
     c.wait_leads(2, &[1, 2]).await;
     c.catch_up(2, &[1]).await;
+    c.end().await;
+}
+
+impl Cluster {
+    /// Node 0 returns on the disk it left, as an owner whose first boot never
+    /// claimed an epoch: its log is not stamped, so any lineage a survivor
+    /// promoted is newer.
+    async fn return_owner_that_never_claimed(&mut self, running: &[usize]) {
+        let dir = self.nodes[0].raft_member_dir(0).expect("dir");
+        crate::self_promotion::unstamp(&dir).expect("unstamped");
+        self.start_again(0).await;
+        let copy = self.nodes[0].known_disk_copy(0).expect("a copy");
+        assert!(copy.0 == 0 && copy.1 > 0, "{copy:?}");
+        for n in [1, 2] {
+            self.cut(n, None);
+        }
+        let mut all = running.to_vec();
+        all.push(0);
+        for _ in 0..500 {
+            self.tick(&all).await;
+            if holds_all(&self.nodes[0], &self.keys).await && self.caught_up(0).await {
+                return;
+            }
+            tokio::time::sleep(WAIT).await;
+        }
+        panic!("the owner did not join the new lineage");
+    }
+
+    /// The copies of partition 0 that node 0 kept for the operator.
+    fn kept_by_owner(&self) -> Vec<std::path::PathBuf> {
+        let dir = self.nodes[0].raft_member_dir(0).expect("dir");
+        std::fs::read_dir(dir.parent().expect("raft dir"))
+            .expect("listing")
+            .map(|e| e.expect("an entry").path())
+            .filter(|p| p.to_string_lossy().contains(".diverged-"))
+            .collect()
+    }
+
+    /// Node 0 kept its copy once, with all `entries` of its log.
+    fn assert_owner_kept(&self, entries: u64) {
+        let kept = self.kept_by_owner();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let found = crate::self_promotion::inspect(&kept[0], false).expect("a copy");
+        assert_eq!(found.history.entries, entries, "{kept:?}");
+    }
+}
+
+/// #5100: the survivor led from nothing, then restarted, so what it tells the
+/// returning owner comes from its disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_keeps_its_copy_when_the_new_lineage_began_from_nothing() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.stop(2).await;
+    c.restart_with_override(1).await;
+    c.wait_leads(1, &[1]).await;
+    c.keys.clear();
+    c.stop(1).await;
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(false, SeqCst);
+    c.start_again(1).await;
+    c.wait_leads(1, &[1]).await;
+
+    c.return_owner_that_never_claimed(&[1]).await;
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// #5111: the survivor led from part of a first copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_keeps_its_copy_when_the_new_lineage_began_from_a_part() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.cut(2, None);
+    c.restart_with_override(1).await;
+    c.wait_leads(2, &[1, 2]).await;
+    c.keys.truncate(1);
+
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// The other side of the rule: a survivor that had caught up takes over, even
+/// with the override set, and the owner's older copy is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_ordinary_takeover_replaces_the_owners_copy() {
+    let mut c = Cluster::boot().await;
+    c.write(0, 3).await;
+    c.catch_up(0, &[1, 2]).await;
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(true, SeqCst);
+    c.stop(0).await;
+    c.wait_leads(1, &[1, 2]).await;
+
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    assert!(c.kept_by_owner().is_empty(), "{:?}", c.kept_by_owner());
+    c.end().await;
+}
+
+/// The survivor that gave the owner's data up is replaced by a follower of its
+/// lineage, in an ordinary takeover: the owner's copy is still not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_keeps_its_copy_when_a_follower_took_the_new_lineage_over() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.cut(2, None);
+    c.restart_with_override(1).await;
+    c.wait_leads(2, &[1, 2]).await;
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(false, SeqCst);
+    c.keys.truncate(1);
+    c.write(2, 1).await;
+    c.catch_up(2, &[1]).await;
+    c.stop(2).await;
+    c.wait_leads(1, &[1]).await;
+
+    c.return_owner_that_never_claimed(&[1]).await;
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// Its copy is kept once: a copy of the new lineage itself is an ordinary one,
+/// so the takeovers that follow replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_that_joined_the_new_lineage_keeps_no_more_copies() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.cut(2, None);
+    c.restart_with_override(1).await;
+    c.wait_leads(2, &[1, 2]).await;
+    // The takeovers below are ordinary ones.
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(false, SeqCst);
+    c.keys.truncate(1);
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    for _ in 0..2 {
+        // The owner takes its partition back, so its copy is on disk.
+        c.wait_leads(0, &[0, 1, 2]).await;
+        c.catch_up(0, &[1, 2]).await;
+        c.stop(0).await;
+        let leader = c.wait_failover(&[1, 2]).await;
+        c.start_again(0).await;
+        let copy = c.nodes[0].known_disk_copy(0).expect("a copy");
+        assert!(copy.1 > 0, "{copy:?}");
+        c.catch_up(leader, &[0]).await;
+    }
+    c.assert_owner_kept(entries);
     c.end().await;
 }

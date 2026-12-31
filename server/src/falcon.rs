@@ -3878,7 +3878,7 @@ async fn handle_client_frame_body(
             // Leader-durable auto-recovery announcement: a peer promoted itself
             // leader of `partition`. Adopt the epoch and rejoin as a learner (or
             // step down if we were a stale leader). Fire-and-forget: no reply.
-            server.handle_promotion(partition, epoch, leader_node).await;
+            Box::pin(server.handle_promotion(partition, epoch, leader_node)).await;
         }
         ClientFrame::PromoteSync {
             corr,
@@ -3898,7 +3898,7 @@ async fn handle_client_frame_body(
             // (fence-losing) or failed adoption answers 409, so the promoter
             // never mistakes a voter that kept its lineage for one that
             // stepped down (#3590).
-            let adopted = server.handle_promotion(partition, epoch, leader_node).await;
+            let adopted = Box::pin(server.handle_promotion(partition, epoch, leader_node)).await;
             conn.send(ServerFrame::CommandResult {
                 corr,
                 status: if adopted { 200 } else { 409 },

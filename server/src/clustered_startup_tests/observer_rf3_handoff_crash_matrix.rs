@@ -422,7 +422,7 @@ async fn a_promotion_during_boot_keeps_the_newer_copy_on_disk() {
         .await
         .expect("the vote moved");
     let dir = node.raft_member_dir(p).expect("dir");
-    crate::self_promotion::stamp(&dir, 900).expect("a newer lineage");
+    crate::self_promotion::stamp(&dir, 900, None).expect("a newer lineage");
     restart_member(node, p).await;
     // What this process remembers of the hand-off is gone too.
     node.promotion_epoch.lock().expect("register").remove(&p);
@@ -540,7 +540,7 @@ async fn a_crash_after_the_replacement_record_keeps_the_newer_copy() {
     let (nodes, handles, p, root) = owned_with_root().await;
     let node = &nodes[1];
     let dir = crash_with_a_seeded_reservation(node, p).await;
-    crate::self_promotion::stamp(&dir, 900).expect("a newer lineage");
+    crate::self_promotion::stamp(&dir, 900, None).expect("a newer lineage");
     node.promotion_epoch.lock().expect("register").remove(&p);
 
     // The rebuild stops right after the record, before the copy is moved.

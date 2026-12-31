@@ -26877,7 +26877,8 @@ impl ServerImpl {
         expected: Option<(u64, u64)>,
         rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
-        self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None, None)
+        // Boxed: the frame handler's future is already deep on a worker's stack.
+        Box::pin(self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None, None))
             .await
     }
 
