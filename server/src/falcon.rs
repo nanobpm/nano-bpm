@@ -532,6 +532,13 @@ impl Registry {
         true
     }
 
+    /// Ends a connection from outside its reader: unregisters it (no more
+    /// dispatched jobs) and wakes the reader to stop after any in-flight command.
+    fn end(&self, conn: &Connection) {
+        self.unregister(conn.id);
+        conn.shutdown.notify_one();
+    }
+
     /// Indexes `id` under `job_type` for dispatch (idempotent).
     ///
     /// Serialized against the reaper / `unregister`: a connection is indexed only
@@ -1209,12 +1216,18 @@ async fn handle_socket(
     registry.register(conn.clone());
 
     let (sink, stream) = socket.split();
-    tokio::spawn(writer_task(
+    let writer = writer_task(
         conn.wants_redispatch.clone(),
         sink,
         rx,
         server.dispatch_wake_handle(),
         conn.disconnected.subscribe(),
+    );
+    tokio::spawn(end_with_writer(
+        server.clone(),
+        registry.clone(),
+        conn.clone(),
+        writer,
     ));
     // A console-session socket (#2706) is revoked independently of the reader:
     // a command the reader is awaiting, or a writer stalled on a peer that
@@ -1251,41 +1264,74 @@ async fn handle_socket(
     )
     .await;
 
-    // Disconnect: drop the connection from the registry. Jobs already pushed but
-    // not completed are reclaimed by lease-deadline expiry (the periodic tick),
-    // so there is nothing else to clean up.
+    // Disconnect: drop the connection from the registry. That stops the writer,
+    // whose unwritten jobs `end_with_writer` gives up (#4902). Jobs already written but not completed
+    // are reclaimed by lease-deadline expiry (the periodic tick): the worker may
+    // hold them, and may still complete them on a new connection.
     registry.unregister(id);
+}
+
+/// Ends a connection as soon as its `writer` stops, then gives up the jobs the
+/// writer never wrote (#4902). In that order: a failed write stops the writer
+/// while the reader may still await a command, and a connection that stays
+/// registered would be leased the released jobs again, only to refuse them.
+async fn end_with_writer(
+    server: ServerImpl,
+    registry: Arc<Registry>,
+    conn: Arc<Connection>,
+    writer: impl Future<Output = Vec<UndeliveredJob>>,
+) {
+    let undelivered = writer.await;
+    registry.end(&conn);
+    drop(conn);
+    release_undelivered_jobs(&server, undelivered).await;
 }
 
 /// Drains outbound frames to the socket and emits periodic heartbeats. Exits when
 /// every sender (the [`Connection`] and any await tasks) is dropped or the socket
 /// errors. When a frame drains and the dispatcher had stalled on a full buffer
 /// (`wants_redispatch`), wakes it so re-dispatch is push-driven, not tick-driven.
+///
+/// Returns the jobs still queued when it stopped: they are leased to a worker
+/// that never got them, so the caller must give them up (#4902). The job whose
+/// write failed or was cut off is NOT among them: the worker may have received
+/// it, so it keeps its lease. A push after the return fails, so the dispatcher
+/// sees that job as undelivered itself.
 async fn writer_task<S>(
     wants_redispatch: Arc<AtomicBool>,
     mut sink: S,
-    rx: mpsc::Receiver<ServerFrame>,
+    mut rx: mpsc::Receiver<ServerFrame>,
     dispatch_wake: Arc<Notify>,
     mut disconnected: tokio::sync::watch::Receiver<bool>,
-) where
+) -> Vec<UndeliveredJob>
+where
     S: futures_util::Sink<Message> + Unpin,
 {
     // Race the WHOLE drain loop (including a send blocked on a peer that
     // stopped reading) against the connection's unregistration, so a revoked
     // or reaped connection stops writing at once (#2706).
     let drained = tokio::select! {
-        () = drain_outbound(&wants_redispatch, &mut sink, rx, &dispatch_wake) => true,
+        () = drain_outbound(&wants_redispatch, &mut sink, &mut rx, &dispatch_wake) => true,
         _ = disconnected.wait_for(|gone| *gone) => false,
     };
+    // Refuse further frames first, so none is accepted behind the sweep.
+    rx.close();
+    let mut undelivered = Vec::new();
+    // `recv`, not `try_recv`: after `close` it also waits for the frames of
+    // permits reserved before it, and ends once the queue is empty.
+    while let Some(frame) = rx.recv().await {
+        undelivered.extend(UndeliveredJob::of_frame(&frame));
+    }
     if drained {
         let _ = sink.close().await;
     }
+    undelivered
 }
 
 async fn drain_outbound<S>(
     wants_redispatch: &AtomicBool,
     sink: &mut S,
-    mut rx: mpsc::Receiver<ServerFrame>,
+    rx: &mut mpsc::Receiver<ServerFrame>,
     dispatch_wake: &Notify,
 ) where
     S: futures_util::Sink<Message> + Unpin,
@@ -1333,8 +1379,7 @@ async fn connection_watchdog(
         biased;
         () = ended => {
             on_end();
-            registry.unregister(conn.id);
-            conn.shutdown.notify_one();
+            registry.end(&conn);
         }
         _ = disconnected.wait_for(|gone| *gone) => {}
     }
@@ -1835,6 +1880,7 @@ async fn handle_client_frame_body(
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
+        ClientFrame::ReleaseJobActivation { .. } => "release_job_activation",
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
@@ -3689,6 +3735,41 @@ async fn handle_client_frame_body(
                 conn.send(ServerFrame::CommandResult { corr, status, body });
             });
         }
+        ClientFrame::ReleaseJobActivation {
+            corr,
+            job_key,
+            worker,
+            activated_at,
+            deadline,
+            lease_token,
+        } => {
+            let server = server.clone();
+            let conn = conn.clone();
+            let activation = nanobpmn_engine_core::ActivationIdentity {
+                worker,
+                activated_at,
+                lease_token,
+            };
+            // The gateway's own action: no caller to attribute it to. Never
+            // forwarded again; the sender routed it to the leader it knows.
+            nano_server_raft::caller::spawn(nano_server_raft::caller::scope(None, async move {
+                let outcome = match job_key.parse() {
+                    Ok(key) => {
+                        nano_server_raft::caller::operator_origin(
+                            server.release_job_activation_local(key, activation, deadline),
+                        )
+                        .await
+                    }
+                    Err(_) => Err((400, "Invalid job key".into())),
+                };
+                let (status, body) = match outcome {
+                    Ok(true) => (204, None),
+                    Ok(false) => (409, None),
+                    Err((status, detail)) => (status, Some(Value::String(detail))),
+                };
+                conn.send(ServerFrame::CommandResult { corr, status, body });
+            }));
+        }
         ClientFrame::ForwardAgentInstance {
             corr,
             agent_instance_key,
@@ -3736,7 +3817,7 @@ async fn handle_client_frame_body(
                     Vec::new()
                 } else {
                     server
-                        .activate_for_stream_with_lease(
+                        .try_activate(
                             &job_type,
                             &worker,
                             want,
@@ -3746,13 +3827,10 @@ async fn handle_client_frame_body(
                         )
                         .await
                 };
-                let body = serde_json::json!({
-                    "jobs": jobs,
-                    // Piggybacked per-node backlog (active instances) so the
-                    // requesting gateway can weight future activation toward the
-                    // genuinely-deepest node (Stage 2) with no extra round-trip.
-                    "backlog": server.active_backlog(),
-                });
+                // Piggybacked per-node backlog (active instances) so the
+                // requesting gateway can weight future activation toward the
+                // genuinely-deepest node (Stage 2) with no extra round-trip.
+                let body = crate::GrantedJob::peer_body(&jobs, server.active_backlog());
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     status: 200,
@@ -3846,11 +3924,12 @@ async fn handle_client_frame_body(
             leases,
             sent_at,
             workers,
+            activated_at,
         } => {
             // Best-effort soft lease digest from this partition's current leader.
             // Store it; on promotion this node recovers the leases (see the tick
             // driver). Fire-and-forget: no reply.
-            server.record_lease_digest(partition, leases, workers, sent_at);
+            server.record_lease_digest(partition, leases, workers, activated_at, sent_at);
         }
         ClientFrame::RetirementDigest { partition, keys } => {
             // Best-effort retirement digest from this partition's leader: drop the
@@ -4844,11 +4923,115 @@ async fn refresh_assigned_scopes(server: &ServerImpl, registry: &Registry) {
 /// and enqueues it to the connection. The writer then emits the raw bytes
 /// verbatim, so a job is serialized once total on the hot dispatch path. Returns
 /// whether the outbound buffer accepted it.
-fn send_job<T: serde::Serialize>(conn: &Connection, job: &T) -> bool {
-    match serde_json::value::to_raw_value(job) {
-        Ok(job) => conn.send(ServerFrame::Job { job }),
+fn send_job(conn: &Connection, granted: &crate::GrantedJob) -> bool {
+    match serde_json::value::to_raw_value(&granted.job) {
+        Ok(raw) => conn.send(ServerFrame::Job {
+            job: raw,
+            activated_at: granted.activated_at,
+        }),
         Err(_) => false,
     }
+}
+
+/// A job activated for a stream worker that was never written to its socket.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndeliveredJob {
+    job_key: String,
+    // What identifies THIS activation: a later one of the job is never touched.
+    worker: String,
+    #[serde(default)]
+    deadline: i64,
+    #[serde(skip)]
+    activated_at: Option<u64>,
+    #[serde(default)]
+    job_lease_token: Option<String>,
+}
+
+impl UndeliveredJob {
+    fn of(granted: &crate::GrantedJob) -> Self {
+        let job = &granted.job;
+        Self {
+            job_key: job.job_key.0.clone(),
+            worker: job.worker.clone(),
+            deadline: job.deadline,
+            activated_at: granted.activated_at,
+            job_lease_token: match &job.job_lease_token {
+                nanobpm_gateway_rest::types::Nullable::Present(fence) => Some(fence.clone()),
+                nanobpm_gateway_rest::types::Nullable::Null => None,
+            },
+        }
+    }
+
+    /// The job a queued frame carries, if it is a job push.
+    fn of_frame(frame: &ServerFrame) -> Option<Self> {
+        match frame {
+            ServerFrame::Job { job, activated_at } => Some(Self {
+                activated_at: *activated_at,
+                ..serde_json::from_str(job.get()).ok()?
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Gives up the leases of jobs their worker never got (#4902), by ending each
+/// job's lock now: the partition's next expiry tick makes the job available
+/// again. Without this it stays leased to a worker that is gone for the whole
+/// lock timeout. Routed to the partition's CURRENT leader, so it also holds for
+/// a peer's job and after a takeover. A refused release (the partition has no
+/// leader right now) leaves the job to its lock timeout.
+async fn release_undelivered_jobs(server: &ServerImpl, jobs: Vec<UndeliveredJob>) {
+    for job in jobs {
+        let (Ok(key), Some(activated_at)) = (job.job_key.parse::<u64>(), job.activated_at) else {
+            continue;
+        };
+        let activation = nanobpmn_engine_core::ActivationIdentity {
+            worker: job.worker,
+            activated_at,
+            lease_token: job.job_lease_token,
+        };
+        let deadline = u64::try_from(job.deadline).unwrap_or(0);
+        // The server's own action, not the worker's: no caller to authorize.
+        let released = nano_server_raft::caller::scope(
+            None,
+            nano_server_raft::caller::operator_origin(
+                server.release_job_activation(key, activation, deadline),
+            ),
+        )
+        .await;
+        match released {
+            Ok(true) => tracing::debug!(job_key = key, "falcon: released an undelivered job"),
+            Ok(false) => tracing::debug!(
+                job_key = key,
+                "falcon: an undelivered job was no longer held by its activation"
+            ),
+            Err((status, detail)) => tracing::warn!(
+                job_key = key,
+                status,
+                "falcon: an undelivered job stays leased until its lock times out: {detail}"
+            ),
+        }
+    }
+}
+
+/// Pushes the jobs activated for `conn` and returns how many it accepted. The
+/// others (the connection closed during the activation, or its buffer filled
+/// up) are released on a detached task, so a slow release never holds up the
+/// dispatch pass.
+fn push_jobs(server: &ServerImpl, conn: &Connection, jobs: Vec<crate::GrantedJob>) -> usize {
+    let activated = jobs.len();
+    let undelivered: Vec<UndeliveredJob> = jobs
+        .iter()
+        .filter(|job| !send_job(conn, job))
+        .map(UndeliveredJob::of)
+        .collect();
+    let pushed = activated - undelivered.len();
+    if !undelivered.is_empty() {
+        let server = server.clone();
+        tokio::spawn(async move { release_undelivered_jobs(&server, undelivered).await });
+    }
+    pushed
 }
 
 /// Services one connection for a dispatch pass: leases and pushes jobs for each of
@@ -4914,7 +5097,7 @@ async fn dispatch_job_type(
 
         // 1. Local partitions first — the hot path, no network hop.
         let local = server
-            .activate_for_stream_with_lease(
+            .try_activate(
                 &job_type,
                 &sub.worker,
                 want,
@@ -4923,11 +5106,7 @@ async fn dispatch_job_type(
                 sub.with_lease,
             )
             .await;
-        for job in local {
-            if send_job(conn, &job) {
-                pushed += 1;
-            }
-        }
+        pushed += push_jobs(server, conn, local) as i64;
 
         // 2. Cluster: pull the shortfall from peers' partitions so a worker
         //    attached to this gateway is fed by the whole cluster. The peer
@@ -4937,7 +5116,8 @@ async fn dispatch_job_type(
         let mut remaining = want.saturating_sub(pushed as usize);
         if remaining > 0 && !peers.is_empty() {
             for &node in peers {
-                if remaining == 0 {
+                // A worker that left during the pass gets no more jobs (#4902).
+                if remaining == 0 || conn.closed.load(Ordering::Relaxed) {
                     break;
                 }
                 let room_now = conn.tx.capacity() as i64;
@@ -4957,12 +5137,9 @@ async fn dispatch_job_type(
                         sub.with_lease,
                     )
                     .await;
-                for job in jobs {
-                    if send_job(conn, &job) {
-                        pushed += 1;
-                        remaining = remaining.saturating_sub(1);
-                    }
-                }
+                let accepted = push_jobs(server, conn, jobs);
+                pushed += accepted as i64;
+                remaining = remaining.saturating_sub(accepted);
             }
         }
     } else {
@@ -5019,7 +5196,8 @@ async fn dispatch_job_type(
         };
         for (src, cap) in plan {
             let remaining = want.saturating_sub(pushed as usize);
-            if remaining == 0 {
+            // A worker that left during the pass gets no more jobs (#4902).
+            if remaining == 0 || conn.closed.load(Ordering::Relaxed) {
                 break;
             }
             let room_now = conn.tx.capacity() as i64;
@@ -5033,7 +5211,7 @@ async fn dispatch_job_type(
             }
             let jobs = if src == 0 {
                 server
-                    .activate_for_stream_with_lease(
+                    .try_activate(
                         &job_type,
                         &sub.worker,
                         ask,
@@ -5057,11 +5235,7 @@ async fn dispatch_job_type(
                     )
                     .await
             };
-            for job in jobs {
-                if send_job(conn, &job) {
-                    pushed += 1;
-                }
-            }
+            pushed += push_jobs(server, conn, jobs) as i64;
         }
     }
 
@@ -7138,6 +7312,7 @@ mod asyncapi_spec_guard {
             },
             ServerFrame::Job {
                 job: serde_json::value::to_raw_value(&json!({})).unwrap(),
+                activated_at: None,
             },
             ServerFrame::CommandResult {
                 corr: 1,
@@ -9485,6 +9660,10 @@ mod reject_frame_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "falcon_undelivered_tests.rs"]
+mod undelivered_tests;
 
 /// #2800: a subscription's job activations run on the global dispatcher,
 /// outside the `Subscribe` frame's caller scope, so they must carry the

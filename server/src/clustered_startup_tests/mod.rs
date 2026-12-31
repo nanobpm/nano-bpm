@@ -5245,7 +5245,10 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
 /// serves both the public client `/falcon` channel and the intra-cluster
 /// `/cluster` channel (secret disabled) on one listener, so peer uplinks —
 /// which now dial `/cluster` — reach it exactly as in a real cluster.
-fn peer_facing_app(server: ServerImpl, registry: std::sync::Arc<falcon::Registry>) -> axum::Router {
+pub(crate) fn peer_facing_app(
+    server: ServerImpl,
+    registry: std::sync::Arc<falcon::Registry>,
+) -> axum::Router {
     falcon::router(server.clone(), registry.clone())
         .merge(falcon::cluster_router(server, registry, None))
 }
@@ -16104,7 +16107,7 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         .activate_from_peer(0, "demo-work", "w", 10, 60_000, None, false)
         .await;
     assert_eq!(pulled.len(), 1, "node 1 pulls the peer's parked job");
-    let job_key: u64 = pulled[0].job_key.0.parse().expect("numeric job key");
+    let job_key: u64 = pulled[0].job.job_key.0.parse().expect("numeric job key");
     let p = nanobpmn_engine_core::partition_of(job_key);
     assert!(
         p == 0 || p == 2,

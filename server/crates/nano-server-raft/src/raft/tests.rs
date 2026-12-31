@@ -8574,29 +8574,70 @@ fn cutover_latch_records_the_checked_membership_not_a_concurrent_join() {
     );
 }
 
+/// How long a member may go without applying anything before
+/// [`wait_all_applied`] calls it stalled.
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits until `applied` reaches `target`; `false` once it has not advanced for
+/// [`APPLY_STALL`].
+///
+/// The bound is on a stall, not on the whole catch-up: a quorum commits without
+/// the slowest voter, so how far that voter trails when a load ends (and how
+/// long it needs to catch up) depends only on the machine.
+async fn applied_up_to(target: u64, applied: impl Fn() -> u64) -> bool {
+    let mut best = applied();
+    let mut advanced_at = tokio::time::Instant::now();
+    while best < target {
+        if advanced_at.elapsed() >= APPLY_STALL {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let now = applied();
+        if now > best {
+            best = now;
+            advanced_at = tokio::time::Instant::now();
+        }
+    }
+    true
+}
+
+/// A voter that trails but keeps applying is not a failure, however long the
+/// whole catch-up takes; one that stops short of the target is.
+#[tokio::test(start_paused = true)]
+async fn applied_barrier_tells_a_slow_member_from_a_stalled_one() {
+    let start = tokio::time::Instant::now();
+    // One entry every 2 s: 20 s in total, never APPLY_STALL without progress.
+    assert!(applied_up_to(10, || start.elapsed().as_secs() / 2).await);
+
+    let start = tokio::time::Instant::now();
+    assert!(!applied_up_to(10, || (start.elapsed().as_secs() / 2).min(4)).await);
+    // The last entry landed at 8 s.
+    assert!(start.elapsed() < std::time::Duration::from_secs(8) + APPLY_STALL * 2);
+}
+
 /// Waits until every member has applied up to the leader's (node 0's)
 /// current `last_applied` — the applied-index barrier a test needs before
 /// touching a FOLLOWER's state (`propose` only waits for the leader).
 async fn wait_all_applied(parts: &[RaftPartition]) {
-    let target = parts[0]
-        .raft
-        .metrics()
-        .borrow()
-        .last_applied
-        .map(|l| l.index)
-        .unwrap_or(0);
+    let applied_index = |p: &RaftPartition| {
+        p.raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            .unwrap_or(0)
+    };
+    let target = applied_index(&parts[0]);
     for (id, p) in parts.iter().enumerate() {
-        let raft = &p.raft;
-        let applied = wait_until(3_000, || {
-            raft.metrics()
-                .borrow()
-                .last_applied
-                .map(|l| l.index)
-                .unwrap_or(0)
-                >= target
-        })
-        .await;
-        assert!(applied, "node {id} did not apply up to index {target}");
+        // Lagging, cut off or fail-stopped look alike without the group's state.
+        assert!(
+            applied_up_to(target, || applied_index(p)).await,
+            "node {id} stalled before applying up to index {target}: {:#?}",
+            parts
+                .iter()
+                .map(|p| (p.divergence(), p.raft.metrics().borrow().clone()))
+                .collect::<Vec<_>>()
+        );
     }
 }
 

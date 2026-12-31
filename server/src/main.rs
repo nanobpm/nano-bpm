@@ -50,6 +50,8 @@ mod journal_compaction;
 mod json_size;
 mod keep_alive;
 mod layout_group;
+mod lease_digest;
+use lease_digest::{ReceivedDigest, ReleasedLeases, recover_digest_leases};
 mod live_topology;
 #[cfg(any(test, feature = "console"))]
 mod owner_incident_lookup;
@@ -88,6 +90,8 @@ mod deploy_leader_probe;
 mod document_tail;
 mod documents;
 mod engine_forbidden;
+mod granted_job;
+use granted_job::GrantedJob;
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -2292,7 +2296,11 @@ pub struct ServerImpl {
     /// in-flight leases (see the tick driver). Soft state, never journaled; bounded
     /// by the number of partitions this node replicates. Empty unless `lease_digest`
     /// is on.
-    lease_digests: Arc<std::sync::Mutex<std::collections::HashMap<u64, ReceivedDigest>>>,
+    lease_digests: Arc<std::sync::Mutex<std::collections::HashMap<u64, Arc<ReceivedDigest>>>>,
+    /// The activations this node released, by partition (#4902): a lease digest
+    /// must not bring one back. Pruned by the digest tick; empty unless
+    /// `lease_digest` is on.
+    released_leases: Arc<std::sync::Mutex<std::collections::HashMap<u64, ReleasedLeases>>>,
     /// Per-owned-partition buffer of instance keys this node has completed and
     /// exporter-evicted, pending broadcast to the partition's followers as a
     /// retirement digest (see [`Self::run_retirement_digest`]). The exporter appends
@@ -3317,6 +3325,7 @@ impl ServerImpl {
             activation_guards,
             lease_digest,
             lease_digests: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            released_leases: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_retirements: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
@@ -7977,17 +7986,6 @@ struct RecoveryState {
     established: std::collections::HashSet<u64>,
     /// Per-partition post-promote hold-down countdown (Option C damping).
     holddown: std::collections::HashMap<u64, u32>,
-}
-
-/// The latest lease digest received from a partition's leader: the leases it held
-/// `(job_key, deadline)`. Held in the soft lease table and consumed by a
-/// newly-promoted leader to recover in-flight leases.
-#[derive(Clone, Debug)]
-struct ReceivedDigest {
-    leases: Vec<(u64, u64)>,
-    /// `(job_key, worker)` attribution for the leases (#963); empty from an
-    /// older sender.
-    workers: std::collections::HashMap<u64, String>,
 }
 
 /// The resolved active-backlog admission policy (see
@@ -15275,7 +15273,7 @@ impl ServerImpl {
         timeout: u64,
         fetch_variable: Option<&[String]>,
         with_lease: bool,
-    ) -> Vec<models::ActivatedJobResult> {
+    ) -> Vec<GrantedJob> {
         let link = match self.peer_link(node).await {
             Ok(l) => l,
             Err(_) => return Vec::new(),
@@ -15302,8 +15300,7 @@ impl ServerImpl {
                 if let Some(backlog) = body.get("backlog").and_then(|v| v.as_i64()) {
                     crate::falcon::record_peer_backlog(node, backlog);
                 }
-                let jobs_val = body.get("jobs").cloned().unwrap_or(body);
-                decode_peer_vec::<models::ActivatedJobResult>(jobs_val).unwrap_or_default()
+                GrantedJob::from_peer_body(body)
             }
             _ => Vec::new(),
         }
@@ -28381,6 +28378,7 @@ impl ServerImpl {
         partition: u64,
         leases: Vec<(u64, u64)>,
         workers: Vec<(u64, String)>,
+        activated_at: Vec<(u64, u64)>,
         _sent_at: u64,
     ) {
         if !self.lease_digest {
@@ -28391,10 +28389,11 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 partition,
-                ReceivedDigest {
-                    leases,
+                Arc::new(ReceivedDigest {
+                    leases: leases.into_iter().collect(),
                     workers: workers.into_iter().collect(),
-                },
+                    activated_at: activated_at.into_iter().collect(),
+                }),
             );
     }
 
@@ -28415,6 +28414,13 @@ impl ServerImpl {
     /// redelivery window slightly; it never affects correctness (at-least-once is
     /// preserved by the leases themselves and lenient completion).
     async fn run_lease_digest(&self, now: u64) {
+        self.released_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, released| {
+                released.prune(now);
+                !released.0.is_empty()
+            });
         let led = self.led_partitions();
         let node_id = self.engine.topology().node_id;
         for p in led {
@@ -28423,40 +28429,44 @@ impl ServerImpl {
                 None => continue,
             };
             // 1. Recover a received digest (only present just after a promotion).
-            let stored = self
+            let digest = self
                 .lease_digests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&p)
                 .cloned();
-            if let Some(digest) = stored {
-                let leases = digest.leases.clone();
-                let workers = digest.workers.clone();
-                let recover_handle = handle.clone();
-                recover_handle
+            if let Some(digest) = digest {
+                let released = self.released_leases.clone();
+                let recovered = digest.clone();
+                handle
                     .with(move |journal| {
-                        for (job_key, deadline) in &leases {
-                            let worker = workers.get(job_key).map(String::as_str);
-                            journal.recover_lease(*job_key, *deadline, worker, now);
-                        }
+                        recover_digest_leases(
+                            &released,
+                            p,
+                            &recovered,
+                            |job_key, deadline, worker, activated_at| {
+                                journal.recover_lease(job_key, deadline, worker, activated_at, now);
+                            },
+                        );
                     })
                     .await;
                 // Drop the digest once every lease in it has expired: there is
-                // nothing left to recover and we must not pin stale state.
-                let max_deadline = digest.leases.iter().map(|(_, d)| *d).max().unwrap_or(0);
-                if max_deadline <= now {
-                    self.lease_digests
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&p);
+                // nothing left to recover and we must not pin stale state. A
+                // newer one may have come in meanwhile; the next tick has it.
+                if digest.leases.values().all(|deadline| *deadline <= now) {
+                    let mut digests = self.lease_digests.lock().unwrap_or_else(|e| e.into_inner());
+                    if digests.get(&p).is_some_and(|d| Arc::ptr_eq(d, &digest)) {
+                        digests.remove(&p);
+                    }
                 }
             }
             // 2. Broadcast our current leases to this partition's followers.
-            let (leases, workers) = handle
+            let (leases, workers, activated_at) = handle
                 .with(|journal| {
                     (
                         journal.activated_leases(),
                         journal.activated_lease_workers(),
+                        journal.activated_lease_instants(),
                     )
                 })
                 .await;
@@ -28473,7 +28483,13 @@ impl ServerImpl {
                 if let Ok(link) = self.peers.link(follower).await {
                     // Fire-and-forget: a failed send just skips this round.
                     let _ = link
-                        .send_lease_digest(p, leases.clone(), workers.clone(), now)
+                        .send_lease_digest(
+                            p,
+                            leases.clone(),
+                            workers.clone(),
+                            activated_at.clone(),
+                            now,
+                        )
                         .await;
                 }
             }
@@ -31887,10 +31903,7 @@ impl ServerImpl {
         .await
     }
 
-    /// Activates up to `max_jobs` of `job_type` for `worker` and returns the
-    /// projected REST job results. Thin wrapper over [`Self::try_activate`] so the
-    /// stream dispatcher reuses the exact activation + off-thread variable
-    /// encoding path as the REST `activateJobs`.
+    /// The jobs of [`Self::try_activate`], as their worker sees them.
     #[cfg(test)]
     pub(crate) async fn activate_for_stream(
         &self,
@@ -31911,6 +31924,8 @@ impl ServerImpl {
         .await
     }
 
+    /// [`Self::activate_for_stream`] with the choice of a lease token.
+    #[cfg(test)]
     pub(crate) async fn activate_for_stream_with_lease(
         &self,
         job_type: &str,
@@ -31929,6 +31944,9 @@ impl ServerImpl {
             with_lease,
         )
         .await
+        .into_iter()
+        .map(|granted| granted.job)
+        .collect()
     }
 
     /// The SLA mode currently in effect. Read live from the shared handle, so it
