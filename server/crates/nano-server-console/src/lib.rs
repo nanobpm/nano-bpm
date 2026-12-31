@@ -207,6 +207,20 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// The read-model projection backing every list/detail view.
     fn store(&self) -> &Arc<ReadModel>;
 
+    /// The store whose progress tells the live feed that data changed. It can
+    /// cover more partitions than [`store`](Self::store), and never answers a
+    /// read.
+    fn change_signal(&self) -> &Arc<ReadModel> {
+        self.store()
+    }
+
+    /// The partitions whose archived history this node can read, when they are
+    /// fewer than those of [`store`](Self::store). An archive never claims to
+    /// be complete for any other partition.
+    fn archive_partitions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        None
+    }
+
     /// The in-memory instance-trace store (studio "Traces" tab).
     fn trace_store(&self) -> &trace::TraceStore;
 
@@ -3654,26 +3668,29 @@ pub struct ActiveElementDto {
 /// (`nanobpmn_search::process_instance::process_instance_rows_page`, #2169),
 /// so the console filters with exactly the `searchProcessInstances` algebra and
 /// the pager total always tracks the filtered set.
-pub fn instances(
+pub fn instances<E>(
     page: i64,
     page_size: i64,
     fetch: impl FnOnce(
         usize,
         usize,
-    ) -> (
-        Vec<nano_server_storage::readstore::ProcessInstanceRow>,
-        usize,
-    ),
-) -> InstancePage {
+    ) -> Result<
+        (
+            Vec<nano_server_storage::readstore::ProcessInstanceRow>,
+            usize,
+        ),
+        E,
+    >,
+) -> Result<InstancePage, E> {
     let (page, page_size, offset, limit) = page_window(page, page_size);
-    let (rows, total) = fetch(offset, limit);
-    InstancePage {
+    let (rows, total) = fetch(offset, limit)?;
+    Ok(InstancePage {
         items: rows.iter().map(InstanceDto::from).collect(),
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
         archive: None,
-    }
+    })
 }
 
 /// One deployed BPMN process summarised over its versions (#2874).
@@ -4573,7 +4590,7 @@ async fn stream(
     State(server): State<ConsoleServerRef>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let store = server.store().clone();
+    let store = server.change_signal().clone();
     // `usize::MAX` as the seed guarantees the first poll differs, emitting an
     // immediate snapshot on connect.
     let s = unfold((store, usize::MAX), |(store, last)| async move {

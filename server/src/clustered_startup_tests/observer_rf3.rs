@@ -27,6 +27,18 @@ fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
 /// starved host (#5077), so it is far above what the step needs.
 const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long the boot of a restarted node may take. Like [`SETUP_WAIT`] it only
+/// tells a hang from a starved host (#5102). It stays below the time after
+/// which nextest kills a test, so that a hang is reported as one.
+const BOOT_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// Boots a restarted `node`; panics when that hangs.
+async fn boot_restarted(node: &ServerImpl) {
+    tokio::time::timeout(BOOT_WAIT, node.raft_bootstrap())
+        .await
+        .expect("the restarted node boots");
+}
+
 /// Polls `cond` for up to ~10 s.
 async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..500 {
@@ -2864,12 +2876,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         assert!(!b.i_lead_raft(p), "B leads nothing");
     }
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     for p in 0..3u64 {
         assert!(
             eventually(|| leader_view(&restarted, p) == Some(u64::from(3u32))).await,
@@ -4133,12 +4140,7 @@ async fn promoted_observer_lineage_survives_a_restart() {
     for i in 0..3u32 {
         restarted.peers.fail_node(i).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     for p in 0..3u64 {
         assert!(
             eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
@@ -4293,12 +4295,7 @@ async fn resumed_promoted_lineage_latches_snapshot_only_requirements() {
     use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
     let root = tempfile::tempdir().expect("tempdir");
     let restarted = restart_with_snapshot_only_requirement(root.path(), 0, None).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     let part = restarted.raft_registry().get(0).expect("resumed group");
     assert!(
         restarted.peers.requires_feature(LC),
@@ -4659,12 +4656,7 @@ async fn assert_restart_resumes(
     for i in 0..3u32 {
         restarted.peers.fail_node(i).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     for p in 0..3u64 {
         assert!(
             eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
@@ -5168,12 +5160,7 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
             node.peers.fail_node(n).await;
         }
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        futures_util::future::join_all(restarted.iter().map(|n| n.raft_bootstrap())),
-    )
-    .await
-    .expect("the returned voters boot");
+    futures_util::future::join_all(restarted.iter().map(boot_restarted)).await;
     // Several election timeouts.
     tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
     for (i, node) in restarted.iter().enumerate() {
@@ -6077,9 +6064,7 @@ async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
         assert!(node.peer_adoption_pending(p));
     }
 
-    tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
-        .await
-        .expect("boots");
+    boot_restarted(&node).await;
     for (p, contents, dir) in &before {
         assert!(
             node.raft_registry().get(*p).is_none(),
@@ -6386,12 +6371,7 @@ async fn restored_receiver_refuses_the_unadopted_original_leader() {
     for n in 0..4u32 {
         restarted.peers.fail_node(n).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted receiver boots");
+    boot_restarted(&restarted).await;
     assert_eq!(voters_of(&restarted, p), Vec::<u64>::new());
     let term = 1_000;
     for req in [vote_from(original, term), append_from(original, term)] {
@@ -6549,12 +6529,7 @@ async fn a_takeover_supersedes_the_adoption_and_survives_a_restart() {
     for n in 0..4u32 {
         restarted.peers.fail_node(n).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     assert!(
         new_log.join("segment").exists(),
         "boot never deletes the log of the lineage the node led"

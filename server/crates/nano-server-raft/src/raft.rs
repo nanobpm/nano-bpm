@@ -126,6 +126,7 @@ mod orphan;
 mod partition;
 mod read_index;
 mod registry;
+pub(crate) mod replayed_vote;
 mod snapshot_cadence;
 mod snapshot_files;
 mod state_machine;

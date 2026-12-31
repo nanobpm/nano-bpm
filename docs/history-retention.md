@@ -114,10 +114,10 @@ readable yet and is reported the same way.
 
 `NANOBPMN_HISTORY_SPLIT=1` moves each completed instance out of the read model
 into history files next to it (`<read model>.history.<n>.sqlite`). Retention
-then deletes whole files instead of rows. **Do not turn it on in production
-yet:** searches do not read the history files until
-https://github.com/nanobpm/nano-bpm/issues/4594 lands, so a completed instance
-leaves the search results once it has moved.
+then deletes whole files instead of rows. Searches, statistics and lookups answer
+from the read model and the history files together, as if nothing had moved. **Do
+not turn it on in production yet:** the cost is still being measured in
+https://github.com/nanobpm/nano-bpm/issues/4678.
 
 | Variable | Meaning |
 |---|---|
@@ -145,10 +145,16 @@ leaves the search results once it has moved.
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
 - A deletion also finds the instances and decision evaluations that moved, by
-  key and by filter. A filter on variables, incidents, jobs or element instances
-  only matches instances that did not move yet; delete the others by key. What
-  only the old terminal archive held can be deleted by instance, not by single
-  decision evaluation.
+  key and by every filter. What only the old terminal archive held can be
+  deleted by instance, not by single decision evaluation.
+- A search opens only the history files whose key and date ranges can hold a
+  match, and only while it reads them. A filter on neither keys nor dates opens
+  them all, one after another. The row budget of a search is shared by the read
+  model and all its files, and by the partitions of a node. Opening a file is
+  paid from it too. A total has a budget of its own: when that runs out, the
+  total is a lower bound and `hasMoreTotalItems` is true.
+- While the read model is built again, a search that needs it fails instead of
+  returning a part of the history.
 - A missing or unreadable history file is an error, never an expiry. The node
   does not replace it with an empty one. A history file of another shard or node
   is refused too, and never deleted.
@@ -159,6 +165,17 @@ leaves the search results once it has moved.
 - Back up and restore the read model, its history files and its ownership record
   (`<read model>.history.ledger.sqlite`) together. The node refuses to start with
   a read model that is older than its ownership record.
+- History files that v0.31.0 or another earlier build wrote with message
+  correlations in them are refused: those builds did not keep the order of the
+  correlations, so a search could miss some. The node does not start, and deletes
+  nothing. `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` does not change that. Go back to
+  the build that wrote them, or take a backup and remove the read model, its
+  history files and its ownership record together: the node then builds the read
+  model from the journal again, without the history the journal no longer has.
+- The way back is closed too: once this build has moved a message correlation to
+  a history file, v0.31.0 refuses that file (`it is segment 0`) and does not
+  start. Go forward to this build again, or restore a backup from before the
+  upgrade.
 - Neither the source nor the standby of a go-live can have the split on. The two
   nodes could not compare their history, so the standby refuses to take over and
   the source keeps serving.
@@ -418,21 +435,25 @@ archive, so a cleanup interrupted between the two stores finishes on a later
 pass. Each pass examines at most 512 instances per shard.
 
 A completed instance is queued for the terminal archive in the same
-transaction that projects its completion, so the queue survives a crash. The
-exporter copies the queue in bounded steps. Each step costs an archive fsync,
-so it waits until a full step (64 instances) is pending, 64 batches have
-passed, or the exporter has been idle for 250 ms. While more batches wait, up
-to 4096 instances stay queued, and beyond that one step runs per batch (#4534).
+transaction that projects its completion, so the queue survives a crash. One
+worker thread per shard copies the queue in bounded steps, so the exporter never
+does (#4495). The worker wakes at startup and whenever something is queued, and
+between steps a waiting batch goes first. Each step costs an archive fsync, so
+the worker waits until a full step (64 instances) is pending, 64 batches have
+passed, or no batch has arrived for 250 ms; then it drains the whole queue,
+whatever its size. While more batches wait, up to 4096 instances stay queued,
+and beyond that one step runs per batch (#4534). A failed step is retried after
+1 s, then at growing intervals of up to 60 s.
 Queued instances stay in the read model and remain searchable. A rebuild that
 wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues
 and logs how many were not archived.
 
 "Not in its archive" only proves the instance is gone because eviction is
-gated on the terminal archive: the export-time capture is deferred and best-effort, so
-before evicting, the pruner advances the queue and keeps live any
-terminal instance the archive still does not hold (or every candidate, if the
-archive cannot be read). A persistently failing archive therefore stops
+gated on the terminal archive: the capture is deferred and best-effort, so
+the pruner keeps live any terminal instance the archive still does not hold (or
+every candidate, if the archive cannot be read). With a fixed count, the
+exporter prunes again once the worker has archived them. A persistently failing archive therefore stops
 eviction rather than letting the GC delete an instance's last history.
 A below-floor reseed likewise archives every terminal instance before it wipes
 the live tables, and fails if it cannot.
@@ -455,7 +476,7 @@ deletes nothing if no floor was recorded.
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_history_archive_lag_seconds{partition}` | Seconds since the partition's archive last acknowledged a batch while its evictions fail or stall; `0` while it keeps up. Alert when it grows. |
 | `nanobpm_projection_latency_seconds{partition}` | Histogram: time from a command's events being queued for projection to being searchable in the partition's read model. Compare partitions; a higher tail on one means its projection is held up, for example by eviction (#4571). A stall shows once the delayed batch is projected. Not reported with `NANOBPMN_READ_EXPORTER=remote`, where the node does not see when the target makes events searchable. |
-| `nanobpm_projection_stage_seconds{partition,stage}` | Histogram: time one exported batch spent in each projection stage: `queue` (queued until the exporter took it), `trace_ingest`, `lock_wait` (the shard's write lock and connection), `apply`, `commit` (including any WAL auto-checkpoint), `after` (archive retractions and correlation write-through), `capture` (paced archive capture) and `prune`. When `nanobpm_projection_latency_seconds` grows on one partition, the stage whose sum grows names the cause (#4571). |
+| `nanobpm_projection_stage_seconds{partition,stage}` | Histogram: time one exported batch spent in each projection stage: `queue` (queued until the exporter took it), `trace_ingest`, `lock_wait` (the shard's write lock and connection), `apply`, `commit` (including any WAL auto-checkpoint), `after` (archive retractions and correlation write-through), `capture` (one archive step of the shard's capture worker, which runs beside the exporter, #4495) and `prune`. When `nanobpm_projection_latency_seconds` grows on one partition, the stage whose sum grows names the cause (#4571). |
 | `nanobpm_projection_batch_events{partition}` | Histogram: events per projected batch |
 | `nanobpm_read_model_wal_bytes{partition,file}` | Size of the partition's read-model (`file="read_model"`) and terminal-archive (`file="archive"`) WAL after the last batch. A WAL that only grows means readers keep it from being reset. |
 | `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |

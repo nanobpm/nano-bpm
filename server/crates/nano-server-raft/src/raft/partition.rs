@@ -1244,6 +1244,18 @@ impl RaftPartition {
             .await?)
     }
 
+    /// Whether this member is the only voter by an old membership from the part
+    /// of a leader's log it was sent so far (#5040). Such a member is still
+    /// copying: it does not lead, and follows the leader. An error means its
+    /// core did not answer within `budget`.
+    pub async fn replays_old_membership(
+        &self,
+        budget: std::time::Duration,
+    ) -> anyhow::Result<bool> {
+        let replayed = super::replayed_vote::ReplayedVote::of(&self.raft);
+        tokio::time::timeout(budget, replayed.replays(&self.raft)).await?
+    }
+
     /// The last entry this member holds of its group's log, applied or not
     /// (#4684). An error means its core did not answer within `budget`: how
     /// much it holds is unknown, which is not the same as nothing.
@@ -1737,6 +1749,13 @@ impl RaftPartition {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn latch_divergence_for_test(&self, d: Divergence) {
         self.digest.set_diverged(d);
+    }
+
+    /// TEST-ONLY: asks for an election as the partition itself does, whoever
+    /// leads.
+    #[cfg(test)]
+    pub(crate) fn request_election_for_test(&self) {
+        self.elections.trigger();
     }
 
     /// TEST-ONLY: takes the leadership from this member with a higher vote of

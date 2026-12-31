@@ -55,15 +55,17 @@ impl ElectionTrigger {
         let raft = self.raft.clone();
         tokio::spawn(async move {
             let _handled = handled;
-            let triggered = async {
+            let elect = async {
                 if !raft.with_raft_state(sole_voter_election_runs).await? {
                     raft.trigger().elect(false).await?;
                     // Answered once the core has run the election command.
                     raft.with_raft_state(|_| ()).await?;
                 }
-                Ok::<_, openraft::error::Fatal<super::RaftConfig>>(())
+                Ok(())
             };
-            if let Err(e) = triggered.await {
+            // A member still copying its leader's log does not lead from it (#5040).
+            let replayed = super::replayed_vote::ReplayedVote::of(&raft);
+            if let Err(e) = replayed.elect_unless_replaying(&raft, elect).await {
                 tracing::warn!("could not trigger a raft election: {e}");
             }
         });

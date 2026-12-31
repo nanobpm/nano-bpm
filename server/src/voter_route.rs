@@ -4,6 +4,10 @@
 //! A read of a partition's projected data is answered by this node when its
 //! own store is complete and caught up, else by a peer whose store is, else
 //! `503`. It is never answered from a store that may miss rows.
+//!
+//! `/v2`, the console API and the MCP tools are routed here (#4808). A `/v2` or
+//! console read is one request ([`wrap`]); an MCP request can batch reads with
+//! writes, so each of its frames is routed on its own ([`route_frame`]).
 
 use std::time::Duration;
 
@@ -34,7 +38,7 @@ tokio::task_local! {
     static FROM_VOTER_STORES: ();
 }
 
-/// The REST implementation: the ordinary server, or inside a routed read its
+/// The implementation behind `/v2`, the console API and the MCP tools: the ordinary server, or inside a routed read its
 /// clone over every partition's voter store.
 #[derive(Clone)]
 pub(crate) struct ReadRouted {
@@ -51,6 +55,11 @@ impl ReadRouted {
             view
         });
         Self { base, view }
+    }
+
+    /// The ordinary server, for writes and what only this node knows.
+    pub(crate) const fn base(&self) -> &ServerImpl {
+        &self.base
     }
 }
 
@@ -91,7 +100,7 @@ const PROJECTED: [&str; 15] = [
 /// store that lags could answer with an old version.
 fn is_projected_read(method: &Method, path: &str) -> bool {
     let Some(path) = path.strip_prefix("/v2/") else {
-        return false;
+        return is_projected_console_read(method, path);
     };
     let mut segments = path.trim_end_matches('/').split('/');
     let resource = segments.next().unwrap_or_default();
@@ -106,19 +115,47 @@ fn is_projected_read(method: &Method, path: &str) -> bool {
     if job_statistics || rest.contains(&"audit-logs") {
         return false;
     }
-    // The router answers `HEAD` with the `GET` route.
-    let get = *method == Method::GET || *method == Method::HEAD;
+    let get = is_get(method);
     if rest.last() == Some(&"search") || rest.contains(&"statistics") {
         return get || *method == Method::POST;
     }
-    // `<key>-<n>` names one decision evaluation; anything else is not a key,
-    // and the handler refuses it without a lookup. The handler gets the segment
-    // percent-decoded, so it is decoded here too, after splitting the path.
-    let Some(id) = rest.first().map(|s| percent_decode(s)) else {
+    // `<key>-<n>` names one decision evaluation.
+    get && rest.first().is_some_and(|id| names_a_key(id))
+}
+
+/// The router answers `HEAD` with the `GET` route.
+fn is_get(method: &Method) -> bool {
+    *method == Method::GET || *method == Method::HEAD
+}
+
+/// Whether a path segment starts with a key; the handler refuses anything else
+/// without a lookup. The handler gets the segment percent-decoded, so it is
+/// decoded here too, after splitting the path.
+fn names_a_key(segment: &str) -> bool {
+    let id = percent_decode(segment);
+    let key = id.split('-').next().unwrap_or_default();
+    key.parse::<u64>().is_ok()
+}
+
+/// [`is_projected_read`] for the console API. The rest of that API is about
+/// the node that was asked (metrics, topology, traces kept in memory) or about
+/// its workspace files. A build without the console has no such routes, so it
+/// must refuse a peer's console read instead of answering 404.
+fn is_projected_console_read(method: &Method, path: &str) -> bool {
+    let Some(path) = path.strip_prefix("/console/api/") else {
         return false;
     };
-    let key = id.split('-').next().unwrap_or_default();
-    get && key.parse::<u64>().is_ok()
+    cfg!(feature = "console")
+        && is_get(method)
+        && match path.trim_end_matches('/') {
+            "instances"
+            | "process-definitions"
+            | "process-definition-versions"
+            | "mcp/processes" => true,
+            path => path
+                .strip_prefix("instances/")
+                .is_some_and(|key| !key.contains('/') && names_a_key(key)),
+        }
 }
 
 /// Who answers a read.
@@ -202,26 +239,68 @@ enum PeerRequest {
 }
 
 /// Routes the reads of `app` when this node keeps voter read models.
-pub(crate) fn layer(app: axum::Router, server: &ServerImpl) -> axum::Router {
-    let Some(voter) = &server.voter_reads else {
+pub(crate) fn wrap(app: axum::Router, server: &ServerImpl) -> axum::Router {
+    if server.voter_reads.is_none() {
         return app;
-    };
-    let app = app.layer(axum::middleware::from_fn_with_state(server.clone(), answer));
-    voter.start(server, app.clone());
-    app
+    }
+    app.layer(axum::middleware::from_fn_with_state(server.clone(), answer))
+}
+
+/// Starts the voter read models. `reads` holds every routed read, each behind
+/// [`wrap`]: a peer's reads run through it.
+pub(crate) fn start(reads: axum::Router, server: &ServerImpl) {
+    if let Some(voter) = &server.voter_reads {
+        voter.start(server, reads);
+    }
 }
 
 async fn answer(State(server): State<ServerImpl>, req: Request, next: Next) -> Response {
-    if !is_projected_read(req.method(), req.uri().path()) {
+    // Only projected reads are forwarded (`answer_forwarded_read`). A forwarded
+    // MCP frame is known by its body, which is not read again here.
+    let forwarded = req.extensions().get::<Forwarded>().is_some();
+    if !forwarded && !is_projected_read(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
     let local = server.voter_stores_current().await;
-    let forwarded = req.extensions().get::<Forwarded>().is_some();
     match route(local.is_ok(), forwarded) {
         Answer::Local => FROM_VOTER_STORES.scope((), next.run(req)).await,
         Answer::Peer => server.forward_read(req, local.err()).await,
         Answer::Refuse => unavailable(&local.err().unwrap_or_default(), ""),
     }
+}
+
+/// Routes one MCP frame that reads projected data: runs `local`, which must
+/// take its server from a [`ReadRouted`] when polled, or returns a peer's HTTP
+/// response to the same frame, or `503`.
+pub(crate) async fn route_frame<T>(
+    server: &ServerImpl,
+    path: &'static str,
+    frame: &serde_json::Value,
+    local: impl Future<Output = T>,
+) -> Result<T, Box<Response>> {
+    // Inside a routed read the choice is made.
+    if server.voter_reads.is_none() || FROM_VOTER_STORES.try_with(|()| ()).is_ok() {
+        return Ok(local.await);
+    }
+    let current = server.voter_stores_current().await;
+    if route(current.is_ok(), false) == Answer::Local {
+        return Ok(FROM_VOTER_STORES.scope((), local).await);
+    }
+    let mut req = Request::new(Body::from(frame.to_string()));
+    *req.method_mut() = Method::POST;
+    *req.uri_mut() = axum::http::Uri::from_static(path);
+    req.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Err(Box::new(server.forward_read(req, current.err()).await))
+}
+
+/// This node's server over every partition's voter store, once they are proven
+/// current; `None` when it keeps no voter read models.
+pub(crate) async fn current_view(server: &ServerImpl) -> Option<Result<ServerImpl, String>> {
+    let view = ReadRouted::new(server.clone()).view?;
+    Some(server.voter_stores_current().await.map(|()| view))
 }
 
 fn unavailable(detail: &str, instance: &str) -> Response {
@@ -329,9 +408,13 @@ impl ServerImpl {
             req = req.header(name, value);
         }
         let body = BASE64.decode(&read.body).map_err(|e| e.to_string())?;
-        let mut req = req.body(Body::from(body)).map_err(|e| e.to_string())?;
+        let mut req = req
+            .body(Body::from(body.clone()))
+            .map_err(|e| e.to_string())?;
         // Only reads: a peer never runs a write this way.
-        if !is_projected_read(req.method(), req.uri().path()) {
+        let (method, path) = (req.method(), req.uri().path());
+        let mcp_read = *method == Method::POST && crate::mcp::is_projected_read(path, &body);
+        if !mcp_read && !is_projected_read(method, path) {
             return Err("not a read of projected data".to_string());
         }
         req.extensions_mut().insert(Forwarded);
@@ -494,6 +577,98 @@ mod tests {
             }
         }
         assert!(unclassified.is_empty(), "{unclassified:#?}");
+    }
+
+    /// The console reads of projected data are routed; the rest of the console
+    /// API is about the asked node or its files. A new read fails this until it
+    /// is classified.
+    #[cfg(feature = "console")]
+    #[test]
+    fn every_console_read_is_routed_or_known_to_be_about_this_node() {
+        const ROUTED: [&str; 4] = [
+            "/instances",
+            "/instances/{key}",
+            "/process-definition-versions",
+            "/process-definitions",
+        ];
+        /// Path prefixes: this node's or the cluster's state, traces kept in
+        /// memory, and workspace files.
+        const HERE: [&str; 12] = [
+            "/cluster/",
+            "/config/",
+            "/extensions",
+            "/lib",
+            "/metrics",
+            "/models",
+            "/projects",
+            "/server/",
+            "/topology",
+            "/traces",
+            "/worker-sdk",
+            "/workers",
+        ];
+        let spec: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../spec-console/console-api.yaml"))
+                .expect("the spec parses");
+        let mut routed = Vec::new();
+        let mut unclassified = Vec::new();
+        for (path, ops) in spec["paths"].as_mapping().expect("paths") {
+            let path = path.as_str().expect("a path");
+            let url = format!("/console/api{path}").replace("{key}", "2251799813685249");
+            for method in [Method::POST, Method::PUT, Method::DELETE] {
+                assert!(!is_projected_read(&method, &url), "{method} {path}");
+            }
+            if ops.get("get").is_none() {
+                continue;
+            }
+            if is_projected_read(&Method::GET, &url) {
+                routed.push(path.to_string());
+            } else if !HERE.iter().any(|p| path.starts_with(p)) {
+                unclassified.push(path.to_string());
+            }
+        }
+        routed.sort();
+        assert_eq!(routed, ROUTED);
+        assert!(unclassified.is_empty(), "{unclassified:#?}");
+        assert!(is_projected_read(
+            &Method::GET,
+            "/console/api/mcp/processes"
+        ));
+        assert!(!is_projected_read(
+            &Method::GET,
+            "/console/api/instances/abc"
+        ));
+    }
+
+    /// A peer runs one MCP frame that reads, never one that could write.
+    #[tokio::test]
+    async fn a_peer_runs_no_mcp_request_that_could_write() {
+        let node = node_echoing_the_caller();
+        let call = |name: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": {} },
+            })
+        };
+        let read = call("getProcessInstance");
+        let write = call("createProcessInstance");
+        let mut notification = read.clone();
+        notification.as_object_mut().expect("a frame").remove("id");
+        for (path, frame, status) in [
+            ("/mcp/cluster", read.clone(), 200),
+            ("/mcp/cluster", write.clone(), 503),
+            ("/mcp/cluster", serde_json::json!([read, write]), 503),
+            ("/mcp/cluster", notification, 503),
+            // Starts an instance.
+            ("/mcp/processes", call("start_1"), 503),
+        ] {
+            let request = serde_json::json!({ "read": {
+                "method": "POST", "uri": path, "headers": [],
+                "body": BASE64.encode(frame.to_string()), "caller": "noCaller",
+            }});
+            let (got, body) = node.answer_read_model_peer(request).await;
+            assert_eq!(got, status, "{path} {frame}: {body}");
+        }
     }
 
     /// The router decodes a path parameter and answers `HEAD` with the `GET`

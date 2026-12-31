@@ -18,7 +18,7 @@ use nanobpmn_read_model::history_tracker::{installed_triggers, live_plan};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::super::history_check::late_end;
+use super::super::history_check::{Schema, late_end};
 use super::*;
 
 const CHILD_DIR: &str = "NANO_4783_CHILD_DIR";
@@ -225,12 +225,9 @@ impl Harness {
     }
 
     fn compare(&self, id: &str) -> Value {
-        let schema = &self.schema;
-        json!({"step": "compare", "id": id, "schema": {
-            "version": schema.version,
-            "digest_rules": schema.digest_rules,
-            "tables": schema.tables,
-        }})
+        // The production type, so that a field added to it is sent here too.
+        let schema = Schema::from(self.schema.clone());
+        json!({"step": "compare", "id": id, "schema": schema})
     }
 
     fn drain(id: &str) -> Value {
@@ -438,11 +435,14 @@ impl Harness {
     /// Runs retention, which keeps one ended instance; how many it deleted.
     async fn retention(&self) -> usize {
         let shard = Arc::clone(&self.shard);
-        tokio::task::spawn_blocking(move || shard.prune_terminal_instances(1, 0))
-            .await
-            .unwrap()
-            .unwrap()
-            .count
+        tokio::task::spawn_blocking(move || {
+            // Retention deletes only archived instances (#4495). Archive them
+            // here: the capture worker waits for a quiet projection first.
+            while shard.drain_terminal_captures(1).unwrap() {}
+            shard.prune_terminal_instances(1, 0).unwrap().count
+        })
+        .await
+        .unwrap()
     }
 
     fn instances(&self) -> i64 {

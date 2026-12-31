@@ -42,6 +42,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 proptest = "1"
+# A paused clock for the tests that depend on the leader lease (#4925).
 # Paused time for the deterministic stall-bound test.
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

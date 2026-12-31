@@ -664,6 +664,8 @@ pub async fn dispatch(
     // empty voter set would let a superseded lineage's RPC through.
     // The node id is fixed at construction, so the metrics always carry it.
     let me = raft.metrics().borrow_watched().id;
+    let replayed_vote = crate::raft::replayed_vote::ReplayedVote::of(raft);
+    let replayed = replayed_vote.replays(raft).await?;
     let (voters, committed) = raft
         .with_raft_state(|s| {
             let ms = &s.membership_state;
@@ -672,7 +674,7 @@ pub async fn dispatch(
             (voters, committed)
         })
         .await?;
-    if crate::lineage_guard::refuses(me, &voters, &committed, sender) {
+    if crate::lineage_guard::refuses(me, &voters, &committed, replayed, sender) {
         anyhow::bail!(
             "raft rpc from node {sender:?} refused: node {me} is the sole voter of this \
              group, so the sender leads another lineage (#4105)"
@@ -689,13 +691,16 @@ pub async fn dispatch(
     }
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => RaftRpcResponse::AppendEntries(
-            AppendEntriesResponse::from(raft.append_entries(r).await?),
+            AppendEntriesResponse::from(replayed_vote.append(raft, me, &voters, r).await?),
         ),
         RaftRpcRequest::Vote(r) => RaftRpcResponse::Vote(raft.vote(r).await?),
         RaftRpcRequest::PreVote(r) => RaftRpcResponse::PreVote(raft.pre_vote(r).await?),
-        RaftRpcRequest::InstallSnapshot(r) => RaftRpcResponse::InstallSnapshot(
-            ChunkedSnapshotReceiver::install_snapshot(raft, r).await?,
-        ),
+        RaftRpcRequest::InstallSnapshot(r) => {
+            let response = ChunkedSnapshotReceiver::install_snapshot(raft, r).await?;
+            // The snapshot can carry the membership after the hand-off.
+            replayed_vote.release_if_current(raft).await?;
+            RaftRpcResponse::InstallSnapshot(response)
+        }
     })
 }
 

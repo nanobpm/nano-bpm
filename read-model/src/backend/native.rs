@@ -3,8 +3,10 @@
 //! `server` has always used for its read-model store.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use rusqlite::Connection;
+use rusqlite::backup::Backup;
 
 /// WAL autocheckpoint threshold in pages for the read-model store. Default 12288
 /// (~48 MiB at the 4 KiB page size), 12x SQLite's built-in 1000, chosen to
@@ -114,4 +116,34 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
     }
     Ok(conn)
+}
+
+/// The empty in-memory store every other one is copied from, once built.
+static EMPTY_STORE: Mutex<Option<Connection>> = Mutex::new(None);
+
+/// Brings the empty in-memory database `conn` to what `build` makes of one.
+/// There is one `build` per process: it runs once, and its result is copied
+/// into every database after that.
+///
+/// Parsing the schema and creating the search indexes is all CPU time, and far
+/// more than copying the pages they leave. A node opens such a store for each
+/// partition it was promoted to while its boot waits, and building the schema
+/// each time was most of the CPU time of that boot (#5102).
+pub(crate) fn init_in_memory(
+    conn: &mut Connection,
+    build: fn(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    // Set only once complete and never written again, so a panic of another
+    // holder leaves it usable.
+    let mut empty = EMPTY_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let source = match &mut *empty {
+        Some(source) => source,
+        none => {
+            let source = Connection::open_in_memory()?;
+            build(&source)?;
+            none.insert(source)
+        }
+    };
+    // All pages in one step; nothing else uses either database.
+    Backup::new(source, conn)?.run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
 }

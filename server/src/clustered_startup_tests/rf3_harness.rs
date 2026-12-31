@@ -7,7 +7,7 @@ use apis::process_instance::GetProcessInstanceResponse;
 
 use super::*;
 
-pub(super) fn node_id(node: &ServerImpl) -> u32 {
+pub(crate) fn node_id(node: &ServerImpl) -> u32 {
     node.engine.topology().node_id
 }
 
@@ -20,7 +20,7 @@ pub(super) fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
 /// Symmetric network cut of `x` from every other node (Raft included). Every
 /// node may campaign again, so the survivors can replace a leader that
 /// `rf3_transfer_leadership` had pinned (#4549).
-pub(super) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
+pub(crate) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
     for n in nodes {
         for p in 0..3u64 {
             if let Some(part) = n.raft_registry().get(p) {
@@ -37,7 +37,7 @@ pub(super) async fn cut(nodes: [&ServerImpl; 3], x: usize) {
 }
 
 /// Heals [`cut`]: `x` rejoins the cluster.
-pub(super) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
+pub(crate) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
     for (i, n) in nodes.iter().enumerate() {
         if i != x {
             n.peers.heal_node(x as u32).await;
@@ -48,7 +48,7 @@ pub(super) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
 
 /// Waits until every partition has a leader among `alive`, which leads in
 /// its own view and on which every node of `alive` agrees.
-pub(super) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
+pub(crate) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
     let ids: Vec<u64> = alive.iter().map(|n| node_id(n) as u64).collect();
     let agreed = |p: u64| {
         let Some(l) = leader_view(alive[0], p) else {
@@ -71,7 +71,7 @@ pub(super) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
 
 /// Waits until every node of `alive` applied each partition's log up to its
 /// leader's last index.
-pub(super) async fn applied_barrier(alive: &[&ServerImpl]) {
+pub(crate) async fn applied_barrier(alive: &[&ServerImpl]) {
     for p in 0..3u64 {
         let leader = leader_view(alive[0], p).expect("partition has a leader");
         let leader_node = alive
@@ -99,7 +99,7 @@ pub(super) async fn applied_barrier(alive: &[&ServerImpl]) {
     }
 }
 
-pub(super) async fn shutdown(nodes: [&ServerImpl; 3], handles: Vec<tokio::task::JoinHandle<()>>) {
+pub(crate) async fn shutdown(nodes: [&ServerImpl; 3], handles: Vec<tokio::task::JoinHandle<()>>) {
     for node in nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -157,11 +157,26 @@ async fn a_transfer_outlasts_an_election_still_queued_on_its_target() {
     let (n0, n1, n2, handles) =
         boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
     let nodes = [&n0, &n1, &n2];
-    rf3_transfer_leadership(nodes, 0, 2).await;
-    let leader = n2.raft_registry().get(0).expect("node 2 hosts partition 0");
+    assert_transfer_outlasts_a_queued_election(&nodes, 0, 2).await;
+    shutdown(nodes, handles).await;
+}
 
-    // Hold node 2's core, so the election stays queued behind the hold while
-    // every member's metrics already agree on node 2.
+/// Transfers partition `p` to node `to` of its `members` while an election is
+/// still queued there, and asserts that the leadership stays put afterwards.
+pub(crate) async fn assert_transfer_outlasts_a_queued_election(
+    members: &[&ServerImpl],
+    p: u64,
+    to: usize,
+) {
+    transfer_leadership_among(members, p, to).await;
+    let leader = members
+        .iter()
+        .find(|n| node_id(n) as usize == to)
+        .and_then(|n| n.raft_registry().get(p))
+        .expect("the target hosts the partition");
+
+    // Hold the target's core, so the election stays queued behind the hold while
+    // every member's metrics already agree on the target.
     let (held_tx, held_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let core = leader.clone();
@@ -173,7 +188,7 @@ async fn a_transfer_outlasts_an_election_still_queued_on_its_target() {
             })
             .await
     });
-    held_rx.await.expect("node 2's core is held");
+    held_rx.await.expect("the target's core is held");
     leader
         .raft
         .trigger()
@@ -184,23 +199,25 @@ async fn a_transfer_outlasts_an_election_still_queued_on_its_target() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         release_tx.send(()).ok();
     });
-    rf3_transfer_leadership(nodes, 0, 2).await;
+    transfer_leadership_among(members, p, to).await;
 
     let term = || leader.raft.metrics().borrow_watched().current_term;
     let led_term = term();
     let returned = std::time::Instant::now();
     while returned.elapsed() < std::time::Duration::from_secs(4) {
+        let views: Vec<_> = members.iter().map(|n| leader_view(n, p)).collect();
         assert_eq!(
-            (nodes.map(|n| leader_view(n, 0)), term()),
-            ([Some(2); 3], led_term),
+            (views, term()),
+            (vec![Some(to as u64); members.len()], led_term),
             "leadership moved {:?} after the transfer returned",
             returned.elapsed()
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     release.await.expect("release task");
-    hold.await.expect("hold task").expect("node 2's core lives");
-    shutdown(nodes, handles).await;
+    hold.await
+        .expect("hold task")
+        .expect("the target's core lives");
 }
 
 /// How long [`settle`] waits for a partition's leader to confirm a read index.

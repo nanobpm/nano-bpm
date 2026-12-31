@@ -25,6 +25,13 @@
 //! naming another node, so the incumbent of a superseded lineage is still
 //! refused.
 //!
+//! The other exception is a member that is still copying its leader's log
+//! (#5040). Restarted empty after it handed the group over, it is sent the log
+//! from the start, and until the batches reach the hand-off that log names it
+//! as the only voter. Such a replayed membership says nothing about the group
+//! today, so the leader is accepted, and the member does not campaign from it.
+//! `raft/replayed_vote.rs` decides which membership is replayed.
+//!
 //! A snapshot is judged by the membership it carries (#4854). After a hand-off
 //! the new leader's newest snapshot can still name the previous leader as the
 //! only voter. Once that node restarts as an empty receiver, installing it
@@ -37,9 +44,16 @@
 
 /// Whether a member that is node `me`, whose effective voters are `voters`
 /// and whose last committed membership's voters are `committed`, refuses a
-/// Raft RPC sent by `sender` as leader or candidate.
-pub fn refuses(me: u64, voters: &[u64], committed: &[u64], sender: Option<u64>) -> bool {
-    if voters.len() != 1 || voters[0] != me {
+/// Raft RPC sent by `sender` as leader or candidate. `replayed`: `voters` is an
+/// old membership from a log the member is still copying.
+pub fn refuses(
+    me: u64,
+    voters: &[u64],
+    committed: &[u64],
+    replayed: bool,
+    sender: Option<u64>,
+) -> bool {
+    if replayed || voters.len() != 1 || voters[0] != me {
         return false;
     }
     let s = match sender {
@@ -63,7 +77,7 @@ pub fn refuses(me: u64, voters: &[u64], committed: &[u64], sender: Option<u64>) 
 /// the voters `voters`: it names `me` as the only voter, which no other node
 /// can lead.
 pub fn refuses_snapshot(me: u64, voters: &[u64], sender: Option<u64>) -> bool {
-    refuses(me, voters, &[], sender)
+    refuses(me, voters, &[], false, sender)
 }
 
 /// Whether the leader of a group whose committed voters are `committed` must
@@ -100,10 +114,10 @@ mod tests {
 
     #[test]
     fn sole_voter_refuses_any_other_sender() {
-        assert!(refuses(0, &[0], &[], Some(1)));
-        assert!(refuses(0, &[0], &[0], Some(1)));
-        assert!(!refuses(0, &[0], &[0], Some(0)));
-        assert!(!refuses(0, &[0], &[0], None));
+        assert!(refuses(0, &[0], &[], false, Some(1)));
+        assert!(refuses(0, &[0], &[0], false, Some(1)));
+        assert!(!refuses(0, &[0], &[0], false, Some(0)));
+        assert!(!refuses(0, &[0], &[0], false, None));
     }
 
     /// A hand-off to this node whose final membership entry is appended but
@@ -111,10 +125,10 @@ mod tests {
     /// still a committed voter, keeps reaching this node.
     #[test]
     fn departing_leader_of_an_uncommitted_hand_off_is_accepted() {
-        assert!(!refuses(0, &[0], &[1, 0], Some(1)));
-        assert!(!refuses(0, &[0], &[1], Some(1)));
+        assert!(!refuses(0, &[0], &[1, 0], false, Some(1)));
+        assert!(!refuses(0, &[0], &[1], false, Some(1)));
         // A third node that is not in the committed membership is refused.
-        assert!(refuses(0, &[0], &[1, 0], Some(2)));
+        assert!(refuses(0, &[0], &[1, 0], false, Some(2)));
     }
 
     #[test]
@@ -123,7 +137,10 @@ mod tests {
         // a multi-voter group and a joint configuration during a hand-off.
         for voters in [&[][..], &[1][..], &[0, 1][..], &[0, 1, 2][..]] {
             for sender in [None, Some(0), Some(1), Some(2)] {
-                assert!(!refuses(0, voters, &[], sender), "{voters:?} {sender:?}");
+                assert!(
+                    !refuses(0, voters, &[], false, sender),
+                    "{voters:?} {sender:?}"
+                );
             }
         }
     }
@@ -141,7 +158,8 @@ mod tests {
                     for sender in [None, Some(0), Some(1), Some(2)] {
                         let expected = voters == [me]
                             && sender.is_some_and(|s| s != me && !committed.contains(&s));
-                        assert_eq!(refuses(me, &voters, &committed, sender), expected);
+                        assert_eq!(refuses(me, &voters, &committed, false, sender), expected);
+                        assert!(!refuses(me, &voters, &committed, true, sender));
                     }
                 }
             }

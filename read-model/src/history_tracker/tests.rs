@@ -207,7 +207,12 @@ fn a_peer_from_before_the_flow_positions_compares_the_same_columns() {
          UPDATE meta SET v = 60 WHERE k = 'schema_version';",
     );
     let schema = |store: &ReadStore| schema_info(&store.conn.lock().unwrap()).unwrap();
-    let (v60, v61) = (schema(&old), schema(&new));
+    // The v60 release reports what it knows itself.
+    let v60 = SchemaInfo {
+        release_version: 60,
+        ..schema(&old)
+    };
+    let v61 = schema(&new);
     // What the v60 release does: only the sweep's count is left out.
     let mut theirs = DigestPlan::between(&v60, &v61).unwrap();
     let instances = theirs.tables.get_mut("process_instances").unwrap();
@@ -220,6 +225,39 @@ fn a_peer_from_before_the_flow_positions_compares_the_same_columns() {
         assert_eq!(ours.tables, theirs.tables);
         assert_eq!(digest(&new, &ours), digest(&old, &theirs));
     }
+}
+
+/// #5137: a node upgraded to v61 and then rolled back to a v60 release keeps
+/// the stored version 61 and its v61 columns, but its release still compares
+/// them. The v61 peer must too, or equal, empty histories differ.
+#[test]
+fn a_rolled_back_peer_on_a_v61_store_compares_the_same_columns() {
+    let dir = Dir::new("rolled-back");
+    let (old, new) = (dir.store("a.sqlite", 3), dir.store("b.sqlite", 3));
+    let schema = |store: &ReadStore| schema_info(&store.conn.lock().unwrap()).unwrap();
+    // The rolled-back reader opened a v61 store: version 61, v61 columns.
+    let rolled_back = SchemaInfo {
+        release_version: 60,
+        ..schema(&old)
+    };
+    assert_eq!(rolled_back.version, 61);
+    let v61 = schema(&new);
+    // What the v60 release does: only the sweep's count is left out.
+    let mut theirs = DigestPlan::between(&rolled_back, &v61).unwrap();
+    let instances = theirs.tables.get_mut("process_instances").unwrap();
+    assert!(instances.remove("sweep_retired"));
+    assert!(theirs.tables["sequence_flows_taken"].contains("event_position"));
+    let digest = |store: &ReadStore, plan: &DigestPlan| {
+        digest_file(store.path().unwrap(), plan).unwrap().tables
+    };
+    for ours in [live_plan(&rolled_back, &v61), live_plan(&v61, &rolled_back)] {
+        let ours = ours.unwrap();
+        assert_eq!(ours.tables, theirs.tables);
+        assert_eq!(digest(&new, &ours), digest(&old, &theirs));
+    }
+    // Two v61 releases still leave the v61 columns out.
+    let both = live_plan(&v61, &schema(&old)).unwrap();
+    assert!(!both.tables["sequence_flows_taken"].contains("event_position"));
 }
 
 /// Every history table is followed, not only the ones the test above writes.

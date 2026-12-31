@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::Key;
 use rusqlite::types::Value;
@@ -90,7 +90,9 @@ pub struct RetentionLimits {
 /// The split of one shard. Lock order: `mover`, the history's own lock, the
 /// store's write lock, its connection.
 pub struct Split {
-    pub(super) store: Box<dyn HistoryStore>,
+    pub(super) store: Arc<dyn HistoryStore>,
+    /// What the running requests read from.
+    pub(crate) sources: Arc<super::sources::Sources>,
     pub(super) config: SplitConfig,
     /// Held by everything that changes the history. The live copy takes it.
     pub(crate) mover: Mutex<()>,
@@ -120,7 +122,9 @@ impl Split {
             max_bytes: config.max_bytes,
             max_instances: config.max_instances,
         };
+        let store: Arc<dyn HistoryStore> = Arc::from(store);
         Self {
+            sources: Arc::new(super::sources::Sources::new(Arc::clone(&store))),
             store,
             config,
             limits: Mutex::new(limits),

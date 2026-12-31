@@ -319,6 +319,12 @@ promoted survivor's log was in memory only. Both lost replicated work.
   new leader's newest snapshot can still name the previous leader as the only voter.
   That node, restarted and empty, would install it and elect itself. It refuses such
   a snapshot, and the leader replaces it.
+- **Log entries from before a hand-off** (#5040). The same node can be sent the log
+  from its start instead. Until the copy reaches the hand-off, that log names it as
+  the only voter. It takes such a membership as an old one when the leader is newer
+  than the one that wrote it, or has committed entries the node does not hold. Then
+  it neither elects itself nor refuses its leader. This is kept in memory only, like
+  the copy itself.
 - **An incomplete first copy counts as empty** (#4878). A follower that starts, or
   joins a new lineage, remembers the first commit position its leader announces that
   covers everything committed before. Until it holds everything up to there, it does

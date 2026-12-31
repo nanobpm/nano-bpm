@@ -2100,6 +2100,9 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
     deploy_demo(&c, 0);
     let mut keys = create_on_every_partition(&c, 0, "demo");
     assert_visible_everywhere(&mut c, &keys);
+    // An entry already on its way when the answers are held can still commit, and
+    // would pass for the one that must stay unapplied.
+    await_idle_partition_0(&c, || true);
     await_caught_up(&c, "before the answers are held");
 
     let lagging = 2;
@@ -9711,6 +9714,76 @@ fn await_owners_lead(c: &Cluster) {
     );
 }
 
+/// What partition 0's leader logs once its boot registered the observer, the
+/// last entry a boot writes. The boot waits for its peers first, so this can
+/// follow the first commits by seconds.
+fn observer_added_log() -> String {
+    format!("raft: node {FIRST_LEADER} added node {OBSERVER} as a learner for partition 0")
+}
+
+/// How long a leader's log must not grow to count as idle: several of its
+/// 500 ms clock ticks, each of which proposes what is still due.
+const QUIET_LOG: Duration = Duration::from_secs(3);
+
+/// Tells when a leader's log stopped growing with every entry applied.
+#[derive(Default)]
+struct QuietLog(Option<(i128, Instant)>);
+
+impl QuietLog {
+    /// Whether the log has ended at `end`, fully applied, for [`QUIET_LOG`].
+    fn observe(&mut self, now: Instant, end: i128, applied: Option<i128>) -> bool {
+        if applied != Some(end) {
+            self.0 = None;
+            return false;
+        }
+        match self.0 {
+            Some((seen, since)) if seen == end => now.duration_since(since) >= QUIET_LOG,
+            _ => {
+                self.0 = Some((end, now));
+                false
+            }
+        }
+    }
+}
+
+/// Waits until partition 0's leader has written what it proposes by itself after
+/// a start, and `booted` holds. Members that merely agree on what they applied do
+/// not show that: the leader may just have proposed the next entry.
+fn await_idle_partition_0(c: &Cluster, booted: impl Fn() -> bool) {
+    let mut quiet = QuietLog::default();
+    wait_for(
+        "partition 0's leader to finish its start-up writes",
+        Duration::from_secs(90),
+        || {
+            let end = held_log_ends(&c.members[FIRST_LEADER].data)[0];
+            let applied = raft_status(c, FIRST_LEADER).map(|s| s[0].1);
+            quiet.observe(Instant::now(), end, applied) && booted()
+        },
+        c,
+    );
+}
+
+/// The failed run: entry 7 was still uncommitted when the answers were held,
+/// and the boot wrote entry 8 a second later.
+#[test]
+fn a_leader_is_idle_only_after_its_log_stopped_growing() {
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let mut quiet = QuietLog::default();
+    assert!(!quiet.observe(at(0), 6, Some(6)));
+    // An uncommitted entry, however long it stays.
+    assert!(!quiet.observe(at(1), 7, Some(6)));
+    assert!(!quiet.observe(at(9), 7, Some(6)));
+    // Applied: the wait starts anew, and again for the next entry.
+    assert!(!quiet.observe(at(10), 7, Some(7)));
+    assert!(!quiet.observe(at(12), 8, Some(8)));
+    assert!(!quiet.observe(at(14), 8, Some(8)));
+    // No answer from the member proves nothing.
+    assert!(!quiet.observe(at(15), 8, None));
+    assert!(!quiet.observe(at(16), 8, Some(8)));
+    assert!(quiet.observe(at(19), 8, Some(8)));
+}
+
 /// Three voters and an observer, one of which runs this build. The observer
 /// leads no partition, so a broadcast through it knows no signal key before
 /// partition 0, led by [`FIRST_LEADER`], answered.
@@ -9777,7 +9850,18 @@ impl SlowBroadcast {
         let s = Self { c, gate, waiters };
         await_owners_lead(&s.c);
         s.await_deliveries("before the broadcast", |d| d == [0, 0, 0]);
+        s.await_idle_leader();
         Some(s)
+    }
+
+    /// A broadcast that finds a start-up write uncommitted when the answers are
+    /// held stays queued behind it and is never logged.
+    fn await_idle_leader(&self) {
+        let c = &self.c;
+        await_idle_partition_0(c, || {
+            c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER))
+                .contains(&observer_added_log())
+        });
     }
 
     fn broadcast(&self) -> (u16, String) {
