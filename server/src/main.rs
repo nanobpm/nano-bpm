@@ -9964,6 +9964,9 @@ mod deletion_preflight_outcome_tests;
 #[cfg(test)]
 mod create_instance_rejection_tests;
 
+#[cfg(test)]
+mod raft_create_result_tests;
+
 fn resolve_create_selector(
     state: &nanobpmn_engine_core::State,
     by_id: Option<String>,
@@ -10032,6 +10035,22 @@ impl CreateOutcome for (String, CreatedInstanceDirect) {
     }
 }
 
+/// The key of the instance a `CreateInstance` command created, with the deployed
+/// key and version it was pinned to, taken from the command's own events. Every
+/// create path answers with these. The engine's state is no substitute: an
+/// instance that ended within its create may already be evicted (#5073).
+fn created_instance(events: &[Event]) -> Option<(nanobpmn_engine_core::Key, String, i32)> {
+    events.iter().find_map(|e| match e {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_definition_key,
+            version,
+            ..
+        } => Some((*instance_key, process_definition_key.to_string(), *version)),
+        _ => None,
+    })
+}
+
 /// The ONE place the non-Raft (single-node) instance-creation handlers may apply
 /// a `CreateInstance` command directly on the engine: apply `command` on the
 /// create actor's `journal` and project the common post-apply fields. Confining
@@ -10044,31 +10063,20 @@ impl CreateOutcome for (String, CreatedInstanceDirect) {
 /// `create_for_stream` is caught by the guard instead of silently bypassing the
 /// Raft funnel (#1305 class). The handlers reach here only when Raft is disabled;
 /// under Raft they take the replicated `create_via_raft` propose path and never
-/// apply directly. `fallback_process_id` names the version when the just-created
-/// instance's definition is no longer resolvable (pre-retention). #1308.
+/// apply directly. #1308.
 #[allow(
     clippy::expect_used,
-    reason = "invariant by construction: a freshly created instance always journals an instance key"
+    reason = "invariant by construction: a freshly created instance always journals its creation"
 )]
 fn apply_create_instance_direct(
     journal: &mut Journal,
     command: Command,
-    fallback_process_id: &str,
     operation_reference: Option<i64>,
 ) -> Result<CreatedInstanceDirect, EngineError> {
     let (events, commit) =
         journal.apply_command_ref_at(command, now_millis(), operation_reference)?;
-    let instance_key = events
-        .iter()
-        .find_map(Event::instance_key)
-        .expect("created instance has a key");
-    let (definition_key, version) = journal
-        .state()
-        .instances
-        .get(&instance_key)
-        .and_then(|i| journal.state().definition_for(i))
-        .map(|d| (d.key.to_string(), d.version))
-        .unwrap_or_else(|| (fallback_process_id.to_string(), 1));
+    let (instance_key, definition_key, version) =
+        created_instance(&events).expect("a create journals the instance it created");
     let sync_completed = journal.engine().is_completed(instance_key);
     let routable: Vec<Event> = if journal.engine().num_partitions() > 1 {
         events.iter().filter(|e| e.is_routable()).cloned().collect()
@@ -10503,7 +10511,6 @@ impl ServerImpl {
                             sel_key,
                             sel_ver,
                         ),
-                        &process_id,
                         operation_reference,
                     )
                     .map_err(|e| CreateRejection::from(e.problem()))?;
@@ -16453,7 +16460,6 @@ impl ServerImpl {
                             sel_key,
                             sel_ver,
                         ),
-                        &process_id,
                         operation_reference,
                     )
                     .map_err(|e| {
@@ -32158,14 +32164,13 @@ impl ServerImpl {
                     apply_create_instance_direct(
                         engine,
                         Command::create_instance_versioned(
-                            process_id.clone(),
+                            process_id,
                             variables,
                             Vec::new(),
                             None,
                             sel_key,
                             sel_ver,
                         ),
-                        &process_id,
                         None,
                     )
                     .map_err(|e| {
@@ -32788,10 +32793,9 @@ impl ServerImpl {
                         return Err((status, message));
                     }
                     let events = response.events;
-                    let instance_key = events
-                        .iter()
-                        .find_map(Event::instance_key)
-                        .ok_or((500, "raft create produced no instance key".to_string()))?;
+                    let created = created_instance(&events)
+                        .ok_or((500, "raft create produced no instance".to_string()))?;
+                    let instance_key = created.0;
                     let sync_completed = events.iter().any(|e| {
                         matches!(e, Event::ProcessInstanceCompleted { instance_key: k } if *k == instance_key)
                     });
@@ -32802,16 +32806,16 @@ impl ServerImpl {
                         })
                         .cloned()
                         .collect();
-                    Ok((instance_key, sync_completed, routable))
+                    Ok((created, sync_completed, routable))
                 });
             match proposed {
-                Ok((instance_key, sync_completed, routable)) => {
+                Ok((created, sync_completed, routable)) => {
                     // The canonical answer/route ordering (#1582, #1604):
                     // under Raft, route-then-answer. See `answer_and_route_create`.
                     let reported = routable.clone();
                     server
                         .answer_and_route_create(routable, operation_reference, move || {
-                            let _ = result_tx.send(Ok((instance_key, sync_completed, reported)));
+                            let _ = result_tx.send(Ok((created, sync_completed, reported)));
                         })
                         .await;
                 }
@@ -32822,26 +32826,13 @@ impl ServerImpl {
         });
         // Observe the detached proposal; a dropped sender (task panicked) is a
         // 500, never a hang.
-        let (instance_key, sync_completed, routable) = match result_rx.await {
-            Ok(result) => result?,
-            Err(_) => {
-                return Err((500, "raft create task ended without a result".to_string()));
-            }
-        };
-        // Project the deployed key + version of the version the instance was
-        // pinned to (not the latest), so by-id and by-key creates agree.
-        let pid_for_read = process_id.clone();
-        let (definition_key, version) = handle
-            .with(move |journal| {
-                journal
-                    .state()
-                    .instances
-                    .get(&instance_key)
-                    .and_then(|i| journal.state().definition_for(i))
-                    .map(|d| (d.key.to_string(), d.version))
-                    .unwrap_or((pid_for_read, 1))
-            })
-            .await;
+        let ((instance_key, definition_key, version), sync_completed, routable) =
+            match result_rx.await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err((500, "raft create task ended without a result".to_string()));
+                }
+            };
         Ok((
             process_id,
             version,
