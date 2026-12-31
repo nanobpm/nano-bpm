@@ -1,0 +1,379 @@
+//! #4673: the operator hand-back between disk-backed nodes.
+//!
+//! The observer and voter 0 keep their Raft logs under a data root. Voter 0
+//! returns, follows the promoted observer and takes every vote back. From then
+//! on exactly one of the two may resume a partition after a restart: voter 0.
+
+use super::*;
+
+/// A disk-backed observer promoted over a lost voter 0, 1 and 2, with voter 0
+/// back as its caught-up, disk-backed receiver. Each partition holds one
+/// instance of the lost lineage and one the promoted observer acknowledged.
+struct DurableHandBack {
+    mode: ReplicationMode,
+    cluster: ServedCluster,
+    voter_root: tempfile::TempDir,
+    observer_root: tempfile::TempDir,
+    /// The registers of the promotion.
+    promoted: Vec<(u64, u64)>,
+}
+
+impl DurableHandBack {
+    async fn start(mode: ReplicationMode) -> Self {
+        let cluster = start_served_cluster_in_mode(&[OBSERVER], mode).await;
+        let nodes = &cluster.nodes;
+        let observer = &nodes[OBSERVER as usize];
+        let voter_root = tempfile::tempdir().expect("tempdir");
+        let observer_root = tempfile::tempdir().expect("tempdir");
+        assert!(
+            eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+            "every partition elects a leader"
+        );
+        deploy_obs(&nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]).await;
+        for p in 0..3u64 {
+            let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+            assert!(await_observer_learner(leader, p).await, "learns p{p}");
+            create_obs_on(leader, p).await;
+            assert!(
+                eventually(|| {
+                    let last = |n: &ServerImpl| {
+                        let part = n.raft_registry().get(p).expect("member");
+                        let metrics = part.raft.metrics().borrow().clone();
+                        (
+                            metrics.last_log_index,
+                            metrics.last_applied.map(|l| l.index),
+                        )
+                    };
+                    last(observer).1 == last(leader).0
+                })
+                .await,
+                "the observer applies p{p}"
+            );
+        }
+        set_promotion_root(&nodes[0], voter_root.path());
+        set_promotion_root(observer, observer_root.path());
+        lose_every_voter(nodes).await;
+        let report = observer.promote_observer(1).await.expect("promoted");
+        assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+        for p in 0..3u64 {
+            create_obs_on(observer, p).await;
+        }
+        set_link(nodes, 0, OBSERVER, true).await;
+        assert!(applies_every_log(&nodes[0], observer).await, "0 catches up");
+        let promoted = registers_of(observer).into_iter().flatten().collect();
+        Self {
+            mode,
+            cluster,
+            voter_root,
+            observer_root,
+            promoted,
+        }
+    }
+
+    fn node(&self, n: u32) -> &ServerImpl {
+        &self.cluster.nodes[n as usize]
+    }
+
+    fn observer(&self) -> &ServerImpl {
+        self.node(OBSERVER)
+    }
+
+    /// Kills `n` and starts a new process over its data root, serving the same
+    /// address. Only the link between voter 0 and the observer is up.
+    async fn restart(&mut self, n: u32) {
+        self.restart_after(n, || {}).await;
+    }
+
+    /// [`Self::restart`], running `on_disk` once the old process is gone.
+    async fn restart_after(&mut self, n: u32, on_disk: impl FnOnce()) {
+        let root = match n {
+            0 => self.voter_root.path(),
+            _ => self.observer_root.path(),
+        };
+        let other = if n == 0 { OBSERVER } else { 0 };
+        set_link(&self.cluster.nodes, n, other, false).await;
+        let old = &self.cluster.nodes[n as usize];
+        crash_members(old).await;
+        self.cluster.handles[n as usize].abort();
+        let mut node = restart_process(old);
+        node.replication_mode = self.mode;
+        set_promotion_root(&node, root);
+        for peer in (0..=OBSERVER).filter(|peer| *peer != n && *peer != other) {
+            node.peers.fail_node(peer).await;
+        }
+        let accepted = &self.cluster.accepted[n as usize];
+        assert!(
+            eventually(|| accepted.open() == 0).await,
+            "the crashed process {n} serves nobody"
+        );
+        on_disk();
+        let listener = same_socket(&self.cluster.listeners[n as usize]);
+        let (handle, accepted) = serve_peer_facing(&node, listener);
+        self.cluster.handles[n as usize] = handle;
+        self.cluster.accepted[n as usize] = accepted;
+        self.node(other).peers.heal_node(n).await;
+        tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
+            .await
+            .expect("the restarted node boots");
+        self.cluster.nodes[n as usize] = node;
+    }
+
+    /// Voter 0 leads every partition as its sole voter, holds `jobs`
+    /// acknowledged instances of each and takes one more.
+    async fn voter_0_serves(&self, jobs: usize, when: &str) {
+        let voter = self.node(0);
+        for p in 0..3u64 {
+            assert!(
+                eventually(|| voter.i_lead_raft(p)).await,
+                "{when}: voter 0 leads p{p}"
+            );
+            assert_eq!(voters_of(voter, p), vec![0], "{when}: p{p}");
+            // The tick that finishes a hand-back whose completion was lost.
+            voter.settle_moved_vote(p).await;
+            let part = voter.raft_registry().get(p).expect("member");
+            await_own_log_applied(&part, p).await;
+            assert_eq!(obs_jobs(voter, p).await, jobs, "{when}: p{p} lost writes");
+            create_obs_instance(&part, p).await;
+            assert_eq!(obs_jobs(voter, p).await, jobs + 1, "{when}: p{p}");
+        }
+    }
+
+    /// The observer neither votes nor leads, and keeps no promotion marker.
+    fn observer_stands_down(&self, when: &str) {
+        let observer = self.observer();
+        let marker = crate::promoted_lineage::read_marker(self.observer_root.path());
+        assert_eq!(marker, Ok(None), "{when}");
+        for p in 0..3u64 {
+            assert!(!observer.i_lead_raft(p), "{when}: leads p{p}");
+            assert!(
+                !voters_of(observer, p).contains(&u64::from(OBSERVER)),
+                "{when}: votes in p{p}"
+            );
+        }
+    }
+
+    /// The observer leads every partition as its sole voter; voter 0 leads none.
+    async fn observer_serves(&self, when: &str) {
+        let observer = self.observer();
+        for p in 0..3u64 {
+            assert!(
+                eventually(|| observer.i_lead_raft(p)).await,
+                "{when}: the observer leads p{p}"
+            );
+            assert_eq!(voters_of(observer, p), vec![u64::from(OBSERVER)], "{when}");
+            assert!(!self.node(0).i_lead_raft(p), "{when}: voter 0 leads p{p}");
+        }
+    }
+
+    async fn stop(self) {
+        shutdown_cluster(&self.cluster.nodes, self.cluster.handles).await;
+    }
+}
+
+/// The voter that took the vote back restarts: it resumes as the sole voter
+/// with every acknowledged write and takes new ones. The observer then
+/// restarts as an observer. Red before the fix: the hand-back was refused, and
+/// without the refusal voter 0 discarded its log at boot.
+async fn a_durable_hand_back_survives_restarts(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    // #4104: no automatic request moves a durable vote either.
+    for p in 0..3u64 {
+        t.observer()
+            .handle_handoff_request(p, 0, "localhost:1".to_string())
+            .await;
+    }
+    t.observer_serves("after an automatic request").await;
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.voter_0_serves(2, "after the hand-back").await;
+    t.observer_stands_down("after the hand-back");
+    assert!(
+        crate::adopted_lineage::read_record(t.voter_root.path())
+            .expect("readable")
+            .is_none_or(|r| r.partitions.is_empty()),
+        "voter 0 retired its adoptions"
+    );
+    t.restart(0).await;
+    t.voter_0_serves(3, "after voter 0 restarted").await;
+    t.restart(OBSERVER).await;
+    t.observer_stands_down("after the observer restarted");
+    let moved: Vec<_> = t.promoted.iter().map(|(e, _)| Some((e + 1, 0))).collect();
+    assert!(
+        eventually(|| registers_of(t.observer()) == moved).await,
+        "it follows voter 0 again: {:?}",
+        registers_of(t.observer())
+    );
+    t.voter_0_serves(4, "after the observer restarted").await;
+    assert!(
+        applies_every_log(t.observer(), t.node(0)).await,
+        "the observer learns from voter 0 again"
+    );
+    t.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_hand_back_survives_restarts_quorum() {
+    a_durable_hand_back_survives_restarts(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_hand_back_survives_restarts_leader_durable() {
+    a_durable_hand_back_survives_restarts(ReplicationMode::LeaderDurable).await;
+}
+
+/// Voter 0 crashes after it durably reserved the hand-off and before the vote
+/// moves. The observer still holds the only vote, voter 0 comes back as its
+/// receiver, and a retried hand-back finishes.
+async fn a_voter_crash_before_the_vote_moves_loses_nothing(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        let observer = t.observer();
+        assert!(observer.lease_operator_hand_back(p));
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.ensure_promotion_seed_snapshot(&part, p).await);
+        observer.reply_handoff_ack(0, p, epoch, true).await;
+        let reserved = observer.await_handoff_reservation(p, 0, epoch).await;
+        assert_eq!(reserved, Ok(epoch + 1), "p{p}");
+        observer.release_handoff_lease(p);
+    }
+    t.restart(0).await;
+    t.observer_serves("after the crash").await;
+    assert!(applies_every_log(t.node(0), t.observer()).await);
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.voter_0_serves(2, "after the retry").await;
+    t.observer_stands_down("after the retry");
+    t.restart(0).await;
+    t.voter_0_serves(3, "after voter 0 restarted").await;
+    t.stop().await;
+}
+
+/// The final membership commits, then both nodes crash: voter 0 before it
+/// hears of the completion, the observer before it retires its marker. Voter 0
+/// resumes as the sole voter; the observer retires the stale marker at boot
+/// and never leads.
+async fn a_crash_after_the_vote_moved_keeps_one_leader(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    let observer = t.observer();
+    let root = t.observer_root.path().to_path_buf();
+    // What the observer has on disk until it retires its marker.
+    let mut files = vec![
+        crate::promoted_lineage::marker_path(&root),
+        crate::adopted_lineage::record_path(&root),
+    ];
+    files.extend((0..3u64).filter_map(|p| observer.formed_epoch_marker(p)));
+    let before: Vec<_> = files.iter().map(|f| std::fs::read(f).ok()).collect();
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        let epoch = observer
+            .drive_durable_hand_back(p, &part, 0, std::time::Duration::from_secs(30))
+            .await;
+        assert_eq!(epoch, Ok(t.promoted[p as usize].0 + 1), "p{p}");
+        observer.release_handoff_lease(p);
+    }
+    t.restart(0).await;
+    t.voter_0_serves(2, "after voter 0 restarted").await;
+    t.restart_after(OBSERVER, || {
+        for (file, content) in files.iter().zip(before) {
+            match content {
+                Some(c) => std::fs::write(file, c).expect("restore"),
+                None => drop(std::fs::remove_file(file)),
+            }
+        }
+    })
+    .await;
+    assert!(
+        eventually(|| t.observer().observer_promotion_root().is_some_and(|r| {
+            (0..3).for_each(|p| t.observer().follow_moved_vote(p));
+            crate::promoted_lineage::read_marker(&r) == Ok(None)
+        }))
+        .await,
+        "the observer retires its stale marker"
+    );
+    t.observer_stands_down("after the observer restarted");
+    t.voter_0_serves(3, "with the observer back").await;
+    t.stop().await;
+}
+
+/// The observer crashes with only the joint membership in its log, because
+/// voter 0 became unreachable. Neither side can lead alone; once both are up
+/// the hand-back finishes, by itself or with a retry.
+async fn a_crash_in_the_joint_membership_is_finished(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        let observer = t.observer();
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        assert!(observer.ensure_promotion_seed_snapshot(&part, p).await);
+        observer.reply_handoff_ack(0, p, epoch, true).await;
+        let reserved = observer.await_handoff_reservation(p, 0, epoch).await;
+        assert_eq!(reserved, Ok(epoch + 1), "p{p}");
+        assert_eq!(observer.await_handoff_catchup(&part, p, 0).await, Ok(()));
+        observer.release_handoff_lease(p);
+    }
+    set_link(&t.cluster.nodes, 0, OBSERVER, false).await;
+    for p in 0..3u64 {
+        let part = t.observer().raft_registry().get(p).expect("member");
+        let change = part.change_voters_to(vec![0]);
+        let change = tokio::time::timeout(std::time::Duration::from_secs(2), change).await;
+        assert!(change.is_err(), "p{p} cannot commit without voter 0");
+        assert!(part.in_joint_config(), "p{p}");
+    }
+    t.restart(OBSERVER).await;
+    let finished =
+        || (0..3u64).all(|p| t.node(0).i_lead_raft(p) && voters_of(t.node(0), p) == vec![0]);
+    for _ in 0..200 {
+        if finished() {
+            break;
+        }
+        for p in 0..3u64 {
+            t.node(0).settle_moved_vote(p).await;
+            t.observer().settle_moved_vote(p).await;
+        }
+        // The operator's retry. Refused while nothing leads.
+        t.observer().hand_back_observer_promotion().await.ok();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(finished(), "the hand-back finishes");
+    t.voter_0_serves(2, "after the joint membership").await;
+    for p in 0..3u64 {
+        t.node(0).settle_moved_vote(p).await;
+    }
+    assert!(
+        eventually(|| {
+            (0..3).for_each(|p| t.observer().follow_moved_vote(p));
+            crate::promoted_lineage::read_marker(t.observer_root.path()) == Ok(None)
+        })
+        .await,
+        "the observer retires its marker"
+    );
+    t.observer_stands_down("after the joint membership");
+    t.restart(0).await;
+    t.voter_0_serves(3, "after voter 0 restarted").await;
+    t.stop().await;
+}
+
+macro_rules! in_both_modes {
+    ($($body:ident: $quorum:ident, $leader_durable:ident;)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $quorum() {
+            $body(ReplicationMode::Quorum).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $leader_durable() {
+            $body(ReplicationMode::LeaderDurable).await;
+        }
+    )*};
+}
+
+in_both_modes! {
+    a_voter_crash_before_the_vote_moves_loses_nothing:
+        a_durable_hand_back_voter_crash_quorum,
+        a_durable_hand_back_voter_crash_leader_durable;
+    a_crash_after_the_vote_moved_keeps_one_leader:
+        a_durable_hand_back_lost_completion_quorum,
+        a_durable_hand_back_lost_completion_leader_durable;
+    a_crash_in_the_joint_membership_is_finished:
+        a_durable_hand_back_joint_crash_quorum,
+        a_durable_hand_back_joint_crash_leader_durable;
+}

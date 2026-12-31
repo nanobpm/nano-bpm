@@ -2357,13 +2357,13 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         Some(crate::observer_hand_back::ObserverHandBackError::NotPromoted),
         "a node that is not the promoted observer refuses the hand-back"
     );
-    // Accepted limit (ADR 0072): a returning voter that is disk-backed, or
-    // that does not say, refuses the whole hand-back and nothing changes.
+    // A vote never moves from disk to memory (#4673), nor to a voter that does
+    // not say where its log is: the whole hand-back is refused, nothing changes.
     use crate::observer_hand_back::ObserverHandBackError;
     let disk = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(&nodes[0], disk.path());
-    assert_hand_back_refused(observer, ObserverHandBackError::DiskBacked { node: 0 }).await;
-    *nodes[0]
+    set_promotion_root(observer, disk.path());
+    assert_hand_back_refused(observer, ObserverHandBackError::VolatileVoter { node: 0 }).await;
+    *observer
         .rebuild_depth_probe
         .promotion_data_root
         .lock()
@@ -3900,9 +3900,9 @@ async fn assert_hand_back_refused(
                 (observer.i_lead_raft(p), membership)
             })
             .collect();
-        let marker = observer.observer_promotion_root().map(|root| {
-            std::fs::read(crate::promoted_lineage::marker_path(&root)).expect("promotion marker")
-        });
+        let marker = observer
+            .observer_promotion_root()
+            .map(|root| std::fs::read(crate::promoted_lineage::marker_path(&root)).ok());
         let completed = observer
             .observer_promotion
             .lock()
@@ -4023,10 +4023,10 @@ async fn promoted_observer_lineage_survives_a_restart() {
         .expect("committed marker");
     assert_eq!(marker.node, u64::from(OBSERVER));
     assert_eq!(marker.generation, 1);
-    // #4104 accepted limit: a disk-backed promoted observer never hands back.
+    // No voter is back yet, so the operator hand-back changes nothing.
     assert_hand_back_refused(
         observer,
-        crate::observer_hand_back::ObserverHandBackError::DiskBacked { node: observer_id },
+        crate::observer_hand_back::ObserverHandBackError::NoCaughtUpVoter { partition: 0 },
     )
     .await;
     assert!(
@@ -8711,3 +8711,6 @@ mod gated_legacy_log;
 
 #[path = "observer_rf3_hand_back_failure.rs"]
 mod hand_back_failure;
+
+#[path = "observer_rf3_durable_hand_back.rs"]
+mod durable_hand_back;

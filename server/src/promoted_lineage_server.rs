@@ -498,7 +498,10 @@ impl ServerImpl {
                 ));
             }
         };
-        if let Err(e) = promoted_lineage::verify_recovered_lineage(me, p, epoch, &voters, formed) {
+        let to_observer = voters.iter().any(|v| *v != me && self.is_observer_node(*v));
+        if let Err(e) =
+            promoted_lineage::verify_recovered_lineage((me, p, epoch), &voters, to_observer, formed)
+        {
             part.raft.shutdown().await.ok();
             return Err(e);
         }
@@ -925,7 +928,16 @@ impl ServerImpl {
         ) {
             return true;
         }
-        let me = u64::from(topology.node_id);
+        self.record_followed_lineage(p, epoch, leader_node)
+    }
+
+    /// Records durably, under the data root if there is one, that this node
+    /// follows `leader_node`'s lineage of `p` from `epoch` on.
+    pub(crate) fn record_followed_lineage(&self, p: u64, epoch: u64, leader_node: u64) -> bool {
+        let Some(root) = self.observer_promotion_root() else {
+            return true;
+        };
+        let me = u64::from(self.engine.topology().node_id);
         // From the record on, boot discards the directory (#4684).
         if !self.mark_newer_copy_kept(p, epoch) {
             return false;
@@ -1344,11 +1356,11 @@ impl ServerImpl {
         // confirmation intent durably even without an adoption entry, so a
         // restart never hosts it as a volatile receiver the incumbent could
         // still move the vote to.
-        let intent = (self.replication_mode == crate::ReplicationMode::LeaderDurable).then(|| {
-            adopted_lineage::HandoffIntent {
-                discard_old: !self.raft.get(p).is_some_and(|c| c.has_durable_log()),
-            }
-        });
+        let intent =
+            self.handoff_lands_on_disk(incumbent_node)
+                .then(|| adopted_lineage::HandoffIntent {
+                    discard_old: !self.raft.get(p).is_some_and(|c| c.has_durable_log()),
+                });
         adopted_lineage::reserve_adoption_for_handoff(&root, me, p, from, intent)
             .map(|reserved| {
                 if !reserved {
@@ -1528,10 +1540,11 @@ impl ServerImpl {
     /// disk, so the in-process confirmation ([`Self::handoff_confirmed`])
     /// also marks the target (#4303 review).
     pub(crate) fn handoff_target_rebuild_dir(&self, p: u64) -> Option<PathBuf> {
-        let leader_durable = self.replication_mode == crate::ReplicationMode::LeaderDurable;
+        // #4673: in quorum mode only an operator hand-back lands on disk.
+        let on_disk = self.handoff_lands_on_disk(self.handoff_source(p));
         if !crate::adopted_lineage_guard::is_durable_handoff_target(
-            leader_durable,
-            leader_durable && self.replacement_must_hold_proposals(p),
+            on_disk,
+            on_disk && self.replacement_must_hold_proposals(p),
             self.handoff_confirmed(p),
         ) {
             return None;
@@ -1744,6 +1757,12 @@ impl ServerImpl {
             }
             return true;
         };
+        // #4673: a joint membership of an operator hand-back is not the vote.
+        // Until the observer stops voting this node stays its receiver, whose
+        // reserved record makes a restart resume the durable member.
+        if voter && self.shares_vote_with_observer(part).await {
+            return true;
+        }
         match pin_release(record, voter, self.observer_lineage_staged(p)) {
             PinRelease::Keep => true,
             PinRelease::Refuse => {

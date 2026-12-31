@@ -102,6 +102,7 @@ mod mark_origin;
 mod mcp;
 mod node_identity;
 mod observer_hand_back;
+mod observer_hand_back_durable;
 #[cfg(test)]
 mod optional_body_guard;
 mod promoted_lineage;
@@ -23950,6 +23951,13 @@ impl ServerImpl {
                         .await;
                     continue;
                 }
+                // #4673: a vote an operator hand-back moved here is resumed.
+                if server
+                    .host_handed_back_partition(p, &engine, &transport)
+                    .await
+                {
+                    continue;
+                }
                 // Purge-hole → snapshot fallback (issue #111) applies only to a
                 // partition this node REPLICATES but does not own: such a partition
                 // always has a leader elsewhere (its owner or a failover incumbent)
@@ -24554,7 +24562,7 @@ impl ServerImpl {
             loop {
                 tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
-                    server.follow_moved_vote(p);
+                    server.settle_moved_vote(p).await;
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
@@ -24912,7 +24920,7 @@ impl ServerImpl {
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
         for p in topology.replica_partitions() {
-            self.follow_moved_vote(p);
+            self.settle_moved_vote(p).await;
             if let Some(view) = &view {
                 self.unseal_finished_promotions(p, view);
                 self.release_ended_promotion(p);
@@ -26296,87 +26304,13 @@ impl ServerImpl {
         if let Err(e) = part.add_learner(requester_node, node).await {
             return Err((false, format!("add_learner: {e}")));
         }
-        // Poll the learner toward zero lag with an ADAPTIVE, snapshot-transfer-aware
-        // deadline: succeed the instant it reaches HANDOFF_LAG_THRESHOLD; keep going
-        // while it is still installing/streaming (matched OR snapshot bytes making
-        // progress); abort on a genuine stall or the absolute hard cap (see
-        // [`evaluate_catchup`]). The soft ceiling is the normal budget; while a
-        // snapshot install is actively transferring at the soft ceiling we EXTEND
-        // (up to the hard cap) rather than guillotine a large-but-progressing
-        // install — and extend the completion write-pause in lockstep so the log
-        // head stays frozen for the whole extended install (else the snapshot point
-        // moves and the learner re-snapshots forever). The write-gate keeps new
-        // creates off this partition throughout.
-        let soft_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
-        let hard_deadline = std::time::Instant::now()
-            + handoff_catchup_max_from_env(self.handoff_catchup_ceiling());
-        let stall_grace = handoff_catchup_stall_from_env();
-        let mut best_matched: Option<u64> = None;
-        let mut best_bytes: u64 = 0;
-        let mut last_advance = std::time::Instant::now();
-        let mut pause_extended = false;
-        loop {
-            if !self.i_lead_raft(partition) {
-                return Err((false, "lost leadership during catch-up".to_string()));
-            }
-            let lag = part.replication_lag(requester_node);
-            let matched = part.learner_matched(requester_node);
-            let snapshot_bytes = part.snapshot_bytes_sent(requester_node);
-            let now = std::time::Instant::now();
-            // Once we cross the soft ceiling while an install is still streaming,
-            // the catch-up may run up to the hard cap — so extend the completion
-            // write-pause to cover it (idempotent), keeping the log head frozen for
-            // the whole extended install so the snapshot point can't move.
-            if !pause_extended && now >= soft_deadline && snapshot_bytes.is_some() {
-                self.extend_handoff_pause(partition, hard_deadline);
-                pause_extended = true;
-            }
-            match evaluate_catchup(
-                lag,
-                matched,
-                snapshot_bytes,
-                &mut best_matched,
-                &mut best_bytes,
-                &mut last_advance,
-                now,
-                soft_deadline,
-                hard_deadline,
-                HANDOFF_LAG_THRESHOLD,
-                stall_grace,
-            ) {
-                CatchupStep::Done => break,
-                CatchupStep::Abort(reason) => return Err((false, reason.to_string())),
-                CatchupStep::Continue => {}
-            }
-            tokio::time::sleep(HANDOFF_LAG_POLL).await;
-        }
-        // #3479 review: require positive confirmation that the requester
-        // durably reserved `(incumbent + 1)` before changing membership. A
-        // caught-up receiver whose reservation failed never confirms, so the
-        // vote is never transferred to a node a restart could let reuse the
-        // hand-off lineage.
-        // The requester may reserve ABOVE `incumbent + 1` when it already
-        // formed that lineage itself (a fresh promotion before a restart): the
-        // hand-off then names the requester's higher epoch, never a reused one.
-        let min_epoch = incumbent_epoch.saturating_add(1);
-        let confirm_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
-        let new_epoch = loop {
-            if let Some(e) =
-                self.handoff_reservation_confirmed(partition, requester_node, min_epoch)
-            {
-                break e;
-            }
-            if !self.i_lead_raft(partition) {
-                return Err((false, "lost leadership awaiting reservation".to_string()));
-            }
-            if std::time::Instant::now() >= confirm_deadline {
-                return Err((
-                    false,
-                    "requester did not confirm its hand-off epoch reservation".to_string(),
-                ));
-            }
-            tokio::time::sleep(HANDOFF_LAG_POLL).await;
-        };
+        self.await_handoff_catchup(&part, partition, requester_node)
+            .await
+            .map_err(|reason| (false, reason))?;
+        let new_epoch = self
+            .await_handoff_reservation(partition, requester_node, incumbent_epoch)
+            .await
+            .map_err(|reason| (false, reason))?;
         // Durably reserve the hand-off identity `(new_epoch, requester)`
         // BEFORE it can become active (#3479 review): fail closed if the
         // formed-epoch watermark cannot be persisted, so no restart can let a
@@ -26467,16 +26401,7 @@ impl ServerImpl {
         epoch: u64,
         new_leader: u64,
     ) {
-        {
-            let mut map = self
-                .promotion_epoch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let cur = map.get(&partition).map(|(e, _)| *e).unwrap_or(0);
-            if epoch >= cur {
-                map.insert(partition, (epoch, new_leader));
-            }
-        }
+        self.take_handed_off_register(partition, epoch, new_leader);
         self.note_assigned_promotion_epoch(partition, epoch).ok();
         // The hand-off finished: retire its reservation, so a LATER hand-off
         // (possibly from a different incumbent offering the same epoch) never
@@ -26556,6 +26481,13 @@ impl ServerImpl {
     /// write-gate + the bounded completion write-pause). Returns `false` if a
     /// hand-off for `partition` is already in flight.
     fn acquire_handoff_lease(&self, partition: u64) -> bool {
+        self.lease_handoff_unless(partition, || {
+            self.leads_published_manual_promotion(partition)
+        })
+    }
+
+    /// [`Self::acquire_handoff_lease`], refused when `refused` holds.
+    fn lease_handoff_unless(&self, partition: u64, refused: impl FnOnce() -> bool) -> bool {
         let configured = std::time::Duration::from_millis(
             self.handoff_write_pause_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -26576,7 +26508,7 @@ impl ServerImpl {
             &self.staged_observer_lineages,
             partition,
             deadline,
-            || self.leads_published_manual_promotion(partition),
+            refused,
         )
     }
 
@@ -40246,7 +40178,7 @@ fn gateway_usage() -> String {
          {name} [OPTIONS]\n  \
          {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n  \
          {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n  \
-         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters (in-memory nodes only)\n\n\
+         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \

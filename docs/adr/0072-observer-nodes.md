@@ -170,7 +170,8 @@ never promotes itself.
   caught-up non-observer learner (the same choice as `voters_without_observers`; the observer
   stays a learner). All-or-nothing preflight: it is refused (409), with nothing changed, on a node
   that leads no promoted partition, while any promoted partition has no caught-up returning voter,
-  and on **disk-backed nodes** (see *Accepted limits*). A membership change that fails part-way
+  and when the vote would move from disk to memory or to a voter that cannot keep it (see
+  *Durable hand-back*). A membership change that fails part-way
   returns 500 listing the partitions already handed back; a retry hands back the rest. A change
   that times out or errors after it committed (the committed membership excludes this node) counts
   as moved. One whose final membership is appended but not committed is still owed, although Raft
@@ -402,6 +403,39 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
   an observer, partial files removed), the mismatched-marker refusals, and staging refused over a
   committed marker until it is fully retired.
 
+### Durable hand-back
+
+A returning voter with a Raft log on disk takes the vote through the leadership hand-off protocol
+(https://github.com/nanobpm/nano-bpm/issues/3479, https://github.com/nanobpm/nano-bpm/issues/4303),
+with the promoted observer as its incumbent, in both replication modes
+(https://github.com/nanobpm/nano-bpm/issues/4673). Moving the vote directly would lose data: the
+voter's adoption record makes it discard its log at the next restart.
+
+1. The observer takes the partition's hand-off lease, publishes a seed snapshot and offers the
+   hand-off. The lease holds back new instances of that partition until the vote has moved.
+2. The voter durably reserves the next epoch, rebuilds its member on an empty durable log, and
+   confirms. The observer waits for the confirmation and for the voter to catch up.
+3. The observer changes the voters to that voter alone.
+4. Once its **committed** membership excludes it, the observer retires its promotion marker, then
+   notes the new epoch, then moves its register, in that order.
+5. The voter, as sole voter, retires its adoption record and accepts writes.
+
+At every crash point at most one side can lead on its own:
+
+| Crash | Observer after a restart | Voter after a restart |
+|---|---|---|
+| Before the vote moves | Resumes the marked lineage as sole voter | Resumes its reserved directory as a receiver |
+| In the joint membership | Resumes it; cannot commit without the voter | Resumes it; cannot commit without the observer |
+| After the final membership commits | Finds itself outside the membership; retires the marker | Resumes as sole voter with every acknowledged write |
+
+A lost completion message needs no operator: the periodic reconciliation derives it from the
+replicated membership (`settle_moved_vote`). If the observer led the joint membership again after
+a crash, the operator repeats the command, which resumes. Automatic paths still never move the
+vote off a promoted observer.
+
+- **Test.** `clustered_startup_tests::observer_rf3::durable_hand_back`, in both replication modes:
+  restarts of both nodes after the hand-back, and a crash at each row of the table.
+
 ### Not in this decision's first slice
 
 - **Lag per observer and partition** in metrics and the console topology:
@@ -409,16 +443,12 @@ https://github.com/nanobpm/nano-bpm/issues/3703. Two decisions:
 
 ## Accepted limits
 
-- **The operator hand-back works on in-memory nodes only**
-  (https://github.com/nanobpm/nano-bpm/issues/4104). It is refused (409) before anything changes
-  when the promoted observer or any selected returning voter keeps its Raft log on disk, or when a
-  returning voter does not report whether it does (`raftLogOnDisk` in its `PromotionLineages`
-  answer: unreachable, still recovering, or an older version). There is no force option. A
-  disk-backed returning voter holds a durable adoption record, so if the vote were moved directly
-  it would discard its log at its next restart, although it had become the sole voter. The
-  recovery path is the one that existed before the command: voting stays with the promoted
-  observer, which keeps serving, until the operator re-forms the cluster. https://github.com/nanobpm/nano-bpm/issues/4673
-  adds the durable protocol and lifts this limit.
+- **The operator hand-back never moves a vote from disk to memory.** It is refused (409) before
+  anything changes when the promoted observer keeps its Raft log on disk and a selected returning
+  voter does not, when a returning voter does not report where its log is (`raftLogOnDisk` in its
+  `PromotionLineages` answer: unreachable, still recovering, or an older version), or when a
+  disk-backed returning voter runs a version without the durable hand-back. There is no force
+  option.
 
 ## Consequences
 
