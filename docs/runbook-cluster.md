@@ -85,8 +85,7 @@ lost. It was not run on three machines
   | `voters` | Work continues, and searches find the full history on every node. Every node needs the disk space for all of it |
   | `owner` (the default) | Work continues, but **searches and history are gone** until the first node returns. If its disk is lost, its history is lost for good |
 
-  `voters` has conditions of its own, and the console and the MCP tools still read
-  the first node only: see
+  `voters` has conditions of its own: see
   [Keep searches working when a node is lost](#keep-searches-working-when-a-node-is-lost).
 
 ### Grow
