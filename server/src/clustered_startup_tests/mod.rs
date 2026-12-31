@@ -1,6 +1,9 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
 use crate::rest::{
+    DEPLOY_RECEIVE_TASK_UNAVAILABLE, check_replication_event_sizes, deploy_error_status,
+};
+use crate::rest::{
     EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
     parse_host_port, parse_stale_exporting_revision, unix_millis_now,
 };
