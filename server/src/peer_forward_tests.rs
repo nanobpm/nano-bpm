@@ -1613,7 +1613,7 @@ async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
         .expect_err("refused while a peer lacks the shape");
     assert!(err.contains(CAP), "{err}");
     assert_eq!(
-        crate::deploy_error_status(crate::DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
+        crate::rest::deploy_error_status(crate::rest::DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
         503
     );
     owner
