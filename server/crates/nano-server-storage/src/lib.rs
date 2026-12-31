@@ -52,3 +52,5 @@ pub mod standby_attach;
 pub mod standby_tail;
 pub mod varspill;
 pub mod varstore;
+pub mod voter_projector;
+pub mod voter_tap;

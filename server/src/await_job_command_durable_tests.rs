@@ -507,6 +507,13 @@ async fn every_ingress_marks_its_work_as_a_client_command() {
         !main.contains("caller_scope::scope("),
         "use caller_scope::capture() and Captured::run in main.rs"
     );
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(
+            !area.contains("caller_scope::scope("),
+            "use caller_scope::capture() and Captured::run in rest/{name}"
+        );
+    }
     let owner = concat!("\n    async fn apply_job_command_direct", "_with<");
     let start = main.find(owner).unwrap();
     let rest_of = &main[start + owner.len()..];
