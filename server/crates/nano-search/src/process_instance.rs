@@ -31,9 +31,10 @@ pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
     body: Option<&models::ProcessInstanceSearchQuery>,
     visible: &ReadScope,
 ) -> Result<models::ProcessInstanceSearchQueryResult, PageError> {
-    // The rows, their joins and their parents are read in one snapshot.
-    let _snapshot = store.pin();
     let filter = body.and_then(|q| q.filter.as_ref());
+    let in_key_order = visible.is_all() && unfiltered_store_window(body).is_some();
+    // The rows, their joins and their parents are read in one snapshot.
+    let _snapshot = pin_for(store, in_key_order || filter_is_selective(filter));
     if visible.is_all()
         && let Some(result) = unfiltered_store_page(store, body)
     {
@@ -278,6 +279,27 @@ fn unfiltered_store_window(
     Some((descending, offset, limit))
 }
 
+/// Whether the candidates for `filter` are a few rows (a key point lookup)
+/// rather than possibly the whole table: the read model's own pushdown
+/// selectivity, and no facet that reads live secondary tables (variables,
+/// element instances, jobs, incidents) (#4392).
+pub fn filter_is_selective(filter: Option<&models::ProcessInstanceFilter>) -> bool {
+    filter.is_some_and(|f| {
+        crate::pushdown::process_instance_pushdown(f).is_selective()
+            && !ProcessInstanceMatcher::reads_live_secondary_data(f)
+    })
+}
+
+/// The snapshot of a request, on a connection for what it reads: `bounded` by
+/// an index, or possibly a whole table.
+fn pin_for<S: ReadSource + ?Sized>(store: &S, bounded: bool) -> readstore::query::conn::Pins {
+    if bounded {
+        store.pin()
+    } else {
+        store.pin_scan()
+    }
+}
+
 /// The indexed candidate rows for `filter` (#1890): every instance when
 /// unfiltered, else the superset its key / definition-key predicates admit.
 fn process_instance_candidates<S: ReadSource + ?Sized>(
@@ -331,7 +353,7 @@ pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<readstore::ProcessInstanceRow>, usize), PageError> {
-    let _snapshot = store.pin();
+    let _snapshot = pin_for(store, filter.is_none() || filter_is_selective(filter));
     if filter.is_none() {
         let rows = key_ordered_rows(store, true, offset, limit).map_err(PageError::Read)?;
         let (total, more) = total_with_page(store.instance_total(), offset, limit, rows.len());
@@ -1613,7 +1635,10 @@ mod scan_guard_tests {
 
     use nanobpmn_engine_core::{Event, Key};
 
-    use super::{models, readstore::ReadStore, search_process_instances};
+    use super::{
+        ReadScope, models, process_instance_rows_page, readstore::ReadStore,
+        search_process_instances, search_process_instances_visible,
+    };
     use crate::source::ReadSource;
 
     const N: Key = 5_000;
@@ -1621,6 +1646,8 @@ mod scan_guard_tests {
     struct Counting<'a> {
         inner: &'a ReadStore,
         rows: Cell<usize>,
+        /// The pools the requests pinned.
+        pins: std::cell::RefCell<Vec<&'static str>>,
     }
 
     impl Counting<'_> {
@@ -1641,7 +1668,12 @@ mod scan_guard_tests {
             self.inner.is_split()
         }
         fn pin(&self) -> nanobpmn_read_model::query::conn::Pins {
+            self.pins.borrow_mut().push("read");
             self.inner.pin()
+        }
+        fn pin_scan(&self) -> nanobpmn_read_model::query::conn::Pins {
+            self.pins.borrow_mut().push("scan");
+            self.inner.pin_scan()
         }
         fn newest_process_instances(
             &self,
@@ -1769,6 +1801,7 @@ mod scan_guard_tests {
         let counting = Counting {
             inner: store,
             rows: Cell::new(0),
+            pins: std::cell::RefCell::default(),
         };
         let q = query(body);
         let result = search_process_instances(&counting, Some(&q)).unwrap();
@@ -1780,6 +1813,44 @@ mod scan_guard_tests {
             .iter()
             .map(|i| i.process_instance_key.0.clone())
             .collect()
+    }
+
+    /// #4392: a request that may read every instance leaves the readers of the
+    /// indexed ones alone; one that an index bounds does not queue for a scan.
+    #[test]
+    fn a_request_pins_the_pool_of_what_it_reads() {
+        let store = store();
+        let some = ReadScope::Only(["p".to_string()].into());
+        let pools = |body: serde_json::Value, visible: &ReadScope| {
+            let counting = Counting {
+                inner: &store,
+                rows: Cell::new(0),
+                pins: std::cell::RefCell::default(),
+            };
+            let q = query(body);
+            search_process_instances_visible(&counting, Some(&q), visible).unwrap();
+            let search = counting.pins.take();
+            process_instance_rows_page(&counting, q.filter.as_ref(), 0, 5).unwrap();
+            (search, counting.pins.take())
+        };
+        let all = &ReadScope::All;
+        let key = serde_json::json!({"filter": {"processInstanceKey": "1234"}});
+        let state = serde_json::json!({"filter": {"state": "COMPLETED"}});
+        let joined = serde_json::json!({"filter": {
+            "processInstanceKey": "1234", "variables": [{"name": "x", "value": "1"}]
+        }});
+        let none = serde_json::json!({});
+        for (body, visible, search, page) in [
+            (&none, all, "read", "read"),
+            (&none, &some, "scan", "read"),
+            (&key, all, "read", "read"),
+            (&key, &some, "read", "read"),
+            (&state, all, "scan", "scan"),
+            (&joined, all, "scan", "scan"),
+        ] {
+            let got = pools(body.clone(), visible);
+            assert_eq!(got, (vec![search], vec![page]), "{body} {visible:?}");
+        }
     }
 
     #[test]

@@ -2894,6 +2894,13 @@ impl ReadModel {
         query::conn::Pins::over(self.topo().shards.iter().map(|s| &**s))
     }
 
+    /// [`Self::pin`] for a request that may read a whole table (see
+    /// [`ReadStore::pin_scan`]).
+    #[track_caller]
+    pub fn pin_scan(&self) -> query::conn::Pins {
+        query::conn::Pins::scan_over(self.topo().shards.iter().map(|s| &**s))
+    }
+
     /// One newest-first page across every shard: each shard contributes at
     /// most `offset + limit` rows via its indexed `key DESC LIMIT` query, so the
     /// merge is bounded by `shards * (offset + limit)`, never the whole table.

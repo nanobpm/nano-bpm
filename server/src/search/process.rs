@@ -896,10 +896,6 @@ fn definition_predicates(f: &models::ProcessDefinitionFilter) -> Option<Vec<Pred
 #[path = "process/tests.rs"]
 mod tests;
 
-/// Whether the process-instance fallback's indexed candidates are a few rows
-/// (a key point lookup) rather than possibly the whole table: the read model's
-/// own pushdown selectivity, and no facet that reads live secondary tables
-/// (variables, element instances, jobs, incidents) (#4392).
 /// [`process_instance_fallback_is_selective`] for an unrestricted caller:
 /// also every request the unfiltered key-ordered fast path serves, by that
 /// path's own eligibility check (#4392), unless its offset is deep enough
@@ -911,11 +907,10 @@ fn unrestricted_instance_fallback_is_selective(
         || process_instance_fallback_is_selective(body)
 }
 
+/// Whether the process-instance fallback reads a few rows, by the decision the
+/// search picks its connection with (#4392).
 fn process_instance_fallback_is_selective(
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> bool {
-    body.and_then(|q| q.filter.as_ref()).is_some_and(|f| {
-        nanobpmn_search::pushdown::process_instance_pushdown(f).is_selective()
-            && !nanobpmn_search::process_instance::ProcessInstanceMatcher::reads_live_secondary_data(f)
-    })
+    nanobpmn_search::process_instance::filter_is_selective(body.and_then(|q| q.filter.as_ref()))
 }

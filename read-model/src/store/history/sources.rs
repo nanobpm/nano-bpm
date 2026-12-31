@@ -538,16 +538,42 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
         } else {
             ""
         };
+        // `split_old_*` has no keys, so its own rowids only count its rows.
+        let old_rowid = match rowid_key(conn, t)? {
+            Some(key) => format!("\"{key}\" AS rowid, "),
+            None => rowid.to_owned(),
+        };
         for rows in old.iter().filter(|r| r.table == *t) {
             codec::write_rows_to(conn, &format!("temp.split_old_{t}"), rows)?;
         }
         conn.execute_batch(&format!(
             "CREATE TEMP VIEW {t} AS SELECT {rowid}* FROM main.{t} WHERE {seen} \
-             UNION ALL SELECT {rowid}* FROM temp.split_old_{t};"
+             UNION ALL SELECT {old_rowid}* FROM temp.split_old_{t};"
         ))?;
     }
     conn.pragma_update(None, "query_only", true)?;
     Ok(true)
+}
+
+/// The column of `table` that is its rowid: an `INTEGER` that is the whole
+/// primary key.
+pub(super) fn rowid_key(conn: &Connection, table: &str) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA main.table_info({table})"))?;
+    let mut key: Vec<(String, String)> = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        if r.get::<_, i64>(5)? > 0 {
+            key.push((r.get(1)?, r.get(2)?));
+        }
+    }
+    Ok(match key.pop() {
+        Some((column, ty))
+            if key.is_empty() && ty.eq_ignore_ascii_case("INTEGER") && has_rowid(conn, table) =>
+        {
+            Some(column)
+        }
+        _ => None,
+    })
 }
 
 /// Whether the rows of `table` have a rowid.

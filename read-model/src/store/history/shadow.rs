@@ -222,9 +222,9 @@ impl From<ValueRef<'_>> for Arg {
 /// Each store counts its own rowids, so only a rowid that is a key does, or one
 /// that moves with its row. SQLite takes rows with one rowid for one row, for
 /// example when it answers an `OR` with a lookup for each arm.
-fn one_rowid_per_row(conn: &Connection, table: &str, key: &[String], key_type: &str) -> bool {
-    let is_key = key.len() == 1 && key_type.eq_ignore_ascii_case("INTEGER");
-    (is_key || table == CORRELATIONS) && sources::has_rowid(conn, table)
+fn one_rowid_per_row(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(sources::rowid_key(conn, table)?.is_some()
+        || (table == CORRELATIONS && sources::has_rowid(conn, table)))
 }
 
 /// One history table on one connection.
@@ -280,15 +280,14 @@ unsafe impl<'vtab> VTab<'vtab> for Shadow {
             .prepare(&format!("PRAGMA main.table_info({table})"))?
             .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut key: Vec<(i64, String, String)> = conn
+        let mut key: Vec<(i64, String)> = conn
             .prepare(&format!("PRAGMA main.table_info({table})"))?
-            .query_map([], |r| Ok((r.get(5)?, r.get(1)?, r.get(2)?)))?
+            .query_map([], |r| Ok((r.get(5)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        key.retain(|(at, _, _)| *at > 0);
+        key.retain(|(at, _)| *at > 0);
         key.sort();
-        let key_type = key.first().map_or("", |(_, _, ty)| ty).to_owned();
-        let key: Vec<String> = key.into_iter().map(|(_, c, _)| c).collect();
-        let has_rowid = one_rowid_per_row(&conn, table, &key, &key_type);
+        let key: Vec<String> = key.into_iter().map(|(_, c)| c).collect();
+        let has_rowid = one_rowid_per_row(&conn, table)?;
         let mut indexes = Vec::new();
         if has_rowid {
             indexes.push((vec!["rowid".to_owned()], true));

@@ -222,6 +222,9 @@ impl ReadSource for Spy {
     fn pin(&self) -> nanobpmn_read_model::query::conn::Pins {
         ReadSource::pin(&self.store)
     }
+    fn pin_scan(&self) -> nanobpmn_read_model::query::conn::Pins {
+        ReadSource::pin_scan(&self.store)
+    }
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
         ReadSource::newest_process_instances(&self.store, offset, limit)
     }

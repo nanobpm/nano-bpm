@@ -4,6 +4,7 @@
 use rusqlite::Connection;
 
 use super::*;
+use crate::query::conn::ReadPool;
 use crate::query::resources::FAMILIES;
 use crate::query::resources::agent_wait::agents_for_element_keys;
 use crate::query::resources::decisions::DECISION_INSTANCES;
@@ -14,6 +15,7 @@ use crate::query::resources::message_subscriptions::{
     settled_correlations_in_order,
 };
 use crate::query::resources::process::PROCESS_INSTANCES;
+use crate::query::testing::is_rowid_alias;
 use crate::query::{
     Allowance, ColumnType, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats,
     ReadModelError, ReadOptions, ResourceDecl, RowBudget, Sort, Value as Sql, count_matching,
@@ -694,11 +696,25 @@ fn rows_of_two_files_with_one_rowid_are_both_found() {
     };
     assert_eq!((count(&plain), count(rig.store())), (3, 3));
 
+    let composite = rig
+        .store()
+        .with_read_conn(|c| Ok(finds_every_row_by_its_key(c, &plain)))
+        .unwrap();
+    assert!(
+        composite.contains(&"message_correlation_definitions"),
+        "{composite:?}"
+    );
+}
+
+/// Asserts that `conn` finds every row of `plain`, asked for by key in one `OR`
+/// per table, and by rowid where the key is the rowid. Returns the tables with
+/// a composite key.
+fn finds_every_row_by_its_key(conn: &Connection, plain: &ReadStore) -> Vec<&'static str> {
     let mut composite = Vec::new();
     for (table, _) in PROCESS_INSTANCE_HISTORY_TABLES {
-        let (key, rows) = {
-            let conn = plain.conn.lock().unwrap();
-            let key: Vec<String> = conn
+        let (key, is_rowid, rows) = {
+            let plain = plain.conn.lock().unwrap();
+            let key: Vec<String> = plain
                 .prepare(&format!(
                     "SELECT name FROM pragma_table_info('{table}') WHERE pk > 0 ORDER BY pk"
                 ))
@@ -708,14 +724,15 @@ fn rows_of_two_files_with_one_rowid_are_both_found() {
                 .map(Result::unwrap)
                 .collect();
             assert!(!key.is_empty(), "{table} has no key to tell its rows by");
-            let rows: Vec<Vec<rusqlite::types::Value>> = conn
+            let rows: Vec<Vec<rusqlite::types::Value>> = plain
                 .prepare(&format!("SELECT {} FROM {table}", key.join(", ")))
                 .unwrap()
                 .query_map([], |r| (0..key.len()).map(|i| r.get(i)).collect())
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
-            (key, rows)
+            let is_rowid = key.len() == 1 && is_rowid_alias(&plain, table, &key[0]).unwrap();
+            (key, is_rowid, rows)
         };
         if rows.len() < 2 {
             continue;
@@ -723,28 +740,122 @@ fn rows_of_two_files_with_one_rowid_are_both_found() {
         if key.len() > 1 {
             composite.push(*table);
         }
-        let arm = format!("({} = ?)", key.join(" = ? AND "));
-        // The key is only compared, never selected.
-        let sql = format!(
-            "SELECT COUNT(*) FROM {table} WHERE {}",
-            vec![arm; rows.len()].join(" OR ")
-        );
-        let found: i64 = rig
-            .store()
-            .with_read_conn(|c| {
-                Ok(c.query_row(
+        let mut arms = vec![format!("({} = ?)", key.join(" = ? AND "))];
+        if is_rowid {
+            arms.push("(rowid = ?)".to_string());
+        }
+        for arm in arms {
+            // The key is only compared, never selected.
+            let sql = format!(
+                "SELECT COUNT(*) FROM {table} WHERE {}",
+                vec![arm.as_str(); rows.len()].join(" OR ")
+            );
+            let found: i64 = conn
+                .query_row(
                     &sql,
                     rusqlite::params_from_iter(rows.iter().flatten()),
                     |r| r.get(0),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(found, rows.len() as i64, "{table}");
+                )
+                .unwrap();
+            assert_eq!(found, rows.len() as i64, "{table} by {arm}");
+        }
     }
-    assert!(
-        composite.contains(&"message_correlation_definitions"),
-        "{composite:?}"
-    );
+    composite
+}
+
+/// Q1, Q5: the versions put back for an older reader keep their rowids. It finds
+/// them by rowid, and one is not taken for a row of another file.
+#[test]
+fn versions_put_back_for_an_older_reader_keep_their_rowids() {
+    let mut rig = Rig::with(SplitConfig {
+        batch_units: 1,
+        segment_instances: 2,
+        ..SplitConfig::default()
+    });
+    for k in [1, 200, 300] {
+        let mut events = rich(k);
+        events.insert(1, remote(k, compose_key(0, 5_000 + k)).1);
+        rig.push(events);
+        rig.drain();
+    }
+    let files = rig.files("segment");
+    assert!(files.len() > 1, "the file of 300 is not the one of 1");
+    let before = plain(&rig.log);
+    let correlations = |c: &Connection| -> Vec<(i64, i64)> {
+        c.prepare(
+            "SELECT rowid, subscription_key FROM correlated_message_subscriptions ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let store = rig.store();
+    let moved = store.with_read_conn(|c| Ok(correlations(c))).unwrap();
+    store
+        .with_read_conn(|c| {
+            // Fixes the snapshot; no segment is open yet.
+            c.query_row("SELECT COUNT(*) FROM main.process_instances", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            store
+                .export_at_time(None, &[&updated(300, 70)], 1_000)
+                .unwrap();
+            rig.drain();
+            assert_eq!(rig.files("segment"), files, "replaced in its own file");
+            finds_every_row_by_its_key(c, &before);
+            assert_eq!(correlations(c), moved);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4392: a request that may read a whole table pins the scan pool, so it
+/// leaves the only reader to the others, and still has one snapshot.
+#[test]
+fn a_pinned_scan_leaves_the_readers_to_other_requests() {
+    let mut rig = narrow();
+    run(&mut rig, 1..=2);
+    rig.drain();
+    let store = Arc::get_mut(rig.store.as_mut().unwrap()).unwrap();
+    let pool = |what, size| {
+        let file = store.search_file.clone().unwrap();
+        let history = store.read_pool.as_ref().unwrap().history();
+        Arc::new(ReadPool::named(what, file, size).over(history))
+    };
+    let (read, scan) = (pool("read pool", 1), pool("scan pool", 1));
+    store.read_pool = Some(Arc::clone(&read));
+    store.scan_pool = Some(Arc::clone(&scan));
+    let store = &*store;
+
+    let pins = store.pin_scan();
+    assert_eq!(store.process_instances().len(), 2);
+    assert_eq!((read.opened(), scan.opened()), (0, 1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            // Waits for the scan if they share the one reader.
+            tx.send(store.process_instance(1).is_some()).unwrap();
+            store
+                .export_at_time(None, &[&created(3, None)], 1_000)
+                .unwrap();
+            tx.send(store.process_instance(3).is_some()).unwrap();
+        });
+        let point = [
+            rx.recv_timeout(std::time::Duration::from_secs(20)),
+            rx.recv_timeout(std::time::Duration::from_secs(20)),
+        ];
+        // Point reads and scans of the request see its snapshot.
+        let seen = (
+            store.process_instance(3).is_some(),
+            store.process_instances().len(),
+        );
+        drop(pins);
+        assert_eq!(point, [Ok(true), Ok(true)]);
+        assert_eq!(seen, (false, 2));
+    });
+    assert_eq!(store.process_instances().len(), 3);
 }
 
 /// Q5: the page and its rows come from one snapshot of every store.

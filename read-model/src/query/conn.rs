@@ -29,6 +29,8 @@
 //! * **Split stores** (ADR 0075, Q5): a request that selects keys and then
 //!   reads their rows holds [`ReadStore::pin`], so all its reads on its thread
 //!   use one connection, and so one snapshot over the hot rows and the history.
+//!   One that may read a whole table holds [`ReadStore::pin_scan`] instead,
+//!   whose connection is of the scan pool.
 //! * **In-memory stores** (no path, `:memory:`, `file:` URIs — see
 //!   `search_file_for` in `store.rs`) cannot be reopened as the same database,
 //!   so they keep reading through the single shared connection. That is the
@@ -90,16 +92,31 @@ pub struct Pins {
 }
 
 impl Pins {
-    /// Pins each of `stores`.
+    /// Pins each of `stores` for point and index-bounded reads.
+    #[track_caller]
     pub fn over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
-        Self {
-            _held: stores.into_iter().filter_map(Pin::of).collect(),
+        Self::each(stores, false)
+    }
+
+    /// Pins each of `stores` for a request that may read a whole table.
+    #[track_caller]
+    pub fn scan_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
+        Self::each(stores, true)
+    }
+
+    #[track_caller]
+    fn each<'a>(stores: impl IntoIterator<Item = &'a ReadStore>, scan: bool) -> Self {
+        let mut held = Vec::new();
+        for store in stores {
+            held.extend(Pin::of(store, scan));
         }
+        Self { _held: held }
     }
 }
 
 struct Pin {
-    /// Keeps the address in [`PINNED`] taken.
+    /// The read pool of the store, also when the connection is of its scan
+    /// pool. Keeps the address in [`PINNED`] taken.
     pool: Arc<ReadPool>,
     /// `None` when the snapshot could not be taken.
     _conn: Option<PooledConn>,
@@ -108,16 +125,22 @@ struct Pin {
 impl Pin {
     /// `None` where there is nothing to do: one file, or pinned already.
     #[track_caller]
-    fn of(store: &ReadStore) -> Option<Self> {
+    fn of(store: &ReadStore, scan: bool) -> Option<Self> {
         let pool = store.read_pool.as_ref()?;
         if pool.history.is_none() || store.pinned_conn().is_some() {
             return None;
         }
-        let taken = pool.acquire().and_then(|mut c| {
+        let from = |pool: &Arc<ReadPool>| -> rusqlite::Result<_> {
+            let mut c = pool.acquire()?;
             let conn = c.conn.clone().ok_or(rusqlite::Error::InvalidQuery)?;
             c.request = pool.begin(&conn)?;
             Ok((conn, c))
-        });
+        };
+        // As in [`ReadStore::scan_conn`], a scan borrows a reader when it must.
+        let taken = match store.scan_pool.as_ref().filter(|_| scan).map(from) {
+            Some(Ok(taken)) => Ok(taken),
+            Some(Err(_)) | None => from(pool),
+        };
         let (conn, pooled) = match taken {
             Ok((conn, pooled)) => (conn, Some(pooled)),
             // The reads must fail, not each take a snapshot of its own: a
@@ -299,6 +322,11 @@ impl ReadPool {
     }
 
     #[cfg(test)]
+    pub(crate) fn history(&self) -> Option<Arc<Sources>> {
+        self.history.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn opened(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).opened
     }
@@ -385,6 +413,14 @@ impl ReadStore {
     #[track_caller]
     pub fn pin(&self) -> Pins {
         Pins::over([self])
+    }
+
+    /// [`Self::pin`] for a request that may read a whole table: its reads,
+    /// point reads included, use one connection of the scan pool, so it takes
+    /// no reader an indexed search needs (#4392).
+    #[track_caller]
+    pub fn pin_scan(&self) -> Pins {
+        Pins::scan_over([self])
     }
 
     fn pinned_conn(&self) -> Option<Rc<Connection>> {
