@@ -11933,7 +11933,8 @@ impl ReadStore {
                     self.archive_path.as_deref(),
                     Some(&self.conn),
                 );
-                // The gate queues candidates that have no capture yet.
+                // The gate queues candidates that have no capture yet, and
+                // makes every capture stale if the archive was recreated.
                 self.captures_queued_elsewhere();
                 match pruned {
                     Ok(evicted) => evicted,

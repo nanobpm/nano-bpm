@@ -4,9 +4,10 @@
 //!
 //! It wakes at startup (a crash or restart may have left captures queued) and
 //! whenever a capture may have been queued: after each projected batch, and on
-//! any other write to the queue, which SQLite's update hook on the shared
-//! connection reports. Between holds it re-reads what the projection does and
-//! lets callers already waiting for the store's locks go first
+//! any other write that queues captures or makes finished ones stale, which
+//! SQLite's update hook on the shared connection reports. Between holds
+//! it re-reads what the projection does and lets callers already waiting for
+//! the store's locks go first
 //! ([`HeldMutex::lock_yielding`](crate::hold::HeldMutex::lock_yielding)), so a
 //! batch waits for at most the hold in progress.
 //!
@@ -78,8 +79,8 @@ impl CaptureSignal {
         self.wake.notify_all();
     }
 
-    /// The queue was written. Called for every row, so it wakes the worker
-    /// only when it believes the queue is empty.
+    /// The queue was written, or finished captures may be stale. Called for
+    /// every row, so it wakes the worker only when it believes there is no work.
     fn queued(&self) {
         let mut state = self.state();
         if state.pending || state.stepping == Some(std::thread::current().id()) {
@@ -177,16 +178,22 @@ impl ReadStore {
             signal: Arc::clone(&signal),
             thread: None,
         };
-        // Every write to the queue on the shared connection wakes the worker,
-        // whichever statement or trigger makes it. The writer holds the write
-        // lock until it committed and a hold takes that lock first, so the
-        // hold sees the row that woke it.
+        // Every write on the shared connection that can queue a capture wakes
+        // the worker, whichever statement or trigger makes it. The writer holds
+        // the write lock until it committed and a hold takes that lock first,
+        // so the hold sees the change that woke it.
         let hooked = Arc::clone(&signal);
         self.conn
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .update_hook(Some(move |action, _: &str, table: &str, _| {
-                if table == "terminal_capture" && action != Action::SQLITE_DELETE {
+                let deleted = action == Action::SQLITE_DELETE;
+                // Deleting the capture epoch from `meta` makes every finished
+                // capture stale without writing the queue
+                // (`invalidate_terminal_captures`). The hook does not see which
+                // `meta` row went, so any of these rare deletes wakes the
+                // worker, which then finds out with an index probe.
+                if (table == "terminal_capture" && !deleted) || (table == "meta" && deleted) {
                     hooked.queued();
                 }
             }))
@@ -207,7 +214,8 @@ impl ReadStore {
     }
 
     /// Tells the capture worker that a connection other than the shared one,
-    /// which its hook does not see, may have queued captures.
+    /// which its hook does not see, may have queued captures or made finished
+    /// ones stale.
     pub(super) fn captures_queued_elsewhere(&self) {
         self.capture_signal.queued();
     }

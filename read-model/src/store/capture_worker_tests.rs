@@ -144,14 +144,53 @@ fn an_idle_worker_wakes_when_a_capture_is_queued() {
     eventually("the completion is archived", || archived(&store) == 1);
     eventually("the worker is idle again", || !store.captures_pending());
 
-    store
-        .conn
-        .lock()
-        .unwrap()
-        .execute("UPDATE terminal_capture SET key = key", [])
+    // The worker cannot finish looking while the connection is held.
+    let conn = store.conn.lock().unwrap();
+    conn.execute("UPDATE terminal_capture SET key = key", [])
         .unwrap();
     assert!(store.captures_pending(), "the write did not wake it");
+    drop(conn);
     eventually("the worker looked", || !store.captures_pending());
+}
+
+/// A sweep that finds the archive recreated makes every finished capture stale
+/// without writing the queue. That wakes an idle worker too, which archives
+/// them again, so a later sweep can evict.
+#[test]
+fn an_idle_worker_redoes_captures_a_sweep_invalidated() {
+    let dir = Dir::new("invalidated");
+    let store = dir.open();
+    let (_worker, _holds) = start(&store);
+    project(&store, &completes(1));
+    project(&store, &completes(2));
+    eventually("the worker is idle", || !store.captures_pending());
+    assert_eq!(archived(&store), 2);
+
+    // A new archive file: the same schema, no rows and no capture epoch.
+    let archive = store.terminal_archive().unwrap().to_path_buf();
+    let fresh = Dir::new("invalidated-fresh");
+    let other = fresh.open();
+    project(&other, &completes(1));
+    other.drain_terminal_captures(usize::MAX).unwrap();
+    let new = other.terminal_archive().unwrap().to_path_buf();
+    drop(other);
+    rusqlite::Connection::open(&new)
+        .unwrap()
+        .execute_batch("DELETE FROM process_instances; DELETE FROM meta;")
+        .unwrap();
+    for sidecar in ["-wal", "-shm"] {
+        let mut path = archive.clone().into_os_string();
+        path.push(sidecar);
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&new, &archive).unwrap();
+    assert_eq!(archived(&store), 0);
+
+    let evicted = store.prune_terminal_instances(1, 0).unwrap();
+    assert_eq!(evicted.count, 0, "evicted against a recreated archive");
+    eventually("both are archived again", || archived(&store) == 2);
+    eventually("the worker is idle again", || !store.captures_pending());
+    assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
 }
 
 /// The first limit of #4495: with a worker, neither an export (of any kind)
