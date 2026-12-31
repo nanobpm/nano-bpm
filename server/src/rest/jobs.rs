@@ -1982,7 +1982,7 @@ impl ServerImpl {
                             }
                         })
                         .await;
-                    jobs.extend(more);
+                    jobs.absorb(more);
                 }
             }
 
@@ -1994,7 +1994,9 @@ impl ServerImpl {
                 // drained-and-gone one-shot client doesn't keep counting as a live
                 // worker until timeout + grace (masking starvation).
                 return Ok(Resp::Status200_TheListOfActivatedJobs(
-                    models::JobActivationResult::new(jobs.into_iter().map(|j| j.job).collect()),
+                    models::JobActivationResult::new(
+                        jobs.into_jobs().into_iter().map(|j| j.job).collect(),
+                    ),
                 ));
             }
 
@@ -2040,29 +2042,29 @@ impl ServerImpl {
     /// Runs one step of an activation request for as long as the request may
     /// wait. At a shutdown an engine that is busy or a peer that hangs must not
     /// keep the request from its answer (#5138), but a job they lease must not be
-    /// lost either: the step runs on its own task, which gives back what it gets
-    /// after the request has stopped waiting for it.
+    /// lost either: the step runs on its own task, and [`HeldJobs`] gives back
+    /// what the request does not take, whether it was answered or cancelled.
     pub(crate) async fn answer_or_give_back(
         &self,
         step: impl Future<Output = Vec<GrantedJob>> + Send + 'static,
-    ) -> Vec<GrantedJob> {
+    ) -> HeldJobs {
         let shutdown = crate::shutdown::current();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let server = self.clone();
         nano_server_raft::caller::spawn(crate::shutdown::scope(shutdown, async move {
-            if let Err(late) = tx.send(step.await) {
-                crate::falcon::give_back_jobs(&server, &late).await;
-            }
+            // Jobs that are not received are dropped, and so given back.
+            let _ = tx.send(HeldJobs::new(server, step.await));
         }));
-        tokio::select! {
+        let held = tokio::select! {
             biased;
-            jobs = &mut rx => jobs.unwrap_or_default(),
+            jobs = &mut rx => jobs.ok(),
             () = shutdown.answer_due() => {
                 // Either the step's result is here, or its send fails.
                 rx.close();
-                rx.try_recv().unwrap_or_default()
+                rx.try_recv().ok()
             }
-        }
+        };
+        held.unwrap_or_else(|| HeldJobs::new(self.clone(), Vec::new()))
     }
 
     /// Activates up to `max_jobs` jobs of `job_type` and maps them into the

@@ -89,7 +89,7 @@ mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod granted_job;
-use granted_job::GrantedJob;
+use granted_job::{GrantedJob, HeldJobs};
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;

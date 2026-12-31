@@ -44,9 +44,17 @@ fn activate(
     server: &ServerImpl,
     down: &'static Shutdown,
 ) -> tokio::task::JoinHandle<Vec<models::ActivatedJobResult>> {
+    activate_up_to(1, server, down)
+}
+
+fn activate_up_to(
+    max_jobs: i32,
+    server: &ServerImpl,
+    down: &'static Shutdown,
+) -> tokio::task::JoinHandle<Vec<models::ActivatedJobResult>> {
     let server = server.clone();
     tokio::spawn(scope(down, async move {
-        let mut body = models::JobActivationRequest::new(JOB_TYPE.into(), LOCK_MS as i64, 1);
+        let mut body = models::JobActivationRequest::new(JOB_TYPE.into(), LOCK_MS as i64, max_jobs);
         body.request_timeout = Some(60_000);
         match server.activate_jobs_impl(&body).await.expect("answered") {
             apis::job::ActivateJobsResponse::Status200_TheListOfActivatedJobs(r) => r.jobs,
@@ -87,6 +95,14 @@ async fn is_given_back(server: &ServerImpl, job: Key) -> bool {
     lock_deadline(server, job)
         .await
         .is_none_or(|deadline| deadline < now + LOCK_MS / 2)
+}
+
+async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !holds().await {
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// An activation that is still queued behind a busy engine when the shutdown
@@ -154,6 +170,56 @@ async fn an_activation_step_that_hangs_does_not_keep_the_request_from_its_answer
     assert_eq!(answer(request).await.len(), 0);
 }
 
+/// The client goes away after the step has handed over its jobs and before the
+/// request has taken them.
+#[tokio::test]
+async fn a_job_handed_to_a_request_that_is_then_cancelled_is_given_back() {
+    let server = single_node().await;
+    let instance = create(&server).await;
+    let job = job_of(&server, instance).await;
+    let step = {
+        let server = server.clone();
+        async move {
+            server
+                .try_activate(JOB_TYPE, "gone", 1, LOCK_MS, None, false)
+                .await
+        }
+    };
+    let mut request = Box::pin(server.answer_or_give_back(step));
+    assert!(futures_util::poll!(request.as_mut()).is_pending());
+    // The step runs on its own task; the request is not polled again.
+    let_it_wait().await;
+    assert!(!is_given_back(&server, job).await, "the job is leased");
+    drop(request);
+    eventually("the job is given back", async || {
+        is_given_back(&server, job).await
+    })
+    .await;
+}
+
+/// The client goes away while the request holds a local job and asks a peer for
+/// more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_held_by_a_request_that_is_cancelled_at_a_peer_is_given_back() {
+    let (url, _frames) = silent_peer(cluster_join::local_features_header()).await;
+    let gateway = gateway(url);
+    deploy(&gateway).await;
+    let instance = create(&gateway).await;
+    let job = job_of(&gateway, instance).await;
+    let request = activate_up_to(2, &gateway, state());
+    eventually("the local job is leased", async || {
+        !is_given_back(&gateway, job).await
+    })
+    .await;
+    let_it_wait().await;
+    assert!(!request.is_finished(), "the peer does not answer");
+    request.abort();
+    eventually("the job is given back", async || {
+        is_given_back(&gateway, job).await
+    })
+    .await;
+}
+
 /// The peer leases a job for a request that was already answered without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_a_peer_grants_too_late_is_given_back() {
@@ -181,15 +247,11 @@ async fn a_job_that_a_peer_grants_too_late_is_given_back() {
         let jobs = &journal.state().jobs;
         jobs.values().any(|job| job.activated_at.is_some())
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    eventually("the job is leased and given back", async || {
         let handle = peer.engine_handle_for(1).expect("hosted");
-        if handle.with(activated).await && is_given_back(&peer, job).await {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the job stays leased");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+        handle.with(activated).await && is_given_back(&peer, job).await
+    })
+    .await;
 }
 
 /// A create that awaits its completion on node 1.
