@@ -31,6 +31,10 @@ impl SmMeta {
     }
 }
 
+/// A one-shot test hook.
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
 /// The Raft state machine for one partition. Committed commands are applied to
 /// the partition's [`DeepthiHandle`] — the *same* single-writer engine actor the
 /// rest of the server reads, dispatches jobs from, and runs timers on — so the
@@ -88,6 +92,13 @@ pub struct PartitionStateMachine {
     /// observe that adoption reached the wait BEFORE touching the engine.
     #[cfg(test)]
     adoption_permit_waiting: Arc<tokio::sync::Notify>,
+    /// Test-only: runs once, between choosing the current snapshot and opening
+    /// its body.
+    #[cfg(test)]
+    before_snapshot_open: Mutex<Option<TestHook>>,
+    /// Test-only: runs once, just before the current snapshot is replaced.
+    #[cfg(test)]
+    before_snapshot_replaced: Mutex<Option<TestHook>>,
     /// The engine lifecycle epoch this member was constructed in (#1473). Every
     /// engine-touching operation (apply, snapshot capture/build/install) enters
     /// the engine's single lifecycle lock SHARED with this epoch
@@ -202,6 +213,10 @@ impl PartitionStateMachine {
             node_id,
             #[cfg(test)]
             adoption_permit_waiting: Arc::default(),
+            #[cfg(test)]
+            before_snapshot_open: Mutex::default(),
+            #[cfg(test)]
+            before_snapshot_replaced: Mutex::default(),
             epoch,
             generation,
             digest: DigestLedger::default(),
@@ -297,6 +312,26 @@ impl PartitionStateMachine {
     #[cfg(test)]
     pub(crate) fn adoption_permit_waiting(&self) -> &tokio::sync::Notify {
         &self.adoption_permit_waiting
+    }
+
+    /// Test hook: runs `hook` once, just before the current snapshot's body is
+    /// next opened.
+    #[cfg(test)]
+    pub(crate) fn before_next_snapshot_open(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_snapshot_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Test hook: runs `hook` once, just before the current snapshot is next
+    /// replaced.
+    #[cfg(test)]
+    pub(crate) fn before_next_snapshot_replacement(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_snapshot_replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     /// Test hook: whether the member is in recovery mode.
@@ -422,6 +457,50 @@ impl PartitionStateMachine {
             })
             .await??;
         self.adopt_engine_snapshot(captured, &meta).await
+    }
+
+    /// Makes `stored` the current snapshot, then unlinks the body it replaces.
+    /// Never unlink the current body before this: a reader opens the body the
+    /// slot names (see [`Self::open_current_snapshot`]).
+    fn replace_current_snapshot(&self, stored: StoredSnapshot) {
+        #[cfg(test)]
+        Self::run_hook(&self.before_snapshot_replaced);
+        let path = stored.path().to_path_buf();
+        let previous = self
+            .current_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(stored);
+        if let Some(previous) = previous.filter(|p| p.path() != path) {
+            let _ = std::fs::remove_file(previous.path());
+        }
+    }
+
+    /// Runs a one-shot test hook, if one is set.
+    #[cfg(test)]
+    fn run_hook(hook: &Mutex<Option<TestHook>>) {
+        let hook = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The current snapshot and its opened body. The slot stays locked across
+    /// the open, and a publisher unlinks a body only after it has replaced it
+    /// in the slot, so the body is always there to open (#4943): openraft
+    /// stops the partition's core on a failed snapshot read. Once open, the
+    /// body stays readable after an unlink.
+    fn open_current_snapshot(&self) -> Option<(StoredSnapshot, std::io::Result<std::fs::File>)> {
+        let slot = self
+            .current_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stored = slot.as_ref()?.clone();
+        #[cfg(test)]
+        Self::run_hook(&self.before_snapshot_open);
+        let file = std::fs::File::open(stored.path());
+        drop(slot);
+        Some((stored, file))
     }
 
     /// The ONE snapshot-adoption routine (#1405), shared by boot-time adoption
@@ -980,21 +1059,16 @@ impl PartitionStateMachine {
             .map(|m| m.len())
             .unwrap_or(0);
         observe_snapshot_file_size(partition_id, self.node_id, installed_bytes);
+        // Before the reap: it unlinks the replaced body too.
+        let installed = stored.path().to_path_buf();
+        self.replace_current_snapshot(stored);
         reap_superseded_snapshots(
             &self.snapshot_dir,
-            stored.path(),
+            &installed,
             &self.in_flight_snapshots,
             partition_id,
             self.node_id,
         );
-        let previous = self
-            .current_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(stored);
-        if let Some(previous) = previous {
-            let _ = std::fs::remove_file(previous.path());
-        }
         // Publication + reap are complete: release the publication lock BEFORE
         // the adoption below enters the journal's checkpoint-permit domain.
         drop(publish_guard);
@@ -1446,15 +1520,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
 
         // Publish as the current snapshot and unlink the file it replaces.
-        let previous = self
-            .sm
-            .current_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(stored);
-        if let Some(previous) = previous.filter(|p| p.path() != path) {
-            let _ = std::fs::remove_file(previous.path());
-        }
+        self.sm.replace_current_snapshot(stored);
         self.sm.published_builds.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         if let Some((reached, release)) = self.test_publish_barrier.take() {
@@ -2080,22 +2146,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                 "serve a Raft snapshot",
             )
         })?;
-        // Copy the small (meta, path) pair out from under the lock so the file
-        // open can `.await` without holding the std mutex.
-        let entry = {
-            let guard = self
-                .current_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .map(|s| (s.meta().clone(), s.path().to_path_buf()))
-        };
-        match entry {
-            Some((meta, path)) => {
-                let file = tokio::fs::File::open(&path)
-                    .await
-                    .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        match self.open_current_snapshot() {
+            Some((stored, file)) => {
+                let (meta, path) = stored.into_parts();
+                let file =
+                    file.map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+                let file = tokio::fs::File::from_std(file);
                 Ok(Some(Snapshot {
                     meta,
                     snapshot: Box::new(

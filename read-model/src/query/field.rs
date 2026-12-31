@@ -147,6 +147,26 @@ pub struct LiteralGuard {
     pub field: &'static str,
     /// The integer values the guard covers.
     pub values: &'static [i64],
+    /// How an `IN` mixing this guard's values with another guard's is split
+    /// (see [`MixedArms`]).
+    pub mixed: MixedArms,
+}
+
+/// The arms a [`LiteralGuard`] contributes when an `IN` on its field spans
+/// several guards (#4190). Such an `IN` implies no single guard, so it can
+/// use no partial index and walks the whole key order. When every guard it
+/// touches allows it, the compiler reads the filter as disjoint arms, each
+/// carrying one guard's literal term, and merges their key-ordered rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MixedArms {
+    /// Never split: the mixed `IN` stays one term.
+    Whole,
+    /// One arm for all the guard's values: its partial index is in key order
+    /// across them (it does not lead with the field).
+    Together,
+    /// One arm per value: the partial index leads with the field, so only one
+    /// value at a time reads in key order.
+    PerValue,
 }
 
 impl LiteralGuard {

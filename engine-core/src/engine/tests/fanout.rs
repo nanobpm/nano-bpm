@@ -2901,7 +2901,7 @@ fn scope_teardown_announcement_index_tracks_pending_continuations() {
         );
         assert_eq!(
             state.scope_teardown_announced,
-            state.derive_scope_teardown_announced()
+            state.derive_scope_teardown_indexes().0
         );
     };
     let mut state = State::default();
@@ -2922,7 +2922,7 @@ fn scope_teardown_announcement_index_tracks_pending_continuations() {
     );
     assert_eq!(
         state.scope_teardown_announced,
-        state.derive_scope_teardown_announced()
+        state.derive_scope_teardown_indexes().0
     );
     assert!(!state.scope_teardown_has_announced(1, 11));
     assert!(!state.scope_teardown_has_announced(1, 12));

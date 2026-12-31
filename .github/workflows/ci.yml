@@ -1325,6 +1325,8 @@ jobs:
         # build (the maker forgot `npm run build` / `make generate-app-manifest`).
         run: git diff --exit-code -- dist
 
+  # Blocks a merge through `merge-gates` (#5021), so it must stay offline: the
+  # live nano-coder docs fetch is in `nano-coder-docs-live` below.
   schemas:
     name: schemas (nanobpm.io publish build)
     runs-on: ubuntu-24.04
@@ -1346,13 +1348,10 @@ jobs:
         run: |
           npm ci --prefix website
           npm test --prefix website
-      - name: Build publish site with live nano-coder docs
-        # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
-        # docs). This is the same live fetch pages.yml deploys with: CI=true
-        # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
-        # so it never draws on the installation's shared core quota (#3035).
-        run: node website/build.mjs
+      - name: Render the console landscape/videos artifacts (offline)
+        env:
+          NANO_CODER_DOCS_OFFLINE: '1'
+        run: node website/build.mjs --artifacts-only
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
         # server/crates/nano-server-console/src/landscape.gen.html (single source of truth for both
@@ -1363,12 +1362,32 @@ jobs:
         # videos.gen.html, spliced into the console landing page).
         run: git diff --exit-code -- server/crates/nano-server-console/src/landscape.gen.html server/crates/nano-server-console/src/videos.gen.html
 
+  # Not in `merge-gates` (#5021): it fetches the docs of nano-coder's latest
+  # release, so a network failure or a bad release there would block every merge.
+  nano-coder-docs-live:
+    name: nano-coder docs (live fetch)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Build publish site with live nano-coder docs
+        # The same live fetch pages.yml deploys with: CI=true makes a failed
+        # fetch of nano-coder's latest release docs/ fatal. No GITHUB_TOKEN: the
+        # fetch uses no REST API (web redirect + codeload), so it never draws on
+        # the installation's shared core quota (#3035).
+        run: |
+          npm ci --prefix website
+          node website/build.mjs
+
   site:
     # The SAME build pages.yml deploys (.github/actions/site-build), run on
     # every PR touching a pages.yml trigger path (#2592). Before this, no PR
     # check built website/demo, so a Dependabot major bump with an unmet peer
     # went green, merged, and broke every deploy for days. Required gate
-    # (skip-tolerant: change-gated on the `site` filter).
+    # (skip-tolerant: change-gated on the `site` filter), so it leaves out the
+    # live nano-coder docs, which `nano-coder-docs-live` builds (#5021).
     name: site (pages build)
     runs-on: ubuntu-24.04
     needs: changes
@@ -1376,6 +1395,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/site-build
+        with:
+          nano-coder-docs-offline: 'true'
       - name: Every demo scenario runs to completion (#2689)
         # site-build installed website/demo's deps; this drives each scripted
         # scenario headless on the real wasm engine, so a script that no longer
@@ -1693,6 +1714,8 @@ jobs:
   # repo variable). The scheduled live differential against a per-job Camunda
   # container is parity-camunda-daily.yml (#1408). NO retries anywhere: a
   # nondeterministic scenario is a driver defect to root-cause.
+  # Not in `merge-gates`: when that variable is on, the job depends on an external
+  # Camunda 8 runtime, whose absence must not block a merge (#5021).
   parity-runtime:
     name: parity-runtime (two-backend)
     runs-on: ubuntu-24.04
@@ -2685,7 +2708,9 @@ jobs:
     uses: ./.github/workflows/upgrade-harness.yml
 
   # REQUIRED, and last (#4660): passes only when no job it needs failed or was
-  # cancelled. This is the check that keeps a draft's skipped results from
+  # cancelled. Every job must be able to fail it, directly or through an
+  # aggregate it needs, or be listed as NON_BLOCKING in scripts/ci-tiers.test.mjs
+  # (#5021). This is the check that keeps a draft's skipped results from
   # allowing a merge: on an ordinary draft the job takes another name, so the
   # required name is absent from that head and GitHub and Mergify keep waiting
   # for it. Marking the PR ready starts a full run on the same head, and only
@@ -2697,7 +2722,7 @@ jobs:
   merge-gates:
     name: ${{ needs.changes.outputs.full == 'false' && 'merge-gates (draft, quick checks only)' || 'merge-gates (CI job classification)' }}
     runs-on: ubuntu-24.04
-    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness]
+    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness, schemas, website-snippet, ai-assert-npm, dap-adapter, server-windows-test]
     if: ${{ always() }}
     permissions:
       contents: read
@@ -2710,4 +2735,4 @@ jobs:
         # `job?` also accepts `skipped`: the job did not apply to this run.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness?
+        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness? schemas website-snippet ai-assert-npm? dap-adapter? server-windows-test?

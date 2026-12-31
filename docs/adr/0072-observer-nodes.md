@@ -206,7 +206,19 @@ never promotes itself.
     the fence loop retries. At boot every recorded partition is hosted as a fresh receiver of the
     recorded leader, with the promotion register seeded from the record; it never resumes the old
     log (a leftover one is deleted) and is never formed as a group by this node, so restarted
-    returning voters cannot re-form the old quorum beside the promoted observer. A record that is
+    returning voters cannot re-form the old quorum beside the promoted observer. The old core is
+    stopped before the record is written, and while the write is unfinished or fails the node starts
+    no core on the old log (https://github.com/nanobpm/nano-bpm/issues/4312). **Restart window:** that
+    pending mark is in memory only. A node that restarts before the record is durable is again an
+    ordinary member of its old group, and with enough such voters that group can elect a leader and
+    accept writes until the promoted observer's next announcement (its fence loop runs every 500 ms)
+    fences them; those writes are then discarded. This is accepted, with no second durable mark
+    (https://github.com/nanobpm/nano-bpm/issues/4943): the node acknowledged nothing to the promoted
+    observer, so it is in the same state as a voter that returned and has not heard the announcement
+    yet, which no local file can prevent; a mark would have to be written by the same durable write
+    that the record is; and the record is written as soon as the core has stopped. As for any
+    returning voter, the operator keeps the promoted observer reachable while old voters start. A
+    record that is
     unreadable, names another node or an unknown partition refuses to start. The record only
     moves forward (a later adoption of the partition rewrites it) until this node leads the
     partition again: a `leader-durable` failover self-promotion (the promoted observer was lost)

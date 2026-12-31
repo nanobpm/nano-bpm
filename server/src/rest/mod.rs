@@ -4,12 +4,24 @@
 //! helpers; `main.rs` keeps wiring only. Tests for an area go in a sibling
 //! `<area>_tests.rs` file, never inline.
 
+mod cluster_admin;
 mod incidents;
 mod jobs;
+mod messaging;
 
+#[cfg(test)]
+pub(crate) use cluster_admin::{
+    CLUSTER_VARIABLE_MAX_METADATA_BYTES, EXPORTING_REVISION_REMINT_ATTEMPTS, PartitionLeaderHealth,
+    PeerUsageError, cluster_status_up_decision, cluster_variable_internal, cluster_variable_result,
+    collect_peer_usage_pages, exporting_fanout_remints, first_confirmed_probe,
+    next_exporting_revision, parse_host_port, parse_stale_exporting_revision, status_probe_targets,
+    unix_millis_now, usage_metrics_page_from_peer, usage_metrics_response,
+};
 #[cfg(test)]
 pub(crate) use incidents::java_string_hash;
 pub(crate) use jobs::JobChanges;
+#[cfg(test)]
+pub(crate) use messaging::conditional_start_instances;
 
 #[cfg(test)]
 mod tests;
@@ -19,6 +31,8 @@ mod tests;
 /// moved out of `main.rs` must stay under the same guards.
 #[cfg(test)]
 pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
+    ("cluster_admin.rs", include_str!("cluster_admin.rs")),
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
+    ("messaging.rs", include_str!("messaging.rs")),
 ];

@@ -2,6 +2,7 @@ use nanobpmn_engine_core::DEFAULT_TENANT;
 use serde_json::json;
 
 use super::*;
+use crate::rest::{CLUSTER_VARIABLE_MAX_METADATA_BYTES, cluster_variable_result};
 
 fn store() -> ServerImpl {
     ServerImpl::default()

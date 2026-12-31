@@ -986,7 +986,8 @@ paths:
         for every conflict). A take-upstream file is written from the pack and
         reported under `overwrite`, not `conflicts` — so once all conflicts are
         resolved the apply is treated as clean and `scaffoldedFrom.version`
-        bumps.
+        bumps. Take-upstream never overrides a conflict whose `conflictDetails`
+        entry has `canTakeUpstream: false` (a symlink or an unreadable file).
       parameters: [ { $ref: '#/components/parameters/NamePath' } ]
       requestBody:
         required: false
@@ -3077,6 +3078,12 @@ components:
           description: >-
             Files where upstream and local both changed and could not be
             auto-merged — NOT written; surfaced for manual resolution.
+        conflictDetails:
+          type: array
+          items: { $ref: '#/components/schemas/UpdateConflict' }
+          description: >-
+            Why each entry of `conflicts` conflicts (same paths, same order).
+            Omitted when there are no conflicts.
         orphans:
           type: array
           items: { type: string }
@@ -3105,7 +3112,13 @@ components:
           description: >-
             True when the pack ships an `npm-shrinkwrap.json`, which the overlay
             installs as the project's `package-lock.json`; the refresh then runs
-            `npm ci` against it.
+            `npm ci` against it (unless `lockfileMismatch`).
+        lockfileMismatch:
+          type: boolean
+          description: >-
+            True when the pack's lockfile is taken upstream while the project
+            keeps a `package.json` that is not the pack's. The two may disagree,
+            which `npm ci` rejects, so the refresh runs `npm install` instead.
         lockfileDiscarded:
           type: boolean
           description: >-
@@ -3114,6 +3127,31 @@ components:
             apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
         postUpdate:
           $ref: '#/components/schemas/PostUpdateOutcome'
+    UpdateConflict:
+      type: object
+      description: Why the overlay left one conflicted file unwritten.
+      required: [path, reason, message, canTakeUpstream]
+      properties:
+        path:
+          type: string
+          description: The project-relative path, as listed in `conflicts`.
+        reason:
+          type: string
+          enum: [diverged, lockfile-mismatch, symlink, unreadable]
+          description: >-
+            `diverged`: both versions differ and could not be merged.
+            `lockfile-mismatch`: the project's `package.json` is not the pack's,
+            so the pack's lockfile may not match it. `symlink`: the file, or a
+            directory above it, is a symlink. `unreadable`: the file could not be
+            read.
+        message:
+          type: string
+          description: A sentence for the user saying what is wrong and what to do.
+        canTakeUpstream:
+          type: boolean
+          description: >-
+            Whether take-upstream resolves it. False for `symlink` and
+            `unreadable`, which must be fixed by hand.
     PostUpdateOutcome:
       type: object
       description: >-

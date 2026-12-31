@@ -1,5 +1,9 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
+use crate::rest::{
+    EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
+    parse_host_port, parse_stale_exporting_revision, unix_millis_now,
+};
 
 mod await_completion_rf3;
 #[cfg(feature = "console")]
@@ -28646,7 +28650,7 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
 /// `current_leader = Some(me)` while the others elect a healthy replacement.
 #[test]
 fn status_probe_targets_include_other_replicas_beside_known_leader() {
-    use crate::status_probe_targets as t;
+    use crate::rest::status_probe_targets as t;
     assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
     assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
     assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
@@ -28658,7 +28662,7 @@ fn status_probe_targets_include_other_replicas_beside_known_leader() {
 /// and a leader without a quorum never counts as healthy.
 #[test]
 fn status_decision_fails_closed_on_leaderless_raft() {
-    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    use crate::rest::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
     assert!(up(&[H::NotHosted], false));
     assert!(!up(&[], false));
     assert!(
@@ -28933,11 +28937,11 @@ async fn status_probe_race_returns_at_first_confirmation() {
     let confirmed = std::future::ready((2, true)).boxed();
     let got = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+        crate::rest::first_confirmed_probe([unconfirmed, hang, confirmed]),
     )
     .await;
     assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
-    let none = crate::first_confirmed_probe([
+    let none = crate::rest::first_confirmed_probe([
         std::future::ready((0, false)).boxed(),
         std::future::ready((1, false)).boxed(),
     ])
