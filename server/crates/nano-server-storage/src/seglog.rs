@@ -1133,6 +1133,10 @@ pub struct ActiveSegment {
     pub(crate) sync_dir: fn(&Path) -> io::Result<()>,
     #[cfg(test)]
     pub(crate) fsyncs: Arc<AtomicU64>,
+    /// Runs on the writer thread before each [`fsync`](Self::fsync): a test
+    /// blocks in it to hold the writer between the write and its sync.
+    #[cfg(test)]
+    pub(crate) before_fsync: Option<Box<dyn Fn() + Send>>,
 }
 
 impl ActiveSegment {
@@ -1173,6 +1177,8 @@ impl ActiveSegment {
             sync_dir: fsync_dir,
             #[cfg(test)]
             fsyncs: Arc::default(),
+            #[cfg(test)]
+            before_fsync: None,
         })
     }
 
@@ -1213,6 +1219,10 @@ impl ActiveSegment {
 
     /// Forces a durability barrier on the active segment.
     pub fn fsync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hold) = &self.before_fsync {
+            hold();
+        }
         #[cfg(test)]
         self.fsyncs.fetch_add(1, Ordering::SeqCst);
         sync_file(&self.file)
@@ -7543,7 +7553,7 @@ pub(crate) mod tests {
     }
 
     /// #3624: a single-partition segmented journal stamps the batches
-    /// `persist()` forwards with their absolute log position — seeded from
+    /// the writer forwards with their absolute log position — seeded from
     /// the recovered log, so a reopened journal stays aligned — and
     /// `read_partition_chunk` re-reads them across a seal.
     #[test]
