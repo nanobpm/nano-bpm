@@ -1044,12 +1044,23 @@ impl ServerImpl {
             return GaveUp::Unknown;
         }
         let gave_up = match u32::try_from(leader) {
-            Ok(node) => match self.ask_lineage(node, None).await {
-                LineageAnswer::Report(report) => report.loss_of(p, epoch),
-                LineageAnswer::Legacy | LineageAnswer::Unanswered | LineageAnswer::Unreachable => {
-                    GaveUp::Unknown
+            Ok(node) => {
+                // In its own task: an announcement gets here deep in the frame
+                // handler, and a first dial from there overflows the stack.
+                let server = self.clone();
+                let answer = nano_server_storage::caller_scope::spawn(async move {
+                    server.ask_lineage(node, None).await
+                });
+                match answer.await {
+                    Ok(LineageAnswer::Report(report)) => report.loss_of(p, epoch),
+                    Ok(
+                        LineageAnswer::Legacy
+                        | LineageAnswer::Unanswered
+                        | LineageAnswer::Unreachable,
+                    )
+                    | Err(_) => GaveUp::Unknown,
                 }
-            },
+            }
             // Nobody to ask.
             Err(_) => GaveUp::Unknown,
         };
