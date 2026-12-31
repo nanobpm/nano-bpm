@@ -206,6 +206,12 @@ activation order, and single and batch updates. The scenario is data
 data against the real Nano server on every PR. Set `NANO_REST_ADDRESS` to run
 the file against a Nano server directly.
 
+It also runs `history-search.live.test.mjs` (#4594): searches over active,
+completed and terminated instances, whole and page by page. The scenario is data
+(`live/history-search.json`), and `server/tests/history_split_e2e.rs` runs the
+same data over REST against the real Nano server with separate history files on
+every PR.
+
 Run it locally the same way:
 
 ```bash

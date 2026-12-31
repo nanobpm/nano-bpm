@@ -5,6 +5,11 @@
 use nanobpmn_engine_core::ProcessInstanceState;
 use nanobpmn_engine_core::identity::read_scope::ReadScope;
 use nanobpmn_read_model as readstore;
+use nanobpmn_read_model::query::resources::process::PROCESS_INSTANCES;
+use nanobpmn_read_model::query::{
+    Allowance, Cursor, PageDirection, QuerySpec, ReadModelError, ReadOptions, RowBudget, Sort,
+    Value,
+};
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
 
@@ -13,7 +18,7 @@ use crate::{convert::epoch, models, query, source::ReadSource, types};
 pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
-) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
+) -> Result<models::ProcessInstanceSearchQueryResult, PageError> {
     search_process_instances_visible(store, body, &ReadScope::All)
 }
 
@@ -25,12 +30,15 @@ pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
     visible: &ReadScope,
-) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
+) -> Result<models::ProcessInstanceSearchQueryResult, PageError> {
     let filter = body.and_then(|q| q.filter.as_ref());
+    let in_key_order = visible.is_all() && unfiltered_store_window(body).is_some();
+    // The rows, their joins and their parents are read in one snapshot.
+    let _snapshot = pin_for(store, in_key_order || filter_is_selective(filter));
     if visible.is_all()
         && let Some(result) = unfiltered_store_page(store, body)
     {
-        return Ok(result);
+        return result.map_err(PageError::Read);
     }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
@@ -82,29 +90,153 @@ pub fn search_process_instances_visible<S: ReadSource + ?Sized>(
 fn unfiltered_store_page<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
-) -> Option<models::ProcessInstanceSearchQueryResult> {
+) -> Option<Result<models::ProcessInstanceSearchQueryResult, ReadModelError>> {
     let (descending, offset, limit) = unfiltered_store_window(body)?;
-    let rows = if limit == 0 {
-        // Count-only request: the total comes from `instance_count`.
-        Vec::new()
-    } else if descending {
-        store.newest_process_instances(offset, limit)
-    } else {
-        store.oldest_process_instances(offset, limit)
+    let rows = match key_ordered_rows(store, descending, offset, limit) {
+        Ok(rows) => rows,
+        Err(e) => return Some(Err(e)),
     };
-    let response = query::page_response(
-        i64::try_from(store.instance_count()).unwrap_or(i64::MAX),
+    let (total, more) = total_with_page(store.instance_total(), offset, limit, rows.len());
+    let mut response = query::page_response(
+        i64::try_from(total).unwrap_or(i64::MAX),
         rows.first().map(|r| r.key),
         rows.last().map(|r| r.key),
     );
+    response.has_more_total_items = more;
     let roots = readstore::RootResolver::new(|k| store.process_instance(k));
     let items = rows
         .iter()
         .map(|inst| process_instance_result(inst, &roots))
         .collect();
-    Some(models::ProcessInstanceSearchQueryResult::new(
+    Some(Ok(models::ProcessInstanceSearchQueryResult::new(
         response, items,
-    ))
+    )))
+}
+
+/// Rows `offset..offset + limit` of every instance in (unsigned) key order.
+///
+/// A split store (ADR 0075) cannot serve `LIMIT/OFFSET` from an index, so
+/// there the keys come from the bounded merge over the hot rows and the
+/// history files, and only the rows of the page are read. The skipped rows are
+/// charged too: past the allowance of a page this is
+/// [`ReadModelError::RowBudgetExceeded`], never a walk of the whole history.
+fn key_ordered_rows<S: ReadSource + ?Sized>(
+    store: &S,
+    descending: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<readstore::ProcessInstanceRow>, ReadModelError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if !store.is_split() {
+        return Ok(if descending {
+            store.newest_process_instances(offset, limit)
+        } else {
+            store.oldest_process_instances(offset, limit)
+        });
+    }
+    let _snapshot = store.pin();
+    // Not raised for the offset: a deep one runs out.
+    let left = Allowance::for_files(limit);
+    // No page longer than the allowance can be read, so do not ask for one.
+    let window = offset
+        .saturating_add(limit)
+        .min(left.rows().saturating_add(1));
+    // The walk starts at the end of the unsigned key range (no instance has
+    // the key 0 or `u64::MAX`): from a cursor it seeks the primary key, where
+    // the first page of a key order is sorted.
+    let end = if descending { -1 } else { 0 };
+    let spec = QuerySpec {
+        predicates: Vec::new(),
+        sort: vec![Sort {
+            field: "processInstanceKey".to_string(),
+            descending,
+        }],
+        cursor: Some(Cursor {
+            sort_values: vec![Value::Int(end)],
+            key: end,
+        }),
+        direction: PageDirection::After,
+        limit: window,
+    };
+    let opts = ReadOptions {
+        budget: RowBudget(window.saturating_add(1)),
+        explain: false,
+        split: Some(left),
+    };
+    let (page, _) = store.select_keys(&PROCESS_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))?;
+    page.items
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|k| {
+            store
+                .process_instance(k.cast_unsigned())
+                .ok_or(ReadModelError::Sqlite(
+                    readstore::query::rusqlite::Error::QueryReturnedNoRows,
+                ))
+        })
+        .collect()
+}
+
+/// Why a page of process instances was not served.
+#[derive(Debug)]
+pub enum PageError {
+    /// The request's cursor is not one of this search.
+    Cursor(query::InvalidCursor),
+    /// The read failed, or would have read more of a split store than one
+    /// request may.
+    Read(ReadModelError),
+}
+
+impl PageError {
+    /// Whether another request (a shallower page, a valid cursor) would be
+    /// served, as opposed to a failed read.
+    pub fn is_client_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Cursor(_) | Self::Read(ReadModelError::RowBudgetExceeded { .. })
+        )
+    }
+
+    /// The client-facing message.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Cursor(e) => e.detail(),
+            Self::Read(ReadModelError::RowBudgetExceeded { budget }) => format!(
+                "this page is too deep: a request may read at most {budget} process instances, \
+                 counting the ones it skips. Use cursor paging or a filter"
+            ),
+            Self::Read(e) => e.to_string(),
+        }
+    }
+}
+
+impl From<query::InvalidCursor> for PageError {
+    fn from(e: query::InvalidCursor) -> Self {
+        Self::Cursor(e)
+    }
+}
+
+/// The `(total, more)` of an unfiltered page of `rows` rows. Where the count
+/// stopped early, the page can say more: the total is no less than what it
+/// reached, and a short page is the end.
+fn total_with_page(
+    (counted, more): (usize, bool),
+    offset: usize,
+    limit: usize,
+    rows: usize,
+) -> (usize, bool) {
+    if !more || rows == 0 {
+        return (counted, more);
+    }
+    let seen = offset.saturating_add(rows);
+    if rows < limit {
+        (seen, false)
+    } else {
+        (counted.max(seen), true)
+    }
 }
 
 /// The most rows (`offset + limit`) an unfiltered key-ordered page may walk
@@ -145,6 +277,27 @@ fn unfiltered_store_window(
     };
     let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
     Some((descending, offset, limit))
+}
+
+/// Whether the candidates for `filter` are a few rows (a key point lookup)
+/// rather than possibly the whole table: the read model's own pushdown
+/// selectivity, and no facet that reads live secondary tables (variables,
+/// element instances, jobs, incidents) (#4392).
+pub fn filter_is_selective(filter: Option<&models::ProcessInstanceFilter>) -> bool {
+    filter.is_some_and(|f| {
+        crate::pushdown::process_instance_pushdown(f).is_selective()
+            && !ProcessInstanceMatcher::reads_live_secondary_data(f)
+    })
+}
+
+/// The snapshot of a request, on a connection for what it reads: `bounded` by
+/// an index, or possibly a whole table.
+fn pin_for<S: ReadSource + ?Sized>(store: &S, bounded: bool) -> readstore::query::conn::Pins {
+    if bounded {
+        store.pin()
+    } else {
+        store.pin_scan()
+    }
 }
 
 /// The indexed candidate rows for `filter` (#1890): every instance when
@@ -190,19 +343,27 @@ fn matched_process_instances<'a, S: ReadSource + ?Sized>(
 ///
 /// With no filter there is no predicate to apply, so the page is pushed into
 /// the store (`key DESC LIMIT/OFFSET` over the primary-key index) and the total
-/// is a `COUNT(*)`: the unfiltered list (and the console's poll) stays bounded
-/// instead of loading every row. A filtered page scans via the shared matcher.
+/// is the store's own count: the unfiltered list (and the console's poll) stays
+/// bounded instead of loading every row. Where that count stopped early (a split
+/// store, ADR 0075), the total is one past a full page at least, so the pager
+/// goes on. A filtered page scans via the shared matcher.
 pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
     store: &S,
     filter: Option<&models::ProcessInstanceFilter>,
     offset: usize,
     limit: usize,
-) -> (Vec<readstore::ProcessInstanceRow>, usize) {
+) -> Result<(Vec<readstore::ProcessInstanceRow>, usize), PageError> {
+    let _snapshot = pin_for(store, filter.is_none() || filter_is_selective(filter));
     if filter.is_none() {
-        return (
-            store.newest_process_instances(offset, limit),
-            store.instance_count(),
-        );
+        let rows = key_ordered_rows(store, true, offset, limit).map_err(PageError::Read)?;
+        let (total, more) = total_with_page(store.instance_total(), offset, limit, rows.len());
+        let next = offset.saturating_add(rows.len()).saturating_add(1);
+        let total = if more && !rows.is_empty() {
+            total.max(next)
+        } else {
+            total
+        };
+        return Ok((rows, total));
     }
     let instances = process_instance_candidates(store, filter);
     let mut page_keys: Vec<u64> = matched_process_instances(store, &instances, filter)
@@ -220,7 +381,7 @@ pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
         .map(|inst| (inst.key, inst))
         .collect();
     let rows = page_keys.iter().filter_map(|k| by_key.remove(k)).collect();
-    (rows, total)
+    Ok((rows, total))
 }
 
 /// The `searchProcessInstances` sort projection: every spec sort field.
@@ -1157,7 +1318,7 @@ mod rows_page_tests {
         offset: usize,
         limit: usize,
     ) -> (Vec<Key>, usize) {
-        let (rows, total) = process_instance_rows_page(store, f, offset, limit);
+        let (rows, total) = process_instance_rows_page(store, f, offset, limit).unwrap();
         (rows.iter().map(|r| r.key).collect(), total)
     }
 
@@ -1474,7 +1635,10 @@ mod scan_guard_tests {
 
     use nanobpmn_engine_core::{Event, Key};
 
-    use super::{models, readstore::ReadStore, search_process_instances};
+    use super::{
+        ReadScope, models, process_instance_rows_page, readstore::ReadStore,
+        search_process_instances, search_process_instances_visible,
+    };
     use crate::source::ReadSource;
 
     const N: Key = 5_000;
@@ -1482,6 +1646,8 @@ mod scan_guard_tests {
     struct Counting<'a> {
         inner: &'a ReadStore,
         rows: Cell<usize>,
+        /// The pools the requests pinned.
+        pins: std::cell::RefCell<Vec<&'static str>>,
     }
 
     impl Counting<'_> {
@@ -1495,8 +1661,19 @@ mod scan_guard_tests {
         fn process_instance(&self, key: Key) -> Option<nanobpmn_read_model::ProcessInstanceRow> {
             self.inner.process_instance(key)
         }
-        fn instance_count(&self) -> usize {
-            self.inner.instance_count()
+        fn instance_total(&self) -> (usize, bool) {
+            self.inner.instance_total()
+        }
+        fn is_split(&self) -> bool {
+            self.inner.is_split()
+        }
+        fn pin(&self) -> nanobpmn_read_model::query::conn::Pins {
+            self.pins.borrow_mut().push("read");
+            self.inner.pin()
+        }
+        fn pin_scan(&self) -> nanobpmn_read_model::query::conn::Pins {
+            self.pins.borrow_mut().push("scan");
+            self.inner.pin_scan()
         }
         fn newest_process_instances(
             &self,
@@ -1624,6 +1801,7 @@ mod scan_guard_tests {
         let counting = Counting {
             inner: store,
             rows: Cell::new(0),
+            pins: std::cell::RefCell::default(),
         };
         let q = query(body);
         let result = search_process_instances(&counting, Some(&q)).unwrap();
@@ -1635,6 +1813,44 @@ mod scan_guard_tests {
             .iter()
             .map(|i| i.process_instance_key.0.clone())
             .collect()
+    }
+
+    /// #4392: a request that may read every instance leaves the readers of the
+    /// indexed ones alone; one that an index bounds does not queue for a scan.
+    #[test]
+    fn a_request_pins_the_pool_of_what_it_reads() {
+        let store = store();
+        let some = ReadScope::Only(["p".to_string()].into());
+        let pools = |body: serde_json::Value, visible: &ReadScope| {
+            let counting = Counting {
+                inner: &store,
+                rows: Cell::new(0),
+                pins: std::cell::RefCell::default(),
+            };
+            let q = query(body);
+            search_process_instances_visible(&counting, Some(&q), visible).unwrap();
+            let search = counting.pins.take();
+            process_instance_rows_page(&counting, q.filter.as_ref(), 0, 5).unwrap();
+            (search, counting.pins.take())
+        };
+        let all = &ReadScope::All;
+        let key = serde_json::json!({"filter": {"processInstanceKey": "1234"}});
+        let state = serde_json::json!({"filter": {"state": "COMPLETED"}});
+        let joined = serde_json::json!({"filter": {
+            "processInstanceKey": "1234", "variables": [{"name": "x", "value": "1"}]
+        }});
+        let none = serde_json::json!({});
+        for (body, visible, search, page) in [
+            (&none, all, "read", "read"),
+            (&none, &some, "scan", "read"),
+            (&key, all, "read", "read"),
+            (&key, &some, "read", "read"),
+            (&state, all, "scan", "scan"),
+            (&joined, all, "scan", "scan"),
+        ] {
+            let got = pools(body.clone(), visible);
+            assert_eq!(got, (vec![search], vec![page]), "{body} {visible:?}");
+        }
     }
 
     #[test]
@@ -1799,5 +2015,22 @@ mod end_date_tests {
         assert!(hit(&row(1, Some(5_000))), "matching terminal instance");
         assert!(!hit(&row(2, Some(6_000))), "non-matching terminal instance");
         assert!(!hit(&row(3, None)), "running instance has no endDate");
+    }
+}
+
+#[cfg(test)]
+mod total_tests {
+    use super::total_with_page;
+
+    /// Only a count that stopped early is corrected by its page.
+    #[test]
+    fn a_page_corrects_a_total_that_is_a_lower_bound() {
+        let of = |counted, offset, rows| total_with_page(counted, offset, 10, rows);
+        assert_eq!(of((7, false), 20, 10), (7, false));
+        assert_eq!(of((100, true), 20, 10), (100, true));
+        assert_eq!(of((100, true), 200, 10), (210, true));
+        assert_eq!(of((100, true), 200, 3), (203, false));
+        assert_eq!(of((100, true), 200, 0), (100, true));
+        assert_eq!(total_with_page((100, true), 200, 0, 0), (100, true));
     }
 }
