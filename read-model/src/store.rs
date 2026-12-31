@@ -36753,6 +36753,53 @@ mod element_instance_tests {
         }
     }
 
+    /// #4554 review: the merge names the position columns, so the archive of an
+    /// older release must have them by then, for a restore and a capture.
+    #[test]
+    fn taken_flows_merge_with_an_archive_from_before_their_positions() {
+        let files = FlowStore::new("old-archive");
+        let completed = Event::ProcessInstanceCompleted { instance_key: INST };
+        let journal = [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "b", "f_a"),
+            completed.clone(),
+        ];
+        let store = files.open();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let archive = store.archive_path.clone().unwrap();
+        drop(store);
+        files.lose_live_store();
+        {
+            let conn = rusqlite::Connection::open(&archive).unwrap();
+            for table in super::TAKEN_FLOW_TABLES {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} DROP COLUMN event_position; \
+                     ALTER TABLE {table} DROP COLUMN origin_position;"
+                ))
+                .unwrap();
+            }
+            conn.execute_batch("UPDATE meta SET v = 60 WHERE k = 'schema_version';")
+                .unwrap();
+        }
+        let store = files.open();
+        reseed_flows(&store, &journal[..4], 3);
+        store.advance_exported(4).unwrap();
+        store.export(&[&completed]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let conn = rusqlite::Connection::open(&archive).unwrap();
+        let position: i64 = conn
+            .query_row(
+                "SELECT event_position FROM sequence_flow_ids_taken",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(position, 4);
+    }
+
     /// #4554 review: which stamp a flow gets that both the live store and the
     /// archive have, in either direction of the copy.
     #[test]
