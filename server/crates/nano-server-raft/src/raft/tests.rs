@@ -22,6 +22,8 @@ mod log_gap;
 mod promotion_crash;
 /// #4891: a leader that campaigns again while its membership changes.
 mod reelect_membership;
+/// #4925: the same in a group of three voters, whose votes arrive late.
+mod reelect_three_voters;
 /// #5052: elections triggered faster than a vote is saved.
 mod repeated_elect;
 /// #4797: writes still waiting when a snapshot covers them.
