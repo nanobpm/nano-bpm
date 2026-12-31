@@ -128,9 +128,18 @@ impl DurableHandBack {
                 "{when}: voter 0 leads p{p}"
             );
             assert_eq!(voters_of(voter, p), vec![0], "{when}: p{p}");
-            // The tick that finishes a hand-back whose completion was lost.
-            voter.settle_moved_vote(p).await;
             let part = voter.raft_registry().get(p).expect("member");
+            // The tick that finishes a hand-back whose completion was lost. One
+            // that runs before the vote's move commits leaves the proposals
+            // held for the next, as in production.
+            for _ in 0..200 {
+                voter.settle_moved_vote(p).await;
+                if !part.proposals_held() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(!part.proposals_held(), "{when}: p{p} takes no writes");
             await_own_log_applied(&part, p).await;
             assert_eq!(obs_jobs(voter, p).await, jobs, "{when}: p{p} lost writes");
             create_obs_instance(&part, p).await;

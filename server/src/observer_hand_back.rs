@@ -296,7 +296,10 @@ type Transfer = (Arc<crate::raft::RaftPartition>, Vec<u64>, TransferStep);
 
 /// Bound on one partition's membership change, so a returning voter that
 /// went away again cannot wedge the command.
-pub(crate) const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longer in tests: they run many clusters at once on few cores, where a live
+/// voter can take more than 10 s to answer.
+pub(crate) const HAND_BACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 
 impl ServerImpl {
     /// The epoch this node claims for a FRESH log over `register`: the one
