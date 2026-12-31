@@ -14,7 +14,9 @@ formal/
 │   ├── ZMC*.tla              # GENERATED process graphs for ZeebeTokenFlow (from formal/corpus)
 │   ├── raft/                 # RaftHandoff spec family (#1228): leadership handoff + reclaim
 │   │   ├── RaftHandoff.tla   # fence-epoch register (ADR 0019), anchored to nano-server-raft::fence
-│   │   └── RH*.tla           # models: fenced pass + a no-fencing split-brain violation
+│   │   ├── RH*.tla           # models: fenced pass + a no-fencing split-brain violation
+│   │   ├── LayoutGrow.tla    # growing a cluster of one to three voters (#4337, ADR 0076): layout group + one partition
+│   │   └── LG*.tla           # models: the shipped rules pass; each other one drops a rule and must fail
 │   ├── snapshot/             # SnapshotReplay family: snapshot/compaction/replay-migration recovery
 │   │   ├── SnapshotReplay.tla  # durable-world model of recovery (NoSilentRewind + FailClosed, #1229)
 │   │   └── MCSnapReplay*.tla   # the shipped fail-closed recovery vs. the historical naive one

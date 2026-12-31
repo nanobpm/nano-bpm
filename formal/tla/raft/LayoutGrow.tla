@@ -75,11 +75,11 @@ NoConf       == Conf({}, {})
 Entry(t, k, c) == [t |-> t, k |-> k, c |-> c]
 
 \* The index of the effective membership entry, 0 in an empty log.
-EffAt(l) ==
-    LET at == {i \in 1..Len(l) : l[i].k = "conf"}
-    IN IF at = {} THEN 0 ELSE CHOOSE i \in at : \A j \in at : j <= i
-Eff(l)   == IF EffAt(l) = 0 THEN NoConf ELSE l[EffAt(l)].c
-EffId(l) == IF EffAt(l) = 0 THEN <<0, 0>> ELSE <<l[EffAt(l)].t, EffAt(l)>>
+RECURSIVE LastConf(_, _)
+LastConf(l, i) == IF i = 0 THEN 0 ELSE IF l[i].k = "conf" THEN i ELSE LastConf(l, i - 1)
+EffAt(l) == LastConf(l, Len(l))
+Eff(l)   == LET at == EffAt(l) IN IF at = 0 THEN NoConf ELSE l[at].c
+EffId(l) == LET at == EffAt(l) IN IF at = 0 THEN <<0, 0>> ELSE <<l[at].t, at>>
 Voters(c)  == UNION c.vs
 Members(c) == Voters(c) \cup c.ln
 Uniform(c) == Cardinality(c.vs) = 1
@@ -95,12 +95,50 @@ UpToDate(a, b) == \/ LastTerm(a) > LastTerm(b)
                   \/ LastTerm(a) = LastTerm(b) /\ Len(a) >= Len(b)
 
 Live     == {n \in Nodes : up[n] /\ n \notin out}
-MaxTerm  == CHOOSE t \in {term[n] : n \in Nodes} : \A n \in Nodes : term[n] <= t
+Higher(a, b) == IF a > b THEN a ELSE b
+MaxTerm  == Higher(term[1], Higher(term[2], term[3]))
 Leading  == {n \in Live : role[n] = "leader"}
 \* The leader that a linearizable read finds.
 Current  == {n \in Leading : term[n] = MaxTerm /\ Quorum(Eff(log[n]), {m \in Live : term[m] <= term[n]})}
 
+------------------------------------------------------------------------------
+\* What must hold.
+
+\* M1: what was committed, every later leader has.
+NoLostWrite ==
+    \A n \in Leading : term[n] >= commitTerm => IsPrefix(committed, log[n])
+
+\* M2: two leaders never commit different entries.
+OneHistory == ~split
+
+\* C3: a request of a change that is over changes no membership.
+NoLateChange == ~late
+
+\* C4: what the layout records as voters did commit.
+RecordedIsCommitted == lay.votes => Eff(committed).vs = {Nodes}
+
+\* M6: losing one member stops the group only if it also would before the change
+\* or after it.
+NoNewWeakness ==
+    \A n \in Current, m \in Nodes :
+        (/\ Majority({First}, Nodes \ {m})
+         /\ Majority(Nodes, Nodes \ {m})) => Quorum(Eff(log[n]), Nodes \ {m})
+
+\* D1: a complete copy has every row.
+NoHole == \A n \in Copiers : store[n] = "complete" => ~hole[n]
+
+Safe == NoLostWrite /\ OneHistory /\ NoLateChange /\ RecordedIsCommitted /\
+        NoNewWeakness /\ NoHole
+
+\* Nothing follows a violation, so that a broken model stays small. Part of every
+\* action, because TLC reports each one only if `Next` lists nothing else.
+Go == Broken = "none" \/ Safe
+
+------------------------------------------------------------------------------
+\* The partition group.
+
 Elect(n) ==
+    /\ Go
     /\ n \in Live
     /\ role[n] # "leader"
     /\ n \in Voters(Eff(log[n]))
@@ -119,6 +157,7 @@ Elect(n) ==
     /\ UNCHANGED <<up, out, writes, committed, commitTerm, split, layout, stores>>
 
 Replicate(n, m) ==
+    /\ Go
     /\ n \in Leading /\ m \in Live /\ n # m
     /\ m \in Members(Eff(log[n]))
     /\ term[m] <= term[n]
@@ -132,6 +171,7 @@ Holds(n, i) == {m \in Nodes : /\ term[m] = term[n]
                               /\ Len(log[m]) >= i
                               /\ SubSeq(log[m], 1, i) = SubSeq(log[n], 1, i)}
 Commit(n) ==
+    /\ Go
     /\ n \in Leading
     /\ \E i \in 1..Len(log[n]) :
          LET p == SubSeq(log[n], 1, i) IN
@@ -144,6 +184,7 @@ Commit(n) ==
     /\ UNCHANGED <<up, out, faults, writes, role, term, log, layout, stores>>
 
 Write(n) ==
+    /\ Go
     /\ n \in Leading
     /\ writes < MaxWrites
     /\ writes' = writes + 1
@@ -160,6 +201,8 @@ Reset(S) ==
     /\ UNCHANGED <<copies, hole>>
 
 Crash(n) ==
+    /\ Go
+    /\ ~Narrow
     /\ n \in Live
     /\ MayFail
     /\ faults' = faults + 1
@@ -169,6 +212,7 @@ Crash(n) ==
     /\ UNCHANGED <<out, writes, term, log, committed, commitTerm, split, layout>>
 
 Restart(n) ==
+    /\ Go
     /\ ~up[n]
     /\ up' = [up EXCEPT ![n] = TRUE]
     /\ UNCHANGED <<out, faults, writes, raft, layout, stores>>
@@ -176,6 +220,7 @@ Restart(n) ==
 \* The disk of a new member is lost. Its directory id is gone, so the layout no
 \* longer knows it (M3).
 LoseDisk(n) ==
+    /\ Go
     /\ n \in New \cap Live
     /\ log[n] # <<>>
     /\ MayFail
@@ -214,6 +259,7 @@ Step ==
     ELSE "none"
 
 GrowLayout ==
+    /\ Go
     /\ LayoutUp
     /\ \/ lay.group = "one" /\ lay.state = "running" /\ New \subseteq Live
           /\ lay' = [lay EXCEPT !.group = "joint"]
@@ -235,12 +281,12 @@ Finished(c, id) ==
     CASE Step = "follow"   -> New \subseteq Members(c)
       [] Step = "vote"     -> c.vs = {Nodes}
       [] Step = "settle"   -> started.kind = "settle" /\ started.exp # id /\ Uniform(c)
-      [] Step = "unfollow" -> c.ln = {}
-      [] OTHER -> FALSE
+      [] OTHER             -> c.ln = {}  \* unfollow
 
 RequestTo(c) == IF Step = "vote" THEN Voters(c) \cup Goal(c) ELSE Target(c)
 
 View ==
+    /\ Go
     /\ LayoutUp
     /\ Step \in OfMembership
     /\ \E n \in Nodes :
@@ -257,6 +303,7 @@ View ==
 \* The start record names the one it replaces. So a view from before another
 \* record is of no use, and is dropped here to keep the model small.
 Begin ==
+    /\ Go
     /\ LayoutUp
     /\ \E v \in viewed :
          /\ v.req.kind = Step \/ Broken = "noStart"
@@ -284,12 +331,13 @@ Accepts(n, r) ==
     /\ Broken = "noExpected" \/ r.exp = EffId(log[n])
     /\ r.kind \in {"vote", "settle"} => r.to \subseteq Members(Eff(log[n]))
 
-Closed == lay.state \in {"closed", "undone"}
+Closed == lay.state = "closed" \/ lay.state = "undone"
 
 \* An entry of a leader that was replaced never commits, so it changes nothing.
 IsLate(n) == Closed /\ term[n] = MaxTerm
 
 Deliver ==
+    /\ Go
     /\ \E r \in sent, n \in Leading :
          LET c == Result(r, Eff(log[n])) IN
          /\ sent' = sent \ {r}
@@ -305,6 +353,7 @@ Deliver ==
 \* Only "twoActions": the caller of the first phase sends the second one, and
 \* nothing compares what became of the membership in between.
 Resume ==
+    /\ Go
     /\ \E r \in resume :
          /\ r.at \in Leading
          /\ EffCommitted(r.at)
@@ -316,6 +365,7 @@ Resume ==
                    lay, started, viewed, sent, stores>>
 
 Finish ==
+    /\ Go
     /\ LayoutUp
     /\ Step \in OfMembership
     /\ \E n \in Nodes :
@@ -332,6 +382,7 @@ Finish ==
     /\ UNCHANGED <<up, out, faults, writes, raft, sent, resume, late>>
 
 Project ==
+    /\ Go
     /\ LayoutUp
     /\ Step = "project"
     /\ \A n \in Copiers : store[n] = "complete"
@@ -339,12 +390,15 @@ Project ==
     /\ UNCHANGED <<up, out, faults, writes, raft, started, viewed, sent, resume, late, stores>>
 
 Close ==
+    /\ Go
     /\ LayoutUp
     /\ Step = "close"
     /\ lay' = [lay EXCEPT !.state = IF @ = "running" THEN "closed" ELSE "undone"]
     /\ UNCHANGED <<up, out, faults, writes, raft, started, viewed, sent, resume, late, stores>>
 
 Cancel ==
+    /\ Go
+    /\ ~Narrow
     /\ LayoutUp
     /\ lay.state = "running"
     /\ lay' = [lay EXCEPT !.state = "cancelled"]
@@ -356,6 +410,7 @@ Cancel ==
 \* Searchable stores (S5). A member copies for itself, from the first member.
 
 StartCopy(n) ==
+    /\ Go
     /\ n \in Live /\ First \in Live
     /\ n \in Members(Eff(log[n]))
     /\ store[n] = "none"
@@ -365,6 +420,7 @@ StartCopy(n) ==
 
 \* A copy for other stores than the present ones lacks rows. It is dropped.
 CopyArrives(n) ==
+    /\ Go
     /\ n \in Live
     /\ \E c \in copies :
          /\ c.to = n
@@ -374,35 +430,6 @@ CopyArrives(n) ==
                  /\ hole'  = [hole EXCEPT ![n] = c.id # storeId[n]]
             ELSE UNCHANGED <<store, hole>>
     /\ UNCHANGED <<up, out, faults, writes, raft, layout, storeId>>
-
-------------------------------------------------------------------------------
-
-\* M1: what was committed, every later leader has.
-NoLostWrite ==
-    \A n \in Leading : term[n] >= commitTerm => IsPrefix(committed, log[n])
-
-\* M2: two leaders never commit different entries.
-OneHistory == ~split
-
-\* C3: a request of a change that is over changes no membership.
-NoLateChange == ~late
-
-\* C4: what the layout records as voters did commit.
-RecordedIsCommitted == lay.votes => Eff(committed).vs = {Nodes}
-
-\* M6: losing one member stops the group only if it also would before the change
-\* or after it.
-NoNewWeakness ==
-    \A n \in Current, m \in Nodes :
-        (/\ Majority({First}, Nodes \ {m})
-         /\ Majority(Nodes, Nodes \ {m})) => Quorum(Eff(log[n]), Nodes \ {m})
-
-\* D1: a complete copy has every row.
-NoHole == \A n \in Copiers : store[n] = "complete" => ~hole[n]
-
-\* Nothing follows a violation, so that a broken model stays small.
-Safe == /\ NoLostWrite /\ OneHistory /\ NoLateChange /\ RecordedIsCommitted
-        /\ NoNewWeakness /\ NoHole
 
 ------------------------------------------------------------------------------
 
@@ -426,31 +453,41 @@ Init ==
     /\ copies = {}
     /\ hole = [n \in Copiers |-> FALSE]
 
-Progress ==
-    \/ GrowLayout \/ View \/ Begin \/ Deliver \/ Resume \/ Finish \/ Project \/ Close
+\* Nothing has to happen. `Ends` finds a state in which the change is stuck.
+Stay == UNCHANGED <<up, out, faults, writes, raft, layout, stores>>
+
+Next ==
+    \/ GrowLayout
+    \/ View
+    \/ Begin
+    \/ Deliver
+    \/ Resume
+    \/ Finish
+    \/ Project
+    \/ Close
+    \/ Cancel
+    \/ \E n \in Nodes : Elect(n)
+    \/ \E n, m \in Nodes : Replicate(n, m)
+    \/ \E n \in Nodes : Commit(n)
+    \/ \E n \in Nodes : Write(n)
+    \/ \E n \in Nodes : Crash(n)
+    \/ \E n \in Nodes : Restart(n)
+    \/ \E n \in New : LoseDisk(n)
+    \/ \E n \in Copiers : StartCopy(n)
+    \/ \E n \in Copiers : CopyArrives(n)
+    \/ Stay
+
+\* The runner and the partition are separate processes, and each goes on. Not
+\* every action needs its own fairness: this is less to assume, and much less for
+\* TLC to check.
+RunnerGoesOn ==
+    GrowLayout \/ View \/ Begin \/ Deliver \/ Finish \/ Project \/ Close
+PartitionGoesOn ==
     \/ \E n \in Nodes : Elect(n) \/ Commit(n) \/ Restart(n)
     \/ \E n, m \in Nodes : Replicate(n, m)
     \/ \E n \in Copiers : StartCopy(n) \/ CopyArrives(n)
 
-Next ==
-    /\ Safe
-    /\ \/ Progress
-       \/ ~Narrow /\ Cancel
-       \/ ~Narrow /\ \E n \in Nodes : Crash(n)
-       \/ \E n \in Nodes : Write(n)
-       \/ \E n \in New : LoseDisk(n)
-
-\* Stutters where nothing is left to do, which is no deadlock.
-Full == Next \/ (~ENABLED Next /\ UNCHANGED vars)
-
-Fairness ==
-    /\ WF_vars(GrowLayout) /\ WF_vars(View) /\ WF_vars(Begin) /\ WF_vars(Deliver)
-    /\ WF_vars(Finish) /\ WF_vars(Project) /\ WF_vars(Close)
-    /\ \A n \in Nodes : WF_vars(Elect(n)) /\ WF_vars(Commit(n)) /\ WF_vars(Restart(n))
-    /\ \A n, m \in Nodes : WF_vars(Replicate(n, m))
-    /\ \A n \in Copiers : WF_vars(StartCopy(n)) /\ WF_vars(CopyArrives(n))
-
-Spec == Init /\ [][Full]_vars /\ Fairness
+Spec == Init /\ [][Next]_vars /\ WF_vars(RunnerGoesOn) /\ WF_vars(PartitionGoesOn)
 
 ------------------------------------------------------------------------------
 
