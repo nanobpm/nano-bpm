@@ -384,7 +384,7 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let failed_targets = network.failed_targets();
-        let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
         let snapshot_cadence =
             spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
 
@@ -506,7 +506,7 @@ impl RaftPartition {
             crate::log_io_watch::hung_after(config.election_timeout_max),
         );
         let failed_targets = network.failed_targets();
-        let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
         let snapshot_cadence =
             spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
 
@@ -867,16 +867,14 @@ impl RaftPartition {
                     log_store.io_watch(),
                     crate::log_io_watch::hung_after(config.election_timeout_max),
                 );
-                let raft =
-                    openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+                let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
                 let snapshot_cadence =
                     spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
                 (raft, log_bytes, log_probe, log_flusher, snapshot_cadence)
             }
             None => {
                 let log_store = MemLogStore::default();
-                let raft =
-                    openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+                let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
                 let snapshot_cadence =
                     spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
                 (
@@ -2116,6 +2114,31 @@ impl RaftPartition {
         let snapshot = m.snapshot.map(|l| l.index).unwrap_or(0);
         (last_applied, snapshot)
     }
+}
+
+/// Starts the Raft core on the heap. `openraft::Raft::new` keeps the network,
+/// the log store and the state machine inline in its future, about 100 KiB in a
+/// debug build, and it runs at the end of the promotion and hand-off call
+/// chains, where a worker thread's 2 MiB stack is already deep.
+async fn start_raft<LS>(
+    node_id: NodeId,
+    config: Arc<openraft::Config>,
+    network: PartitionNetwork,
+    log_store: LS,
+    state_machine: Arc<PartitionStateMachine>,
+) -> anyhow::Result<openraft::Raft<RaftConfig, Arc<PartitionStateMachine>>>
+where
+    LS: openraft::storage::RaftLogStorage<RaftConfig>,
+{
+    let raft = Box::pin(openraft::Raft::new(
+        node_id,
+        config,
+        network,
+        log_store,
+        state_machine,
+    ))
+    .await?;
+    Ok(raft)
 }
 
 /// The partition's openraft config: [`raft_config`], plus the test-only
