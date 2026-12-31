@@ -197,3 +197,64 @@ async fn running_instances_survive_restart_delayed_recovery_and_rebuild_and_comp
         );
     }
 }
+
+/// #4988: while the sweep waits for the read model, first for the shared
+/// connection and then for the write lock, the runtime's only worker keeps
+/// running other tasks, even when the blocking pool has no thread left to take
+/// that worker over.
+#[test]
+fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
+    for write_lock in [false, true] {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = rt
+            .block_on(rt.spawn(async {
+                let server = crate::subscription_placement_tests::single_node_multi_partition();
+                assert_eq!(server.reconcile_orphans_once().await, 0);
+                server
+            }))
+            .unwrap();
+        let shard = server.store.shard_for_partition(0).unwrap();
+        let (connection, write) = if write_lock {
+            (None, Some(shard.hold_write_lock()))
+        } else {
+            (Some(shard.hold_connection()), None)
+        };
+
+        // The pool's only thread is busy until `free` is dropped.
+        let (free, busy) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || busy.recv());
+        let sweep = rt.spawn({
+            let server = server.clone();
+            async move { server.reconcile_orphans_once().await }
+        });
+        // The sweep has either blocked the worker by now, or queued its work.
+        let responsive = (0..100).all(|_| {
+            let (ran, other) = std::sync::mpsc::channel();
+            rt.spawn(async move { ran.send(()) });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            other
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        });
+        let blocked_the_worker = shard.lock_waiters() > 0;
+        // With the pool free again, the sweep does reach the held lock.
+        drop(free);
+        let started = std::time::Instant::now();
+        while shard.lock_waiters() == 0 && started.elapsed().as_secs() < 30 {
+            std::thread::yield_now();
+        }
+        let reached = shard.lock_waiters() > 0;
+        drop((connection, write));
+        assert_eq!(rt.block_on(sweep).unwrap(), 0);
+        assert!(
+            responsive && !blocked_the_worker,
+            "the sweep stopped the runtime's other tasks (write lock: {write_lock})"
+        );
+        assert!(reached, "the sweep never waited (write lock: {write_lock})");
+    }
+}

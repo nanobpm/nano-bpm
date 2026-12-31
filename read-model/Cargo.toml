@@ -38,8 +38,9 @@ rusqlite = { version = "0.41", default-features = false, features = ["cache", "h
 # and captures these `warn!`s exactly as before the read-model extraction).
 tracing = { version = "0.1", default-features = false }
 # `native` only: lets a caller that must wait for a store lock leave its async
-# worker first (#4988, `src/hold.rs`). Never part of the wasm32 build.
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread"], optional = true }
+# worker first (#4988, `src/hold.rs`). Never part of the wasm32 build. 1.54 made
+# `runtime::worker_index` stable.
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread"], optional = true }
 
 # The in-memory SQLite backend for wasm32 (MemoryVFS). Optional + declared now so
 # the `wasm` feature and this exact dependency name are a FIXED CONTRACT siblings
@@ -89,7 +90,8 @@ wasm = ["dep:sqlite-wasm-rs", "rusqlite/ffi-sqlite-wasm-rs"]
 # projection clock, so cross-crate parity tests compare stores deterministically.
 test-clock = []
 # Test-only: lets the power-loss tests of the storage crate see every sync
-# (`dir_sync::watch`) and every step of the history split, and pin the clock.
+# (`dir_sync::watch`) and every step of the history split, and pin the clock,
+# and the server's tests hold the store's locks.
 test-hooks = ["test-clock"]
 
 [dev-dependencies]

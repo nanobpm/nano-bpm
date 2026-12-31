@@ -30235,6 +30235,11 @@ impl ServerImpl {
         (live, resident, collected)
     }
 
+    /// One pass of the orphan sweep; returns how many rows it retired.
+    ///
+    /// It reads and writes the read model on the blocking pool, never on an
+    /// async worker: a projection may hold the store for minutes, and a member
+    /// with one worker would answer nothing meanwhile (#4988).
     async fn reconcile_orphans_once(&self) -> usize {
         if !orphan_sweep_admitted(
             self.orphan_sweep_authoritative.load(Ordering::Relaxed),
@@ -30265,9 +30270,19 @@ impl ServerImpl {
             self.collect_hosted_live_sets(want_resident).await;
         // #4311: page the SQLite Active rows and keep only those this first
         // live set does not hold, never the whole active backlog.
-        let mut sqlite_candidates = self
-            .store
-            .orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
+        let store = Arc::clone(&self.store);
+        let suspects = tokio::task::spawn_blocking(move || {
+            let suspects = store.orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
+            (suspects, live, resident, collected)
+        });
+        let mut sqlite_candidates;
+        (sqlite_candidates, live, resident, collected) = match suspects.await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "read-model reconcile: reading the suspects failed");
+                return 0;
+            }
+        };
         // #3106: a suspect may be a row a concurrent snapshot adoption inserted
         // after that live set (a new running instance), so suspects are judged
         // only by a live set captured AFTER them. No suspect, no second capture.
@@ -30310,8 +30325,40 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
+        let live_count = live.len();
+        let server = self.clone();
+        // The gauge follows in the same job, so a sweep dropped while it waits
+        // cannot retire rows without counting them.
+        let retired = tokio::task::spawn_blocking(move || {
+            server.retire_orphans(sqlite_candidates, &live, &collected)
+        });
+        let reconciled = match retired.await {
+            Ok(reconciled) => reconciled,
+            Err(error) => {
+                tracing::warn!(%error, "read-model reconcile: retiring the orphans failed");
+                return 0;
+            }
+        };
+        if reconciled > 0 {
+            tracing::info!(
+                reconciled,
+                live = live_count,
+                "read-model reconcile: retired orphaned Active rows (runtime sweep)"
+            );
+        }
+        reconciled
+    }
+
+    /// Retires the orphans among `candidates` and takes them off the in-flight
+    /// gauge; returns how many.
+    fn retire_orphans(
+        &self,
+        candidates: readstore::OrphanCandidates,
+        live: &std::collections::BTreeSet<Key>,
+        collected: &std::collections::BTreeSet<u64>,
+    ) -> usize {
         let (promoted_reconciled, static_reconciled) =
-            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
+            self.reconcile_orphans_split(candidates, live, collected);
         let reconciled = promoted_reconciled.saturating_add(static_reconciled);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
@@ -30320,11 +30367,6 @@ impl ServerImpl {
                 // Promoted retirements already went through their gauge
                 // fences in `reconcile_orphans_split` (#3732 review).
                 reconcile_inflight_delta(adjusts, static_reconciled),
-            );
-            tracing::info!(
-                reconciled,
-                live = live.len(),
-                "read-model reconcile: retired orphaned Active rows (runtime sweep)"
             );
         }
         reconciled

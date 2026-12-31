@@ -12012,6 +12012,24 @@ impl ReadStore {
             .collect()
     }
 
+    /// Holds the shared connection, as a long projection does.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_connection(&self) -> HeldGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the write lock, as a long projection does.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_write_lock(&self) -> HeldGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many callers wait for either of these locks right now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn lock_waiters(&self) -> usize {
+        self.conn.waiting() + self.write_lock.waiting()
+    }
+
     /// Keys of the `Active` rows `suspect` accepts, read in keyset pages of
     /// [`ACTIVE_KEY_PAGE`] so the scan never holds the whole active backlog
     /// nor the store lock across it (#4311). The orphan sweep passes "absent

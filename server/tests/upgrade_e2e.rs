@@ -7996,6 +7996,10 @@ fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
 /// How long after the create the members are watched, as in #4789.
 #[cfg(target_os = "linux")]
 const ONE_CPU_WATCH: Duration = Duration::from_secs(240);
+/// How long the watch goes on after the create is projected: longer than the
+/// 1 s deadline of an AppendEntries request.
+#[cfg(target_os = "linux")]
+const ONE_CPU_SETTLE: Duration = Duration::from_secs(5);
 /// How long no member may apply an entry before the oversized create starts.
 #[cfg(target_os = "linux")]
 const ONE_CPU_QUIET: Duration = Duration::from_secs(10);
@@ -8005,10 +8009,13 @@ const ONE_CPU_QUIET: Duration = Duration::from_secs(10);
 #[cfg(target_os = "linux")]
 fn append_timeouts(logs: &str) -> [usize; 2] {
     // openraft logs three lines per timeout. One names the RPC error, another
-    // the request, which is `HeartBeat` or `AppendEntries(id)`.
+    // the request, which is `HeartBeat` or `AppendEntries(id)`. A heartbeat it
+    // sends while it reads a log batch gets a single line of its own.
+    let during_read = "heartbeat error during a log read";
     ["RPCError", "HeartBeat"].map(|marker| {
         logs.lines()
-            .filter(|l| l.contains("when AppendEntries") && l.contains(marker))
+            .filter(|l| l.contains("when AppendEntries"))
+            .filter(|l| l.contains(marker) || l.contains(during_read))
             .count()
     })
 }
@@ -8026,6 +8033,14 @@ fn an_append_timeout_counts_once() {
     };
     assert_eq!(append_timeouts(&log("AppendEntries(6)")), [1, 0]);
     assert_eq!(append_timeouts(&log("HeartBeat")), [1, 1]);
+    let during_read = |error: &str| {
+        format!("WARN openraft::replication: heartbeat error during a log read: {error} target=0\n")
+    };
+    assert_eq!(
+        append_timeouts(&during_read("timeout after 1s when AppendEntries 1->0")),
+        [1, 1]
+    );
+    assert_eq!(append_timeouts(&during_read("Unreachable node")), [0, 0]);
     assert_eq!(
         append_timeouts("ERROR RPCError err=Unreachable node"),
         [0, 0]
@@ -8105,23 +8120,28 @@ fn narrow_to_cpu(pid: u32, cpu: usize) -> bool {
 /// Keeps processes on one CPU until dropped. Pinning at spawn is not enough: a
 /// host that manages the CPUs of its jobs can reset the set of every process.
 /// This only ever narrows: once the test itself may not use the CPU, it stops.
+///
+/// Drop it before the processes are reaped: a thread id of a reaped process may
+/// be reused by a process this must not touch.
 #[cfg(target_os = "linux")]
 struct OneCpu {
     /// `[checks, checks that found a widened process]`.
     checks: std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
 impl OneCpu {
     fn hold(pids: Vec<u32>, cpu: usize) -> Self {
         use std::sync::atomic::Ordering::SeqCst;
-        let held = OneCpu {
+        let mut held = OneCpu {
             checks: Default::default(),
             stop: Default::default(),
+            watcher: None,
         };
         let (checks, stop) = (held.checks.clone(), held.stop.clone());
-        std::thread::spawn(move || {
+        held.watcher = Some(std::thread::spawn(move || {
             // The main thread keeps the CPUs the host gave to this test.
             let test = std::process::id() as libc::pid_t;
             // SAFETY: `cpu` is below `CPU_SETSIZE`.
@@ -8133,16 +8153,16 @@ impl OneCpu {
                 std::thread::sleep(Duration::from_millis(50));
             }
             stop.store(true, SeqCst);
-        });
+        }));
         held
     }
 
-    /// The share of checks, in percent, that found a widened process. `None`
-    /// if the pin was given up.
-    fn widened(&self) -> Option<f64> {
+    /// `[checks, checks that found a widened process]` so far. `None` if the
+    /// pin was given up.
+    fn checks(&self) -> Option<[usize; 2]> {
         use std::sync::atomic::Ordering::SeqCst;
-        let [all, wide] = [0, 1].map(|i| self.checks[i].load(SeqCst) as f64);
-        (!self.stop.load(SeqCst)).then_some(100.0 * wide / all.max(1.0))
+        let checks = [0, 1].map(|i| self.checks[i].load(SeqCst));
+        (!self.stop.load(SeqCst)).then_some(checks)
     }
 }
 
@@ -8150,6 +8170,10 @@ impl OneCpu {
 impl Drop for OneCpu {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // A check may be under way: wait for it, so none runs after this.
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
     }
 }
 
@@ -8179,7 +8203,11 @@ fn a_widened_process_returns_to_its_one_cpu() {
         unsafe { libc::sched_setaffinity(pid as libc::pid_t, size_of::<libc::cpu_set_t>(), &wide) };
     }
     assert!(holds_within(Duration::from_secs(20), one));
-    assert!(held.widened().is_some_and(|share| share > 0.0));
+    assert!(held.checks().is_some_and(|[_, widened]| widened > 0));
+    // Once dropped, nothing touches the process any more.
+    let checks = held.checks.clone();
+    drop(held);
+    assert_eq!(std::sync::Arc::strong_count(&checks), 1);
 }
 
 /// CPU seconds member `id` has used so far.
@@ -8205,6 +8233,11 @@ fn cpu_seconds(c: &Cluster, id: usize) -> f64 {
 ///
 /// The members compete with everything else on that CPU, so the report names
 /// the share of it that they got.
+///
+/// The run counts only if no check found a member on more CPUs. Where the host
+/// resets the CPU sets of its processes, run the test in a cpuset of one CPU
+/// (`systemd-run --scope -p AllowedCPUs=<cpu>`), which also covers the time
+/// between two checks.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs an optimized server in NANO_ONE_CPU_BIN; runs for over 4 minutes"]
@@ -8218,7 +8251,14 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     // The orphan sweep reads the read model, which projecting the create holds
     // for most of a minute (#4988). At its default of once a minute most runs
     // miss that window; this often, none does.
-    c.env = vec![("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "5000")];
+    // The filter and the worker count are what the server chooses by itself on
+    // one CPU. They are set because this test's own environment, which the
+    // members inherit, could hide the timeouts or add a worker.
+    c.env = vec![
+        ("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "5000"),
+        ("RUST_LOG", "info,openraft=warn"),
+        ("TOKIO_WORKER_THREADS", "1"),
+    ];
     let cpu = first_allowed_cpu();
     c.cpu = Some(cpu);
     for id in 0..NODES {
@@ -8254,6 +8294,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     let timeouts = |c: &Cluster| append_timeouts(&c.all_logs());
     let used = |c: &Cluster| (0..NODES).map(|id| cpu_seconds(c, id)).sum::<f64>();
     let (at_start, used_before) = (timeouts(&c), used(&c));
+    let checks_before = held.checks();
 
     let started = Instant::now();
     let answer = request_within(
@@ -8267,9 +8308,17 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     );
     let (created, at_answer) = (started.elapsed(), timeouts(&c));
     std::thread::sleep(ONE_CPU_WATCH);
+    // The answer does not show that the workload ran: a forwarded create is
+    // answered with an error after 30 s, and may still commit. The watch ends
+    // only once the create is projected and a request sent before that has
+    // passed its deadline.
+    let active = holds_within(Duration::from_secs(120), || oversized_is_active(&c));
+    std::thread::sleep(ONE_CPU_SETTLE);
+    let watched = started.elapsed() - created;
     let at_end = timeouts(&c);
     let share = 100.0 * (used(&c) - used_before) / started.elapsed().as_secs_f64();
-    let widened = held.widened();
+    let checks = held.checks().zip(checks_before);
+    let checks = checks.map(|(now, before)| [now[0] - before[0], now[1] - before[1]]);
     let mut after = None;
     holds_within(Duration::from_secs(120), || {
         after = leader_views(&c).and_then(|v| leaderships(&v));
@@ -8277,20 +8326,20 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     });
     let since = |to: [usize; 2], from: [usize; 2]| [to[0] - from[0], to[1] - from[1]];
     let status = answer.as_ref().map(|(code, _)| *code);
-    let active = oversized_is_active(&c);
     eprintln!(
         "[one-cpu] create answered {status:?} after {created:.1?}, instance active: {active}; \
-         AppendEntries timeouts [all, heartbeats]: {:?} until then, {:?} in the {ONE_CPU_WATCH:?} after; (leader, \
-         term) per partition {before:?} -> {after:?}; the members used {share:.0}% of the CPU and \
-         were found on more CPUs in {widened:.1?}% of the checks",
+         AppendEntries timeouts [all, heartbeats]: {:?} until then, {:?} in the {watched:.0?} after; (leader, \
+         term) per partition {before:?} -> {after:?}; the members used {share:.0}% of the CPU; \
+         CPU checks [all, found on more CPUs]: {checks:?}",
         since(at_answer, at_start),
         since(at_end, at_answer),
     );
     // Not a finding about the server: without the limit the run says nothing.
     assert!(
-        widened.is_some_and(|w| w < 2.0) && share < 105.0,
-        "the members were not limited to one CPU"
+        checks.is_some_and(|[all, widened]| all > 0 && widened == 0) && share < 105.0,
+        "the members were not limited to one CPU: run this in a cpuset of one CPU"
     );
+    assert!(active, "the oversized instance never became active");
     assert_eq!(
         after.as_ref(),
         Some(&before),
@@ -8298,14 +8347,6 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
         tail(&c.all_logs())
     );
     assert_eq!(at_end, at_start, "AppendEntries timed out");
-    // The answer alone does not show that the workload ran: a forwarded create
-    // is answered with an error after 30 s, and may still commit.
-    wait_for(
-        "the oversized instance to be active",
-        Duration::from_secs(120),
-        || oversized_is_active(&c),
-        &c,
-    );
     c.assert_no_divergence("after the oversized create");
 }
 

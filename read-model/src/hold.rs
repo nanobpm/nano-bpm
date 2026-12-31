@@ -224,15 +224,25 @@ pub(crate) fn released(what: &str, holder: &Location<'_>, since: Timer) {
 /// this thread is a worker for: they move to another thread first (#4988). A
 /// projection may hold the shared connection for minutes, and on a member with
 /// one worker a single async caller waiting for it stopped everything else,
-/// the Raft heartbeats included. Off a runtime, on a blocking thread and on a
-/// single-threaded runtime (which has no thread to move to) this only runs
-/// `wait`.
+/// the Raft heartbeats included. Anywhere but on a worker of a multi-threaded
+/// runtime this only runs `wait`: there are no tasks to move, or (a
+/// single-threaded runtime, a `LocalSet`) they cannot move.
+///
+/// The other thread comes from the runtime's blocking pool. While that pool is
+/// full the tasks do wait, so an async caller that expects a long wait should
+/// not rely on this but run on the blocking pool itself, as the orphan sweep
+/// does.
 #[cfg(feature = "native")]
 fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
-    use tokio::runtime::{Handle, RuntimeFlavor};
-    match Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
-        _ => wait(),
+    use tokio::runtime::{Handle, RuntimeFlavor, worker_index};
+    // `block_in_place` panics in a `LocalSet`, which no worker thread polls
+    // directly. A single-threaded runtime also reports a worker index.
+    let multi =
+        Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if multi && worker_index().is_some() {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
     }
 }
 
@@ -349,6 +359,12 @@ impl<T> HeldMutex<T> {
             Ok(g) => Ok(self.guard(g, at)),
             Err(p) => Err(PoisonError::new(self.guard(p.into_inner(), at))),
         }
+    }
+
+    /// How many callers of [`Self::lock`] wait right now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     /// How many callers have found the lock busy so far.
@@ -508,6 +524,34 @@ mod tests {
             drop(held);
             waiter.join().unwrap();
         });
+    }
+
+    /// A `LocalSet` task may not leave its thread, whatever its runtime: the
+    /// wait is a plain one, not a panic.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_local_task_just_waits_for_the_lock() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let shared = Arc::new(HeldMutex::new("test lock", ()));
+        let holder = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let _held = shared.lock().unwrap();
+                locked.send(()).unwrap();
+                while shared.blocked() == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        is_locked.recv().unwrap();
+        let local = tokio::task::LocalSet::new();
+        let waiter = local.spawn_local(async move { drop(shared.lock()) });
+        rt.block_on(local.run_until(waiter)).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
