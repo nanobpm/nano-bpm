@@ -5092,14 +5092,15 @@ impl Journal {
     /// it from this engine, so evicting them here would lose them for good. The
     /// ended element instances stay for the same reason, and so do those that end
     /// from now on, until [`clear_exporter`](Self::clear_exporter): up to
-    /// [`ENDED_ELEMENTS_CAP`](nanobpmn_engine_core::ENDED_ELEMENTS_CAP). An
-    /// instance that has some leaves with the last of them (see
-    /// [`evict_instances`](Self::evict_instances)).
+    /// [`ENDED_ELEMENTS_CAP`](nanobpmn_engine_core::ENDED_ELEMENTS_CAP). The
+    /// shells leave with the last ended element that can need them (see
+    /// [`evict_instances`](Self::evict_instances)), so those an earlier run of
+    /// this member kept do not add up over restarts.
     pub fn acknowledge_backfill(&mut self) {
         let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
         self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
         self.engine.ended_elements_backfilled();
-        self.kept_shells = Some(KeptShells::default());
+        self.kept_shells = Some(self.shells_to_keep());
         self.ended.all_projected();
     }
 
@@ -5112,10 +5113,21 @@ impl Journal {
     fn reset_projection_tracking(&mut self) {
         self.projection_ledger = None;
         if self.kept_shells.is_some() {
-            self.kept_shells = Some(KeptShells::default());
+            self.kept_shells = Some(self.shells_to_keep());
             let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
             self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
         }
+    }
+
+    /// The ended instances this engine holds, for a member that starts keeping
+    /// them.
+    fn shells_to_keep(&self) -> KeptShells {
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        KeptShells::carried_over(
+            self.engine
+                .reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k))),
+            &self.engine.state().ended_elements,
+        )
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
@@ -21880,13 +21892,12 @@ mod tests {
         restarted.evict_instances(&[]);
         assert_eq!(rows(&restart(&restarted).engine_snapshot(), &keys), want);
 
-        // A shell leaves once no ended element is left that needs it. One the
-        // read model was backfilled from stays.
-        for (journal, left) in [(&mut member, 0), (&mut restarted, 2)] {
+        // A shell leaves once no ended element is left that needs it, also one
+        // carried over a restart: they would add up over restarts otherwise.
+        for journal in [&mut member, &mut restarted] {
             journal.engine.ended_elements_projected();
-            assert_eq!(journal.evict_instances(&[]), 2 - left);
-            let held = keys.iter().filter(|&&k| journal.instance(k).is_some());
-            assert_eq!(held.count(), left);
+            assert_eq!(journal.evict_instances(&[]), 2);
+            assert!(keys.iter().all(|&k| journal.instance(k).is_none()));
         }
     }
 

@@ -5,9 +5,9 @@
 //! the engine. The engine keeps the ended element instances for that
 //! ([`EndedElements`]), but an element row needs its process instance's row, so
 //! a shell stays until the last ended element that can need it is gone. That
-//! bounds the shells by the same cap. A shell the read model was backfilled from,
-//! or that came with an adopted snapshot or a rebuilt engine, is not listed
-//! here: it stays while the member projects.
+//! bounds the shells by the same cap. That includes the shells the read model was
+//! backfilled from and those of an adopted snapshot or a rebuilt engine: some are
+//! from before a restart, and would add up over restarts otherwise.
 
 use std::collections::VecDeque;
 
@@ -21,6 +21,21 @@ pub(crate) struct KeptShells {
 }
 
 impl KeptShells {
+    /// The shells of `ended`, which the engine already held. An engine without
+    /// any ended element says nothing about how long they are needed (an older
+    /// release wrote its snapshot): they are not listed, and stay while the
+    /// member projects.
+    pub(crate) fn carried_over(
+        ended: impl IntoIterator<Item = Key>,
+        elements: &EndedElements,
+    ) -> Self {
+        let mut kept = Self::default();
+        if !elements.is_empty() {
+            kept.keep(ended, elements);
+        }
+        kept
+    }
+
     /// Keeps the shells of `ended`: instances that already ended, so no later
     /// element is theirs.
     pub(crate) fn keep(&mut self, ended: impl IntoIterator<Item = Key>, elements: &EndedElements) {
