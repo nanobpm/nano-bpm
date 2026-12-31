@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 #[path = "member_report.rs"]
 mod member_report;
 
+use nano_server_raft::raft::DEBUG_CUT_COPY_ENV;
+
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
 use crate::server_guard::{self, ServerGuard};
@@ -25,6 +27,8 @@ pub struct Member {
     port: u16,
     data: PathBuf,
     guard: Option<ServerGuard>,
+    /// How long its log was at its last start.
+    logged_before: usize,
 }
 
 pub struct Cluster {
@@ -80,6 +84,7 @@ impl Cluster {
                     port,
                     data,
                     guard: None,
+                    logged_before: 0,
                 }
             })
             .collect();
@@ -95,9 +100,11 @@ impl Cluster {
     pub fn start(&mut self, id: usize) {
         let m = &mut self.members[id];
         assert!(m.guard.is_none(), "node {id} already running");
+        m.logged_before = member_report::log_text(&m.data).len();
         let mut cmd = server_command();
         member_report::keep_output(&mut cmd, &m.data);
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
+            .env(DEBUG_CUT_COPY_ENV, copy_limits(&m.data))
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", NODES.to_string())
@@ -127,6 +134,24 @@ impl Cluster {
             .env_remove("NANOBPMN_CLUSTER_TLS_CA")
             .envs(self.env.iter().copied());
         m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
+    }
+
+    /// Whether member `id` logged `text` since its last start.
+    pub fn logged(&self, id: usize, text: &str) -> bool {
+        let m = &self.members[id];
+        member_report::log_text(&m.data)
+            .get(m.logged_before..)
+            .is_some_and(|log| log.contains(text))
+    }
+
+    /// Lets member `id` receive only the first `entries` log entries of [`P`],
+    /// or all again. Set a limit before the member starts.
+    pub fn limit_copy(&self, id: usize, entries: Option<u64>) {
+        let file = copy_limits(&self.members[id].data);
+        match entries {
+            Some(entries) => std::fs::write(file, format!("{P}:{entries}")).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
     }
 
     /// Replaces the extra environment of the members started from now on.
@@ -184,6 +209,11 @@ impl Cluster {
             }
         }
     }
+}
+
+/// The file [`DEBUG_CUT_COPY_ENV`] names for the member with this data directory.
+fn copy_limits(data: &std::path::Path) -> PathBuf {
+    data.with_file_name("copy-limits")
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {

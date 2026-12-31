@@ -10,6 +10,9 @@
 //! And the full stop of #4854: only the disk of the node that led a partition
 //! holds it, so without that node the partition waits, and says for whom. Those
 //! tests shorten one wait of the boot (`SHORT_SETTLE`).
+//!
+//! And a leader lost during the first copy after a restart (#4878, #4995): a
+//! debug hook stops each follower's copy after a given number of log entries.
 
 #![allow(
     clippy::unwrap_used,
@@ -25,6 +28,7 @@ mod leader_durable_cluster;
 mod ports;
 mod server_guard;
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use leader_durable_cluster::*;
@@ -33,7 +37,11 @@ use leader_durable_cluster::*;
 const GRACE_TICKS: u32 = 6;
 
 fn booted(keys: &mut Vec<u64>) -> Cluster {
-    let mut c = Cluster::new(GRACE_TICKS, &[]);
+    booted_with(&[], keys)
+}
+
+fn booted_with(env: &[(&'static str, &'static str)], keys: &mut Vec<u64>) -> Cluster {
+    let mut c = Cluster::new(GRACE_TICKS, env);
     for id in 0..NODES {
         c.start(id);
     }
@@ -341,6 +349,185 @@ fn an_empty_replacement_of_the_missing_node_leads_its_partition() {
     c.start(OWNER);
     let mut fresh = Vec::new();
     assert_whole(&mut c, &mut fresh);
+}
+
+/// Keeps the whole log, so a first copy is made of entries, not of a snapshot
+/// an idle leader took.
+const WHOLE_LOG: (&str, &str) = ("NANOBPMN_RAFT_COMPACT_TICK_MS", "0");
+
+/// The restarted followers of [`P`]: the one with the shorter part of the first
+/// copy, and the one with the longer part.
+const SHORTER: usize = 0;
+const LONGER: usize = 2;
+
+/// Both followers restarted, and their leader is gone before either received
+/// the whole partition again.
+struct CutOff {
+    c: Cluster,
+    /// Every acknowledged instance of [`P`], oldest first.
+    keys: Vec<u64>,
+    /// How many of them are in the part [`LONGER`] holds.
+    kept: usize,
+}
+
+fn entries(c: &Cluster, id: usize) -> Option<u64> {
+    let last = raft_view(c.port(id))?.last_log;
+    u64::try_from(last + 1).ok()
+}
+
+fn assert_no_partial_leader(c: &Cluster) {
+    for id in [SHORTER, LONGER] {
+        assert!(
+            raft_view(c.port(id)).is_none_or(|v| !v.leading),
+            "node {id} leads partition {P} from part of its first copy"
+        );
+    }
+}
+
+/// Kills the leader while the first copies are stopped, and checks that nobody
+/// takes over and that `/debug/raft` says why.
+fn leader_lost_during_the_first_copy() -> CutOff {
+    let mut keys = Vec::new();
+    let mut c = booted_with(&[WHOLE_LOG], &mut keys);
+    for p in [SHORTER, LONGER] {
+        wait_leads_of(&c, p as u64, p, "every owner to lead");
+    }
+    let shorter = entries(&c, OWNER).expect("the leader's log");
+    ack_creates_on_p(&c, OWNER, "in the longer part", &mut keys);
+    let longer = entries(&c, OWNER).expect("the leader's log");
+    let kept = keys.len();
+    ack_creates_on_p(&c, OWNER, "in no part", &mut keys);
+    wait_caught_up(&c, OWNER, "before the restarts");
+    // The leader may add entries of its own at any time, so what it announces
+    // to the restarted node lies between these two.
+    let before = entries(&c, OWNER).expect("the leader's log");
+    assert!(shorter < longer && longer < before);
+
+    let rejoined = format!("rejoined partition {P} as a learner of node {OWNER} ");
+    for (id, part) in [(SHORTER, shorter), (LONGER, longer)] {
+        c.kill(id);
+        c.limit_copy(id, Some(part));
+        c.start(id);
+        wait_for(
+            &format!("node {id} to follow the leader's lineage with {part} entries again"),
+            Duration::from_secs(60),
+            // Until it rejoins, it ranks its copy below every lineage.
+            || c.logged(id, &rejoined) && entries(&c, id) == Some(part),
+        );
+        // What it leads itself is not under test: no copy of that is partial
+        // when the next node stops.
+        wait_leads_of(&c, id as u64, id, "the restarted node to lead its own");
+        wait_caught_up_on(&c, id as u64, id, "after the restart");
+    }
+    wait_leads(&c, OWNER, "the owner to lead while the copies are stopped");
+    let after = entries(&c, OWNER).expect("the leader's log");
+    c.kill(OWNER);
+
+    let line = format!("partition={P} node={LONGER} ");
+    let part = format!("first copy of it is not complete ({longer} of ");
+    let missing =
+        format!(" log entries) and node {OWNER}, which may hold the rest, does not answer");
+    let gives_reason = |l: &str| {
+        l.starts_with("lineage_gate=")
+            && l.contains(&line)
+            && l.split_once(&part)
+                .and_then(|(_, rest)| rest.split_once(&missing))
+                .and_then(|(of, _)| of.parse().ok())
+                .is_some_and(|of: u64| (before..=after).contains(&of))
+    };
+    let says_why = || debug_raft(&c, LONGER).is_some_and(|body| body.lines().any(gives_reason));
+    wait_for(
+        "the node with the longer part to say why it does not lead",
+        Duration::from_secs(60),
+        || {
+            assert_no_partial_leader(&c);
+            says_why()
+        },
+    );
+    // Well past the takeover grace.
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        assert_no_partial_leader(&c);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    c.assert_running();
+    assert!(says_why(), "{:?}", debug_raft(&c, LONGER));
+    assert_eq!(entries(&c, SHORTER), Some(shorter));
+    assert_eq!(entries(&c, LONGER), Some(longer));
+    CutOff { c, keys, kept }
+}
+
+/// Exactly the instances `keys` of [`P`] wait at their job in the engine of its
+/// leader. A read of an instance would not tell: every node keeps what it once
+/// exported on its own disk. Call it once: it takes the jobs.
+fn assert_engine_holds(c: &Cluster, keys: &[u64]) {
+    let want: BTreeSet<u64> = keys.iter().copied().collect();
+    let mut held = BTreeSet::new();
+    let mut idle = 0;
+    let body = r#"{"type":"demo-work","worker":"e2e","timeout":600000,"maxJobsToActivate":100,"requestTimeout":-1}"#;
+    wait_for("the jobs of the instances", Duration::from_secs(60), || {
+        let via = c.port(c.running()[0]);
+        let Some((200, answer)) = request(via, "POST", "/v2/jobs/activation", Some(body)) else {
+            return false;
+        };
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        let jobs: Vec<u64> = answer["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["processInstanceKey"].as_str().unwrap().parse().unwrap())
+            .filter(|&key| nanobpmn_engine_core::partition_of(key) == P as u64)
+            .collect();
+        idle = if jobs.is_empty() { idle + 1 } else { 0 };
+        held.extend(jobs);
+        // A few empty answers more, so that an unexpected job shows up too.
+        want.is_subset(&held) && idle >= 5
+    });
+    assert_eq!(held, want, "the engine of partition {P} holds other work");
+}
+
+#[test]
+fn a_leader_lost_during_the_first_copy_is_waited_for() {
+    let CutOff {
+        mut c, mut keys, ..
+    } = leader_lost_during_the_first_copy();
+    for id in [SHORTER, LONGER] {
+        c.limit_copy(id, None);
+    }
+    c.start(OWNER);
+    wait_leads(&c, OWNER, "the owner to lead its partition again");
+    assert_engine_holds(&c, &keys);
+    assert_whole(&mut c, &mut keys);
+    wait_caught_up(&c, OWNER, "at the end");
+    for id in 0..NODES {
+        wait_for(
+            "no partition to be reported as waiting",
+            Duration::from_secs(30),
+            || debug_raft(&c, id).is_some_and(|b| !b.contains("lineage_gate=")),
+        );
+    }
+}
+
+/// The leader never returns: one replica is restarted with the operator's
+/// override. That drops its own part, and the longest part left leads.
+#[test]
+fn a_restart_with_the_override_lets_the_longest_part_left_lead() {
+    let CutOff { mut c, keys, kept } = leader_lost_during_the_first_copy();
+    for id in [SHORTER, LONGER] {
+        c.limit_copy(id, None);
+    }
+    c.kill(SHORTER);
+    c.set_env(&[WHOLE_LOG, SHORT_SETTLE, ("NANOBPMN_LEAD_FROM_EMPTY", "1")]);
+    c.start(SHORTER);
+    wait_leads(&c, LONGER, "the node with the longest part left to lead");
+    assert_engine_holds(&c, &keys[..kept]);
+    let mut left = keys[..kept].to_vec();
+    ack_creates_on_p(&c, LONGER, "given up", &mut left);
+    assert_visible_everywhere(&c, "given up", &left);
+
+    c.set_env(&[WHOLE_LOG]);
+    c.start(OWNER);
+    assert_whole(&mut c, &mut left);
 }
 
 /// A cluster that does not form names the reason (#4993): a member that exited

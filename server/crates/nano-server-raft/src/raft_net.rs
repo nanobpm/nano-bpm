@@ -825,7 +825,7 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         } else {
             Ok(req)
         };
-        let req = match req {
+        let mut req = match req {
             Ok(r) => r,
             Err(hint) => {
                 return Err(RPCError::PayloadTooLarge(
@@ -833,8 +833,15 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
                 ));
             }
         };
+        // Debug hook (#4995): never limited in production.
+        let cut = crate::raft::debug_copy_limit(self.partition, Some(self.target))
+            .is_some_and(|limit| crate::raft::cut_copy(limit, &mut req) == Ok(true));
         let resp = self.send(req).await.map_err(|e| self.unreachable(e))?;
         match resp {
+            // The target did not get all that openraft would count as matched.
+            RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success) if cut => {
+                Err(self.unreachable(TransportError("debug: entries were held back".into())))
+            }
             RaftRpcResponse::AppendEntries(r) => Ok(r),
             _ => Err(self.mismatch()),
         }

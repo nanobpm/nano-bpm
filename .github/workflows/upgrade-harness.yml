@@ -116,6 +116,13 @@ jobs:
           - feature: leader-durable-hand-off-rejoin
             allow-unreleased: ''
             tag: v0.30.1
+          # #4995: in `leader-durable` mode an upgraded follower does not lead
+          # from part of its first copy (#4878), beside a leader or a peer that
+          # does not track it. Not a capability: pin the last release without
+          # it. The test checks that on the binary.
+          - feature: leader-durable-first-copy
+            allow-unreleased: ''
+            tag: v0.31.0
           # RELEASE.md section 1e2 for cluster versions 24 (#4730), 25 (#4729)
           # and 26 (#4663): ad-hoc shapes refused while an old member remains,
           # then deployed, run and restarted.
