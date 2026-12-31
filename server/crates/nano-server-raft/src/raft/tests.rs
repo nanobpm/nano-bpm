@@ -18,6 +18,8 @@ mod large_append;
 mod large_events;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
+/// #4603: a voter's projection across a restart of the whole group.
+mod voter_restart;
 
 mod promotion_crash;
 /// #4891: a leader that campaigns again while its membership changes.
@@ -5062,6 +5064,47 @@ async fn apply_entry(
     };
     let mut sm = sm.clone();
     RaftStateMachine::apply(&mut sm, vec![entry]).await
+}
+
+/// #4603: an entry's journaled record carries the latest instant its commands
+/// were proposed with, never the applying replica's clock, so every voter's
+/// read model dates the entry's rows identically.
+#[tokio::test]
+async fn applied_entry_records_the_proposed_instant_on_every_replica() {
+    let mut recorded = Vec::new();
+    for replica in 0..2 {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .with(move |j| j.set_exporter(tx, Arc::new(AtomicU64::new(0))))
+            .await;
+        let sm = Arc::new(PartitionStateMachine::new_temp(engine, 0).expect("snapshot dir"));
+        let command = ReplicatedCommand::new;
+        apply_entry(
+            &sm,
+            1,
+            vec![
+                command(wait_process_command(), 9_000),
+                command(Command::create_instance("w"), 7_000),
+            ],
+        )
+        .await
+        .expect("applies");
+        apply_entry(&sm, 2, vec![command(Command::create_instance("w"), 9_500)])
+            .await
+            .expect("applies");
+        let instants: Vec<(u64, u64)> = rx
+            .try_iter()
+            .flat_map(|b| b.events.iter().cloned().collect::<Vec<_>>())
+            .filter_map(|e| match e {
+                Event::RaftEntryApplied { index, at_ms, .. } => Some((index, at_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(instants, [(1, 9_000), (2, 9_500)], "replica {replica}");
+        recorded.push(instants);
+    }
+    assert_eq!(recorded[0], recorded[1]);
 }
 
 /// `parent` calls `child`, which runs a chain of `len` pass-through
