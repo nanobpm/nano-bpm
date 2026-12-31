@@ -960,3 +960,61 @@ async fn the_writer_hands_back_only_the_jobs_still_queued() {
     assert_eq!(undelivered[0].job_lease_token.as_deref(), Some("fence-3"));
     assert!(tx.is_closed(), "a later push is refused, not lost");
 }
+
+/// A forwarded deployment runs on the reader's stack, so the frame dispatch
+/// must not keep its own very large debug-build poll frame below it: that
+/// overflowed a worker thread's 2 MiB stack and aborted the node in the rolling
+/// upgrade harness. Handling the frame took 1500 to 1600 KiB then, and takes
+/// 1100 to 1150 KiB now. The bound leaves 768 KiB of a worker's stack for the
+/// socket and reader frames beneath the dispatch.
+#[test]
+fn forwarded_deploy_frame_leaves_room_on_a_worker_stack() {
+    // Built on the default stack: only the frame's handling is bounded.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let server = runtime.block_on(async {
+        build_server_in_memory(
+            vec![Journal::in_memory_partition(0)],
+            cluster::Topology::single(1),
+        )
+    });
+    let handle = runtime.handle().clone();
+    let reply = std::thread::Builder::new()
+        .stack_size(1280 * 1024)
+        .spawn(move || {
+            handle.block_on(async {
+                let (conn, mut rx) = connection(1);
+                handle_client_frame(
+                    &server,
+                    &Registry::new(),
+                    &conn,
+                    "peer",
+                    ClientFrame::Deploy {
+                        corr: 7,
+                        resources: vec![("undelivered.bpmn".into(), BPMN.into())],
+                        tenant_id: None,
+                    },
+                    Channel::Cluster,
+                )
+                .await;
+                rx.try_recv().expect("the deploy is answered")
+            })
+        })
+        .expect("spawn")
+        .join()
+        .expect("handling a deploy frame");
+    assert!(
+        matches!(
+            reply,
+            ServerFrame::CommandResult {
+                corr: 7,
+                status: 200,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+}

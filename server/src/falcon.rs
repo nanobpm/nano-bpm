@@ -1822,19 +1822,105 @@ async fn handle_client_frame_timed(
     record: impl FnOnce(std::time::Duration),
 ) {
     let start = std::time::Instant::now();
-    handle_client_frame_body(server, registry, conn, default_worker, frame, channel).await;
+    let mut deferred = None;
+    handle_client_frame_body(
+        server,
+        registry,
+        conn,
+        default_worker,
+        frame,
+        channel,
+        &mut deferred,
+    )
+    .await;
+    if let Some(work) = deferred {
+        work.await;
+    }
     record(start.elapsed());
+}
+
+/// What is left of a frame once [`handle_client_frame_body`] has returned.
+///
+/// That function's poll frame takes about 900 KiB of stack in a debug build,
+/// because every arm has its own slots in it. An arm that awaits a deep call
+/// chain inline adds that chain on top, which overflowed a worker thread's
+/// 2 MiB stack on a forwarded deployment. Such an arm hands its work back
+/// instead, and the caller awaits it without the dispatch's frame beneath it.
+/// The frame is still handled in order: the reader awaits both.
+type DeferredFrame<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Handles a `Deploy` frame. This node owns the deployment partition (a peer
+/// only forwards a Deploy here when it does not). Process it centrally — durable
+/// local deploy + broadcast to every peer — and return the deployment JSON.
+async fn deploy_frame(
+    server: &ServerImpl,
+    conn: &Connection,
+    corr: u64,
+    resources: Vec<(String, String)>,
+    tenant_id: Option<String>,
+) {
+    let (status, body) = match server
+        .deploy_centralized(
+            resources,
+            tenant_id.unwrap_or_else(|| "<default>".to_string()),
+        )
+        .await
+    {
+        Ok(body) => (200, body),
+        Err((status, message)) => (status, Value::String(message)),
+    };
+    conn.send(ServerFrame::CommandResult {
+        corr,
+        status,
+        body: Some(body),
+    });
+}
+
+/// Handles a `SetProcessDefinitionSuspension` frame. A non-owner gateway
+/// forwarded it to the deploy-partition owner (#2179). Apply it locally only: a
+/// node that no longer owns partition 0 answers 503 and never forwards again, so
+/// two nodes that disagree on the owner cannot loop the frame.
+async fn definition_suspension_frame(
+    server: &ServerImpl,
+    conn: &Connection,
+    corr: u64,
+    selection: DefinitionSelection,
+    suspended: bool,
+) {
+    let (status, body) = match server
+        .apply_definition_suspension_local(selection, suspended)
+        .await
+    {
+        Ok(outcomes) => match serde_json::to_value(&outcomes) {
+            Ok(body) => (200, body),
+            Err(e) => (
+                500,
+                Value::String(format!(
+                    "definition suspension outcome encoding failed: {e}"
+                )),
+            ),
+        },
+        Err((status, message)) => (status, Value::String(message)),
+    };
+    conn.send(ServerFrame::CommandResult {
+        corr,
+        status,
+        body: Some(body),
+    });
 }
 
 /// The frame dispatch behind [`handle_client_frame`]. It may `return` from any
 /// arm: the caller records `nanobpm_stream_frame_processing_seconds` for it.
-async fn handle_client_frame_body(
-    server: &ServerImpl,
+/// An arm with a deep inline call chain leaves it in `deferred`
+/// ([`DeferredFrame`]).
+async fn handle_client_frame_body<'a>(
+    server: &'a ServerImpl,
     registry: &Arc<Registry>,
-    conn: &Arc<Connection>,
+    conn: &'a Arc<Connection>,
     default_worker: &str,
     frame: ClientFrame,
     channel: Channel,
+    deferred: &mut Option<DeferredFrame<'a>>,
 ) {
     // Record frame type
     let frame_type = match &frame {
@@ -2616,62 +2702,18 @@ async fn handle_client_frame_body(
             resources,
             tenant_id,
         } => {
-            // This node owns the deployment partition (a peer only forwards a
-            // Deploy here when it does not). Process it centrally — durable local
-            // deploy + broadcast to every peer — and return the deployment JSON.
-            match server
-                .deploy_centralized(
-                    resources,
-                    tenant_id.unwrap_or_else(|| "<default>".to_string()),
-                )
-                .await
-            {
-                Ok(body) => conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(body),
-                }),
-                Err((status, message)) => conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                }),
-            };
+            *deferred = Some(Box::pin(deploy_frame(
+                server, conn, corr, resources, tenant_id,
+            )));
         }
         ClientFrame::SetProcessDefinitionSuspension {
             corr,
             selection,
             suspended,
         } => {
-            // A non-owner gateway forwarded this to the deploy-partition owner
-            // (#2179). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again, so two nodes
-            // that disagree on the owner cannot loop the frame.
-            let frame = match server
-                .apply_definition_suspension_local(selection, suspended)
-                .await
-            {
-                Ok(outcomes) => match serde_json::to_value(&outcomes) {
-                    Ok(body) => ServerFrame::CommandResult {
-                        corr,
-                        status: 200,
-                        body: Some(body),
-                    },
-                    Err(e) => ServerFrame::CommandResult {
-                        corr,
-                        status: 500,
-                        body: Some(Value::String(format!(
-                            "definition suspension outcome encoding failed: {e}"
-                        ))),
-                    },
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            *deferred = Some(Box::pin(definition_suspension_frame(
+                server, conn, corr, selection, suspended,
+            )));
         }
         ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
