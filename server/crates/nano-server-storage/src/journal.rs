@@ -2355,10 +2355,7 @@ impl Journal {
             snapshot.state.subscription_process_id_latched = true;
         }
         self.engine = Engine::from_snapshot(snapshot);
-        self.projection_ledger = None;
-        if self.kept_shells.is_some() {
-            self.kept_shells = Some(KeptShells::default());
-        }
+        self.reset_projection_tracking();
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2498,7 +2495,7 @@ impl Journal {
         // projecting member reports them projected, because it may lead next
         // and be the one that member catches up from.
         if adopted.is_some() {
-            self.evict_completed_retaining_cold_parents();
+            self.evict_projected_history();
         }
         let marker = pending.clone();
         if let Some(state) = adopted {
@@ -2629,10 +2626,7 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is rebuilt with the durable
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
-        self.projection_ledger = None;
-        if self.kept_shells.is_some() {
-            self.kept_shells = Some(KeptShells::default());
-        }
+        self.reset_projection_tracking();
         let instances = &self.engine.state().instances;
         // The rest were projected and reaped, or their history was deleted in
         // the entries this engine skipped: only the read model can tell.
@@ -2659,7 +2653,7 @@ impl Journal {
         // same post-catch-up `evict_completed` for the same reason).
         // #4517: a replica without an exporter keeps them, as on adoption.
         if self.exporter_sender().is_some() {
-            self.evict_completed_retaining_cold_parents();
+            self.evict_projected_history();
         }
         // Orphan reports describe the superseded engine (#1574 review).
         self.discard_orphan_reports();
@@ -5079,6 +5073,21 @@ impl Journal {
         self.ended.all_projected();
     }
 
+    /// The engine was replaced: what awaited projection described the old one.
+    /// The ended instances of the new one are seeded into the ledger later,
+    /// unless this member keeps them (see
+    /// [`evict_projected_history`](Self::evict_projected_history)): the
+    /// exporter never names those, so they would hold back
+    /// [`projected_through`](Self::projected_through) for good.
+    fn reset_projection_tracking(&mut self) {
+        self.projection_ledger = None;
+        if self.kept_shells.is_some() {
+            self.kept_shells = Some(KeptShells::default());
+            let applied = self.engine.raft_applied().map_or(0, |(index, _)| *index);
+            self.projection_ledger = Some(ProjectionLedger::seeded(applied, []));
+        }
+    }
+
     /// The projection ledger (#4517), seeded at applied index `index` from the
     /// ended instances the engine holds if it has none yet.
     fn projection_ledger_at(&mut self, index: u64) -> &mut ProjectionLedger {
@@ -5218,14 +5227,21 @@ impl Journal {
     /// Evicts every completed instance from hot state (used after a boot replay,
     /// once the read model is caught up). Mirrors [`Engine::evict_completed`].
     pub fn evict_completed(&mut self) -> usize {
-        self.evict_completed_retaining_cold_parents()
+        self.evict_projected_history()
     }
 
-    /// The single cold-aware completed sweep (#2145): a completed child whose
-    /// parent sits in the cold tier is kept, because the sweep can run before
-    /// the recovery scan rehydrates that parent and the child is then the only
-    /// record of its lost release.
-    fn evict_completed_retaining_cold_parents(&mut self) -> usize {
+    /// The single completed sweep. A member whose read model is rebuilt from
+    /// this engine keeps every ended instance (#4957), as after a backfill (see
+    /// [`acknowledge_backfill`](Self::acknowledge_backfill)): their rows would
+    /// be gone after a restart, and those of their elements with them.
+    ///
+    /// Cold-aware (#2145): a completed child whose parent sits in the cold tier
+    /// is kept, because the sweep can run before the recovery scan rehydrates
+    /// that parent and the child is then the only record of its lost release.
+    fn evict_projected_history(&mut self) -> usize {
+        if self.kept_shells.is_some() {
+            return 0;
+        }
         let cold = self.cold.as_ref().map(|c| &c.index);
         self.engine
             .evict_completed_with(&|k| cold.is_some_and(|i| i.contains(k)))
@@ -21772,6 +21788,66 @@ mod tests {
             assert_eq!(journal.evict_instances(&[]), 2 - left);
             let held = keys.iter().filter(|&&k| journal.instance(k).is_some());
             assert_eq!(held.count(), left);
+        }
+    }
+
+    /// #5018 review: a member whose read model is rebuilt from its engine keeps
+    /// the ended instances of an engine it takes over while its exporter is
+    /// attached, as it keeps those of a backfill. They hold back no mark.
+    #[test]
+    fn a_projecting_member_restarts_with_the_ended_instances_of_a_replaced_engine() {
+        let rows = |engine: &nanobpmn_engine_core::EngineSnapshot| {
+            let store = nanobpmn_read_model::ReadStore::open(None).expect("opens");
+            store.seed_from_engine_state(&engine.state).expect("seeds");
+            let mut rows: Vec<_> = store
+                .element_instances()
+                .iter()
+                .map(|r| (r.instance_key, r.element_instance_key, r.state))
+                .collect();
+            rows.sort_by_key(|r| (r.0, r.1));
+            rows
+        };
+        type Replace = fn(&mut Journal, nanobpmn_engine_core::EngineSnapshot);
+        let paths: [(&str, Replace); 2] = [
+            ("adopted", |j, snapshot| {
+                j.restore_engine_from_snapshot(snapshot).expect("adopts")
+            }),
+            ("rebuilt", |j, snapshot| {
+                j.replace_engine(Engine::from_snapshot(snapshot))
+            }),
+        ];
+        for (case, replace) in paths {
+            let mut leader = Journal::in_memory();
+            apply_raft_entry(&mut leader, 1, Command::DeployProcess(demo()));
+            let key = apply_raft_entry(&mut leader, 2, Command::create_instance("demo"))
+                .iter()
+                .find_map(Event::instance_key)
+                .unwrap();
+            apply_raft_entry(&mut leader, 3, Command::cancel_instance(key));
+            let want = rows(&leader.engine_snapshot());
+            assert!(want.iter().any(|r| r.0 == key), "{case}: {want:?}");
+
+            let mut member = Journal::in_memory();
+            apply_raft_entry(&mut member, 1, Command::DeployProcess(demo()));
+            member.acknowledge_backfill();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            member.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            replace(&mut member, leader.engine_snapshot());
+
+            let encoded = serde_json::to_vec(&member.engine_snapshot()).expect("encodes");
+            let mut restarted = Journal::in_memory();
+            restarted
+                .restore_engine_from_snapshot(serde_json::from_slice(&encoded).expect("decodes"))
+                .expect("restores");
+            assert_eq!(rows(&restarted.engine_snapshot()), want, "{case}");
+
+            apply_raft_entry(&mut member, 4, Command::DeployProcess(demo()));
+            member.elements_projected(entry_id(4));
+            assert_eq!(member.projected_through(), Some(4), "{case}: held back");
+
+            // No longer projecting, it reaps them like any other replica.
+            member.clear_exporter();
+            assert_eq!(member.retire_projected(Some(4), Key::MAX, 100), 1, "{case}");
         }
     }
 

@@ -5,8 +5,9 @@
 //! the engine. The engine keeps the ended element instances for that
 //! ([`EndedElements`]), but an element row needs its process instance's row, so
 //! a shell stays until the last ended element that can need it is gone. That
-//! bounds the shells by the same cap. A shell the read model was backfilled from
-//! is not listed here: it stays while the member projects.
+//! bounds the shells by the same cap. A shell the read model was backfilled from,
+//! or that came with an adopted snapshot or a rebuilt engine, is not listed
+//! here: it stays while the member projects.
 
 use std::collections::VecDeque;
 
