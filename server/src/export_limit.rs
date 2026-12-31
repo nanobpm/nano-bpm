@@ -4,8 +4,8 @@
 //! history split on, a batch that took everything queued would keep the history
 //! mover waiting the longer the further behind the projection is, so there it
 //! is limited. Without the split nothing else competes for the lock all the
-//! time, and a limit of 4000 or of 16,000 events only made the projection fall
-//! further behind under a sustained load, so there it takes all that is queued.
+//! time, and in sustained runs with a limit of 4000 or of 16,000 events the
+//! projection did not catch up again, so there it takes all that is queued.
 
 use nano_server_storage::journal::ExportBatch;
 use nano_server_storage::readstore::ProjectionSink;

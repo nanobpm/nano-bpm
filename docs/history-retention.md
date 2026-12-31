@@ -153,8 +153,8 @@ leaves the search results once it has moved.
 - With the split off, a projected batch has no limit: it takes everything that is
   queued. When the projection is far behind, one batch can then hold the write
   lock for a long time (45 s was measured), and pruning and deletions wait for
-  it. Limits of 4000 and of 16,000 events were tried there. The holds got short,
-  but under a sustained load the projection fell further behind.
+  it. Limits of 4000 and of 16,000 events were tried there. The holds got
+  shorter, but the projection did not catch up during a sustained load.
 - A deletion also finds the instances and decision evaluations that moved, by
   key and by filter. A filter on variables, incidents, jobs or element instances
   only matches instances that did not move yet; delete the others by key. What
