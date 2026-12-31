@@ -15,7 +15,7 @@ use super::compiler::{
     row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
-use super::negation::{self, Order};
+use super::negation::{self, Purpose};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
@@ -58,7 +58,8 @@ pub struct QueryStats {
     pub statements: u64,
     /// Predicates evaluated in memory instead of SQL.
     pub residual_predicates: u64,
-    /// `EXPLAIN QUERY PLAN` detail lines of the first phase-1 statement
+    /// `EXPLAIN QUERY PLAN` detail lines of the first phase-1 statement of the
+    /// plan that served the read
     /// (empty unless [`ReadOptions::explain`]).
     pub plan: Vec<String>,
 }
@@ -199,17 +200,11 @@ fn select_page_in_batches<T>(
     let mut steps_left = steps_for_rows(u64::try_from(budget).unwrap_or(u64::MAX));
     let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
     // A negated filter or presence floor with few matches is read through
-    // them (#4180, #5072). The probe is part of this read: its steps count
-    // against the same budget.
-    let (driver, probe) = negation::choose(
-        conn,
-        resource,
-        &spec.predicates,
-        Order::By(&spec.sort),
-        steps_left,
-    )?;
-    stats.vm_steps = probe.vm_steps;
-    steps_left = steps_left.saturating_sub(probe.budget_steps);
+    // them (#4180, #5072), once the ordinary plan has shown on some chunk that
+    // it does not find its rows cheaply. The trial and the probes are part of
+    // this read: their steps count against the same budget.
+    let mut candidates = negation::candidates(resource, &spec.predicates, Purpose::Page);
+    let mut driver = None;
     loop {
         // Conservative: a full chunk that ends exactly on the budget errors
         // even if the table happened to end there too.
@@ -224,19 +219,22 @@ fn select_page_in_batches<T>(
         };
         let fetch_n = chunk.min(left);
         let q = compile_driven(resource, spec, cursor.as_ref(), fetch_n, driver.as_ref())?;
-        if stats.statements == 0 {
-            stats.residual_predicates = q.residual.len() as u64;
-            if opts.explain {
-                stats.plan = explain(conn, &q.sql, &q.params)?;
-            }
+        stats.residual_predicates = q.residual.len() as u64;
+        if opts.explain && stats.plan.is_empty() {
+            stats.plan = explain(conn, &q.sql, &q.params)?;
         }
+        let steps = if candidates.is_empty() {
+            steps_left
+        } else {
+            negation::trial_steps(fetch_n, steps_left)
+        };
         stats.statements += 1;
         let mut stmt = conn.prepare_cached(&q.sql)?;
         // A cached statement keeps its counters across uses: clear them so
         // the stats charge this execution only.
         stmt.reset_status(StatementStatus::VmStep);
         stmt.reset_status(StatementStatus::FullscanStep);
-        let (rows, spent) = with_step_budget(steps_left, || {
+        let (rows, spent) = with_step_budget(steps, || {
             let mut out: Vec<(i64, Vec<Value>)> = Vec::new();
             let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
             while let Some(r) = rs.next()? {
@@ -257,6 +255,15 @@ fn select_page_in_batches<T>(
             .saturating_add(status(&stmt, StatementStatus::FullscanStep));
         drop(stmt);
         steps_left = steps_left.saturating_sub(spent.steps);
+        if !candidates.is_empty() && spent.exhausted && matches!(&rows, Err(e) if is_interrupt(e)) {
+            let probe;
+            (driver, probe) = negation::choose(conn, std::mem::take(&mut candidates), steps_left)?;
+            stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
+            steps_left = steps_left.saturating_sub(probe.budget_steps);
+            // Report the plan that serves the read, not the abandoned one.
+            stats.plan.clear();
+            continue;
+        }
         // The SQL filter examined more rows than the budget pays for (#4111):
         // fail closed exactly as a candidate-row overrun does.
         let rows = match rows {
@@ -417,24 +424,39 @@ pub fn candidate_keys(
     resource: &ResourceDecl,
     spec: &QuerySpec,
 ) -> Result<(Vec<i64>, QueryStats), ReadModelError> {
-    let (driver, probe) = negation::choose(
-        conn,
-        resource,
-        &spec.predicates,
-        Order::By(&spec.sort),
-        u64::MAX,
-    )?;
-    let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
-    let mut stmt = conn.prepare(&q.sql)?;
-    let keys = stmt
-        .query_map(rusqlite::params_from_iter(q.params.iter()), |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let mut stats = QueryStats {
-        vm_steps: probe.vm_steps,
-        ..QueryStats::default()
-    };
-    stats.add_statement(&stmt, keys.len());
-    Ok((keys, stats))
+    let mut candidates = negation::candidates(resource, &spec.predicates, Purpose::Page);
+    let mut driver = None;
+    let mut stats = QueryStats::default();
+    loop {
+        let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
+        let mut stmt = conn.prepare(&q.sql)?;
+        let mut read = || {
+            stmt.query_map(rusqlite::params_from_iter(q.params.iter()), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()
+                .map_err(ReadModelError::from)
+        };
+        if candidates.is_empty() {
+            let keys = read()?;
+            stats.add_statement(&stmt, keys.len());
+            return Ok((keys, stats));
+        }
+        let steps = negation::trial_steps(spec.limit, u64::MAX);
+        let (keys, spent) = with_step_budget(steps, read);
+        match keys {
+            Err(e) if spent.exhausted && is_interrupt(&e) => {
+                stats.add_statement(&stmt, 0);
+                let probe;
+                (driver, probe) =
+                    negation::choose(conn, std::mem::take(&mut candidates), u64::MAX)?;
+                stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
+            }
+            keys => {
+                let keys = keys?;
+                stats.add_statement(&stmt, keys.len());
+                return Ok((keys, stats));
+            }
+        }
+    }
 }
 
 /// The source (`FROM` body) of a count that may spend `steps` VM instructions,
@@ -448,7 +470,11 @@ fn count_source(
     steps: u64,
 ) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
     let mut w = exact_clauses(resource, predicates)?;
-    let (driver, probe) = negation::choose(conn, resource, predicates, Order::Any, steps)?;
+    let (driver, probe) = negation::choose(
+        conn,
+        negation::candidates(resource, predicates, Purpose::Count),
+        steps,
+    )?;
     if driver.is_none()
         && let Some(rows) = matching_rows_sql(resource, predicates, &w)
     {
