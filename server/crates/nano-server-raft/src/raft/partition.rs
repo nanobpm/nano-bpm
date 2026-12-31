@@ -130,6 +130,8 @@ pub struct RaftPartition {
     /// Latched once this member has applied through a leader-confirmed commit
     /// position (#3723): its live set is then authoritative.
     caught_up_with_leader: AtomicBool,
+    /// Whether this member's first copy of the log is complete (#4878).
+    first_copy: super::first_copy::FirstCopy,
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
@@ -377,6 +379,7 @@ impl RaftPartition {
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
+            first_copy: super::first_copy::FirstCopy::default(),
             outbound_open,
             suspended: std::sync::Mutex::new(false),
             published_builds,
@@ -486,6 +489,7 @@ impl RaftPartition {
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
+            first_copy: super::first_copy::FirstCopy::default(),
             outbound_open,
             suspended: std::sync::Mutex::new(false),
             published_builds,
@@ -828,6 +832,7 @@ impl RaftPartition {
             recovering: recovering_flag,
             leader_commit_seen: AtomicU64::new(0),
             caught_up_with_leader: AtomicBool::new(false),
+            first_copy: super::first_copy::FirstCopy::default(),
             outbound_open,
             suspended: std::sync::Mutex::new(false),
             published_builds,
@@ -1043,11 +1048,16 @@ impl RaftPartition {
     /// The leader commit index (`index + 1`) an inbound AppendEntries carries,
     /// read before dispatch consumes the request (#3723). Pass it to
     /// [`observe_leader_commit`](Self::observe_leader_commit) with the response.
-    pub fn leader_commit_of(req: &crate::raft_net::RaftRpcRequest) -> Option<u64> {
+    pub fn leader_commit_of(req: &crate::raft_net::RaftRpcRequest) -> Option<LeaderCommit> {
         match req {
-            crate::raft_net::RaftRpcRequest::AppendEntries(r) => {
-                r.leader_commit.map(|c| c.index.saturating_add(1))
-            }
+            crate::raft_net::RaftRpcRequest::AppendEntries(r) => r.leader_commit.map(|c| {
+                let leader = r.vote.leader_id();
+                LeaderCommit {
+                    entries: c.index.saturating_add(1),
+                    own_term: c.leader_id.term == leader.term
+                        && c.leader_id.node_id == leader.node_id,
+                }
+            }),
             _ => None,
         }
     }
@@ -1059,11 +1069,19 @@ impl RaftPartition {
     /// [`awaiting_leader_state`](Self::awaiting_leader_state) waits on.
     pub fn observe_leader_commit(
         &self,
-        leader_commit: Option<u64>,
+        leader_commit: Option<LeaderCommit>,
         resp: &crate::raft_net::RaftRpcResponse,
     ) {
         if let Some(c) = accepted_leader_commit(leader_commit, resp) {
-            self.leader_commit_seen.fetch_max(c, Ordering::SeqCst);
+            self.leader_commit_seen
+                .fetch_max(c.entries, Ordering::SeqCst);
+            self.first_copy.announced(c);
+            // The entries this request carried are in the log by now.
+            let logged = self.raft.data_metrics().borrow().last_log;
+            self.first_copy.holds(
+                self.is_recovering(),
+                super::first_copy::entries_through(logged),
+            );
         }
     }
 
@@ -1138,14 +1156,23 @@ impl RaftPartition {
     /// acknowledged them before it could tell this member so. Any other group
     /// can still drop them. A stopped core can no longer apply what it only
     /// received, so it holds what it applied.
-    pub async fn received_log_id(
+    ///
+    /// With it, how far this member's first copy got (#4878): `None` once it
+    /// held everything its leader had committed when it joined, or led the
+    /// group itself. Never forgotten for this member, unless it stopped before
+    /// it applied that much; a restart or another lineage hosts a new one.
+    pub async fn received_copy(
         &self,
         budget: std::time::Duration,
-    ) -> anyhow::Result<Option<openraft::LogId<NodeId>>> {
-        Ok(self.received(budget).await?.0)
+    ) -> anyhow::Result<(Option<openraft::LogId<NodeId>>, Option<PartialCopy>)> {
+        let (last, _) = self.received(budget).await?;
+        let entries = super::first_copy::entries_through(last);
+        self.first_copy.holds(self.is_recovering(), entries);
+        let leader = self.raft.metrics().borrow().vote.leader_id().node_id;
+        Ok((last, self.first_copy.partial(leader, entries)))
     }
 
-    /// [`received_log_id`](Self::received_log_id), and the vote of the leader
+    /// [`received_copy`](Self::received_copy), and the vote of the leader
     /// whose entries past the commit position count, unless this member is
     /// that leader and commits them itself.
     async fn received(
@@ -1174,17 +1201,32 @@ impl RaftPartition {
             let leader = vote.leader_id().node_id;
             let follows = leader != me && vote.is_committed() && sole_voter(leader);
             let whole_log = follows || sole_voter(me);
-            (s.committed, whole_log, follows.then_some(vote))
+            // Stricter than `sole_voter`: during a hand-off this member may be
+            // only one half of a joint membership, and still be copying from
+            // the leader that is the other half (#4878). While it follows
+            // another leader, a membership that names only this member may be
+            // an old one from the part of the log it was sent so far.
+            let halves = ms.effective().membership().get_joint_config();
+            let own_group = leader == me
+                && !halves.is_empty()
+                && halves
+                    .iter()
+                    .all(|voters| voters.len() == 1 && voters.contains(&me));
+            (s.committed, whole_log, follows.then_some(vote), own_group)
         });
-        let (committed, whole_log, vote) = match tokio::time::timeout(budget, read).await {
+        let (committed, whole_log, vote, own_group) = match tokio::time::timeout(budget, read).await
+        {
             Ok(Ok(read)) => read,
             // It stopped while it was asked.
-            Ok(Err(_)) => (None, false, None),
+            Ok(Err(_)) => (None, false, None, false),
             Err(_) => anyhow::bail!(
                 "partition {}: the raft core did not report its log within {budget:?}",
                 self.partition_id
             ),
         };
+        if own_group {
+            self.first_copy.led();
+        }
         // The core publishes its log position before it takes a request, so
         // this is at least what it held when it was asked.
         let logged = self.raft.data_metrics().borrow().last_log;
@@ -1195,7 +1237,7 @@ impl RaftPartition {
     }
 
     /// Applies everything this member received
-    /// ([`received_log_id`](Self::received_log_id)) to its engine, within
+    /// ([`received_copy`](Self::received_copy)) to its engine, within
     /// `budget` (#4684). For a member about to seed a new lineage from its
     /// engine after its leader died: the last commit position a sole voter
     /// reached is lost with it, so this member commits what it holds itself,

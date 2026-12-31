@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
 use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
-use crate::raft::{HeldPartition, RaftPartition};
+use crate::raft::{HeldPartition, PartialCopy, RaftPartition};
 use crate::self_promotion::{self, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
 
@@ -94,6 +94,23 @@ struct ReportedReplica {
     forming: bool,
     /// What it received, applied or not. Absent while it does not know.
     history: Option<History>,
+    /// It led that history, or held everything its leader had committed when
+    /// it joined (#4878). A peer that predates this does not say.
+    #[serde(default)]
+    caught_up: bool,
+    /// The operator told it to give up what only a silent peer holds. That
+    /// takes a restart, which drops a partial copy, so a node that still has
+    /// one acts on this instead of a restart of its own (#4878).
+    #[serde(default)]
+    gives_up_silent: bool,
+}
+
+/// What this node holds of a partition.
+#[derive(Clone, Copy, Debug)]
+struct LocalCopy {
+    history: History,
+    /// How far its first copy got, while that is not complete (#4878).
+    partial: Option<PartialCopy>,
 }
 
 /// The body of a `ReplicaLineage` answer. `partitions` is absent until the
@@ -163,8 +180,18 @@ impl LineageView {
             None => PeerLineage::Pending,
             Some(history) if replica.leads => PeerLineage::Leads(history),
             Some(history) if history.entries == 0 => PeerLineage::Empty,
-            Some(history) => PeerLineage::Holds(history),
+            Some(history) if replica.caught_up => PeerLineage::Holds(history),
+            Some(history) => PeerLineage::HoldsPart(history),
         }
+    }
+
+    /// Whether a replica of `p` that answers was told by the operator to give
+    /// up what only a silent peer holds.
+    fn silent_given_up(&self, p: u64) -> bool {
+        self.reports
+            .values()
+            .filter_map(|r| r.partitions.as_ref()?.get(&p))
+            .any(|r| r.gives_up_silent)
     }
 
     /// Whether `node` may still be promoting itself for `p`.
@@ -264,6 +291,19 @@ fn succession(owner: u32, replicas: &[u32], num_nodes: u32, p: u64) -> Vec<u32> 
 }
 
 impl ServerImpl {
+    /// Whether the operator gave up what only a silent peer holds.
+    fn leads_from_empty(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .rebuild_depth_probe
+            .lead_from_empty
+            .load(Ordering::SeqCst)
+        {
+            return true;
+        }
+        lead_from_empty()
+    }
+
     /// Whether the gate applies: leader-durable members with a data directory.
     /// `quorum` elections compare logs themselves, and an observer never leads
     /// on its own.
@@ -339,12 +379,15 @@ impl ServerImpl {
 
     /// What the hosted member received, applied or not; `None` when it is
     /// blank. An error: it does not say, so nothing may be decided on it.
-    async fn received_history(&self, p: u64) -> anyhow::Result<Option<History>> {
+    async fn received_history(&self, p: u64) -> anyhow::Result<Option<LocalCopy>> {
         let Some(part) = self.raft.get(p) else {
             return Ok(None);
         };
-        let received = part.received_log_id(RECEIVED_BUDGET).await?;
-        Ok(received.map(|last| self.history_through(p, last)))
+        let (received, partial) = part.received_copy(RECEIVED_BUDGET).await?;
+        Ok(received.map(|last| LocalCopy {
+            history: self.history_through(p, last),
+            partial,
+        }))
     }
 
     /// What the disk held of `p`.
@@ -355,6 +398,19 @@ impl ServerImpl {
             .unwrap_or_default()
     }
 
+    /// The copy `history` that the disk held of `p`. This node led it, unless
+    /// it is what a hand-off that never moved the vote had sent so far.
+    fn stored_copy(&self, p: u64, history: History) -> std::io::Result<LocalCopy> {
+        let partial = self
+            .reserved_handoff(p)?
+            .filter(|entry| history.epoch < entry.offered_handoff_epoch())
+            .map(|entry| PartialCopy {
+                of: None,
+                from: entry.leader,
+            });
+        Ok(LocalCopy { history, partial })
+    }
+
     fn carried_history(&self, p: u64) -> Option<History> {
         locked(&self.lineage.promotions).get(&p)?.carried
     }
@@ -362,12 +418,17 @@ impl ServerImpl {
     /// What this node holds of `p`: what a promotion in progress carries, else
     /// everything its live member received, else its disk. The one measure
     /// every comparison uses, for this node and in its report to peers.
-    async fn local_history(&self, p: u64) -> anyhow::Result<History> {
-        if let Some(from) = self.carried_history(p) {
-            return Ok(from);
+    async fn local_copy(&self, p: u64) -> anyhow::Result<LocalCopy> {
+        if let Some(history) = self.carried_history(p) {
+            return Ok(LocalCopy {
+                history,
+                partial: None,
+            });
         }
-        let received = self.received_history(p).await?;
-        Ok(received.unwrap_or_else(|| self.stored_history(p)))
+        match self.received_history(p).await? {
+            Some(received) => Ok(received),
+            None => Ok(self.stored_copy(p, self.stored_history(p))?),
+        }
     }
 
     /// What a promotion of `p` seeds its lineage from: this node's engine,
@@ -434,14 +495,13 @@ impl ServerImpl {
                 .map(|p| async move {
                     let leads = self.i_lead_raft(p) && !self.promotion_adoption_pending(p);
                     let forming = self.lineage_forming(p) && !self.adopting_a_peer(p);
+                    let copy = self.local_copy(p).await.ok().filter(|_| growing != Some(p));
                     let replica = ReportedReplica {
                         leads: leads && !forming,
                         forming,
-                        history: self
-                            .local_history(p)
-                            .await
-                            .ok()
-                            .filter(|_| growing != Some(p)),
+                        history: copy.map(|c| c.history),
+                        caught_up: copy.is_some_and(|c| c.partial.is_none()),
+                        gives_up_silent: self.leads_from_empty(),
                     };
                     (p, replica)
                 });
@@ -563,10 +623,11 @@ impl ServerImpl {
     fn lineage_verdict(
         &self,
         p: u64,
-        local: History,
+        copy: LocalCopy,
         view: &LineageView,
         reclaim_from_leader: bool,
     ) -> (LineageVerdict, Option<PeerLineage>, String) {
+        let local = copy.history;
         let (nodes, rank) = self.lineage_peers(p);
         let register = self.promotion_register(p);
         let peers: Vec<PeerLineage> = nodes
@@ -586,7 +647,7 @@ impl ServerImpl {
                 other => other,
             })
             .collect();
-        let mut verdict = decide(local, &peers, rank);
+        let mut verdict = decide(local, copy.partial.is_none(), &peers, rank);
         // Nobody holds anything: the owner, which answers, forms the partition.
         if verdict == LineageVerdict::Lead
             && local.entries == 0
@@ -597,9 +658,10 @@ impl ServerImpl {
             return (LineageVerdict::Wait, None, reason);
         }
         // Without a data directory a silent peer has nothing to come back with.
-        if matches!(verdict, LineageVerdict::Refuse(_))
-            && (lead_from_empty() || !self.lineage_gated())
-        {
+        // A peer's override counts only for a node that holds something: that
+        // peer yields to it, while two empty nodes would both lead.
+        let given_up = self.leads_from_empty() || (local.entries > 0 && view.silent_given_up(p));
+        if matches!(verdict, LineageVerdict::Refuse(_)) && (given_up || !self.lineage_gated()) {
             verdict = LineageVerdict::Lead;
         }
         let node = |i: usize| nodes.get(i).copied().unwrap_or_default();
@@ -618,6 +680,29 @@ impl ServerImpl {
                     local.epoch
                 ),
             ),
+            LineageVerdict::Refuse(i) if have > 0 => {
+                let copied = copy.partial;
+                // The leader it copied from, if that is a silent one.
+                let from = copied
+                    .and_then(|c| nodes.iter().position(|&n| u64::from(n) == c.from))
+                    .filter(|&j| peers.get(j) == Some(&PeerLineage::Unknown))
+                    .unwrap_or(i);
+                let of = copied
+                    .and_then(|c| c.of)
+                    .map_or("an unknown number".to_string(), |of| of.to_string());
+                (
+                    None,
+                    format!(
+                        "this node's first copy of it is not complete ({have} of {of} log \
+                         entries) and node {}, which may hold the rest, does not answer; start \
+                         that node, or give the rest up: put an empty node at its address (with \
+                         NANOBPMN_LEAD_FROM_EMPTY=1 if another replica is down too), or \
+                         restart another replica with NANOBPMN_LEAD_FROM_EMPTY=1 (restarting \
+                         this node drops its part)",
+                        node(from)
+                    ),
+                )
+            }
             LineageVerdict::Refuse(i) => (
                 None,
                 format!(
@@ -933,7 +1018,14 @@ impl ServerImpl {
             self.hold_lineage(p, "a peer's promotion is not recorded yet".to_string());
             return None;
         }
-        let (verdict, peer, reason) = self.lineage_verdict(p, local.history, view, false);
+        let copy = match self.stored_copy(p, local.history) {
+            Ok(copy) => copy,
+            Err(e) => {
+                self.hold_lineage(p, format!("its adoption record cannot be read: {e}"));
+                return None;
+            }
+        };
+        let (verdict, peer, reason) = self.lineage_verdict(p, copy, view, false);
         if let Some(entry) = reserved {
             // The incumbent still leading the lineage it was transferring
             // means the vote never moved: its receiver goes on from here.
@@ -1328,12 +1420,12 @@ impl ServerImpl {
         let Some(view) = view else { return false };
         self.lineage.peers_settled.load(Ordering::SeqCst)
             && self.may_take_over(p, view).await
-            && lead_from_empty()
+            && self.leads_from_empty()
     }
 
     /// Whether this node wins the ranking for `p` against `view`; says why not.
     async fn outranks_peers(&self, p: u64, view: &LineageView, reclaim: bool) -> bool {
-        let local = self.local_history(p).await;
+        let local = self.local_copy(p).await;
         let (verdict, reason) = match local {
             Ok(local) => {
                 let (verdict, _, reason) = self.lineage_verdict(p, local, view, reclaim);
@@ -1372,7 +1464,7 @@ impl ServerImpl {
             .iter()
             .take(rank)
             .any(|&n| view.of(n, p) == PeerLineage::Empty);
-        let blank = matches!(self.local_history(p).await, Ok(h) if h.entries == 0);
+        let blank = matches!(self.local_copy(p).await, Ok(c) if c.history.entries == 0);
         !(blank && empty_first) && self.may_take_over(p, &view).await
     }
 
@@ -1399,7 +1491,9 @@ impl ServerImpl {
             .0
             .into_iter()
             .map(|n| match view.of(n, p) {
-                PeerLineage::Holds(h) | PeerLineage::Leads(h) => h.epoch,
+                PeerLineage::Holds(h) | PeerLineage::HoldsPart(h) | PeerLineage::Leads(h) => {
+                    h.epoch
+                }
                 _ => 0,
             })
             .fold(self.seed_history(p).epoch, u64::max);
@@ -1905,8 +1999,9 @@ mod tests {
             1,
             serde_json::json!({ "partitions": {
                 "0": { "leads": true, "history": history(5) },
-                "1": { "leads": false, "history": history(5) },
+                "1": { "leads": false, "history": history(5), "caught_up": true },
                 "2": { "leads": false, "history": history(0) },
+                "4": { "leads": false, "history": history(5) },
             }}),
         );
         let held = History {
@@ -1916,9 +2011,20 @@ mod tests {
         };
         assert_eq!(v.of(1, 0), PeerLineage::Leads(held));
         assert_eq!(v.of(1, 1), PeerLineage::Holds(held));
+        // Also what a peer on an older release says: it vouches for nothing.
+        assert_eq!(v.of(1, 4), PeerLineage::HoldsPart(held));
         assert_eq!(v.of(1, 2), PeerLineage::Empty);
         assert_eq!(v.of(1, 3), PeerLineage::Unknown, "an unreadable copy");
         assert_eq!(v.of(2, 0), PeerLineage::Unknown, "a silent peer");
+        assert!(
+            !v.silent_given_up(1),
+            "a peer that does not say gave nothing up"
+        );
+        let told = serde_json::json!({ "partitions": {
+            "1": { "leads": false, "history": history(0), "gives_up_silent": true },
+        }});
+        let told = view(1, told);
+        assert!(told.silent_given_up(1) && !told.silent_given_up(0));
         assert!(v.still_leads(1, 0) && !v.still_leads(1, 1));
         let starting = view(1, serde_json::json!({ "partitions": null }));
         assert_eq!(starting.of(1, 0), PeerLineage::Pending);
