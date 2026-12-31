@@ -14,7 +14,7 @@ use nano_falcon_protocol::LineageSeal;
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
-use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
+use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide, may_lack_work};
 use crate::raft::{HeldPartition, PartialCopy, RaftPartition};
 use crate::self_promotion::{self, GaveUp, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
@@ -47,6 +47,8 @@ pub(crate) struct LineageState {
     declined: Mutex<HashMap<u64, String>>,
     /// The epoch of the lineage this node follows, as its leader reported it.
     followed: Mutex<HashMap<u64, u64>>,
+    /// Whose lineage each receiver holds, as first reported for that member.
+    received_from: Mutex<HashMap<u64, ReceivedFrom>>,
     /// What the lineage gave up that this node's receiver was built for: a
     /// promotion of this node continues it.
     followed_gave_up: Mutex<HashMap<u64, FollowedLoss>>,
@@ -86,14 +88,23 @@ struct Promotion {
     carried: Option<History>,
     /// The promotion register when the attempt was reserved.
     register: Option<(u64, u64)>,
-    /// Only the operator's override let it win ([`GaveUp`]).
+    /// The copy it starts from may lack work ([`may_lack_work`]). Stays set
+    /// while the attempt is retried from what it carries.
     gives_up: bool,
 }
 
 /// This node wins the ranking for a partition.
 struct Outranks {
-    /// Only because the operator gave up what a silent peer may hold.
+    /// With a copy that may lack work a returning node holds.
     gives_up: bool,
+}
+
+/// The lineage `member` receives. A leader that starts another one announces it,
+/// and that installs another member.
+struct ReceivedFrom {
+    member: std::sync::Weak<RaftPartition>,
+    leader: u64,
+    epoch: u64,
 }
 
 /// What the lineage a receiver follows gave up.
@@ -318,6 +329,7 @@ impl ServerImpl {
         locked(&l.held).clear();
         locked(&l.declined).clear();
         locked(&l.followed).clear();
+        locked(&l.received_from).clear();
         locked(&l.followed_gave_up).clear();
         locked(&l.promotions).clear();
         locked(&l.stamped).clear();
@@ -708,7 +720,7 @@ impl ServerImpl {
     }
 
     /// Runs the gate for `p`: the verdict, the peer it is about, the reason
-    /// not to lead, and whether only the operator's override lets it lead.
+    /// not to lead, and whether it leads from a copy that may lack work.
     fn lineage_verdict(
         &self,
         p: u64,
@@ -750,11 +762,11 @@ impl ServerImpl {
         // A peer's override counts only for a node that holds something: that
         // peer yields to it, while two empty nodes would both lead.
         let given_up = self.leads_from_empty() || (local.entries > 0 && view.silent_given_up(p));
-        let overridden =
-            matches!(verdict, LineageVerdict::Refuse(_)) && (given_up || !self.lineage_gated());
-        if overridden {
+        if matches!(verdict, LineageVerdict::Refuse(_)) && (given_up || !self.lineage_gated()) {
             verdict = LineageVerdict::Lead;
         }
+        let gives_up =
+            verdict == LineageVerdict::Lead && may_lack_work(local, copy.partial.is_none(), &peers);
         let node = |i: usize| nodes.get(i).copied().unwrap_or_default();
         let have = local.entries;
         let (peer, reason) = match verdict {
@@ -803,7 +815,7 @@ impl ServerImpl {
                 ),
             ),
         };
-        (verdict, peer, reason, overridden)
+        (verdict, peer, reason, gives_up)
     }
 
     /// Boot, before anything is hosted: reads what this node holds and defers
@@ -942,9 +954,35 @@ impl ServerImpl {
         true
     }
 
+    /// Brings the record of what the disk holds of `p` up to date with the
+    /// member that runs, or ran, on that directory. The recovery tick does it
+    /// too, but an announcement can come first, e.g. when this process was
+    /// paused: a fresh owner's copy would then still count as empty.
+    fn refresh_disk_record(&self, p: u64) {
+        // What a promotion under way formed is not durable: the record is
+        // still about the copy it set aside.
+        if self.lineage_forming(p) {
+            return;
+        }
+        let Some(part) = self.raft.get(p).filter(|part| part.has_durable_log()) else {
+            return;
+        };
+        let Some(applied) = part.raft.metrics().borrow().last_applied else {
+            return;
+        };
+        if let Some(disk) = locked(&self.lineage.disk).get_mut(&p) {
+            disk.history = disk.history.max(History {
+                epoch: disk.history.epoch,
+                term: applied.leader_id.term,
+                entries: applied.index.saturating_add(1),
+            });
+        }
+    }
+
     /// This node's copy of `p`, when the lineage at `epoch` does not supersede
     /// it: the copy is of a newer one, or that lineage began without it.
     fn copy_to_keep(&self, p: u64, epoch: u64) -> Option<LocalLineage> {
+        self.refresh_disk_record(p);
         let not_carried = locked(&self.lineage.not_carried).contains(&p);
         locked(&self.lineage.disk)
             .get(&p)
@@ -1064,6 +1102,7 @@ impl ServerImpl {
             // Nobody to ask.
             Err(_) => GaveUp::Unknown,
         };
+        self.refresh_disk_record(p);
         let copy = locked(&self.lineage.disk).get(&p).copied();
         let mut marks = locked(&self.lineage.not_carried);
         if copy.is_some_and(|copy| left_out(&copy, gave_up)) {
@@ -1652,19 +1691,38 @@ impl ServerImpl {
         // `leader` and `view` were read without the lock. A rebuild since, or
         // one under way, makes this node follow another lineage than they
         // describe: the next tick looks again.
-        let Ok(_guard) = self.partition_rebuild_lock(p).try_lock_owned() else {
+        let Ok(guard) = self.partition_rebuild_lock(p).try_lock_owned() else {
             return;
         };
-        let current = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let Some(member) = self.raft.get(p) else {
+            return;
+        };
+        let current = member.raft.metrics().borrow().current_leader;
         let outdated = locked(&self.lineage.followed_gave_up)
             .get(&p)
             .is_some_and(|f| view.asked.is_some_and(|asked| asked < f.since));
         if current != Some(leader) || outdated || self.adopting_a_peer(p) {
             return;
         }
+        // The leader began another lineage since: this member still holds the
+        // old one, so it takes neither the new epoch nor its loss. The
+        // announcement, asked for again in case it was lost, replaces it.
+        if self
+            .received_epoch(p, leader, &member)
+            .is_some_and(|epoch| epoch != theirs.epoch)
+        {
+            drop(guard);
+            if let Ok(node) = u32::try_from(leader) {
+                self.solicit_promotions_from(node).await;
+            }
+            return;
+        }
+        let from = ReceivedFrom {
+            member: Arc::downgrade(&member),
+            leader,
+            epoch: theirs.epoch,
+        };
+        locked(&self.lineage.received_from).insert(p, from);
         locked(&self.lineage.followed).insert(p, theirs.epoch);
         let gave_up = view.loss_of(leader as u32, p, theirs.epoch);
         if gave_up != GaveUp::Unknown {
@@ -1696,6 +1754,19 @@ impl ServerImpl {
         }
     }
 
+    /// The epoch of the lineage that `member` of `p` receives from `leader`: the
+    /// one it was installed for, else the first one reported for it. `None`
+    /// while neither is known.
+    fn received_epoch(&self, p: u64, leader: u64, member: &Arc<RaftPartition>) -> Option<u64> {
+        if let Some((epoch, _)) = self.promotion_register(p).filter(|r| r.1 == leader) {
+            return Some(epoch);
+        }
+        locked(&self.lineage.received_from)
+            .get(&p)
+            .filter(|f| f.leader == leader && f.member.as_ptr() == Arc::as_ptr(member))
+            .map(|f| f.epoch)
+    }
+
     /// Recovery tick: whether this node takes over leaderless `p`. A partition
     /// whose only copy is on this node's disk goes back to the boot path.
     pub(crate) async fn may_take_over(&self, p: u64, view: &LineageView) -> bool {
@@ -1720,9 +1791,8 @@ impl ServerImpl {
         let local = self.local_copy(p).await;
         let (verdict, reason, gives_up) = match local {
             Ok(local) => {
-                let (verdict, _, reason, overridden) =
-                    self.lineage_verdict(p, local, view, reclaim);
-                (verdict, reason, overridden)
+                let (verdict, _, reason, gives_up) = self.lineage_verdict(p, local, view, reclaim);
+                (verdict, reason, gives_up)
             }
             Err(e) => (
                 LineageVerdict::Wait,
@@ -1951,7 +2021,7 @@ impl ServerImpl {
         // This node's copy may have grown since: that only ranks it higher.
         let Outranks { gives_up } = self.outranks_peers(p, &view, reclaim).await?;
         if let Some(promotion) = locked(&self.lineage.promotions).get_mut(&p) {
-            promotion.gives_up = gives_up;
+            promotion.gives_up |= gives_up;
         }
         // What it receives after it applied its log would be lost.
         if let Some(part) = self.raft.get(p)

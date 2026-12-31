@@ -39176,11 +39176,8 @@ fn legacy_formed_epoch_baseline(marker: &Path) -> std::io::Result<Option<u64>> {
         return Ok(None);
     };
     let member = marker.with_file_name(name);
-    match std::fs::read_dir(&member) {
-        Ok(mut entries) => Ok(entries
-            .next()
-            .is_some()
-            .then_some(LEGACY_FORMED_EPOCH_BASELINE)),
+    match self_promotion::holds_state(&member) {
+        Ok(holds) => Ok(holds.then_some(LEGACY_FORMED_EPOCH_BASELINE)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -39475,8 +39472,8 @@ fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Ho
     // stamp the marker, and a later boot (once readable) would resume its
     // unmarked legacy state as if it were new-format, skipping the replica
     // resync or the owner compaction. Only a dir that does not exist is fresh.
-    let has_local_state = match std::fs::read_dir(&dir) {
-        Ok(mut entries) => entries.next().is_some(),
+    let has_local_state = match self_promotion::holds_state(&dir) {
+        Ok(holds) => holds,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
             tracing::error!(

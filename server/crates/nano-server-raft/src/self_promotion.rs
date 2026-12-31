@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::lineage_gate::History;
 
-/// Whether a lineage, or one it continues, began without data that only a
-/// silent node held, because the operator gave that up (#5100). A copy that
+/// Whether a lineage, or one it continues, began without data that a node which
+/// comes back may hold (#5100): the operator gave a silent node up, or an empty
+/// one answered in its place. A copy that
 /// does not name the same loss is not part of the lineage, whatever the epochs
 /// are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +139,20 @@ fn stamp_path(dir: &Path) -> PathBuf {
 /// `gave-up.json` inside a member directory without a stamp: what the
 /// partition's first lineage gave up ([`record_loss`]).
 fn loss_path(dir: &Path) -> PathBuf {
-    dir.join("gave-up.json")
+    dir.join(LOSS_FILE)
+}
+
+const LOSS_FILE: &str = "gave-up.json";
+
+/// Whether the member directory `dir` holds a member's state, not only what
+/// [`record_loss`] wrote before the first one was hosted.
+pub fn holds_state(dir: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_name() != LOSS_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn sync_parent(dir: &Path) -> Result<()> {
@@ -430,12 +444,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let empty = root.path().join("raft").join("p1");
         let loss = record_loss(&empty).unwrap();
+        assert!(!holds_state(&empty).unwrap(), "a record is not a copy");
         let found = inspect(&empty, true).unwrap();
         assert_eq!((found.kind, found.gave_up), (LocalKind::Original, loss));
 
         let dir = dir_with(root.path(), "old");
         stamp(&dir, 4, GaveUp::Nothing).unwrap();
         let loss = record_loss(&dir).unwrap();
+        assert!(holds_state(&dir).unwrap());
         let found = inspect(&dir, false).unwrap();
         assert_eq!((found.kind, found.gave_up), (LocalKind::Stamped, loss));
         assert_eq!(stamped_epoch(&dir).unwrap(), Some(4));
