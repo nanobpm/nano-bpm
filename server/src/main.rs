@@ -110,7 +110,8 @@ mod promotion_lineage_discovery;
 mod self_promotion_server;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
-    PromotedGauge, PromotedProjections, apply_inflight, retire_terminal_keys,
+    PromotedGauge, PromotedProjections, acknowledge_projected_entry, apply_inflight,
+    last_raft_entry, retire_terminal_keys,
 };
 #[cfg(feature = "console")]
 mod provisioning;
@@ -5769,6 +5770,7 @@ fn spawn_exporter(
                 // #3611: the gate may split the boot tail around a held
                 // suffix, so its journal position is not carried here; the
                 // tail continues the sink's cursor.
+                let projected = last_raft_entry(tail.iter());
                 let boot = boot_redelivery::redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
@@ -5785,6 +5787,13 @@ fn spawn_exporter(
                         promoted_engine.as_ref(),
                     );
                 }
+                acknowledge_projected_entry(
+                    projected,
+                    store.as_ref(),
+                    partition,
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
             };
             // #3430 review: a pending adoption's phase applies at its fence
             // inside the tail, after the pre-fence phase events.
@@ -5919,6 +5928,16 @@ fn spawn_exporter(
                     if reseed_delta != 0 {
                         apply_inflight(&inflight, inflight_fence.as_deref(), reseed_delta);
                     }
+                    // A remote target gets events only, never this state: its
+                    // elements stay until a later entry is delivered (#4957).
+                    acknowledge_projected_entry(
+                        (state.ended_elements.applied_entry())
+                            .filter(|_| projects_synchronously),
+                        store.as_ref(),
+                        partition,
+                        &engine,
+                        promoted_engine.as_ref(),
+                    );
                     // The reconcile committed: its durable restart marker is
                     // no longer needed once the sink acknowledged its fence
                     // (#3430 review: a remote sink's watermark may still lag,
@@ -6099,6 +6118,13 @@ fn spawn_exporter(
                 retire_terminal_keys(
                     completed,
                     retirements.as_ref(),
+                    &engine,
+                    promoted_engine.as_ref(),
+                );
+                acknowledge_projected_entry(
+                    last_raft_entry(refs.iter().copied()),
+                    store.as_ref(),
+                    partition,
                     &engine,
                     promoted_engine.as_ref(),
                 );

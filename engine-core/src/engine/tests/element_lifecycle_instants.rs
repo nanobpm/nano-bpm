@@ -148,3 +148,146 @@ fn a_replicated_partition_records_them_only_after_the_latch() {
         }
     }
 }
+
+/// #4957: a replicated partition keeps what the log says about each ended
+/// element, through a replay and a snapshot, until it is projected.
+#[test]
+fn a_replicated_partition_keeps_ended_elements_until_they_are_projected() {
+    let ended = |e: &Engine| -> Vec<(String, u64, u64, bool)> {
+        e.state()
+            .ended_elements
+            .iter()
+            .map(|r| (r.element_id.clone(), r.started_at, r.ended_at, r.completed))
+            .collect()
+    };
+    let mut plain = Engine::new();
+    run(&mut plain);
+    assert_eq!(ended(&plain), [], "no Raft log, no snapshot to serve");
+
+    let applied = |index| Event::RaftEntryApplied {
+        index,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+        at_ms: 0,
+    };
+    let mut engine = Engine::new();
+    engine.set_raft_applied(1, String::new());
+    let mut log = vec![applied(1)];
+    log.extend(run(&mut engine));
+    engine.set_raft_applied(2, String::new());
+    log.push(applied(2));
+    let want = [
+        ("start".to_string(), START, START, true),
+        ("first".to_string(), START, DONE, true),
+        ("second".to_string(), DONE, CANCELLED, false),
+    ];
+    assert_eq!(ended(&engine), want);
+
+    let mut tail = Engine::new();
+    tail.apply_replayed_events(log.clone());
+    let restored = Engine::from_snapshot(engine.snapshot());
+    for (case, mut engine) in [
+        ("live", engine),
+        ("replayed", Engine::replay(log)),
+        ("tail", tail),
+        ("restored", restored),
+    ] {
+        assert_eq!(ended(&engine), want, "{case}");
+        #[cfg(feature = "serde")]
+        let digest = crate::digest::full_engine_digest(&engine.snapshot()).expect("digest");
+        engine.ended_elements_projected_through(1);
+        assert_eq!(ended(&engine), want, "{case}");
+        engine.ended_elements_projected_through(2);
+        assert_eq!(ended(&engine), [], "{case}");
+        // Replicas drop them at different times: their digests still agree.
+        #[cfg(feature = "serde")]
+        assert_eq!(
+            crate::digest::full_engine_digest(&engine.snapshot()).expect("digest"),
+            digest,
+            "{case}"
+        );
+    }
+}
+
+/// #5018 review: an instance from before definition pinning has key 0, which
+/// means "the latest deployment of its process id". Its ended elements name
+/// that definition; a pinned instance keeps its own.
+#[test]
+fn an_ended_element_names_the_definition_a_legacy_instance_resolves_to() {
+    for legacy in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_raft_applied(1, String::new());
+        let deploy = |engine: &mut Engine, definition| {
+            engine
+                .apply_command_at(Command::DeployProcess(definition), 1)
+                .expect("deploy");
+            engine.state().processes["p"].key
+        };
+        let pinned = deploy(&mut engine, two_tasks());
+        engine
+            .apply_command_at(Command::create_instance("p"), START)
+            .expect("create");
+        let job = engine.activate_jobs("first", "w", 1, 10, START).remove(0);
+        let mut changed = two_tasks();
+        changed.name = Some("changed".into());
+        let latest = deploy(&mut engine, changed);
+        assert_ne!(pinned, latest);
+        if legacy {
+            let instance = engine.state.instances.get_mut(&job.instance_key);
+            instance.expect("live").process_definition_key = 0;
+        }
+        engine.state.ended_elements.clear();
+        engine
+            .apply_command_at(Command::cancel_instance(job.instance_key), CANCELLED)
+            .expect("cancel");
+        let keys: Vec<Key> = engine
+            .state()
+            .ended_elements
+            .iter()
+            .map(|r| r.process_definition_key)
+            .collect();
+        assert_eq!(keys, [if legacy { latest } else { pinned }]);
+    }
+}
+
+/// #5018 review: deleting an instance's history before it is projected leaves
+/// none of its ended elements for a snapshot, live or replayed, and keeps those
+/// of other instances. Evicting the instance first changes nothing.
+#[test]
+fn deleted_history_leaves_no_ended_elements() {
+    let instances = |e: &Engine| -> Vec<Key> {
+        let snapshot = e.snapshot();
+        let ended = snapshot.state.ended_elements.iter();
+        ended.map(|r| r.instance_key).collect()
+    };
+    for evict in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_raft_applied(1, String::new());
+        let mut log = vec![Event::RaftEntryApplied {
+            index: 1,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms: 0,
+        }];
+        let mut apply = |engine: &mut Engine, command| {
+            let events = engine.apply_command_at(command, START).expect("applies");
+            log.extend(events.iter().cloned());
+            events.iter().find_map(|e| e.instance_key())
+        };
+        apply(&mut engine, Command::DeployProcess(two_tasks()));
+        let deleted = apply(&mut engine, Command::create_instance("p")).expect("created");
+        let other = apply(&mut engine, Command::create_instance("p")).expect("created");
+        apply(&mut engine, Command::cancel_instance(deleted));
+        assert!(instances(&engine).contains(&deleted));
+        if evict {
+            engine.evict_instances(&[deleted]);
+            assert!(instances(&engine).contains(&deleted), "not projected yet");
+        }
+        let delete = Command::DeleteProcessInstanceHistory {
+            instance_key: deleted,
+        };
+        apply(&mut engine, delete);
+        assert_eq!(instances(&engine), [other], "evicted: {evict}");
+        assert_eq!(instances(&Engine::replay(log)), [other], "evicted: {evict}");
+    }
+}

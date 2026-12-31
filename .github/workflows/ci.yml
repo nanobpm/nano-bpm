@@ -359,6 +359,7 @@ jobs:
               - 'server/tests/cluster_tls_interop_e2e.rs'
               # Downgrade refusal with the previous release's binary (#4005).
               - 'server/tests/downgrade_refusal_e2e.rs'
+              - 'server/tests/support/reaping_guard.rs'
               # Upgrade through a standby from the previous release (#4335).
               - 'server/tests/standby_go_live_e2e.rs'
               - 'server/tests/standby_go_live/**'
