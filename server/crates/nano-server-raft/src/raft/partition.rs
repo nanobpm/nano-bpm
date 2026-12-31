@@ -35,6 +35,50 @@ pub(super) enum BootGate {
     RefuseDivergedSnapshotLineage,
 }
 
+/// The effective membership of a partition, and the log entry that set it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MembershipEntry {
+    /// `None` before the group was formed.
+    pub log_id: Option<LogId<NodeId>>,
+    /// One set, or two while the membership is joint.
+    pub voters: Vec<BTreeSet<NodeId>>,
+    pub learners: BTreeSet<NodeId>,
+}
+
+/// One membership entry of a layout change (ADR 0076 section 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MembershipStep {
+    AddLearner(NodeId, BasicNode),
+    /// Makes exactly these the voters. From a uniform membership this appends
+    /// the joint one, and from a joint one the final one. With the voters
+    /// unchanged it appends the same membership as a newer entry, which closes
+    /// the partition to every request that names an older one.
+    Voters(BTreeSet<NodeId>),
+    /// Refused for a voter.
+    RemoveLearner(NodeId),
+}
+
+/// Why [`RaftPartition::change_membership_once`] did not confirm its entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MembershipStepError {
+    /// Another entry is in effect. Nothing was appended.
+    Moved,
+    /// Anything else, such as a lost leadership. The entry may still commit, so
+    /// the caller reads the membership again.
+    Other(String),
+}
+
+impl std::fmt::Display for MembershipStepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Moved => f.write_str("the membership of the partition moved"),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for MembershipStepError {}
+
 /// A member that was built but not published, so its outbound replication may
 /// still be held (#2241, [`RaftPartition::bootstrap_member_held`]). A held
 /// leader acknowledges writes that never reach its learners, so the member
@@ -1206,7 +1250,7 @@ impl RaftPartition {
     pub async fn received_copy(
         &self,
         budget: std::time::Duration,
-    ) -> anyhow::Result<(Option<openraft::LogId<NodeId>>, Option<PartialCopy>)> {
+    ) -> anyhow::Result<(Option<LogId<NodeId>>, Option<PartialCopy>)> {
         let (last, _) = self.received(budget).await?;
         let entries = super::first_copy::entries_through(last);
         self.first_copy.holds(self.is_recovering(), entries);
@@ -1220,10 +1264,7 @@ impl RaftPartition {
     async fn received(
         &self,
         budget: std::time::Duration,
-    ) -> anyhow::Result<(
-        Option<openraft::LogId<NodeId>>,
-        Option<openraft::Vote<NodeId>>,
-    )> {
+    ) -> anyhow::Result<(Option<LogId<NodeId>>, Option<openraft::Vote<NodeId>>)> {
         let applied = || self.raft.metrics().borrow().last_applied;
         if self.is_shutdown() {
             return Ok((applied(), None));
@@ -1463,6 +1504,53 @@ impl RaftPartition {
             .await
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("change_voters_to: {e}"))
+    }
+
+    /// The effective membership entry of this member: its log id, the voter sets
+    /// (two while it is joint) and the learners. The log id is what a layout
+    /// change names in [`change_membership_once`](Self::change_membership_once).
+    pub fn membership_entry(&self) -> MembershipEntry {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow();
+        let membership = m.membership_config.membership();
+        MembershipEntry {
+            log_id: *m.membership_config.log_id(),
+            voters: membership.get_joint_config().clone(),
+            learners: membership.learner_ids().collect(),
+        }
+    }
+
+    /// Appends **one** membership entry, and only while `expected` is the
+    /// effective one (ADR 0076 section 3). A layout change runs the joint and
+    /// the final phase as two of these, never as
+    /// [`change_voters_to`](Self::change_voters_to): a caller stopped between its
+    /// two phases could go on after the change was cancelled. Returns the new
+    /// entry once it is committed.
+    pub async fn change_membership_once(
+        &self,
+        change: MembershipStep,
+        expected: LogId<NodeId>,
+    ) -> Result<LogId<NodeId>, MembershipStepError> {
+        use openraft::ChangeMembers;
+        use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+        let members = match change {
+            MembershipStep::AddLearner(id, node) => {
+                ChangeMembers::AddNodes(BTreeMap::from([(id, node)]))
+            }
+            MembershipStep::Voters(voters) => ChangeMembers::ReplaceAllVoters(voters),
+            MembershipStep::RemoveLearner(id) => ChangeMembers::RemoveNodes(BTreeSet::from([id])),
+        };
+        match self
+            .raft
+            .change_membership_if(members, true, expected)
+            .await
+        {
+            Ok(done) => Ok(done.log_id),
+            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                ChangeMembershipError::MembershipMoved(_),
+            ))) => Err(MembershipStepError::Moved),
+            Err(e) => Err(MembershipStepError::Other(e.to_string())),
+        }
     }
 
     /// The replication lag (in log entries) of learner/voter `node_id` behind

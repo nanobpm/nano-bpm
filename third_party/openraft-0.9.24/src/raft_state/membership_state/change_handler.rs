@@ -1,6 +1,8 @@
 use crate::error::ChangeMembershipError;
 use crate::error::InProgress;
+use crate::error::MembershipMoved;
 use crate::ChangeMembers;
+use crate::LogId;
 use crate::Membership;
 use crate::MembershipState;
 use crate::Node;
@@ -42,6 +44,21 @@ where
 
         let new_membership = self.state.effective().membership().clone().change(change, retain)?;
         Ok(new_membership)
+    }
+
+    /// nano-bpm (#4337): ensures that the effective membership is the entry `expected`, if one is
+    /// named. A request that was overtaken by any newer membership entry, even one with the same
+    /// members, is refused.
+    pub(crate) fn ensure_expected(&self, expected: Option<&LogId<NID>>) -> Result<(), ChangeMembershipError<NID>> {
+        let effective = self.state.effective().log_id();
+        match expected {
+            Some(expected) if effective.as_ref() != Some(expected) => Err(MembershipMoved {
+                expected: expected.clone(),
+                effective: effective.clone(),
+            }
+            .into()),
+            _ => Ok(()),
+        }
     }
 
     /// Ensures that the latest membership has been committed.

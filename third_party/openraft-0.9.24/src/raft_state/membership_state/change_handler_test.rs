@@ -7,6 +7,7 @@ use crate::error::ChangeMembershipError;
 use crate::error::EmptyMembership;
 use crate::error::InProgress;
 use crate::error::LearnerNotFound;
+use crate::error::MembershipMoved;
 use crate::testing::log_id;
 use crate::ChangeMembers;
 use crate::EffectiveMembership;
@@ -90,6 +91,27 @@ fn test_apply_retain_learner() -> anyhow::Result<()> {
         )),
         res
     );
+
+    Ok(())
+}
+
+/// nano-bpm (#4337): only the exact entry matches, whatever its members are.
+#[test]
+fn test_ensure_expected() -> anyhow::Result<()> {
+    let state = MembershipState::new(effmem(2, 2, m1()), effmem(3, 4, m1()));
+    let handler = state.change_handler();
+
+    assert_eq!(Ok(()), handler.ensure_expected(None));
+    assert_eq!(Ok(()), handler.ensure_expected(Some(&log_id(3, 1, 4))));
+    for old in [log_id(2, 1, 2), log_id(2, 1, 4), log_id(3, 1, 3), log_id(3, 1, 5)] {
+        assert_eq!(
+            Err(ChangeMembershipError::MembershipMoved(MembershipMoved {
+                expected: old,
+                effective: Some(log_id(3, 1, 4)),
+            })),
+            handler.ensure_expected(Some(&old))
+        );
+    }
 
     Ok(())
 }

@@ -90,6 +90,9 @@ where C: RaftTypeConfig
         /// config will be converted into learners, otherwise they will be removed.
         retain: bool,
 
+        /// nano-bpm (#4337): append only if this is the log id of the effective membership.
+        expected: Option<LogIdOf<C>>,
+
         tx: ResponderOf<C>,
     },
 

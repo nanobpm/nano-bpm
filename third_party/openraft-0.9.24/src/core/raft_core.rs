@@ -534,9 +534,13 @@ where
         &mut self,
         changes: ChangeMembers<C::NodeId, C::Node>,
         retain: bool,
+        expected: Option<LogId<C::NodeId>>,
         tx: ResponderOf<C>,
     ) {
-        let res = self.engine.state.membership_state.change_handler().apply(changes, retain);
+        // nano-bpm (#4337): compared in the same turn that appends the entry, so nothing can move the
+        // membership in between.
+        let handler = self.engine.state.membership_state.change_handler();
+        let res = handler.ensure_expected(expected.as_ref()).and_then(|()| handler.apply(changes, retain));
         let new_membership = match res {
             Ok(x) => x,
             Err(e) => {
@@ -1322,7 +1326,12 @@ where
 
                 self.handle_initialize(members, tx);
             }
-            RaftMsg::ChangeMembership { changes, retain, tx } => {
+            RaftMsg::ChangeMembership {
+                changes,
+                retain,
+                expected,
+                tx,
+            } => {
                 tracing::info!(
                     members = debug(&changes),
                     retain = debug(&retain),
@@ -1330,7 +1339,7 @@ where
                     func_name!()
                 );
 
-                self.change_membership(changes, retain, tx);
+                self.change_membership(changes, retain, expected, tx);
             }
             RaftMsg::ExternalCoreRequest { req } => {
                 req(&self.engine.state);

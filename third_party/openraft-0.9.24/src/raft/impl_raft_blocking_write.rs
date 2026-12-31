@@ -14,6 +14,7 @@ use crate::summary::MessageSummary;
 use crate::type_config::alias::OneshotReceiverOf;
 use crate::AsyncRuntime;
 use crate::ChangeMembers;
+use crate::LogId;
 use crate::Raft;
 use crate::RaftTypeConfig;
 
@@ -69,6 +70,7 @@ where C: RaftTypeConfig<Responder = OneshotResponder<C>>
                 RaftMsg::ChangeMembership {
                     changes: changes.clone(),
                     retain,
+                    expected: None,
                     tx,
                 },
                 rx,
@@ -93,7 +95,13 @@ where C: RaftTypeConfig<Responder = OneshotResponder<C>>
 
         let (tx, rx) = oneshot_channel::<C>();
 
-        let res = self.inner.call_core(RaftMsg::ChangeMembership { changes, retain, tx }, rx).await;
+        let msg = RaftMsg::ChangeMembership {
+            changes,
+            retain,
+            expected: None,
+            tx,
+        };
+        let res = self.inner.call_core(msg, rx).await;
 
         if let Err(e) = &res {
             tracing::error!("the second step error: {}", e);
@@ -103,6 +111,30 @@ where C: RaftTypeConfig<Responder = OneshotResponder<C>>
         tracing::info!("res of second step of do_change_membership: {}", res.summary());
 
         Ok(res)
+    }
+
+    /// nano-bpm (#4337): append **one** membership entry, and only if `expected` is the log id of the
+    /// effective membership. The core compares it in the turn that appends the entry.
+    ///
+    /// Unlike [`Raft::change_membership`] this never goes on to the second phase: if the returned
+    /// membership is joint, the caller asks again with the log id of the joint entry. A request that is
+    /// delivered late, after any newer membership entry, fails with
+    /// [`MembershipMoved`](crate::error::MembershipMoved) and changes nothing.
+    #[tracing::instrument(level = "info", skip_all)]
+    pub async fn change_membership_if(
+        &self,
+        members: impl Into<ChangeMembers<C::NodeId, C::Node>>,
+        retain: bool,
+        expected: LogId<C::NodeId>,
+    ) -> Result<ClientWriteResponse<C>, RaftError<C::NodeId, ClientWriteError<C::NodeId, C::Node>>> {
+        let (tx, rx) = oneshot_channel::<C>();
+        let msg = RaftMsg::ChangeMembership {
+            changes: members.into(),
+            retain,
+            expected: Some(expected),
+            tx,
+        };
+        self.inner.call_core(msg, rx).await
     }
 
     /// Add a new learner raft node, optionally, blocking until up-to-speed.
@@ -133,6 +165,7 @@ where C: RaftTypeConfig<Responder = OneshotResponder<C>>
         let msg = RaftMsg::ChangeMembership {
             changes: ChangeMembers::AddNodes(btreemap! {id.clone()=>node}),
             retain: true,
+            expected: None,
             tx,
         };
 

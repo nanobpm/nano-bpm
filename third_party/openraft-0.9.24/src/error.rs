@@ -237,6 +237,19 @@ pub enum ChangeMembershipError<NID: NodeId> {
 
     #[error(transparent)]
     LearnerNotFound(#[from] LearnerNotFound<NID>),
+
+    /// nano-bpm (#4337): the membership is not the one the request was made for.
+    #[error(transparent)]
+    MembershipMoved(#[from] MembershipMoved<NID>),
+}
+
+/// nano-bpm (#4337): a membership change named the entry it replaces, and another one is in effect.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize), serde(bound = ""))]
+#[error("the membership moved: expected log id {expected}, effective {effective:?}")]
+pub struct MembershipMoved<NID: NodeId> {
+    pub expected: LogId<NID>,
+    pub effective: Option<LogId<NID>>,
 }
 
 /// The set of errors which may take place when initializing a pristine Raft node.
