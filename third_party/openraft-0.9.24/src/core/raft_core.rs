@@ -1335,7 +1335,13 @@ where
 
                 match cmd {
                     ExternalCommand::Elect => {
-                        if self.engine.state.membership_state.effective().is_voter(&self.id) {
+                        if self.engine.is_own_vote_pending() {
+                            // The election just started. Restarting it would discard the grant that is
+                            // already on its way, and API messages are processed before that grant: a
+                            // caller that triggers faster than a vote is saved would keep a sole voter
+                            // from ever leading.
+                            tracing::debug!("ExternalCommand: an election is already starting");
+                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
                             // TODO: reject if it is already a leader?
                             self.engine.elect();
                             tracing::debug!("ExternalCommand: triggered election");
