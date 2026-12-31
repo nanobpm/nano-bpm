@@ -6,7 +6,7 @@ use apis::process_instance::CreateProcessInstanceResponse as Resp;
 use nanobpmn_engine_core::subscription_partition;
 
 use super::*;
-use crate::resource_deletion_tests::eventually;
+use crate::rest::eventually;
 
 const PROCESS: &str = "ends-at-once";
 
