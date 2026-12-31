@@ -2031,8 +2031,10 @@ mod agent_layer_tests {
     #[tokio::test]
     async fn a_wide_date_range_sorted_by_another_field_falls_back() {
         use crate::apis::agent_instance::SearchAgentInstancesResponse as Resp;
-        let mut server = ServerImpl::default();
-        server.store = Arc::new(ReadModel::from_shards(vec![(1, shard(0..20_000))]));
+        let server = ServerImpl {
+            store: Arc::new(ReadModel::from_shards(vec![(1, shard(0..20_000))])),
+            ..Default::default()
+        };
         for (field, sort) in [
             ("creationDate", "lastUpdatedDate"),
             ("lastUpdatedDate", "creationDate"),
