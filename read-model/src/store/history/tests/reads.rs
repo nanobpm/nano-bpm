@@ -8,6 +8,7 @@ use crate::query::conn::ReadPool;
 use crate::query::resources::FAMILIES;
 use crate::query::resources::agent_wait::agents_for_element_keys;
 use crate::query::resources::decisions::DECISION_INSTANCES;
+use crate::query::resources::element_instances::ELEMENT_INSTANCES;
 use crate::query::resources::jobs::JOBS;
 use crate::query::resources::message_subscriptions::{
     CORRELATED_MESSAGE_SUBSCRIPTIONS, CorrelationOrder, SubscriptionOrder, SubscriptionWalk,
@@ -1366,5 +1367,56 @@ fn agent_of(instance: Key) -> nanobpmn_engine_core::AgentInstance {
         created_at: 1,
         last_updated_at: 1,
         completed_at: 2,
+    }
+}
+
+/// Q3: the ranges are known for every history table that has rows, so a lookup
+/// by key opens no other segment and works while one is missing.
+#[test]
+fn a_segment_with_rows_of_every_table_is_left_out_by_key() {
+    let mut rig = narrow();
+    for k in [1_000, 2_000] {
+        rig.push(rich(k));
+        rig.drain();
+    }
+    assert_eq!(total(rig.store(), &ELEMENT_INSTANCES, &[]), 2);
+    let file = rig.files("segment").remove(0);
+    rig.store = None;
+    std::fs::rename(&file, file.with_extension("aside")).unwrap();
+    rig.open().unwrap();
+    let of = |k: i64| QuerySpec {
+        predicates: vec![Predicate::new(
+            "elementInstanceKey",
+            Op::Eq,
+            vec![Sql::Int(k)],
+        )],
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let read = |k| page(rig.store(), &ELEMENT_INSTANCES, &of(k), LARGE);
+    assert!(read(1_001).is_err(), "its segment is missing");
+    assert_eq!(
+        keys_of(rig.store(), &ELEMENT_INSTANCES, &of(2_001)),
+        [2_001]
+    );
+}
+
+/// A declared column that is not a column of the table has no values to record,
+/// and would leave every range of a segment unknown.
+#[test]
+fn every_column_with_a_range_is_in_its_table() {
+    let rig = Rig::new();
+    let conn = rig.store().read_conn();
+    for (table, _) in PROCESS_INSTANCE_HISTORY_TABLES {
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info(?1, 'main')")
+            .unwrap()
+            .query_map([table], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (column, _) in super::super::ranges::ranged(table) {
+            assert!(columns.iter().any(|c| c == column), "{table}.{column}");
+        }
     }
 }

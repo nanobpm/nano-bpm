@@ -131,6 +131,13 @@ fn split_keys(
     partition: u64,
     keys: impl IntoIterator<Item = u64>,
 ) -> ReadStore {
+    let all: Vec<Event> = keys.into_iter().flat_map(events).collect();
+    split_events(dir, partition, &all)
+}
+
+/// A split store of `partition` that projected `events`, with every completed
+/// instance in a history file of its own.
+pub(crate) fn split_events(dir: &std::path::Path, partition: u64, events: &[Event]) -> ReadStore {
     use nano_server_storage::split_history::{LogRange, SplitConfig};
     let store = ReadStore::open_split(
         &dir.join(format!("{partition}.db")),
@@ -148,7 +155,9 @@ fn split_keys(
     if store.split_rebuilding().expect("state") {
         store.finish_split_rebuild().expect("rebuild");
     }
-    fill_keys(&store, keys);
+    store
+        .export(&events.iter().collect::<Vec<_>>())
+        .expect("export");
     let mut moved = 0;
     loop {
         match store.move_completed().expect("move").moved {
@@ -433,4 +442,31 @@ fn an_offset_page_too_deep_for_its_allowance_is_refused() {
     let e = instances(&s, "DESC", 38, 1).expect_err("a walk of the history");
     assert!(e.is_client_error(), "{e:?}");
     assert!(e.detail().contains("too deep"), "{}", e.detail());
+}
+
+/// A page in any order no range helps with has candidates in every file.
+#[test]
+fn a_sorted_page_over_its_allowance_is_refused_not_searched_in_memory() {
+    use nanobpmn_read_model::query::Sort;
+    use nanobpmn_read_model::query::resources::process::PROCESS_INSTANCES;
+
+    let page = |s: &Bounded| {
+        let spec = QuerySpec {
+            sort: vec![Sort {
+                field: "processDefinitionId".into(),
+                descending: false,
+            }],
+            limit: 1,
+            ..QuerySpec::default()
+        };
+        crate::search::process::process_key_page(s, "test", &PROCESS_INSTANCES, spec, None)
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let few = page(&Bounded(split_keys(dir.path(), 0, 1..=5)))
+        .ok()
+        .flatten();
+    assert_eq!(few.expect("a page").keys, [1]);
+    let dir = tempfile::tempdir().expect("dir");
+    let many = page(&Bounded(split_keys(dir.path(), 0, 1..=40)));
+    assert!(many.err().expect("over its allowance").is_client_error());
 }

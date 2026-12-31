@@ -13,13 +13,18 @@
 //!   aggregated in SQL (`GROUP BY element_id` over a covering index), so the
 //!   statistics route never loads element-instance rows.
 
+use std::ops::ControlFlow;
+
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::query::read::where_sql;
+use crate::query::step_budget::settle;
 use crate::query::testing::QueryShape;
 use crate::query::{
     Allowance, ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, QueryStats, ReadModelError,
-    ResourceDecl, Value, compile, count_matching_capped_within,
+    ResourceDecl, Value, compile, count_matching_capped_within, predicate_clauses,
 };
+use crate::store::history::sources;
 use crate::store::{ELEMENT_INSTANCE_COLS, map_element_instance};
 use crate::{ElementInstanceRow, ElementInstanceState};
 
@@ -514,6 +519,88 @@ pub fn count_capped(
     let (n, capped, stats) =
         count_matching_capped_within(conn, &ELEMENT_INSTANCES, &spec.predicates, cap, split)?;
     Ok((n, !capped, stats))
+}
+
+/// How many element instances `matches` accepts of those `spec`'s pushed-down
+/// predicates select, for a filter SQL cannot fully express: as
+/// [`count_capped`], where `cap` bounds the candidates examined. In a split
+/// store every candidate and all SQLite work is paid from `split`, which the
+/// shards of one request share.
+pub fn count_matched_capped(
+    conn: &Connection,
+    spec: &QuerySpec,
+    cap: usize,
+    split: &mut Allowance,
+    matches: &mut dyn FnMut(&ElementInstanceRow) -> bool,
+) -> Result<(u64, bool, QueryStats), ReadModelError> {
+    let mut stats = QueryStats::default();
+    let mut matched = 0_u64;
+    let Some(request) = sources::placed(conn, &ELEMENT_INSTANCES) else {
+        let q = compile(&ELEMENT_INSTANCES, spec, None, cap.saturating_add(1))?;
+        let mut stmt = conn.prepare(&q.sql)?;
+        let mut keys: Vec<i64> = stmt
+            .query_map(params_from_iter(q.params.iter()), |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        stats.add_statement(&stmt, keys.len());
+        let complete = keys.len() <= cap;
+        keys.truncate(cap);
+        for row in fetch(conn, &keys)? {
+            matched = matched.saturating_add(u64::from(matches(&row)));
+        }
+        return Ok((matched, complete, stats));
+    };
+    let mut complete = true;
+    let steps = split.steps();
+    let visited = request.visit(
+        conn,
+        &ELEMENT_INSTANCES,
+        &spec.predicates,
+        split,
+        &|_| false,
+        &mut |c, named, left| {
+            let room = left.rows().min(cap);
+            let more = left.pay(|cost| {
+                // What SQL cannot decide, `matches` does.
+                let w = predicate_clauses(named, &spec.predicates)?;
+                // One candidate more shows that the count is not complete.
+                let mut stmt = c.prepare(&format!(
+                    "SELECT {ELEMENT_INSTANCE_COLS} FROM {}{} LIMIT {}",
+                    named.table,
+                    where_sql(&w.clauses),
+                    i64::try_from(room).unwrap_or(i64::MAX).saturating_add(1),
+                ))?;
+                let (mut seen, mut more) = (0_usize, false);
+                let mut rows = stmt.query(params_from_iter(w.params.iter()))?;
+                while let Some(r) = rows.next()? {
+                    if seen == room {
+                        more = true;
+                        break;
+                    }
+                    seen = seen.saturating_add(1);
+                    matched = matched.saturating_add(u64::from(matches(&map_element_instance(r)?)));
+                }
+                drop(rows);
+                cost.add_statement(&stmt, seen);
+                stats.add(cost);
+                settle(&stmt)?;
+                Ok(more)
+            })?;
+            complete = !more;
+            Ok(if more {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        },
+    );
+    match visited {
+        // What was counted so far is a lower bound.
+        Err(ReadModelError::RowBudgetExceeded { .. }) => complete = false,
+        r => r?,
+    }
+    // Also what opening the files took.
+    stats.vm_steps = stats.vm_steps.max(steps.saturating_sub(split.steps()));
+    Ok((matched, complete, stats))
 }
 
 /// Per-element counters of one process instance's element instances.

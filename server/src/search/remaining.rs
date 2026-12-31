@@ -6028,7 +6028,7 @@ mod resources_layer_tests {
 
 #[cfg(test)]
 #[path = "tests/split_totals.rs"]
-mod split_total_tests;
+pub(crate) mod split_total_tests;
 
 #[cfg(test)]
 #[path = "tests/variables.rs"]

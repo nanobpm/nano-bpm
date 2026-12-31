@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS split_ranges (
 ";
 
 /// The columns with a range, per table: every declared plain integer column.
-fn ranged(table: &str) -> impl Iterator<Item = (&'static str, ColumnType)> + '_ {
+/// A field can also stand for an expression or a literal, which is no column.
+pub(super) fn ranged(table: &str) -> impl Iterator<Item = (&'static str, ColumnType)> + '_ {
     FAMILIES
         .iter()
         .flat_map(|f| {
@@ -39,9 +40,10 @@ fn ranged(table: &str) -> impl Iterator<Item = (&'static str, ColumnType)> + '_ 
         .flat_map(|r| r.fields)
         .filter(|f| f.ty != ColumnType::Text)
         .filter(|f| {
-            f.column
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            !f.column.starts_with(|c: char| c.is_ascii_digit())
+                && f.column
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
         .map(|f| (f.column, f.ty))
 }

@@ -197,6 +197,16 @@ impl ServerImpl {
                     invalid_cursor_problem(&e),
                 )));
             }
+            // The in-memory search would read what the allowance refused.
+            Err(rq::ReadModelError::RowBudgetExceeded { budget }) if self.store.is_split() => {
+                return Ok(Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    format!(
+                        "this page reads too much of the history: a request may read at most \
+                         {budget} element instances. Use a smaller limit or a narrower filter"
+                    ),
+                ))));
+            }
             Err(e) => {
                 tracing::debug!(error = %e, "element-instance search: query layer fallback");
                 return Err(ReadScope::All);
@@ -300,6 +310,11 @@ impl ServerImpl {
                 total = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
                 complete = true;
             }
+            // The count of a split store can stop before the page's matches.
+            if !complete && self.store.is_split() {
+                let seen = page.items.len().saturating_add(usize::from(page.has_more));
+                total = total.max(i64::try_from(seen).unwrap_or(i64::MAX));
+            }
             rows = page.items;
         }
         super::observe_query("searchElementInstances", &cost, started.elapsed());
@@ -322,7 +337,8 @@ impl ServerImpl {
     /// [`COUNT_SCAN_CAP`] per shard when every predicate is pushed down;
     /// otherwise the matcher runs over at most
     /// [`COUNT_SCAN_CAP`] candidates per shard, and a capped count is reported
-    /// as a lower bound (`hasMoreTotalItems`). Also returns what it cost.
+    /// as a lower bound (`hasMoreTotalItems`). Split shards share one
+    /// allowance. Also returns what it cost.
     fn layer_total(
         &self,
         filter: Option<&models::ElementInstanceFilter>,
@@ -350,23 +366,9 @@ impl ServerImpl {
                 if !residual {
                     return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP, &mut split);
                 }
-                let q = rq::compile(&ei_q::ELEMENT_INSTANCES, &pushed, None, pushed.limit)?;
-                let mut stmt = conn.prepare(&q.sql)?;
-                let keys: Vec<i64> = stmt
-                    .query_map(rq::rusqlite::params_from_iter(q.params.iter()), |r| {
-                        r.get(0)
-                    })?
-                    .collect::<Result<_, _>>()?;
-                let scanned = keys.len();
-                let mut stats = rq::QueryStats::default();
-                stats.add_statement(&stmt, scanned);
-                let mut matched = 0u64;
-                for row in ei_q::fetch(conn, &keys[..scanned.min(COUNT_SCAN_CAP)])? {
-                    if filter.is_none_or(|f| match_element_instance_filter(&row, f)) {
-                        matched += 1;
-                    }
-                }
-                Ok((matched, scanned <= COUNT_SCAN_CAP, stats))
+                ei_q::count_matched_capped(conn, &pushed, COUNT_SCAN_CAP, &mut split, &mut |row| {
+                    filter.is_none_or(|f| match_element_instance_filter(row, f))
+                })
             })?;
             total = total.saturating_add(i64::try_from(n.0).unwrap_or(i64::MAX));
             complete &= n.1;

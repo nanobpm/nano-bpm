@@ -96,6 +96,11 @@ impl Allowance {
         self.rows
     }
 
+    /// The SQLite VM instructions that are left.
+    pub(crate) fn steps(&self) -> u64 {
+        self.steps
+    }
+
     /// Whether a read ran out of it.
     pub fn is_spent(&self) -> bool {
         self.steps == 0
@@ -564,7 +569,7 @@ fn exact_clauses(
 /// ` WHERE a AND b ...`, or nothing at all when there are no clauses: an
 /// unfiltered query must carry no `WHERE` (not even `WHERE 1`), or SQLite
 /// loses its optimized `COUNT(*)` and walks the whole index per page.
-fn where_sql(clauses: &[String]) -> String {
+pub(crate) fn where_sql(clauses: &[String]) -> String {
     if clauses.is_empty() {
         String::new()
     } else {
