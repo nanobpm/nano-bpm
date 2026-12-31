@@ -2469,6 +2469,13 @@ pub enum Event {
         raft_state: String,
         #[cfg_attr(feature = "serde", serde(default))]
         start_dispatch_rr: u64,
+        /// The entry's instant in Unix milliseconds: the latest `now` its
+        /// proposers put in the log, so it is the same on every replica. The
+        /// read model dates the entry's events with it instead of its own
+        /// clock (#4603). `0`: none (a membership entry, or a record written
+        /// before the field existed).
+        #[cfg_attr(feature = "serde", serde(default))]
+        at_ms: u64,
     },
     /// An open message subscription was cancelled before correlating because the
     /// element it guarded left the flow first (e.g. a boundary subscription whose

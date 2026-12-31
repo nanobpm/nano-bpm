@@ -29,6 +29,7 @@ mod applied_events;
 mod archive_target;
 mod backlog_shed;
 mod base_copy_trigger;
+mod boot_redelivery;
 mod capability_latches;
 mod config_file;
 #[cfg(feature = "console")]
@@ -2218,6 +2219,11 @@ pub struct ServerImpl {
     /// path (reads and job dispatch always go to the leader's owned actor). Empty
     /// unless per-partition Raft is enabled with RF>1 — zero overhead otherwise.
     raft_replicas: Arc<std::sync::Mutex<std::collections::HashMap<u64, DeepthiHandle>>>,
+    /// The read models this node keeps as a voter (#4603), when enabled.
+    pub(crate) voter_reads: Option<Arc<voter_read::VoterReads>>,
+    /// Set on the clone that answers reads from `voter_reads` (#4603): every
+    /// partition's rows are in its `store`, so a read never leaves the node.
+    pub(crate) local_reads: bool,
     /// Spill-tier configuration (variable + cold) captured at startup, applied to
     /// every engine actor this node hosts — owned partitions AND lazily-created
     /// Raft replica engines. `None` when spill is disabled. Wiring it into replica
@@ -3192,11 +3198,15 @@ impl ServerImpl {
         // controller (when present) is driven by the first owned partition's
         // command latency — a representative single sample of engine load that
         // sizes the create-admission watermark applied across all partitions.
+        let voter_reads = voter_read::VoterReads::from_env(&store, &topology);
         let owned_count = journals.len();
         let handles: Vec<DeepthiHandle> = journals
             .into_iter()
             .enumerate()
-            .map(|(i, journal)| {
+            .map(|(i, mut journal)| {
+                if let Some(voter) = &voter_reads {
+                    voter.attach_owned(&mut journal);
+                }
                 let ctrl = if i == 0 { controller.take() } else { None };
                 let partition = journal.partition_id();
                 DeepthiHandle::spawn(journal, partition, ctrl)
@@ -3297,6 +3307,8 @@ impl ServerImpl {
             raft: crate::raft::RaftRegistry::new(),
             raft_configured: raft_enabled(),
             raft_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            voter_reads,
+            local_reads: false,
             spill_config,
             gc_recovery_incomplete: Arc::new(AtomicBool::new(false)),
             orphan_sweep_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
@@ -5390,25 +5402,6 @@ fn build_server(
     server
 }
 
-/// Ships partition `pid`'s boot-staged unacknowledged tail (#2634) through its
-/// projection `sink`. Called by the exporter thread before it consumes its
-/// first live batch, so the tail precedes every new batch in log order. Like a
-/// live batch, the tail is never dropped: a failing export (e.g. the remote
-/// sink unavailable) is retried with capped backoff. Returns the export's
-/// outcome; the caller applies its in-flight delta and retires its terminal
-/// keys exactly as for a live batch.
-///
-/// Must run on a plain OS thread (the exporter thread): the HTTP transport
-/// hands batches over with `blocking_send`, which panics in an async context.
-fn redeliver_boot_tail(
-    pid: u64,
-    base: Option<u64>,
-    tail: Vec<Event>,
-    sink: &dyn ProjectionSink,
-) -> ExportOutcome {
-    redeliver_boot_tail_windowed(pid, base, tail, sink, BOOT_TAIL_WINDOW)
-}
-
 /// The absolute journal position before the first event of a drained run of
 /// exporter batches (#3611), derived from the positions the journal stamped
 /// (`(event count, end position)` per batch, in order). `None` when no batch
@@ -5428,89 +5421,6 @@ fn export_batch_base(batches: impl IntoIterator<Item = (u64, Option<u64>)>) -> O
         }
     }
     base
-}
-
-/// Upper bound on events handed to one `sink.export` call during boot-tail
-/// redelivery (#2634 review): the remote sink serializes a whole export call
-/// before sending its first chunk, so exporting an arbitrarily large tail at
-/// once would hold a second, serialized copy of the entire backlog in memory.
-/// Windows keep that copy bounded and let consumed events be freed as
-/// delivery progresses.
-const BOOT_TAIL_WINDOW: usize = 1024;
-
-/// `base` is the journal position before the tail's first event, when known
-/// (#3611); each window is exported at its own position.
-fn redeliver_boot_tail_windowed(
-    pid: u64,
-    mut base: Option<u64>,
-    tail: Vec<Event>,
-    sink: &dyn ProjectionSink,
-    window: usize,
-) -> ExportOutcome {
-    let mut total = ExportOutcome {
-        terminal_keys: Vec::new(),
-        inflight_delta: 0,
-    };
-    if tail.is_empty() {
-        return total;
-    }
-    let window = window.max(1);
-    // A VecDeque drains its front in O(window) without relocating the
-    // untouched suffix (a Vec front-drain would make redelivery quadratic).
-    // `From<Vec>` reuses the allocation, so the conversion is O(1).
-    let mut tail: std::collections::VecDeque<Event> = tail.into();
-    tracing::info!(
-        partition = pid,
-        events = tail.len(),
-        window,
-        "read-model exporter: re-shipping the unacknowledged journal tail through the remote sink"
-    );
-    while !tail.is_empty() {
-        let n = window.min(tail.len());
-        // Take the next window in log order and release it from the tail.
-        let batch: Vec<Event> = tail.drain(..n).collect();
-        if let Some(target) = boot_tail_shrink_target(tail.len(), tail.capacity()) {
-            tail.shrink_to(target);
-        }
-        let refs: Vec<&Event> = batch.iter().collect();
-        let window_base = base;
-        base = base.map(|b| b.saturating_add(n as u64));
-        let outcome = retry_until_ok(
-            || sink.export_at(window_base, &refs),
-            |attempt, e| {
-                crate::metrics::record_read_model_export_retry();
-                if attempt == 1 || attempt.is_multiple_of(64) {
-                    tracing::warn!(
-                        partition = pid,
-                        attempt,
-                        "read-model boot-tail redelivery failed ({e}); retrying \
-                         (the tail is never dropped)"
-                    );
-                }
-            },
-            std::thread::sleep,
-        );
-        total.inflight_delta = total.inflight_delta.saturating_add(outcome.inflight_delta);
-        total.terminal_keys.extend(outcome.terminal_keys);
-    }
-    total
-}
-
-/// Shrink policy for the draining boot tail (#2756). Shrinking to `2 * len`
-/// on every window reallocated and copied the whole remaining suffix each
-/// time (capacity `2 * old_len` always exceeds `2 * new_len`), making
-/// redelivery of a large tail quadratic in copies. Instead shrink only once
-/// the live length falls to a quarter of the capacity, halving it: each
-/// shrink copies at most a quarter of the previous buffer, so the total copy
-/// work over the whole drain is bounded by the tail length while freed
-/// memory is still returned geometrically.
-fn boot_tail_shrink_target(len: usize, capacity: usize) -> Option<usize> {
-    if len <= capacity / 4 {
-        let target = len.saturating_mul(2);
-        (target < capacity).then_some(target)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -5845,7 +5755,7 @@ fn spawn_exporter(
                 // #3611: the gate may split the boot tail around a held
                 // suffix, so its journal position is not carried here; the
                 // tail continues the sink's cursor.
-                let boot = redeliver_boot_tail(partition, None, tail, store.as_ref());
+                let boot = boot_redelivery::redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
                     apply_inflight(&inflight, inflight_fence.as_deref(), delta);
@@ -5968,11 +5878,14 @@ fn spawn_exporter(
                 // the reseed runs after every earlier batch was projected and
                 // before this batch's events. Retried like an export: dropping it
                 // would leave the snapshot-only state missing from the read model.
-                if let Some(state) = batch.first().and_then(|b| b.adopted_state.clone()) {
+                if let Some((state, skipped)) = batch
+                    .first()
+                    .and_then(|b| Some((b.adopted_state.clone()?, b.skipped_entries)))
+                {
                     // Atomic and non-destructive (no reset, cursor untouched),
                     // so a failed attempt leaves the shard as it was.
                     let reseed_delta = retry_until_ok(
-                        || store.reseed_from_adopted_state(&state),
+                        || store.reseed_from_adopted_state(&state, skipped),
                         |attempt, e| {
                             if attempt == 1 || attempt.is_multiple_of(64) {
                                 tracing::warn!(
@@ -6018,10 +5931,10 @@ fn spawn_exporter(
                 // Projection fences (#2395) ride this batch as empty markers;
                 // they are released once the batch is projected, below.
                 let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
-                // #2291 review: a runtime snapshot adoption marker disables the
+                // #2291 review: a snapshot adoption that skipped entries disables the
                 // shard's correlation GC BEFORE this batch's (later) events are
                 // projected. Retried like an export: it must not be dropped.
-                if batch.iter().any(|b| b.disable_correlation_gc) {
+                if batch.iter().any(|b| b.skipped_entries) {
                     retry_until_ok(
                         || store.disable_correlation_gc(),
                         |attempt, e| {
@@ -14739,10 +14652,18 @@ impl ServerImpl {
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
         // A manually promoted observer projects the partitions it leads
         // (#3732): the lost static owners cannot answer for them.
-        if self.projects_promoted_partition(partition_of(key)) {
+        if self.local_reads || self.projects_promoted_partition(partition_of(key)) {
             return None;
         }
         self.remote_owner_of(key)
+    }
+
+    /// Whether this server's own stores answer for every partition: on a
+    /// single-node cluster, and inside a read of the voter stores (#4603). Not
+    /// "no peer owns a partition" (#4716): the only owner in a cluster has no
+    /// such peer, but it may lag behind another leader.
+    pub(crate) fn reads_every_partition(&self) -> bool {
+        self.local_reads || self.engine.topology().is_single_node()
     }
 
     /// The peers this gateway asks for jobs: every peer that owns a partition,
@@ -28480,6 +28401,8 @@ impl ServerImpl {
         if let Some(config) = &self.spill_config {
             config.apply(&mut journal);
         }
+        // Before the seed, so the projection gets its definitions too (#4603).
+        self.attach_voter_read(p, &mut journal);
         // A replica of partition 0 is NOT seeded: it folds every deployment
         // from partition 0's Raft log / snapshot (#2224, #2229). Seeding it
         // would turn the logged deploy into an idempotent no-op on this replica
@@ -34166,7 +34089,7 @@ impl ServerImpl {
             }),
         )
         .await?;
-        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
+        let acked = self.exporting_pause_acknowledged(p);
         exporting_status_confirmed(p, read.0, read.1, acked)
     }
 
@@ -34181,11 +34104,11 @@ impl ServerImpl {
     /// A node with no shard for `p` exports nothing for it: nothing to wait
     /// for. Bounded: a stalled exporter yields a retryable 503.
     async fn await_exporter_paused(&self, p: u64, revision: u64) -> Result<(), (u16, String)> {
-        let Some(signals) = self.store.export_signals(p) else {
-            return Ok(());
-        };
         let deadline = tokio::time::Instant::now() + EXPORTER_PAUSE_ACK_TIMEOUT;
-        while !exporter_pause_acknowledged(signals.paused_ack(), revision) {
+        while self
+            .exporting_pause_acknowledged(p)
+            .is_some_and(|acked| !exporter_pause_acknowledged(acked, revision))
+        {
             if tokio::time::Instant::now() >= deadline {
                 return Err((
                     503,
@@ -37998,6 +37921,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
     body.push_str(&metrics::active_backlog_text(server.active_backlog()));
+    body.push_str(&server.voter_read_metrics());
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
     // (reclaimable), not live data — the key signal for diagnosing RSS balloons.
@@ -41698,116 +41622,117 @@ async fn main() {
     #[cfg(feature = "console")]
     let mcp_catalog_server = server.clone();
 
-    let mut app =
-        nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
-            .merge(cs_router)
-            .merge(layout_router)
-            .merge(default_tenant_public_alias_router(alias_server))
-            .route(
-                "/debug/raft",
-                axum::routing::get(move || {
-                    let reg = raft_reg_dbg.clone();
-                    let held = raft_held_dbg.held_lineage_debug();
-                    async move { raft_debug::raft_debug_body(&reg, &held) }
-                }),
-            )
-            .route(
-                "/debug/journal-snapshot",
-                axum::routing::post(journal_snapshot_trigger::route),
-            )
-            .route(
-                "/debug/base-copy",
-                axum::routing::post(base_copy_trigger::route),
-            )
-            .route(
-                "/debug/instances",
-                axum::routing::get(move || {
-                    let srv = dbg_server.clone();
-                    async move { instances_debug_body(&srv).await }
-                }),
-            )
-            .route(
-                "/debug/peers",
-                axum::routing::get(move || {
-                    let srv = peers_dbg.clone();
-                    async move { peers_debug_body(&srv) }
-                }),
-            )
-            .route(
-                "/debug/heap",
-                axum::routing::get(|| async { crate::memory::stats_print() }),
-            )
-            .route(
-                "/debug/heap/prof",
-                axum::routing::get(|| async {
-                    // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
-                    // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
-                    let base = std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(std::env::temp_dir);
-                    let path = base
-                        .join(format!("nano-heap-{}.prof", std::process::id()))
-                        .to_string_lossy()
-                        .into_owned();
-                    if crate::memory::prof_dump(&path) {
-                        format!("dumped {path}\n")
-                    } else {
-                        "prof unavailable: build with --features heapprof\n".to_string()
-                    }
-                }),
-            )
-            // Signed, time-limited document links (#2905).
-            .route(
-                &format!("{}{{token}}", documents::LINK_PREFIX),
-                axum::routing::get(documents::link_handler),
-            )
-            .route(
-                "/v2/system/memory",
-                axum::routing::get(system_memory_handler),
-            )
-            // #1386 snapshot-blockers admin tooling: list which instances block
-            // compaction / were quarantined as off-heap orphans, and cancel a
-            // quarantined orphan so snapshots can fold again. The operator runbook
-            // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
-            .route(
-                "/debug/snapshot-blockers",
-                axum::routing::get(move || {
-                    let srv = snapshot_blockers_srv.clone();
-                    async move { snapshot_blockers_handler(srv).await }
-                }),
-            )
-            .route(
-                "/debug/snapshot-blockers/{key}/cancel",
-                axum::routing::post(move |path: axum::extract::Path<Key>| {
-                    let srv = snapshot_blocker_cancel_srv.clone();
-                    async move { snapshot_blocker_cancel_handler(srv, path).await }
-                }),
-            )
-            // #3590 / ADR 0072: manual disaster-recovery promotion of an
-            // observer. Operator-only, never automatic.
-            .route(
-                "/debug/cluster/promote-observer",
-                axum::routing::post(
-                    move |axum::extract::Query(q): axum::extract::Query<
-                        std::collections::HashMap<String, String>,
-                    >| {
-                        let srv = promote_observer_srv.clone();
-                        async move {
-                            promote_observer_handler(srv, q.get("generation").map(String::as_str))
-                                .await
-                        }
-                    },
-                ),
-            )
-            // #4104: the operator hand-back of a promoted observer, the only
-            // path that bypasses the automatic-path guard.
-            .route(
-                "/debug/cluster/hand-back",
-                axum::routing::post(move || {
-                    observer_hand_back::observer_hand_back_handler(hand_back_srv.clone())
-                }),
-            );
+    let voter_server = server.clone();
+    let mut app = nanobpm_gateway_rest::server::new::<_, ServerImpl, (), RestCaller>(
+        voter_route::ReadRouted::new(server),
+    )
+    .merge(cs_router)
+    .merge(layout_router)
+    .merge(default_tenant_public_alias_router(alias_server))
+    .route(
+        "/debug/raft",
+        axum::routing::get(move || {
+            let reg = raft_reg_dbg.clone();
+            let held = raft_held_dbg.held_lineage_debug();
+            async move { raft_debug::raft_debug_body(&reg, &held) }
+        }),
+    )
+    .route(
+        "/debug/journal-snapshot",
+        axum::routing::post(journal_snapshot_trigger::route),
+    )
+    .route(
+        "/debug/base-copy",
+        axum::routing::post(base_copy_trigger::route),
+    )
+    .route(
+        "/debug/instances",
+        axum::routing::get(move || {
+            let srv = dbg_server.clone();
+            async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/peers",
+        axum::routing::get(move || {
+            let srv = peers_dbg.clone();
+            async move { peers_debug_body(&srv) }
+        }),
+    )
+    .route(
+        "/debug/heap",
+        axum::routing::get(|| async { crate::memory::stats_print() }),
+    )
+    .route(
+        "/debug/heap/prof",
+        axum::routing::get(|| async {
+            // Prefer HOME (Unix), fall back to USERPROFILE (Windows), then
+            // the OS temp dir — `/tmp` isn't a valid writable path on Windows.
+            let base = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let path = base
+                .join(format!("nano-heap-{}.prof", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+            if crate::memory::prof_dump(&path) {
+                format!("dumped {path}\n")
+            } else {
+                "prof unavailable: build with --features heapprof\n".to_string()
+            }
+        }),
+    )
+    // Signed, time-limited document links (#2905).
+    .route(
+        &format!("{}{{token}}", documents::LINK_PREFIX),
+        axum::routing::get(documents::link_handler),
+    )
+    .route(
+        "/v2/system/memory",
+        axum::routing::get(system_memory_handler),
+    )
+    // #1386 snapshot-blockers admin tooling: list which instances block
+    // compaction / were quarantined as off-heap orphans, and cancel a
+    // quarantined orphan so snapshots can fold again. The operator runbook
+    // for a degraded `GET /health` (docs/runbook-snapshot-blockers.md).
+    .route(
+        "/debug/snapshot-blockers",
+        axum::routing::get(move || {
+            let srv = snapshot_blockers_srv.clone();
+            async move { snapshot_blockers_handler(srv).await }
+        }),
+    )
+    .route(
+        "/debug/snapshot-blockers/{key}/cancel",
+        axum::routing::post(move |path: axum::extract::Path<Key>| {
+            let srv = snapshot_blocker_cancel_srv.clone();
+            async move { snapshot_blocker_cancel_handler(srv, path).await }
+        }),
+    )
+    // #3590 / ADR 0072: manual disaster-recovery promotion of an
+    // observer. Operator-only, never automatic.
+    .route(
+        "/debug/cluster/promote-observer",
+        axum::routing::post(
+            move |axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let srv = promote_observer_srv.clone();
+                async move {
+                    promote_observer_handler(srv, q.get("generation").map(String::as_str)).await
+                }
+            },
+        ),
+    )
+    // #4104: the operator hand-back of a promoted observer, the only
+    // path that bypasses the automatic-path guard.
+    .route(
+        "/debug/cluster/hand-back",
+        axum::routing::post(move || {
+            observer_hand_back::observer_hand_back_handler(hand_back_srv.clone())
+        }),
+    );
 
     // Spec-generated response-contract guard (issue #1011): validate every
     // implemented `/v2` operation's serialized response against the OpenAPI
@@ -41818,6 +41743,8 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // A read goes to a voter's complete, caught-up read model (#4603).
+    app = voter_route::layer(app, &voter_server);
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Offset paging past the maximum result window is a 400 on every search
@@ -45366,3 +45293,6 @@ mod search;
 
 #[cfg(test)]
 mod serving_lock_dirs_tests;
+mod voter_copy;
+mod voter_read;
+mod voter_route;
