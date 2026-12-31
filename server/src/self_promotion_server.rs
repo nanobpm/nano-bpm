@@ -299,6 +299,18 @@ pub(crate) async fn retire_uninstalled_member(part: &RaftPartition) {
 
 #[cfg(test)]
 impl ServerImpl {
+    /// As after a boot from an empty directory, once a leader sent its copy and
+    /// before it said what its lineage gave up.
+    pub(crate) fn received_onto_an_empty_disk(&self, p: u64) {
+        let empty = LocalLineage {
+            history: History::default(),
+            kind: LocalKind::Original,
+            gave_up: GaveUp::Nothing,
+        };
+        locked(&self.lineage.disk).insert(p, empty);
+        locked(&self.lineage.followed_gave_up).remove(&p);
+    }
+
     /// Forgets what a process restart forgets of the lineage gate.
     pub(crate) fn restart_lineage_gate(&self) {
         let l = &self.lineage;
@@ -1002,13 +1014,14 @@ impl ServerImpl {
     /// Changes whenever this node's copy of `p` becomes one of another
     /// lineage.
     fn lineage_identity(&self, p: u64) -> impl PartialEq + use<> {
-        (
-            self.raft.get(p).map(|part| Arc::as_ptr(&part) as usize),
-            self.promotion_register(p),
-            self.promotion_adoption_pending(p),
-            locked(&self.lineage.followed).get(&p).copied(),
-            self.lineage_gave_up(p),
-        )
+        // One statement each: a tuple would keep the `followed` guard to its
+        // end, and `lineage_gave_up` takes that lock again.
+        let member = self.raft.get(p).map(|part| Arc::as_ptr(&part) as usize);
+        let register = self.promotion_register(p);
+        let adopting = self.promotion_adoption_pending(p);
+        let followed = locked(&self.lineage.followed).get(&p).copied();
+        let gave_up = self.lineage_gave_up(p);
+        (member, register, adopting, followed, gave_up)
     }
 
     /// The receiver of `p` that is being installed is one of a lineage that

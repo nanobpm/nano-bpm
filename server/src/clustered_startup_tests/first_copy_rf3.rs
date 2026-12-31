@@ -625,6 +625,29 @@ async fn a_report_read_across_an_adoption_says_nothing() {
     c.end().await;
 }
 
+/// A node that booted empty and was sent a copy still answers its peers: the
+/// report takes no lock twice, or no partition of a new cluster gets a leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_node_that_received_its_first_copy_answers_its_peers() {
+    let c = Cluster::boot().await;
+    let node = c.nodes[1].clone();
+    node.received_onto_an_empty_disk(0);
+    // On a thread of its own: one that locks itself out can only be left behind.
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _ = answer.send(runtime.block_on(node.replica_lineage_report(None)));
+    });
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), answered)
+        .await
+        .expect("the report takes a lock that it holds")
+        .expect("a report");
+    let report = &report["partitions"]["0"];
+    assert!(!report["history"].is_null(), "{report}");
+    assert_eq!(report["gave_up"], "Unknown");
+    c.end().await;
+}
+
 /// A view that was read before the receiver was installed is about whatever
 /// this node followed then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
