@@ -506,6 +506,45 @@ mod tests {
         }
     }
 
+    /// #4988: nor does an async caller of `lock_yielding` while it lets a
+    /// waiting `lock` caller go first.
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_async_caller_yielding_the_lock_stops_no_other_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let lock = Arc::new(HeldMutex::new("test lock", ()));
+        let held = lock.lock().unwrap();
+        let first = std::thread::spawn({
+            let lock = Arc::clone(&lock);
+            move || drop(lock.lock())
+        });
+        while lock.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        let (started, has_started) = std::sync::mpsc::channel();
+        let yielding = rt.spawn({
+            let lock = Arc::clone(&lock);
+            async move {
+                started.send(()).unwrap();
+                drop(lock.lock_yielding());
+            }
+        });
+        has_started.recv().unwrap();
+        let (ran, other) = std::sync::mpsc::channel();
+        rt.spawn(async move { ran.send(()) });
+        let other = other.recv_timeout(Duration::from_secs(10));
+        // Only `first` has tried the lock, so the other caller still yields.
+        let blocked = lock.blocked();
+        drop(held);
+        first.join().unwrap();
+        rt.block_on(yielding).unwrap();
+        assert!(other.is_ok(), "yielding stopped the runtime's other tasks");
+        assert_eq!(blocked, 1, "lock_yielding did not yield");
+    }
+
     /// A single-threaded runtime has no other thread for its tasks: the wait
     /// is a plain one, not a panic.
     #[cfg(feature = "native")]

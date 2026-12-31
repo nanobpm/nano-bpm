@@ -96,6 +96,8 @@ helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/server_env.rs"]
+mod server_env;
 mod server_guard;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
@@ -272,10 +274,6 @@ struct Cluster {
     /// Extra environment for every member boot (a binary that does not know a
     /// variable ignores it).
     env: Vec<(&'static str, &'static str)>,
-    /// Pins every member to this one CPU: they share it, and each server sizes
-    /// its async runtime to a single worker thread (Linux only).
-    #[cfg(target_os = "linux")]
-    cpu: Option<usize>,
 }
 
 impl Cluster {
@@ -331,8 +329,6 @@ impl Cluster {
             observers,
             members,
             env: Vec::new(),
-            #[cfg(target_os = "linux")]
-            cpu: None,
         }
     }
 
@@ -353,6 +349,8 @@ impl Cluster {
             },
             Bin::Old => Command::new(bin.path()),
         };
+        // A knob set in the runner's shell must not change what is tested.
+        server_env::scrub_inherited_server_env(&mut cmd);
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_OBSERVERS", &self.observers)
@@ -404,10 +402,6 @@ impl Cluster {
         if bin == Bin::Old {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(cpu) = self.cpu {
-            pin_to_cpu(&mut cmd, cpu);
         }
         let child = cmd.spawn().expect("spawn server");
         eprintln!(
@@ -8047,35 +8041,6 @@ fn an_append_timeout_counts_once() {
     );
 }
 
-/// The CPU set that holds only `cpu`.
-#[cfg(target_os = "linux")]
-fn cpu_set(cpu: usize) -> libc::cpu_set_t {
-    // SAFETY: an all-zero `cpu_set_t` is the empty set, and `CPU_SET` bounds
-    // checks `cpu`.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(cpu, &mut set);
-        set
-    }
-}
-
-/// Makes `cmd` start on `cpu` only.
-#[cfg(target_os = "linux")]
-fn pin_to_cpu(cmd: &mut Command, cpu: usize) {
-    use std::os::unix::process::CommandExt;
-    let set = cpu_set(cpu);
-    // SAFETY: `sched_setaffinity` is a plain system call on a copied set, safe
-    // between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            match libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
-        });
-    }
-}
-
 /// The CPUs thread `tid` may use (0: the calling thread), if it exists.
 #[cfg(target_os = "linux")]
 fn allowed_cpus(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
@@ -8086,128 +8051,94 @@ fn allowed_cpus(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
     }
 }
 
-/// The first CPU this process may use.
+/// Whether every thread of process `pid` may use only the CPU in `one`. A
+/// process whose threads cannot be read is not known to be limited.
 #[cfg(target_os = "linux")]
-fn first_allowed_cpu() -> usize {
-    let set = allowed_cpus(0).expect("own CPU set");
-    (0..libc::CPU_SETSIZE as usize)
-        // SAFETY: `cpu` is below `CPU_SETSIZE`.
-        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
-        .expect("an allowed CPU")
-}
-
-/// Narrows every thread of process `pid` that may use more than `cpu` back to
-/// it, and returns whether there was one.
-#[cfg(target_os = "linux")]
-fn narrow_to_cpu(pid: u32, cpu: usize) -> bool {
-    let only = cpu_set(cpu);
+fn limited_to(pid: u32, one: &libc::cpu_set_t) -> bool {
     let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
-    let mut widened = false;
-    for tid in threads.into_iter().flatten().flatten() {
-        let Some(tid) = tid.file_name().to_str().and_then(|t| t.parse().ok()) else {
-            continue;
-        };
-        // SAFETY: both sets are initialized.
-        if allowed_cpus(tid).is_some_and(|set| unsafe { !libc::CPU_EQUAL(&set, &only) }) {
-            widened = true;
-            // SAFETY: the set is initialized, of the size given.
-            unsafe { libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), &only) };
-        }
-    }
-    widened
+    let mut sets = threads
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|tid| allowed_cpus(tid.file_name().to_str()?.parse().ok()?))
+        .peekable();
+    // SAFETY: both sets are initialized.
+    sets.peek().is_some() && sets.all(|set| unsafe { libc::CPU_EQUAL(&set, one) })
 }
 
-/// Keeps processes on one CPU until dropped. Pinning at spawn is not enough: a
-/// host that manages the CPUs of its jobs can reset the set of every process.
-/// This only ever narrows: once the test itself may not use the CPU, it stops.
-///
-/// Drop it before the processes are reaped: a thread id of a reaped process may
-/// be reused by a process this must not touch.
+/// Checks every 50 ms whether processes are still limited to one CPU. It only
+/// reads: setting the CPUs of a thread could hit an unrelated one, if the
+/// thread has just ended and its id was reused.
 #[cfg(target_os = "linux")]
-struct OneCpu {
-    /// `[checks, checks that found a widened process]`.
-    checks: std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    watcher: Option<std::thread::JoinHandle<()>>,
+struct CpuWatch {
+    /// Dropping it ends the watch after one last check.
+    stop: std::sync::mpsc::Sender<()>,
+    watcher: std::thread::JoinHandle<[usize; 2]>,
 }
 
 #[cfg(target_os = "linux")]
-impl OneCpu {
-    fn hold(pids: Vec<u32>, cpu: usize) -> Self {
-        use std::sync::atomic::Ordering::SeqCst;
-        let mut held = OneCpu {
-            checks: Default::default(),
-            stop: Default::default(),
-            watcher: None,
-        };
-        let (checks, stop) = (held.checks.clone(), held.stop.clone());
-        held.watcher = Some(std::thread::spawn(move || {
-            // The main thread keeps the CPUs the host gave to this test.
-            let test = std::process::id() as libc::pid_t;
-            // SAFETY: `cpu` is below `CPU_SETSIZE`.
-            let ours = || allowed_cpus(test).is_some_and(|s| unsafe { libc::CPU_ISSET(cpu, &s) });
-            while !stop.load(SeqCst) && ours() {
-                let widened = pids.iter().filter(|&&pid| narrow_to_cpu(pid, cpu)).count() > 0;
-                checks[0].fetch_add(1, SeqCst);
-                checks[1].fetch_add(usize::from(widened), SeqCst);
-                std::thread::sleep(Duration::from_millis(50));
+impl CpuWatch {
+    fn start(pids: Vec<u32>, one: libc::cpu_set_t) -> Self {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            let [mut checks, mut widened] = [0, 0];
+            loop {
+                let last = stopped.recv_timeout(Duration::from_millis(50)) != Err(Timeout);
+                checks += 1;
+                widened += usize::from(!pids.iter().all(|&pid| limited_to(pid, &one)));
+                if last {
+                    return [checks, widened];
+                }
             }
-            stop.store(true, SeqCst);
-        }));
-        held
+        });
+        CpuWatch { stop, watcher }
     }
 
-    /// `[checks, checks that found a widened process]` so far. `None` if the
-    /// pin was given up.
-    fn checks(&self) -> Option<[usize; 2]> {
-        use std::sync::atomic::Ordering::SeqCst;
-        let checks = [0, 1].map(|i| self.checks[i].load(SeqCst));
-        (!self.stop.load(SeqCst)).then_some(checks)
+    /// Ends the watch: `[checks, checks that found a process on more CPUs]`.
+    fn finish(self) -> [usize; 2] {
+        drop(self.stop);
+        self.watcher.join().expect("the CPU watch")
     }
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for OneCpu {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        // A check may be under way: wait for it, so none runs after this.
-        if let Some(watcher) = self.watcher.take() {
-            let _ = watcher.join();
-        }
-    }
-}
-
-/// A process whose CPU set is widened from outside is put back on its CPU.
+/// A process that may use more than its one CPU is reported, and left alone.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_widened_process_returns_to_its_one_cpu() {
+fn a_widened_process_is_reported_and_left_alone() {
     let wide = allowed_cpus(0).expect("own CPU set");
     // SAFETY: the set is initialized.
     if unsafe { libc::CPU_COUNT(&wide) } < 2 {
         eprintln!("[one-cpu] skipped: only one CPU is allowed here");
         return;
     }
-    let cpu = first_allowed_cpu();
-    let child = Command::new("sleep").arg("60").spawn().expect("sleep");
+    // SAFETY: the sets are initialized and `cpu` is below `CPU_SETSIZE`.
+    let one = unsafe {
+        let mut one: libc::cpu_set_t = std::mem::zeroed();
+        let cpu = (0..libc::CPU_SETSIZE as usize).find(|&cpu| libc::CPU_ISSET(cpu, &wide));
+        libc::CPU_SET(cpu.expect("an allowed CPU"), &mut one);
+        one
+    };
+    let mut sleep = Command::new("sleep");
+    common::own_process_group(sleep.arg("60"));
+    let child = sleep.spawn().expect("sleep");
     let pid = child.id();
     let _guard = server_guard::ServerGuard::new(child);
-    let one = || {
-        // SAFETY: both sets are initialized.
-        allowed_cpus(pid as libc::pid_t)
-            .is_some_and(|set| unsafe { libc::CPU_EQUAL(&set, &cpu_set(cpu)) })
+    // SAFETY: the set is initialized, of the size given, and `pid` is a child
+    // that is not reaped yet.
+    let allow = |set: &libc::cpu_set_t| unsafe {
+        libc::sched_setaffinity(pid as libc::pid_t, size_of::<libc::cpu_set_t>(), set)
     };
-    let held = OneCpu::hold(vec![pid], cpu);
-    for _ in 0..2 {
-        assert!(holds_within(Duration::from_secs(20), one));
-        // SAFETY: the set is initialized, of the size given.
-        unsafe { libc::sched_setaffinity(pid as libc::pid_t, size_of::<libc::cpu_set_t>(), &wide) };
-    }
-    assert!(holds_within(Duration::from_secs(20), one));
-    assert!(held.checks().is_some_and(|[_, widened]| widened > 0));
-    // Once dropped, nothing touches the process any more.
-    let checks = held.checks.clone();
-    drop(held);
-    assert_eq!(std::sync::Arc::strong_count(&checks), 1);
+    // Again if a host that manages the CPUs of its processes undoes it.
+    assert!(holds_within(Duration::from_secs(20), || {
+        allow(&one) == 0 && limited_to(pid, &one)
+    }));
+    assert_eq!(allow(&wide), 0);
+    let [checks, widened] = CpuWatch::start(vec![pid], one).finish();
+    assert!(checks > 0 && widened == checks, "{widened} of {checks}");
+    assert!(!limited_to(pid, &one), "the watch changed the process");
+    // A process that cannot be read does not count as limited.
+    assert!(!limited_to(u32::MAX, &one));
 }
 
 /// CPU seconds member `id` has used so far.
@@ -8234,10 +8165,9 @@ fn cpu_seconds(c: &Cluster, id: usize) -> f64 {
 /// The members compete with everything else on that CPU, so the report names
 /// the share of it that they got.
 ///
-/// The run counts only if no check found a member on more CPUs. Where the host
-/// resets the CPU sets of its processes, run the test in a cpuset of one CPU
-/// (`systemd-run --scope -p AllowedCPUs=<cpu>`), which also covers the time
-/// between two checks.
+/// Run it in a cpuset of one CPU (`systemd-run --scope -p AllowedCPUs=<cpu>`),
+/// which the members inherit. A plain `taskset` also starts it, but the host may
+/// undo that, and the run counts only if no check found a member on more CPUs.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs an optimized server in NANO_ONE_CPU_BIN; runs for over 4 minutes"]
@@ -8246,6 +8176,10 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
         eprintln!("[one-cpu] skipped: NANO_ONE_CPU_BIN names no optimized server");
         return;
     };
+    let one = allowed_cpus(0).expect("own CPU set");
+    // SAFETY: the set is initialized.
+    let cpus = unsafe { libc::CPU_COUNT(&one) };
+    assert_eq!(cpus, 1, "run this test in a cpuset of one CPU");
     let mut c = Cluster::new("one-cpu");
     c.new_bin = Some(bin.into());
     // The orphan sweep reads the read model, which projecting the create holds
@@ -8253,19 +8187,16 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     // miss that window; this often, none does.
     // The filter and the worker count are what the server chooses by itself on
     // one CPU. They are set because this test's own environment, which the
-    // members inherit, could hide the timeouts or add a worker.
+    // members inherit, could hide the timeouts or add a worker. The server's
+    // own knobs, the Raft timings among them, are not inherited.
     c.env = vec![
         ("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "5000"),
         ("RUST_LOG", "info,openraft=warn"),
         ("TOKIO_WORKER_THREADS", "1"),
     ];
-    let cpu = first_allowed_cpu();
-    c.cpu = Some(cpu);
     for id in 0..NODES {
         c.start(id, Bin::New);
     }
-    let pids = c.members.iter().filter_map(|m| m.child.as_ref());
-    let held = OneCpu::hold(pids.map(|child| child.0.id()).collect(), cpu);
     for id in 0..NODES {
         wait_ready(&c, id);
     }
@@ -8294,7 +8225,8 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     let timeouts = |c: &Cluster| append_timeouts(&c.all_logs());
     let used = |c: &Cluster| (0..NODES).map(|id| cpu_seconds(c, id)).sum::<f64>();
     let (at_start, used_before) = (timeouts(&c), used(&c));
-    let checks_before = held.checks();
+    let pids = c.members.iter().filter_map(|m| m.child.as_ref());
+    let watch = CpuWatch::start(pids.map(|child| child.0.id()).collect(), one);
 
     let started = Instant::now();
     let answer = request_within(
@@ -8317,8 +8249,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     let watched = started.elapsed() - created;
     let at_end = timeouts(&c);
     let share = 100.0 * (used(&c) - used_before) / started.elapsed().as_secs_f64();
-    let checks = held.checks().zip(checks_before);
-    let checks = checks.map(|(now, before)| [now[0] - before[0], now[1] - before[1]]);
+    let checks = watch.finish();
     let mut after = None;
     holds_within(Duration::from_secs(120), || {
         after = leader_views(&c).and_then(|v| leaderships(&v));
@@ -8336,7 +8267,7 @@ fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
     );
     // Not a finding about the server: without the limit the run says nothing.
     assert!(
-        checks.is_some_and(|[all, widened]| all > 0 && widened == 0) && share < 105.0,
+        checks[1] == 0 && share < 105.0,
         "the members were not limited to one CPU: run this in a cpuset of one CPU"
     );
     assert!(active, "the oversized instance never became active");
