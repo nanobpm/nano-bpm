@@ -728,9 +728,58 @@ pub(crate) async fn console_catalog_response(server: &ServerImpl) -> axum::respo
     }
 }
 
+/// A routed catalog response with THIS node's enablement: a peer that read the
+/// tools reports its own, but the console asks whether the node it talks to
+/// serves the endpoint (#4808). A middleware around the routing.
+#[cfg_attr(
+    not(feature = "console"),
+    allow(
+        dead_code,
+        reason = "the console catalog is served by console builds only"
+    )
+)]
+pub(crate) async fn with_local_enablement(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // The answer to a HEAD has no body.
+    let get = req.method() == axum::http::Method::GET;
+    let response = next.run(req).await;
+    if !get || response.status() != axum::http::StatusCode::OK {
+        return response;
+    }
+    // Bounded where a peer's answer was read (`voter_route`).
+    let catalog = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(Value::Object(mut catalog)) = catalog else {
+        return crate::error_parity::problem_response(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "another node sent an answer that is not a tool catalog",
+            "/console/api/mcp/processes",
+            None,
+        );
+    };
+    catalog.insert("enabled".to_string(), json!(crate::mcp::mcp_enabled()));
+    axum::Json(catalog).into_response()
+}
+
 /// `tools/list` provider: the current dynamic tools.
 fn list_tools(server: &ServerImpl) -> Result<Vec<Value>, String> {
     Ok(open_tools(server, None)?.iter().map(descriptor).collect())
+}
+
+/// The open tool of that full name. It reads the whole-table subscriptions:
+/// scan admission on a blocking worker, never a Tokio worker (#4392).
+async fn resolve_tool(server: &ServerImpl, name: &str) -> Result<Option<ProcessTool>, String> {
+    let server = server.clone();
+    let only = name.to_string();
+    crate::search::scan_blocking(move || open_tools(&server, Some(&only)))
+        .await
+        .map_err(|()| "the tool could not be resolved".to_string())?
+        .map(|tools| tools.into_iter().next())
 }
 
 /// `tools/call` for a dynamic tool name.
@@ -742,25 +791,25 @@ async fn call_tool(server: &ServerImpl, name: String, args: Value) -> Value {
     if !well_formed {
         return tool_error_result(&format!("Tool not found: {name}"), 404);
     }
-    // The open tools read the whole-table subscriptions: scan admission on a
-    // blocking worker, never a Tokio worker (#4392).
-    let resolved = {
-        let server = server.clone();
-        let only = name.clone();
-        crate::search::scan_blocking(move || open_tools(&server, Some(&only))).await
+    let resolved = match resolve_tool(server, &name).await {
+        // A store that lags or misses entries may not know the tool yet: only
+        // a complete one proves that it is gone (#4808).
+        Ok(None) => match crate::voter_route::current_view(server).await {
+            None => Ok(None),
+            Some(Ok(view)) => resolve_tool(&view, &name).await,
+            Some(Err(why)) => return tool_error_result(&why, 503),
+        },
+        resolved => resolved,
     };
-    let Ok(resolved) = resolved else {
-        return tool_error_result("the tool could not be resolved", 500);
-    };
-    let tools = match resolved {
-        Ok(tools) => tools,
+    let tool = match resolved {
+        Ok(Some(tool)) => tool,
+        Ok(None) => {
+            return tool_error_result(
+                &format!("Tool {name} has been removed. Please refresh the tool list."),
+                404,
+            );
+        }
         Err(msg) => return tool_error_result(&msg, 500),
-    };
-    let Some(tool) = tools.into_iter().next() else {
-        return tool_error_result(
-            &format!("Tool {name} has been removed. Please refresh the tool list."),
-            404,
-        );
     };
     let mut arguments = match args {
         Value::Object(m) => m,
@@ -959,6 +1008,40 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Whoever reads the tools, `enabled` is about the asked node (#4808); an
+    /// error and the empty answer to a HEAD pass through.
+    #[tokio::test]
+    async fn a_routed_catalog_has_this_nodes_enablement() {
+        use axum::http::{Method, StatusCode};
+        use tower::ServiceExt as _;
+
+        let here = crate::mcp::mcp_enabled();
+        let answer = |method: Method, status: StatusCode, body: String| async move {
+            let peer = axum::routing::get(move || async move { (status, body) });
+            let app = axum::Router::new()
+                .route("/", peer)
+                .layer(axum::middleware::from_fn(with_local_enablement));
+            let mut req = axum::extract::Request::new(axum::body::Body::empty());
+            *req.method_mut() = method;
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+            (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+        };
+        let catalog = json!({ "enabled": !here, "tools": [{ "name": "t" }] }).to_string();
+        let (status, body) = answer(Method::GET, StatusCode::OK, catalog.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body, json!({ "enabled": here, "tools": [{ "name": "t" }] }));
+        let head = answer(Method::HEAD, StatusCode::OK, catalog).await;
+        assert_eq!(head, (StatusCode::OK, String::new()));
+        let refused = (StatusCode::SERVICE_UNAVAILABLE, "no voter".to_string());
+        let passed = answer(Method::GET, refused.0, refused.1.clone()).await;
+        assert_eq!(passed, refused);
+        let garbled = answer(Method::GET, StatusCode::OK, "[]".to_string()).await;
+        assert_eq!(garbled.0, StatusCode::BAD_GATEWAY);
     }
 
     /// Issue #1612: the console catalog is the `tools/list` descriptor plus

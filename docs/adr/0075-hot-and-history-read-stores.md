@@ -265,6 +265,9 @@ turns it on. How it works:
 - A read goes to this node if its stores of all partitions are proven current for that read, else to a peer, else it is refused with 503.
   Audit reads keep their old routing: refused commands are audited outside the log, on one node. Job statistics keep
   theirs too, which each node counts in memory for the jobs it handled.
+- The console's reads of this data and the MCP read tools are routed in the same way
+  (https://github.com/nanobpm/nano-bpm/issues/4808). An MCP request can batch reads with writes, so each of its frames is
+  routed on its own, and a peer runs only a frame that reads.
 - The node that answers a peer's read filters rows by the rights of the caller the read names. A read that names neither
   a caller nor explicitly none is refused. As for other forwarded commands, a peer admitted to the cluster channel is
   trusted to name the caller, and the outer security gate does not run again on the answering node.

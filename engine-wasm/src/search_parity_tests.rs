@@ -917,7 +917,7 @@ fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         server: Box::new(|b| {
             let body = server_body::<models::ProcessInstanceSearchQuery>(b)?;
             let r = nanobpmn_search::process_instance::search_process_instances(src, body.as_ref())
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.detail())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: sample(

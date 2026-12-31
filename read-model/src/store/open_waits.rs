@@ -202,7 +202,9 @@ impl Source {
         } else {
             self.order_index
         };
-        format!("{} INDEXED BY {index}", self.table)
+        // A wait is open only while its instance runs, so its row is always in
+        // the hot table, also on a split store (ADR 0075).
+        format!("main.{} INDEXED BY {index}", self.table)
     }
 }
 

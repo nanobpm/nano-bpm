@@ -135,6 +135,17 @@ BEGIN
         SET decision_instance_key = 1 + (SELECT v FROM split_control WHERE k = 'decision_key')
         WHERE eval_instance_key = NEW.eval_instance_key;
 END;
+-- So are the rowids of the correlations.
+DROP TRIGGER IF EXISTS split_correlation_rowid;
+CREATE TRIGGER split_correlation_rowid AFTER INSERT ON correlated_message_subscriptions
+WHEN NEW.rowid <= COALESCE(
+    (SELECT v FROM split_control WHERE k = 'correlation_rowid'), 0)
+  AND NOT EXISTS (SELECT 1 FROM split_control WHERE k = 'recalling' AND v = 1)
+BEGIN
+    UPDATE correlated_message_subscriptions
+        SET rowid = 1 + (SELECT v FROM split_control WHERE k = 'correlation_rowid')
+        WHERE message_key = NEW.message_key AND subscription_key = NEW.subscription_key;
+END;
 "
     )
 }
@@ -147,6 +158,7 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
 /// Creates what is missing. Idempotent.
 pub(super) fn ensure(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(DDL)?;
+    conn.execute_batch(super::ranges::DDL)?;
     conn.execute_batch(&triggers())
 }
 

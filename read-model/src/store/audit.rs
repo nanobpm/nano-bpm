@@ -878,6 +878,11 @@ impl ReadStore {
                 facts.process_definition_id = Some(id);
             }
         }
+        if self.is_split()
+            && let Err(e) = self.fill_from_history(&mut facts)
+        {
+            tracing::warn!(error = %e, "a rejected command's owner could not be read");
+        }
         // Same lock order as `export`: the shard write lock serialises this
         // write against the pruner's separate connection.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -929,6 +934,66 @@ impl ReadStore {
             return false;
         }
         true
+    }
+
+    /// What [`enrich_from_owner_rows`] and [`enrich_from_process_instance`] fill
+    /// in, by the same rules, from an owner that may have moved to the history
+    /// of a split store (ADR 0075).
+    fn fill_from_history(&self, facts: &mut AuditFacts) -> rusqlite::Result<()> {
+        use rusqlite::OptionalExtension;
+        let conn = self.read_conn();
+        let key = |v: Option<i64>| v.map(|k| k as Key);
+        for (table, owner) in [
+            ("user_tasks", facts.user_task_key),
+            ("jobs", facts.job_key),
+            ("jobs_cold", facts.job_key),
+            ("process_instances", None),
+        ] {
+            let instance = table == "process_instances";
+            let Some(owner) = (if instance {
+                facts.process_instance_key
+            } else {
+                owner
+            }) else {
+                continue;
+            };
+            let (own, element) = if instance {
+                ("key", "NULL")
+            } else {
+                ("instance_key", "element_instance_key")
+            };
+            let row = conn
+                .prepare_cached(&format!(
+                    "SELECT {own}, {element}, CAST(process_definition_key AS INTEGER), \
+                     process_definition_id FROM {table} WHERE key = ?1"
+                ))?
+                .query_row([owner as i64], |r| {
+                    Ok((
+                        key(r.get(0)?),
+                        key(r.get(1)?),
+                        key(r.get(2)?),
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .optional()?;
+            let Some((instance_key, element_key, definition_key, definition_id)) = row else {
+                continue;
+            };
+            if facts.process_instance_key.is_some() && facts.process_instance_key != instance_key {
+                continue;
+            }
+            facts.process_instance_key = instance_key;
+            facts.element_instance_key = facts.element_instance_key.or(element_key);
+            if facts.process_definition_key.is_none()
+                || facts.process_definition_key == definition_key
+            {
+                facts.process_definition_key = definition_key;
+                if facts.process_definition_id.is_none() {
+                    facts.process_definition_id = definition_id;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every audit-log entry in this shard.

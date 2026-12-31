@@ -21,9 +21,19 @@ pub const P: usize = 1;
 pub const OWNER: usize = 1;
 /// Acknowledged creates on [`P`] per phase.
 pub const CREATES_PER_PHASE: usize = 3;
+/// `RAFT_SNAPSHOT_DIR_PREFIX` of `nano-server-raft`, which a test of the server
+/// binary cannot import.
+const STAGING_DIR_PREFIX: &str = "nanobpmn-raftsnap-";
+/// The first pid of a dead process in a staging directory's name. Above Linux's
+/// largest pid (2^22), so no live process has it.
+const FIRST_DEAD_PID: u32 = 4_000_000_000;
+
 pub struct Member {
     port: u16,
     data: PathBuf,
+    /// Its own temp directory (#5134): what other processes left in the shared
+    /// one must not reach its log, nor what a killed member leaves reach them.
+    tmp: PathBuf,
     guard: Option<ServerGuard>,
 }
 
@@ -76,9 +86,12 @@ impl Cluster {
             .map(|(id, &port)| {
                 let data = dir.path().join(format!("node{id}")).join("data");
                 std::fs::create_dir_all(&data).unwrap();
+                let tmp = data.with_file_name("tmp");
+                std::fs::create_dir_all(&tmp).unwrap();
                 Member {
                     port,
                     data,
+                    tmp,
                     guard: None,
                 }
             })
@@ -97,7 +110,9 @@ impl Cluster {
         assert!(m.guard.is_none(), "node {id} already running");
         let mut cmd = server_command();
         member_report::keep_output(&mut cmd, &m.data);
-        cmd.env("NANOBPMN_DATA_DIR", &m.data)
+        // Windows reads `TMP` and `TEMP`, not `TMPDIR`.
+        cmd.envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &m.tmp)))
+            .env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", NODES.to_string())
@@ -146,6 +161,21 @@ impl Cluster {
         assert!(m.guard.is_none(), "node {id} still running");
         std::fs::remove_dir_all(&m.data).unwrap();
         std::fs::create_dir_all(&m.data).unwrap();
+    }
+
+    /// Leaves `count` Raft snapshot staging directories of dead processes in
+    /// member `id`'s temp directory, as killed servers do.
+    pub fn leave_orphaned_staging_dirs(&self, id: usize, count: u32) {
+        for n in 0..count {
+            let pid = FIRST_DEAD_PID + n;
+            let name = format!("{STAGING_DIR_PREFIX}{pid}-p0-0-0");
+            std::fs::create_dir(self.members[id].tmp.join(name)).unwrap();
+        }
+    }
+
+    /// Everything member `id` has logged so far.
+    pub fn log(&self, id: usize) -> String {
+        member_report::log_text(&self.members[id].data)
     }
 
     /// Whether member `id` kept a diverged copy of [`P`] in its data directory.

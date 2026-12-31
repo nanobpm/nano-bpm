@@ -778,6 +778,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             false,
                             got.last().map(|r| order.row_pos(r)).as_ref(),
                             (7, 10_000),
+                            &mut Allowance::for_rows(100_000),
                         )?;
                         let done = chunk.len() < 7;
                         got.extend(chunk);
@@ -796,6 +797,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             false,
                             Some(&order.row_pos(row)),
                             (1, 10_000),
+                            &mut Allowance::for_rows(100_000),
                         )?;
                         assert_eq!(next.first(), want.get(i + 1), "{order:?} after {i}");
                         let prev = correlations_in_order(
@@ -806,6 +808,7 @@ fn ordered_correlation_walks_match_the_reference_sort() {
                             true,
                             Some(&order.row_pos(row)),
                             (1, 10_000),
+                            &mut Allowance::for_rows(100_000),
                         )?;
                         let expected = i.checked_sub(1).and_then(|j| want.get(j));
                         assert_eq!(prev.first(), expected, "{order:?} before {i}");
@@ -873,7 +876,8 @@ fn ordered_correlation_reads_reject_residual_predicates() {
                 false,
                 false,
                 None,
-                (5, 10_000)
+                (5, 10_000),
+                &mut Allowance::for_rows(100_000),
             ),
             Err(ReadModelError::InvalidValue { .. })
         ));
@@ -910,7 +914,16 @@ fn seek_params_is_exactly_what_a_cursor_walk_binds() {
             let room = MAX_CANDIDATE_PARAMS - 1 - order.seek_params();
             let read = |n: usize| {
                 let from = order.row_pos(&from);
-                correlations_in_order(c, &[keys(n)], order, false, false, Some(&from), (5, 10_000))
+                correlations_in_order(
+                    c,
+                    &[keys(n)],
+                    order,
+                    false,
+                    false,
+                    Some(&from),
+                    (5, 10_000),
+                    &mut Allowance::for_rows(100_000),
+                )
             };
             assert!(read(room).is_ok(), "{field}: {room} values fit");
             assert!(
@@ -937,7 +950,7 @@ fn index_served_walks_neither_scan_nor_sort_the_history() {
             for negative in [false, true] {
                 for bounded in [false, true] {
                     for ascending in [false, true] {
-                        let sql = index_range_sql(&[], column, negative, bounded, ascending);
+                        let sql = index_range_sql(HIST, &[], column, negative, bounded, ascending);
                         let mut params = Vec::new();
                         if bounded {
                             params.push(Value::Int(5));
@@ -947,7 +960,7 @@ fn index_served_walks_neither_scan_nor_sort_the_history() {
                     }
                 }
             }
-            let sql = index_group_sql(&[], column);
+            let sql = index_group_sql(HIST, &[], column);
             plans.push((
                 sql.clone(),
                 crate::query::explain(c, &sql, &[Value::Int(5), Value::Int(10)])?,
@@ -1001,7 +1014,16 @@ fn index_served_group_reads_are_bounded_by_the_group_budget() {
             let from = &order.row_pos(from);
             for backwards in [false, true] {
                 let read = |budget| {
-                    correlations_in_order(c, &[], order, false, backwards, Some(from), (1, budget))
+                    correlations_in_order(
+                        c,
+                        &[],
+                        order,
+                        false,
+                        backwards,
+                        Some(from),
+                        (1, budget),
+                        &mut Allowance::for_rows(100_000),
+                    )
                 };
                 assert!(
                     matches!(
@@ -1176,7 +1198,10 @@ fn settled_subscription_key_walks_use_the_scoped_index_and_never_sort() {
                             CORRELATED_MESSAGE_SUBSCRIPTION_COLS,
                             &clauses,
                             ascending,
-                            settled_key_order_index(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &preds),
+                            Some(settled_key_order_index(
+                                &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+                                &preds,
+                            )),
                         );
                         let plan = crate::query::explain(c, &sql, &params)?;
                         assert!(
@@ -1221,7 +1246,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
             clauses.push("subscription_key = wanted.subscription_key".to_owned());
             let mut params = vec![Value::Int(77777), Value::Int(1001)];
             params.extend(where_.params.clone());
-            let sql = latest_settled_sql(2, &clauses, &key);
+            let sql = latest_settled_sql(HIST, true, 2, &clauses, &key);
             let plan = crate::query::explain(c, &sql, &params)?;
             assert!(
                 crate::query::testing::plan_uses_index(
@@ -1231,7 +1256,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
                 "{preds:?}: {sql}: {plan:?}"
             );
         }
-        let got = latest_settled_correlations(c, &[], &[77777])?;
+        let got = latest_settled_correlations(c, &[], &[77777], &mut Allowance::for_rows(100_000))?;
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].message_key, 20499, "the newest correlation wins");
         let none = latest_settled_correlations(
@@ -1242,6 +1267,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
                 vec![Value::Text("nope".into())],
             )],
             &[77777],
+            &mut Allowance::for_rows(100_000),
         )?;
         assert!(none.is_empty());
         let in_key = |keys: Vec<i64>| {
@@ -1253,6 +1279,7 @@ fn latest_settled_correlations_seek_one_row_per_key() {
                     keys.into_iter().map(Value::Int).collect(),
                 )],
                 &[77777],
+                &mut Allowance::for_rows(100_000),
             )
         };
         assert_eq!(in_key(vec![77777, 5])?.len(), 1, "a key the filter admits");
@@ -1375,25 +1402,28 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
                     for ascending in [true, false] {
                         let mut clauses: Vec<String> =
                             filter.iter().map(|s| (*s).to_owned()).collect();
-                        clauses.extend(signed_half_clauses(OPEN, negative));
-                        let sql = subscription_range_sql(
-                            OPEN,
-                            MESSAGE_SUBSCRIPTION_COLS,
-                            &clauses,
-                            ascending,
-                            "",
-                        );
-                        let mut params: Vec<Value> =
-                            filter.iter().map(|_| Value::Text("x".into())).collect();
-                        params.push(Value::Int(10));
-                        let plan = crate::query::read::explain(c, &sql, &params)?;
-                        let text = format!("{plan:?}");
-                        assert!(
-                            !text.contains("TEMP B-TREE"),
-                            "{filter:?} negative={negative} asc={ascending} sorts: {plan:?}"
-                        );
-                        if !filter.is_empty() {
-                            assert!(!plan_scans(&plan, OPEN), "{filter:?} scans: {plan:?}");
+                        clauses.extend(signed_half_clauses(&MESSAGE_SUBSCRIPTIONS, negative));
+                        // Also under the name a split store reads it by.
+                        for table in [OPEN, "main.message_subscriptions"] {
+                            let sql = subscription_range_sql(
+                                table,
+                                MESSAGE_SUBSCRIPTION_COLS,
+                                &clauses,
+                                ascending,
+                                None,
+                            );
+                            let mut params: Vec<Value> =
+                                filter.iter().map(|_| Value::Text("x".into())).collect();
+                            params.push(Value::Int(10));
+                            let plan = crate::query::read::explain(c, &sql, &params)?;
+                            let text = format!("{plan:?}");
+                            assert!(
+                                !text.contains("TEMP B-TREE"),
+                                "{table} {filter:?} negative={negative} asc={ascending} sorts: {plan:?}"
+                            );
+                            if !filter.is_empty() {
+                                assert!(!plan_scans(&plan, OPEN), "{filter:?} scans: {plan:?}");
+                            }
                         }
                     }
                 }
@@ -1468,6 +1498,7 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
                 None,
                 (1000, 20),
                 Some(&visible),
+                &mut Allowance::for_rows(100_000),
             )?;
             assert_eq!(keys(read), expect, "{order:?}");
         }
@@ -1479,7 +1510,8 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
                 false,
                 false,
                 None,
-                (15, 20)
+                (15, 20),
+                &mut Allowance::for_rows(100_000),
             ),
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
@@ -1622,22 +1654,24 @@ fn ordered_subscription_reads_accept_every_candidate_filter() {
         };
         let batch: Vec<u64> = (1000..1500).collect();
         let open = |p: &[Predicate]| -> Result<Vec<u64>, ReadModelError> {
-            let read = open_subscriptions_in_order(c, p, walk)?;
+            let read = open_subscriptions_in_order(c, p, walk, &mut Allowance::for_rows(100_000))?;
             Ok(read.rows.iter().map(|r| r.subscription_key).collect())
         };
         let settled = |p: &[Predicate]| -> Result<Vec<(u64, u64)>, ReadModelError> {
-            let mut rows: Vec<_> = settled_correlations_in_order(c, p, walk)?
-                .iter()
-                .map(|r| (r.subscription_key, r.message_key))
-                .collect();
+            let mut rows: Vec<_> =
+                settled_correlations_in_order(c, p, walk, &mut Allowance::for_rows(100_000))?
+                    .iter()
+                    .map(|r| (r.subscription_key, r.message_key))
+                    .collect();
             rows.sort_unstable();
             Ok(rows)
         };
         let latest = |p: &[Predicate]| -> Result<Vec<(u64, u64)>, ReadModelError> {
-            let mut rows: Vec<_> = latest_settled_correlations(c, p, &batch)?
-                .iter()
-                .map(|r| (r.subscription_key, r.message_key))
-                .collect();
+            let mut rows: Vec<_> =
+                latest_settled_correlations(c, p, &batch, &mut Allowance::for_rows(100_000))?
+                    .iter()
+                    .map(|r| (r.subscription_key, r.message_key))
+                    .collect();
             rows.sort_unstable();
             Ok(rows)
         };
@@ -1683,7 +1717,7 @@ fn a_folded_list_keeps_the_latest_correlation_seek() {
         clauses.push("subscription_key = wanted.subscription_key".to_owned());
         let mut params = vec![Value::Int(1000), Value::Int(1001)];
         params.extend(where_.params);
-        let sql = latest_settled_sql(2, &clauses, &[]);
+        let sql = latest_settled_sql(HIST, true, 2, &clauses, &[]);
         let plan = crate::query::explain(c, &sql, &params)?;
         assert!(
             crate::query::testing::plan_uses_index(

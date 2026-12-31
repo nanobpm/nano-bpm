@@ -99,7 +99,7 @@ connection, so one whole-table read, or a prune, stalled every other search unti
 - a read that may walk a whole table takes one from a separate pool of two
   (`ReadStore::scan_conn`), so scans wait for each other and never use up the read pool;
 - the unfiltered process-instance total falls back to the count published by the last export
-  commit when the writer is busy (`instance_count_nonblocking`).
+  commit when the writer is busy (`instance_total`).
 
 ### 7. Observability, harnesses and benchmark
 
