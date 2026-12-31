@@ -339,8 +339,7 @@ const CAPTURED: Boundary = ("after the capture", |f, done| {
 /// While its cursor is below the floor, only an engine snapshot can tell what
 /// ran there: without one a start must stop, and keep the archived history from
 /// below the floor.
-#[test]
-fn a_tail_rebuild_survives_a_kill_after_every_commit() {
+fn tail_rebuild_survives_kills(captured: bool) {
     let _env = LOSSY_REBUILD_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let (kept, whole) = truncated_journal();
     let node = Node {
@@ -349,43 +348,52 @@ fn a_tail_rebuild_survives_a_kill_after_every_commit() {
         legacy: false,
         snapshot: false,
     };
-    for captured in [true, false] {
-        let images = node.kills(|dir| projected(dir, &whole, captured));
-        assert_reached(
-            &images,
-            &[WIPED, RETRACTED, UNQUEUED, RESTORED, COPIED, CAPTURED],
-        );
-        let dir = temp_dir("no-snapshot");
-        let mut stopped = 0;
-        for (n, image) in images.iter().enumerate() {
-            let when = format!("killed after commit {n} of {}", images.len());
-            image.restore(&dir);
-            if Files::read(&dir).cursor >= node.floor as u64 {
-                node.recovers(&dir, 2, &when);
-                continue;
-            }
-            stopped += 1;
-            let refusal = catch_unwind(AssertUnwindSafe(|| node.start(&dir)))
-                .err()
-                .unwrap_or_else(|| panic!("started below the floor, {when}"));
-            let refusal = refusal.downcast_ref::<String>().unwrap();
-            assert!(
-                refusal.contains("below the journal compaction floor"),
-                "{refusal}"
-            );
-            let files = Files::read(&dir);
-            assert_eq!(files.cursor, 0, "{when}");
-            assert!(files.archived.contains(&1), "{when}");
-            // All of it: the documented way on, a rebuild from the tail and
-            // the archive, finds everything.
-            // SAFETY: `LOSSY_REBUILD_ENV` is held.
-            unsafe { std::env::set_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD", "1") };
-            node.recovers(&dir, 2, &format!("{when}, stopped once"));
-            unsafe { std::env::remove_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD") };
+    let images = node.kills(|dir| projected(dir, &whole, captured));
+    assert_reached(
+        &images,
+        &[WIPED, RETRACTED, UNQUEUED, RESTORED, COPIED, CAPTURED],
+    );
+    let dir = temp_dir("no-snapshot");
+    let mut stopped = 0;
+    for (n, image) in images.iter().enumerate() {
+        let when = format!("killed after commit {n} of {}", images.len());
+        image.restore(&dir);
+        if Files::read(&dir).cursor >= node.floor as u64 {
+            node.recovers(&dir, 2, &when);
+            continue;
         }
-        assert!(stopped > 0);
-        std::fs::remove_dir_all(&dir).unwrap();
+        stopped += 1;
+        let refusal = catch_unwind(AssertUnwindSafe(|| node.start(&dir)))
+            .err()
+            .unwrap_or_else(|| panic!("started below the floor, {when}"));
+        let refusal = refusal.downcast_ref::<String>().unwrap();
+        assert!(
+            refusal.contains("below the journal compaction floor"),
+            "{refusal}"
+        );
+        let files = Files::read(&dir);
+        assert_eq!(files.cursor, 0, "{when}");
+        assert!(files.archived.contains(&1), "{when}");
+        // All of it: the documented way on, a rebuild from the tail and
+        // the archive, finds everything.
+        // SAFETY: `LOSSY_REBUILD_ENV` is held.
+        unsafe { std::env::set_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD", "1") };
+        node.recovers(&dir, 2, &format!("{when}, stopped once"));
+        unsafe { std::env::remove_var("NANOBPMN_READ_MODEL_LOSSY_REBUILD") };
     }
+    assert!(stopped > 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// One test per case: together they come too close to nextest's time limit.
+#[test]
+fn a_tail_rebuild_survives_a_kill_after_every_commit() {
+    tail_rebuild_survives_kills(true);
+}
+
+#[test]
+fn a_tail_rebuild_with_queued_captures_survives_a_kill_after_every_commit() {
+    tail_rebuild_survives_kills(false);
 }
 
 /// The rebuild from an engine snapshot, which segmented boots normally do.

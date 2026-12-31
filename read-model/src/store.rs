@@ -10188,7 +10188,7 @@ impl ReadStore {
         commit_or_rollback(&conn, body)
     }
 
-    /// Deletes the archived copy of every instance that runs in `state`, the
+    /// Deletes the archived copy of every instance not ended in `state`, the
     /// engine state at the end of the journal (#4554). Such a copy was captured
     /// at a completion the truncated journal lost, so it holds rows of lost
     /// events. A restore would merge them into the live instance, and a later
@@ -10218,7 +10218,7 @@ impl ReadStore {
             let mut running = state
                 .instances
                 .values()
-                .filter(|i| i.state == ProcessInstanceState::Active);
+                .filter(|i| !is_terminal_instance(i.state));
             let body = running.try_for_each(|i| {
                 let key = i.key as i64;
                 conn.prepare_cached(
@@ -37735,7 +37735,29 @@ mod element_instance_tests {
     /// its completion) goes with its rows; every other one stays.
     #[test]
     fn archived_copies_of_running_instances_are_retracted() {
-        let base = temp_base("4554-running");
+        assert_archived_copy_retracted("4554-active", None);
+    }
+
+    /// #4554 review: a suspended or terminating instance has not ended either.
+    #[test]
+    fn archived_copies_of_suspended_instances_are_retracted() {
+        let suspended = Event::ProcessInstanceSuspended {
+            instance_key: 2,
+            at: 6,
+        };
+        assert_archived_copy_retracted("4554-suspended", Some(suspended));
+    }
+
+    #[test]
+    fn archived_copies_of_terminating_instances_are_retracted() {
+        let terminating = Event::ProcessInstanceTerminating { instance_key: 2 };
+        assert_archived_copy_retracted("4554-terminating", Some(terminating));
+    }
+
+    /// Archives instances 1 and 2 as completed, then retracts for a journal
+    /// that ends before the completion of 2, after `last`.
+    fn assert_archived_copy_retracted(tag: &str, last: Option<Event>) {
+        let base = temp_base(tag);
         let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
         let created = |key| Event::ProcessInstanceCreated {
             instance_key: key,
@@ -37764,9 +37786,9 @@ mod element_instance_tests {
         assert_eq!(archived(instances), [1, 2]);
         assert_eq!(archived(variables), [1, 2]);
 
-        // The journal ends before the completion of 2.
         let [first, end, second, _] = events;
-        let engine = nanobpmn_engine_core::Engine::replay_partition(0, [first, end, second]);
+        let kept = [first, end, second].into_iter().chain(last);
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, kept);
         for _ in 0..2 {
             shard.retract_archived_running(engine.state()).unwrap();
             assert_eq!(archived(instances), [1]);
