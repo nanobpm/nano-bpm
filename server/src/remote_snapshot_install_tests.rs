@@ -207,6 +207,62 @@ async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
     assert_eq!(backlog(), 2);
 }
 
+/// Accepts every batch and acknowledges none until told to.
+#[derive(Default)]
+struct UnreachableTarget {
+    held: std::sync::Mutex<Vec<remote_sink::Ack>>,
+}
+
+impl remote_sink::BatchTransport for UnreachableTarget {
+    fn send(&self, _partition: u64, _payload: Vec<u8>, ack: remote_sink::Ack) {
+        self.held.lock().unwrap().push(ack);
+    }
+}
+
+/// #5018 review: a remote sink's export only queues the batch. The engine keeps
+/// the ended elements until the remote target has it, not until it is queued.
+#[tokio::test]
+async fn ended_elements_stay_until_the_remote_target_acknowledged_them() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let handle = server.engine_handle_for(PARTITION).expect("hosted");
+    let target = Arc::new(UnreachableTarget::default());
+    let sink = remote_sink::RemoteSink::new(
+        PARTITION,
+        Arc::new(ReadStore::open(None).expect("watermark store")),
+        target.clone(),
+    );
+    rewire_exporter(
+        &server,
+        &handle,
+        Arc::new(sink),
+        Arc::new(AtomicU64::new(0)),
+    )
+    .await;
+    handle
+        .with(|j| {
+            let commands = [
+                Command::DeployProcess(waiting()),
+                Command::create_instance("waiting"),
+            ];
+            for (index, command) in (1..).zip(commands) {
+                j.begin_raft_entry();
+                let _ = j.apply_command_at(command, 0).expect("applies");
+                let _ = j.commit_raft_entry(index, String::new()).expect("commits");
+            }
+        })
+        .await;
+    // The second fence is a later batch: the first is then fully handled.
+    projected(&handle).await;
+    projected(&handle).await;
+    let kept = || handle.with(|j| j.engine().state().ended_elements.len());
+    assert!(!target.held.lock().unwrap().is_empty(), "queued");
+    assert!(kept().await > 0, "queued is not delivered");
+
+    let held = std::mem::take(&mut *target.held.lock().unwrap());
+    held.into_iter().for_each(remote_sink::Ack::ack);
+    assert_eq!(kept().await, 0, "delivered");
+}
+
 /// The `nanobpm_active_backlog` a scrape of `server` returns.
 async fn scraped_backlog(server: &ServerImpl) -> usize {
     crate::metrics_body(server)

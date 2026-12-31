@@ -400,6 +400,12 @@ const SORT_HAND_OFFS: &[(&str, &str, &str)] = &[
         "search_process_instances_impl",
         "process_instance_sort_val",
     ),
+    // Shared by the empty restricted page and the search itself.
+    (
+        "ElementInstanceWaitStateQuerySortRequest",
+        "wait_state_sort",
+        "wait_state_sort_field",
+    ),
     (
         "ElementInstanceSearchQuerySortRequest",
         "search_element_instances_blocking",

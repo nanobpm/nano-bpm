@@ -1511,6 +1511,84 @@ async fn concurrent_redeploys_each_resolve_their_own_metadata() {
     assert!(other.deployment.is_none());
 }
 
+/// #4136: a thrown error is attributed to the process its job has WHEN THE
+/// ERROR APPLIES. A `pa` -> `pb` migration ordered just before it (here in the
+/// same log entry) makes it `pb`'s: a read before the proposal would
+/// still say `pa` and show the error to `pa`'s readers.
+#[tokio::test]
+async fn a_thrown_error_is_attributed_to_the_process_it_applied_under() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+        .await
+        .expect("bootstrap single-voter raft");
+    let mut target = 0;
+    for id in ["pa", "pb"] {
+        let process = ProcessBuilder::new(id)
+            .start_event("s")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .expect("valid process");
+        let bundle = nanobpmn_engine_core::DeploymentBundle {
+            processes: vec![process],
+            decisions: Vec::new(),
+            forms: Vec::new(),
+            resources: Vec::new(),
+        };
+        let item = part
+            .propose_result(Command::DeployBundle(bundle), 1)
+            .await
+            .expect("deploy");
+        target = item.deployment.expect("resolution").processes[0].1;
+    }
+    let created = part
+        .propose_result(Command::create_instance("pa"), 2)
+        .await
+        .expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+    assert!(created.job_error.is_none(), "only a thrown error has one");
+    part.propose_result(Command::activate_jobs("work", "w", 1, 60_000, 3), 3)
+        .await
+        .expect("activate");
+    let (instance, job) = engine
+        .with(|j| {
+            let job = j.state().jobs.values().next().expect("a job");
+            (job.instance_key, job.key)
+        })
+        .await;
+    // One entry, so the order is fixed: the migration applies first.
+    let batch = ReplicatedBatch::new(vec![
+        ReplicatedCommand::new(
+            Command::migrate_instance(instance, target, vec![("t".into(), "t".into())]),
+            4,
+        ),
+        ReplicatedCommand::new(Command::throw_job_error(job, "E", "m"), 4),
+    ]);
+    let mut items = part
+        .raft
+        .client_write(batch)
+        .await
+        .expect("write")
+        .data
+        .items;
+    let thrown = items.pop().expect("the throw's result");
+    let migrated = items.pop().expect("the migration's result");
+    assert!(migrated.error.is_none(), "{:?}", migrated.error);
+    assert!(thrown.error.is_none(), "{:?}", thrown.error);
+    let meta = thrown.job_error.expect("the thrown error's job");
+    assert_eq!(meta.process_id.as_deref(), Some("pb"));
+    assert_eq!(meta.job_type, "work");
+    // A rejected throw settled no job.
+    let again = part
+        .propose_result(Command::throw_job_error(job, "E", "m"), 5)
+        .await
+        .expect("propose");
+    assert!(again.error.is_some());
+    assert!(again.job_error.is_none());
+}
+
 /// #1570: proposing `CancelInstance` through `RaftPartition::propose`
 /// stamps the leader's soft-job deadline onto the replicated entry so the
 /// committed `Event::JobCanceled` carries the real lock deadline.
@@ -3156,6 +3234,120 @@ async fn a_held_member_replicates_nothing_until_released() {
     );
     leader.raft.shutdown().await.ok();
     follower.raft.shutdown().await.ok();
+}
+
+/// #5061: a snapshot build that was already running counts as published before
+/// the core hears that it finished. Until then the core ignores a trigger, so
+/// a compaction that asked only once waited for a build nobody had started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+
+    // Park the first build once it is published. The core cannot hear that it
+    // finished until the build is released, however late this test runs.
+    let (reached, release) = (
+        Arc::new(tokio::sync::Barrier::new(2)),
+        Arc::new(tokio::sync::Barrier::new(2)),
+    );
+    leader.arm_build_publish_barrier((reached.clone(), release.clone()));
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+        .await
+        .expect("the first build is published");
+    assert_eq!(leader.published_build_count(), builds + 1);
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction triggers its own build while the core is still unaware
+    // that the first one finished. The round trip queues behind that trigger,
+    // so the core has handled it before it may learn of the finished build.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    leader
+        .raft
+        .with_raft_state(|_| ())
+        .await
+        .expect("the core handled the trigger");
+    release.wait().await;
+    compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds its own snapshot");
+    leader.raft.shutdown().await.ok();
+}
+
+/// #5061: a build that was already running can have captured an index below the
+/// one a compaction must cover. When it publishes, a build is new but does not
+/// cover enough, so the compaction must still ask for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_builds_again_after_an_older_capture_is_published() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+
+    // Hold every build permit so the first build parks after its capture. The
+    // core and the state machine work in order, so the entry proposed after the
+    // trigger is applied after that capture.
+    let permits = snapshot_build_sem()
+        .acquire_many(snapshot_build_concurrency().max(1))
+        .await
+        .expect("hold every build permit");
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction has read the published count, and asked for a build, while
+    // the first one is still parked.
+    assert!(
+        wait_until(4_000, || leader.compaction_trigger_count() > 0).await,
+        "the compaction asked for a build"
+    );
+    assert_eq!(leader.published_build_count(), builds, "still parked");
+    drop(permits);
+    let covered = compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds a snapshot that covers the later entry");
+    assert!(leader.compaction_indices().1 >= covered);
+    assert!(
+        leader.published_build_count() >= builds + 2,
+        "the first build did not cover the later entry"
+    );
+    leader.raft.shutdown().await.ok();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8574,29 +8766,70 @@ fn cutover_latch_records_the_checked_membership_not_a_concurrent_join() {
     );
 }
 
+/// How long a member may go without applying anything before
+/// [`wait_all_applied`] calls it stalled.
+const APPLY_STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits until `applied` reaches `target`; `false` once it has not advanced for
+/// [`APPLY_STALL`].
+///
+/// The bound is on a stall, not on the whole catch-up: a quorum commits without
+/// the slowest voter, so how far that voter trails when a load ends (and how
+/// long it needs to catch up) depends only on the machine.
+async fn applied_up_to(target: u64, applied: impl Fn() -> u64) -> bool {
+    let mut best = applied();
+    let mut advanced_at = tokio::time::Instant::now();
+    while best < target {
+        if advanced_at.elapsed() >= APPLY_STALL {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let now = applied();
+        if now > best {
+            best = now;
+            advanced_at = tokio::time::Instant::now();
+        }
+    }
+    true
+}
+
+/// A voter that trails but keeps applying is not a failure, however long the
+/// whole catch-up takes; one that stops short of the target is.
+#[tokio::test(start_paused = true)]
+async fn applied_barrier_tells_a_slow_member_from_a_stalled_one() {
+    let start = tokio::time::Instant::now();
+    // One entry every 2 s: 20 s in total, never APPLY_STALL without progress.
+    assert!(applied_up_to(10, || start.elapsed().as_secs() / 2).await);
+
+    let start = tokio::time::Instant::now();
+    assert!(!applied_up_to(10, || (start.elapsed().as_secs() / 2).min(4)).await);
+    // The last entry landed at 8 s.
+    assert!(start.elapsed() < std::time::Duration::from_secs(8) + APPLY_STALL * 2);
+}
+
 /// Waits until every member has applied up to the leader's (node 0's)
 /// current `last_applied` — the applied-index barrier a test needs before
 /// touching a FOLLOWER's state (`propose` only waits for the leader).
 async fn wait_all_applied(parts: &[RaftPartition]) {
-    let target = parts[0]
-        .raft
-        .metrics()
-        .borrow()
-        .last_applied
-        .map(|l| l.index)
-        .unwrap_or(0);
+    let applied_index = |p: &RaftPartition| {
+        p.raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index)
+            .unwrap_or(0)
+    };
+    let target = applied_index(&parts[0]);
     for (id, p) in parts.iter().enumerate() {
-        let raft = &p.raft;
-        let applied = wait_until(3_000, || {
-            raft.metrics()
-                .borrow()
-                .last_applied
-                .map(|l| l.index)
-                .unwrap_or(0)
-                >= target
-        })
-        .await;
-        assert!(applied, "node {id} did not apply up to index {target}");
+        // Lagging, cut off or fail-stopped look alike without the group's state.
+        assert!(
+            applied_up_to(target, || applied_index(p)).await,
+            "node {id} stalled before applying up to index {target}: {:#?}",
+            parts
+                .iter()
+                .map(|p| (p.divergence(), p.raft.metrics().borrow().clone()))
+                .collect::<Vec<_>>()
+        );
     }
 }
 

@@ -125,6 +125,103 @@ fn the_totals_follow_every_write() {
     }
 }
 
+/// #4554 review: two nodes that upgraded the same history at different cursors
+/// stamped it with different positions, which is no difference in history. A
+/// base copy, which has the very same rows, is still compared in full.
+#[test]
+fn nodes_upgraded_at_different_cursors_have_the_same_history() {
+    let dir = Dir::new("staggered");
+    let upgraded_at = |name: &str, cursor: i64| {
+        let store = dir.store(name, 1);
+        sql(
+            &store,
+            &format!(
+                "INSERT INTO sequence_flows_taken (instance_key, source_element_id, \
+                 target_element_id, process_definition_id) VALUES (1, 'a', 'b', 'p'); \
+                 INSERT INTO sequence_flow_ids_taken (instance_key, flow_id, \
+                 process_definition_id) VALUES (1, 'f', 'p'); \
+                 INSERT INTO decision_instances (eval_instance_key, decision_evaluation_key, idx, \
+                 decision_id, decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, state, evaluation_date_ms, result_json, \
+                 inputs_json, rules_json, tenant_id, decision_instance_key) \
+                 VALUES ('5-1', 5, 1, 'd', 6, 'D', 'DECISION_TABLE', 1, 'r', 7, 6, 1, 8, \
+                 'EVALUATED', 1000, '1', '[]', '[]', '<default>', {cursor}); \
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', {cursor}); \
+                 UPDATE meta SET v = 39 WHERE k = 'schema_version';"
+            ),
+        );
+        drop(store);
+        // The upgrade runs when the older store opens.
+        let store = Arc::new(ReadStore::open(Some(&dir.0.join(name))).unwrap());
+        sql(
+            &store,
+            "UPDATE meta SET v = 20 WHERE k = 'exported_position';",
+        );
+        store
+    };
+    let (a, b) = (upgraded_at("a.sqlite", 10), upgraded_at("b.sqlite", 20));
+    let stamped = |store: &ReadStore| {
+        let schema = schema_info(&store.conn.lock().unwrap()).unwrap();
+        digest_file(store.path().unwrap(), &DigestPlan::full(&schema)).unwrap()
+    };
+    let differing = |a: HistoryDigest, b: HistoryDigest| -> Vec<String> {
+        assert_eq!(a.tables.len(), b.tables.len());
+        a.tables
+            .into_iter()
+            .zip(b.tables)
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.table)
+            .collect()
+    };
+    assert_eq!(
+        differing(stamped(&a), stamped(&b)),
+        [
+            "decision_instances",
+            "sequence_flow_ids_taken",
+            "sequence_flows_taken"
+        ]
+    );
+    assert_eq!(differing(full(&a), full(&b)), Vec::<String>::new());
+    // The rest of the rows is still compared.
+    sql(
+        &b,
+        "UPDATE sequence_flows_taken SET process_definition_id = 'q';",
+    );
+    assert_eq!(differing(full(&a), full(&b)), ["sequence_flows_taken"]);
+}
+
+/// #4554 review: each node derives the plan with its own release, and a
+/// table's digest covers its column names. So a v61 node must leave out only
+/// what a v60 peer leaves out, or no go-live between the two succeeds.
+#[test]
+fn a_peer_from_before_the_flow_positions_compares_the_same_columns() {
+    let dir = Dir::new("mixed");
+    let (old, new) = (dir.store("a.sqlite", 3), dir.store("b.sqlite", 3));
+    sql(
+        &old,
+        "ALTER TABLE sequence_flows_taken DROP COLUMN event_position; \
+         ALTER TABLE sequence_flows_taken DROP COLUMN origin_position; \
+         ALTER TABLE sequence_flow_ids_taken DROP COLUMN event_position; \
+         ALTER TABLE sequence_flow_ids_taken DROP COLUMN origin_position; \
+         UPDATE meta SET v = 60 WHERE k = 'schema_version';",
+    );
+    let schema = |store: &ReadStore| schema_info(&store.conn.lock().unwrap()).unwrap();
+    let (v60, v61) = (schema(&old), schema(&new));
+    // What the v60 release does: only the sweep's count is left out.
+    let mut theirs = DigestPlan::between(&v60, &v61).unwrap();
+    let instances = theirs.tables.get_mut("process_instances").unwrap();
+    assert!(instances.remove("sweep_retired"));
+    let digest = |store: &ReadStore, plan: &DigestPlan| {
+        digest_file(store.path().unwrap(), plan).unwrap().tables
+    };
+    for ours in [live_plan(&v60, &v61), live_plan(&v61, &v60)] {
+        let ours = ours.unwrap();
+        assert_eq!(ours.tables, theirs.tables);
+        assert_eq!(digest(&new, &ours), digest(&old, &theirs));
+    }
+}
+
 /// Every history table is followed, not only the ones the test above writes.
 #[test]
 fn every_history_table_has_its_triggers() {
