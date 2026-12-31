@@ -57,7 +57,7 @@ You need Java 11+ (CI uses Temurin 21). Nothing else to install: on first run,
 `~/.cache/nanobpm-formal/` and verifies its SHA-256.
 
 ```bash
-formal/tla/check.sh                      # every model (a few seconds)
+formal/tla/check.sh                      # every model (about 10 minutes, mostly LayoutGrow)
 formal/tla/check.sh MCChainedInclusive   # one model
 ```
 
@@ -235,7 +235,9 @@ properties TLC must report as violated. Every property not listed is thereby
 proven to hold for that model. A `violates:` model runs with TLC's `-continue
 -deadlock`, so TLC explores the whole state space whatever order it reaches
 violations in (a stuck state still shows up, as `NoStuckInstance` and
-`Termination`). A `violates:` entry records one of two things:
+`Termination`). It runs with one worker, because the pinned TLC can crash when
+it reads a trace back, depending on how several workers wrote it. Several such
+models run at once instead. A `violates:` entry records one of two things:
 
 - **A known engine defect** the model reproduces, linked to its issue. The spec
   models the engine **as it is**, defects included. A PR that fixes the defect
