@@ -858,6 +858,10 @@ impl PartitionConnection {
     /// purge (`try_purge_log`). So the park is bounded here by the RPC's
     /// `hard_ttl`: past it the RPC fails with a `Network` error, which (like
     /// 0.9's timeout) clears the in-flight request without forcing backoff.
+    ///
+    /// The reply waits on the gate too (#4312): a member suspended while an
+    /// RPC was in flight must not count that vote or acknowledgement towards
+    /// a quorum.
     async fn send(
         &self,
         req: RaftRpcRequest,
@@ -876,17 +880,7 @@ impl PartitionConnection {
         timeout: Option<std::time::Duration>,
     ) -> Result<RaftRpcResponse, SendFailure> {
         let ttl = option.hard_ttl();
-        let parked = async {
-            while !self.outbound_open.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
-        if tokio::time::timeout(ttl, parked).await.is_err() {
-            return Err(SendFailure::Parked(TransportError(format!(
-                "raft outbound held past the rpc ttl ({ttl:?}) (partition {}, target {})",
-                self.partition, self.target
-            ))));
-        }
+        self.outbound_opened(ttl).await?;
         let sent = match timeout {
             Some(t) => {
                 self.transport
@@ -895,7 +889,24 @@ impl PartitionConnection {
             }
             None => self.transport.send(self.target, self.partition, req).await,
         };
+        self.failed_targets.record(self.target, sent.is_err());
+        self.outbound_opened(ttl).await?;
         sent.map_err(SendFailure::Transport)
+    }
+
+    /// Resolves once the outbound gate is open, or fails after `ttl`.
+    async fn outbound_opened(&self, ttl: std::time::Duration) -> Result<(), SendFailure> {
+        let opened = async {
+            while !self.outbound_open.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(ttl, opened).await.map_err(|_| {
+            SendFailure::Parked(TransportError(format!(
+                "raft outbound held past the rpc ttl ({ttl:?}) (partition {}, target {})",
+                self.partition, self.target
+            )))
+        })
     }
 
     /// Maps a [`SendFailure`] to the openraft error it surfaces as.

@@ -1740,20 +1740,22 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
-        // Copy the small (meta, path) pair out from under the lock so the file
-        // open can `.await` without holding the std mutex.
-        let entry = {
-            let guard = self
-                .current_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .map(|s| (s.meta().clone(), s.path().to_path_buf()))
-        };
-        match entry {
-            Some((meta, path)) => {
-                let file = tokio::fs::File::open(&path).await?;
+        // Held across the open (#4828), so a retired member opens no file: its
+        // directory may be moved away.
+        let _lifecycle = self.enter_lifecycle().await.ok_or_else(|| {
+            PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Read,
+                "serve a Raft snapshot",
+            )
+        })?;
+        match self.open_current_snapshot() {
+            Some((stored, file)) => {
+                let (meta, path) = stored.into_parts();
+                let file = file.map_err(|e| {
+                    StorageError::read_snapshot(Some(meta.signature()), err_source(&e))
+                })?;
+                let file = tokio::fs::File::from_std(file);
                 Ok(Some(Snapshot {
                     meta,
                     snapshot: SnapshotFile::open(file, path, &self.halt.snapshot_gate()).await,
