@@ -88,7 +88,9 @@ async function saveText(
   text: string,
 ): Promise<void> {
   await page.locator(".monaco-editor .view-lines").first().click();
-  await page.keyboard.press("ControlOrMeta+A");
+  // Not ControlOrMeta: "Desktop Chrome" reports Windows on every host, so Monaco
+  // binds select-all to Control even when the test runs on macOS.
+  await page.keyboard.press("Control+A");
   // Paste, because Monaco auto-indents and auto-closes typed text, which would
   // change the document under test.
   await page.evaluate((pasted) => {

@@ -6,11 +6,16 @@ export type ApiSpecCheck =
   | { status: "checked"; findings: string[] }
   | { status: "failed"; reason: string };
 
-/** Split an app-relative path into segments, so `./a\b.yaml` equals `a/b.yaml`. */
+/**
+ * One spelling per app-relative path, so `./a\b.yaml` equals `a/b.yaml`. An
+ * absolute path is left alone, as urban does, and a leading `..` is kept, so a
+ * path outside the project never equals a project file.
+ */
 function normalizePath(path: string): string {
+  if (/^([\\/]|[A-Za-z]:[\\/])/.test(path)) return path;
   const out: string[] = [];
   for (const part of path.split(/[\\/]/)) {
-    if (part === "..") out.pop();
+    if (part === ".." && out.length > 0 && out.at(-1) !== "..") out.pop();
     else if (part !== "" && part !== ".") out.push(part);
   }
   return out.join("/");
@@ -44,13 +49,18 @@ async function specFindings(text: string): Promise<string[]> {
 /**
  * Check a file that was just saved, if it is the OpenAPI spec the app's saved
  * manifest binds. Returns null for any other file. `readManifest` returns the
- * text of `nano.app.json`, or null when the project has none.
+ * text of `nano.app.json`, or null when the project has none. `findingsOf` is
+ * replaceable so a test can make the validator fail to load.
  */
 export async function checkSavedApiSpec(
   path: string,
   text: string,
   readManifest: () => Promise<string | null>,
+  findingsOf: (text: string) => Promise<string[]> = specFindings,
 ): Promise<ApiSpecCheck | null> {
+  // Until the manifest says which file is the spec, a failure is only worth
+  // reporting for a file that could be one, not for every saved source file.
+  let maybeSpec = /\.(ya?ml|json)$/i.test(path);
   try {
     const manifest = await readManifest();
     if (manifest == null) return null;
@@ -58,11 +68,9 @@ export async function checkSavedApiSpec(
     if (!binding || normalizePath(binding.spec) !== normalizePath(path)) {
       return null;
     }
-    return { status: "checked", findings: await specFindings(text) };
+    maybeSpec = true;
+    return { status: "checked", findings: await findingsOf(text) };
   } catch (e) {
-    // Without a manifest we can't tell which file is the spec. Only speak up
-    // for files that could be one, not for every saved source file.
-    if (!/\.(ya?ml|json)$/i.test(path)) return null;
-    return { status: "failed", reason: errorText(e) };
+    return maybeSpec ? { status: "failed", reason: errorText(e) } : null;
   }
 }

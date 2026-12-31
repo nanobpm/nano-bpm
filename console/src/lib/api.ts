@@ -76,11 +76,12 @@ export function projectFileEx(
 }
 
 /// The text of a project's root `nano.app.json`, or null when it has none.
-/// Any other failure throws.
+/// Any other failure throws, including a manifest that exists but isn't text.
 export async function readAppManifest(name: string): Promise<string | null> {
   try {
     const file = await projectFileEx(name, "nano.app.json");
-    return file.binary ? null : file.text;
+    if (file.binary) throw new Error("nano.app.json is not a text file");
+    return file.text;
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) return null;
     throw e;

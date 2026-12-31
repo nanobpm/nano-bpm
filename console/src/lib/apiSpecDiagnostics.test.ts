@@ -101,3 +101,50 @@ test("says so when the manifest cannot be read or parsed", async () => {
   // An unrelated source file stays quiet.
   assert.equal(await checkSavedApiSpec("main.ts", "", async () => "{"), null);
 });
+
+test("never matches a spec outside the project to a project file", async () => {
+  // urban reads these from outside the app root, so the project's own
+  // openapi.yaml is not the spec and must not be reported on.
+  for (const spec of [
+    "/openapi.yaml",
+    "\\openapi.yaml",
+    "C:/openapi.yaml",
+    "C:\\openapi.yaml",
+    "C:/../openapi.yaml",
+    "../openapi.yaml",
+    "..\\openapi.yaml",
+    "../../openapi.yaml",
+    "api/../../openapi.yaml",
+  ]) {
+    assert.equal(
+      await checkSavedApiSpec("openapi.yaml", CLEAN, manifest({ spec })),
+      null,
+      spec,
+    );
+  }
+  // A parent segment that stays inside the project still matches.
+  const inside = await checkSavedApiSpec(
+    "openapi.yaml",
+    CLEAN,
+    manifest({ spec: "api/../openapi.yaml" }),
+  );
+  assert.equal(inside?.status, "checked");
+});
+
+test("says so when the validator cannot load, whatever the spec is called", async () => {
+  for (const spec of ["api.openapi", "openapi.yaml"]) {
+    const r = await checkSavedApiSpec(
+      spec,
+      CLEAN,
+      manifest({ spec }),
+      async () => {
+        throw new Error("chunk failed to load");
+      },
+    );
+    assert.deepEqual(
+      r,
+      { status: "failed", reason: "chunk failed to load" },
+      spec,
+    );
+  }
+});
