@@ -9,6 +9,9 @@ use nanobpmn_engine_core::{Command, Key, partition_of};
 use super::*;
 use crate::{ActivationPolicy, Journal, TickPath, build_server_in_memory, cluster};
 
+#[path = "falcon_undelivered_rf3_tests.rs"]
+mod rf3;
+
 const LOCK_MS: u64 = 600_000;
 const JOB_TYPE: &str = "undelivered-work";
 
@@ -300,13 +303,11 @@ async fn assert_kept(server: &ServerImpl, stale: UndeliveredJob, current: &Undel
     );
 }
 
-/// The same for a job of a partition led by ANOTHER node: the gateway whose
-/// worker went away must give the lease back to the partition's leader.
-#[tokio::test]
-async fn a_peers_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
+/// A cluster of `count` nodes in which every node leads one partition.
+async fn boot_nodes(count: u32, num_partitions: u64, replication_factor: u32) -> Vec<ServerImpl> {
     let mut listeners = Vec::new();
     let mut peers = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..count {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -315,13 +316,13 @@ async fn a_peers_job_refused_by_a_gone_connection_is_offered_to_the_next_worker(
         ));
         listeners.push(listener);
     }
-    let nodes: Vec<ServerImpl> = (0..2)
+    let nodes: Vec<ServerImpl> = (0..count)
         .map(|node_id| {
             let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: peers.clone(),
-                num_partitions: 2,
-                replication_factor: 2,
+                num_partitions,
+                replication_factor,
                 observers: Vec::new(),
             });
             let journals = topology
@@ -340,13 +341,21 @@ async fn a_peers_job_refused_by_a_gone_connection_is_offered_to_the_next_worker(
             axum::serve(listener, app).await.ok();
         });
     }
-    tokio::join!(nodes[0].raft_bootstrap(), nodes[1].raft_bootstrap());
-    let (owner, gateway) = (&nodes[0], &nodes[1]);
+    futures_util::future::join_all(nodes.iter().map(ServerImpl::raft_bootstrap)).await;
     let settled = std::time::Instant::now() + Duration::from_secs(20);
-    while owner.led_partitions().len() != 1 || gateway.led_partitions().len() != 1 {
+    while nodes.iter().any(|node| node.led_partitions().len() != 1) {
         assert!(std::time::Instant::now() < settled, "one leader per node");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    nodes
+}
+
+/// The same for a job of a partition led by ANOTHER node: the gateway whose
+/// worker went away must give the lease back to the partition's leader.
+#[tokio::test]
+async fn a_peers_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
+    let nodes = boot_nodes(2, 2, 2).await;
+    let (owner, gateway) = (&nodes[0], &nodes[1]);
     deploy(owner).await;
 
     for with_lease in [true, false] {
