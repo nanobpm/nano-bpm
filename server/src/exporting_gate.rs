@@ -153,7 +153,7 @@ enum Ready {
 fn plain_events(batch: &ExportBatch) -> bool {
     batch.fence.is_none()
         && batch.adopted_state.is_none()
-        && !batch.disable_correlation_gc
+        && !batch.skipped_entries
         && batch.reseed_pending.is_none()
         && !batch.events.is_empty()
 }
@@ -380,6 +380,16 @@ impl ExportingGate {
         }
         let mut now = Vec::new();
         let mut next = 0usize;
+        // As for a live batch, a change takes effect behind the Raft entry
+        // that carries it: the entry's last record dates its events (#4603),
+        // so the entry is never split between "now" and "held".
+        let mut entry_ends: VecDeque<usize> = tail
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, Event::RaftEntryApplied { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        let mut changes: Vec<(ExportingPhase, u64)> = Vec::new();
         for (i, event) in tail.into_iter().enumerate() {
             while let Some(&(at, phase, revision)) = phases.get(next) {
                 if at > i {
@@ -388,10 +398,13 @@ impl ExportingGate {
                 self.boot_phase(phase, revision, &mut now, sink);
                 next += 1;
             }
-            let change = match &event {
-                Event::ExportingPhaseSet { phase, revision } => Some((*phase, *revision)),
-                _ => None,
-            };
+            if let Event::ExportingPhaseSet { phase, revision } = &event {
+                changes.push((*phase, *revision));
+            }
+            while entry_ends.front().is_some_and(|end| *end < i) {
+                entry_ends.pop_front();
+            }
+            let inside_entry = entry_ends.front().is_some_and(|end| *end > i);
             if self.paused {
                 let bytes = events_bytes(std::slice::from_ref(&event));
                 self.held_boot.push(event);
@@ -400,7 +413,10 @@ impl ExportingGate {
             } else {
                 now.push(event);
             }
-            if let Some((phase, revision)) = change {
+            if inside_entry {
+                continue;
+            }
+            for (phase, revision) in changes.drain(..) {
                 if phase == ExportingPhase::Paused {
                     self.pause_revision = revision;
                 }
@@ -1377,7 +1393,7 @@ mod tests {
             exporting_phase: p,
             ..Default::default()
         };
-        ExportBatch::snapshot_adopted(Arc::new(state), None)
+        ExportBatch::snapshot_adopted(Arc::new(state), true, None)
     }
 
     /// #3430: a snapshot-adoption marker carries no events; the phase in its
@@ -1584,6 +1600,36 @@ mod tests {
         }
         assert_eq!(sizes, vec![2, 2, 2]);
         assert_eq!(charges, vec![0, 0, 60]);
+    }
+
+    /// #4603: the last record of a Raft entry dates its events, so a phase
+    /// change inside an entry must not separate them from it.
+    #[test]
+    fn a_boot_tail_phase_change_never_splits_a_raft_entry() {
+        let end = |index| Event::RaftEntryApplied {
+            index,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms: 1_000 * index,
+        };
+        let phase = |phase, revision| Event::ExportingPhaseSet { phase, revision };
+        let first = vec![
+            marker(1),
+            phase(ExportingPhase::Paused, 1),
+            marker(2),
+            end(1),
+        ];
+        let second = vec![marker(3), end(2)];
+        let third = vec![phase(ExportingPhase::Exporting, 2), marker(4), end(3)];
+        let sink = Recorder::default();
+        let tail = [first.clone(), second.clone()].concat();
+        let mut gate = ExportingGate::new(&sink);
+        assert_eq!(gate.boot(tail.clone(), &sink), first);
+        assert_eq!(gate.held_boot, second);
+        let tail = [tail, third].concat();
+        let mut gate = ExportingGate::new(&sink);
+        assert_eq!(gate.boot(tail.clone(), &sink), tail);
+        assert!(gate.held_boot.is_empty());
     }
 
     /// A journal of `n` events `e1..=en` (position `i` holds `e{i+1}`) and a

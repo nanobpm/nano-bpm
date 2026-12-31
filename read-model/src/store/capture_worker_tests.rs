@@ -132,6 +132,31 @@ fn a_restarted_idle_store_finishes_a_capture_larger_than_one_exports_holds() {
     );
 }
 
+/// The worker reports its last hold before it stops counting as pending, so
+/// whoever waits for the captures has also seen every report.
+#[test]
+fn captures_stay_pending_until_the_last_hold_is_reported() {
+    let dir = Dir::new("reported");
+    let store = dir.open();
+    project(&store, &completes(1));
+    let (tx, reported) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let _worker = store
+        .start_capture_worker(Box::new(move |_| {
+            let _ = tx.send(());
+            let _ = released.recv();
+        }))
+        .unwrap()
+        .expect("the store has an archive");
+    // Dropped before the worker, so a failure here does not block its thread.
+    let release = release;
+    reported.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(archived(&store), 1);
+    assert!(store.captures_pending(), "done before the hold is reported");
+    drop(release);
+    eventually("the worker is idle", || !store.captures_pending());
+}
+
 /// An idle worker wakes for a projected completion, and for a write to the
 /// queue that no projected batch announces.
 #[test]
@@ -155,7 +180,9 @@ fn an_idle_worker_wakes_when_a_capture_is_queued() {
 
 /// A sweep that finds the archive recreated makes every finished capture stale
 /// without writing the queue. That wakes an idle worker too, which archives
-/// them again, so a later sweep can evict.
+/// them again, so a later sweep can evict. Unix only: Windows cannot replace
+/// the archive while the store has it open.
+#[cfg(unix)]
 #[test]
 fn an_idle_worker_redoes_captures_a_sweep_invalidated() {
     let dir = Dir::new("invalidated");

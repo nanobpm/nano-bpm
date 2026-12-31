@@ -294,6 +294,11 @@ fn run(store: &Weak<ReadStore>, signal: &CaptureSignal, observe: &CaptureObserve
             },
             None => return,
         };
+        // Before the worker may count as done: whoever waits for
+        // `captures_pending` has then seen every hold reported.
+        if matches!(stepped, Ok(Some(_))) {
+            observe(started.elapsed());
+        }
         let mut state = signal.state();
         state.stepping = None;
         // A paced step says nothing about a small rest: the drain finds out.
@@ -302,7 +307,6 @@ fn run(store: &Weak<ReadStore>, signal: &CaptureSignal, observe: &CaptureObserve
         match stepped {
             Ok(None) => {}
             Ok(Some(left)) => {
-                observe(started.elapsed());
                 retry = RETRY_FIRST;
                 // While batches wait, one hold per batch.
                 look = left && matches!(step, Step::Pace { behind: false });

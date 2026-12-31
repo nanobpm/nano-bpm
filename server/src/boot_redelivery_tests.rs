@@ -1,4 +1,5 @@
 use super::*;
+use crate::boot_redelivery::*;
 
 /// A sink that, like the HTTP transport's `blocking_send`, panics when
 /// called from inside a Tokio runtime context, and reports a fixed delta.
@@ -718,14 +719,63 @@ async fn an_idle_exporter_prunes_again_once_the_worker_archived() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let holds = "nanobpm_projection_stage_seconds_count{partition=\"4495\",stage=\"capture\"}";
-    assert!(metric(&crate::metrics::gather(), holds).is_some_and(|n| n >= 1.0));
     // The exporter thread stops its worker and releases the store.
     drop(tx);
     while Arc::strong_count(&store) > 1 {
         assert!(started.elapsed() < std::time::Duration::from_secs(60));
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // Every hold is reported once the worker has stopped.
+    let holds = "nanobpm_projection_stage_seconds_count{partition=\"4495\",stage=\"capture\"}";
+    assert!(metric(&crate::metrics::gather(), holds).is_some_and(|n| n >= 1.0));
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4603: the record that closes a Raft entry dates its events, so a window
+/// that ended inside an entry would date them with this node's clock.
+#[test]
+fn boot_redelivery_windows_never_split_a_raft_entry() {
+    #[derive(Default)]
+    struct Windows(std::sync::Mutex<Vec<(Option<u64>, Vec<Event>)>>);
+    impl ProjectionSink for Windows {
+        fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((base, events.iter().map(|e| (*e).clone()).collect()));
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+    }
+    let event = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+    let end = |index| Event::RaftEntryApplied {
+        index,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+        at_ms: 1_000 * index,
+    };
+    // One entry longer than a window, one ending on a boundary, and
+    // leader-local records behind the last entry.
+    let tail = vec![
+        event(1),
+        event(2),
+        event(3),
+        event(4),
+        end(1),
+        event(5),
+        end(2),
+        event(6),
+        event(7),
+        event(8),
+    ];
+    let sink = Windows::default();
+    redeliver_boot_tail_windowed(0, Some(100), tail.clone(), &sink, 2);
+    let windows = sink.0.into_inner().unwrap();
+    let shape: Vec<_> = windows.iter().map(|(b, w)| (b.unwrap(), w.len())).collect();
+    assert_eq!(shape, [(100, 5), (105, 2), (107, 2), (109, 1)]);
+    let all: Vec<Event> = windows.into_iter().flat_map(|(_, w)| w).collect();
+    assert_eq!(all, tail);
 }

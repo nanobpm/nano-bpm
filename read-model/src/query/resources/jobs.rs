@@ -151,7 +151,8 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             sortable: false,
         },
         // Stored 0/1. `= 1` emits [`RETRIES_LEFT_GUARD`], so it reads the
-        // partial index of the (few) jobs that failed with retries left.
+        // partial index of the (few) jobs that failed with retries left;
+        // `= 0` on its own reads [`NO_RETRIES_LEFT_GUARD`]'s (#4218).
         FieldDecl {
             name: "hasFailedWithRetriesLeft",
             column: "has_failed_with_retries_left",
@@ -171,7 +172,12 @@ pub const JOBS: ResourceDecl = ResourceDecl {
     ],
     prefix_guards: &[],
     seeds: &[],
-    guards: &[OPEN_GUARD, CLOSED_GUARD, RETRIES_LEFT_GUARD],
+    guards: &[
+        OPEN_GUARD,
+        CLOSED_GUARD,
+        RETRIES_LEFT_GUARD,
+        NO_RETRIES_LEFT_GUARD,
+    ],
 };
 
 /// Operators on a NOT NULL time field.
@@ -209,12 +215,35 @@ pub const RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
     field: "hasFailedWithRetriesLeft",
     values: &[1],
     mixed: MixedArms::Whole,
+    sole: false,
     seeks_both_sides: false,
 };
 
 /// The retries-left partial-index predicate: exactly
 /// `RETRIES_LEFT_GUARD.sql(..)` (pinned by `partial_indexes_match_a_guard`).
 pub const RETRIES_LEFT_WHERE: &str = "has_failed_with_retries_left IN (1)";
+
+/// `hasFailedWithRetriesLeft = false` on its own, in key order, also emits
+/// the literal `has_failed_with_retries_left IN (0, 0)`, so its page and its
+/// count read [`NO_RETRIES_LEFT_WHERE`]'s partial index and never walk the
+/// jobs that failed with retries left (#4218). Beside another filter or
+/// under another sort it emits nothing: nearly every job matches it, so that
+/// filter's (or sort's) own index is the better one.
+pub const NO_RETRIES_LEFT_GUARD: LiteralGuard = LiteralGuard {
+    field: "hasFailedWithRetriesLeft",
+    // Twice on purpose: SQLite rewrites a one-element `IN (0)` to `= 0`, which
+    // it then proves from the bound value of `= ?` with no literal term, so
+    // the index would be eligible beside every other filter despite `sole`.
+    // Only the literal term itself implies the two-element list.
+    values: &[0, 0],
+    mixed: MixedArms::Whole,
+    sole: true,
+    seeks_both_sides: false,
+};
+
+/// The no-retries-left partial-index predicate: exactly
+/// `NO_RETRIES_LEFT_GUARD.sql(..)` (pinned by `partial_indexes_match_a_guard`).
+pub const NO_RETRIES_LEFT_WHERE: &str = "has_failed_with_retries_left IN (0, 0)";
 
 /// Stored codes of the open job states (REST `CREATED`, which covers
 /// created and activated jobs).
@@ -230,6 +259,7 @@ pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: OPEN_STATES,
     mixed: MixedArms::Together,
+    sole: false,
     seeks_both_sides: false,
 };
 
@@ -287,6 +317,7 @@ pub const CLOSED_GUARD: LiteralGuard = LiteralGuard {
     field: "state",
     values: CLOSED_STATES,
     mixed: MixedArms::PerValue,
+    sole: false,
     seeks_both_sides: true,
 };
 
@@ -524,6 +555,15 @@ pub const INDEXES: &[IndexDecl] = &[
         // with the older `(key < 0), key` shape rebuilds it at open.
         columns: &["has_failed_with_retries_left", "(key < 0)", "key"],
         where_clause: Some(RETRIES_LEFT_WHERE),
+    },
+    // The flag's other side (#4218). Partial, not one full index over both
+    // values: only a `sole` guard keeps the planner from choosing it over a
+    // selective filter's index.
+    IndexDecl {
+        name: "qx_jobs_no_retries_left",
+        table: "jobs",
+        columns: &["has_failed_with_retries_left", "(key < 0)", "key"],
+        where_clause: Some(NO_RETRIES_LEFT_WHERE),
     },
     IndexDecl {
         name: "qx_jobs_instance_order",
@@ -952,12 +992,6 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
 pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter hasFailedWithRetriesLeft Eq",
-        reason: "`= 0` is outside the `IN (1)` partial index: it scans the history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4218",
-    },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
         shape: "filter lastUpdateTime IsNotNull",

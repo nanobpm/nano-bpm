@@ -90,7 +90,7 @@ fn wait_answer(
 
 /// Every running member holds every instance itself, reads it by key and finds
 /// every process in `processes` by search. (An instance search answers from the
-/// member's own read model, which only the preferred leader has until #4603.)
+/// member's own read model, which by default only the preferred leader has.)
 fn wait_seen(c: &Cluster, what: &str, keys: &[u64], processes: &[&str]) {
     for id in c.running() {
         wait_for(
@@ -200,6 +200,68 @@ fn one_partition_survives_the_loss_of_each_leader() {
     assert_ne!(leader(&c, "a third election"), next);
     keys.extend(create_via_each(&c, "demo"));
     wait_seen(&c, "without the second leader", &keys, &["demo", "later"]);
+    c.assert_running();
+}
+
+/// With `NANOBPMN_READ_MODEL_REPLICAS=voters` (#4603) a voter that is the
+/// preferred leader of nothing has no owned store at all. It still answers
+/// searches completely, also once the only preferred leader is gone.
+#[test]
+fn a_voter_that_owns_nothing_keeps_a_complete_read_model() {
+    let mut c = started_with(&[("NANOBPMN_READ_MODEL_REPLICAS", "voters".to_string())]);
+    c.deploy(0, "kept", &service_task_bpmn("kept"));
+    for id in c.running() {
+        wait_for(
+            &format!("node {id} to complete its store"),
+            Duration::from_secs(120),
+            || {
+                request(c.port(id), "GET", "/metrics", None).is_some_and(|(_, body)| {
+                    body.lines().any(|l| {
+                        l.starts_with("nanobpm_read_model_voter_current{") && l.ends_with(" 1")
+                    })
+                })
+            },
+        );
+    }
+    let mut created = create_via_each(&c, "kept");
+    let ended = work_one(&c, 1, "kept");
+    let assert_found = |c: &Cluster, created: &[u64]| {
+        let holds = |body: &str, keys: &[u64]| {
+            // The first successful answer must be complete.
+            for key in keys {
+                assert!(body.contains(&format!("\"{key}\"")), "no {key} in {body}");
+            }
+            true
+        };
+        let search = "/v2/process-instances/search";
+        wait_answer(c, "POST", search, Some("{}"), |b| holds(b, created));
+        let filter = r#"{"filter":{"state":"COMPLETED"}}"#;
+        wait_answer(c, "POST", search, Some(filter), |b| holds(b, &[ended]));
+        let key = created[0];
+        let definition = {
+            let path = format!("/v2/process-instances/{key}");
+            let (_, body) = request(c.port(1), "GET", &path, None).expect("an answer");
+            let row: serde_json::Value = serde_json::from_str(&body).unwrap();
+            row["processDefinitionKey"].as_str().unwrap().to_string()
+        };
+        // The statistics count in the voter stores, not through the owner.
+        let path = format!("/v2/process-definitions/{definition}/statistics/element-instances");
+        let active = created.len() - 1;
+        wait_answer(c, "POST", &path, Some("{}"), |b| {
+            let stats: serde_json::Value = serde_json::from_str(b).unwrap();
+            let work = stats["items"]
+                .as_array()
+                .and_then(|i| i.iter().find(|e| e["elementId"] == "work").cloned());
+            assert_eq!(work.expect("the task")["active"], active, "{b}");
+            true
+        });
+    };
+    assert_found(&c, &created);
+    c.stop(0);
+    c.wait_converged("a voter that owns nothing to lead");
+    assert_found(&c, &created);
+    created.extend(create_via_each(&c, "kept"));
+    assert_found(&c, &created);
     c.assert_running();
 }
 

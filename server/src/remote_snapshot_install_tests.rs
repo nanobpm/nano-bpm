@@ -238,3 +238,35 @@ async fn a_scrape_reports_the_live_active_backlog() {
     projected(&handle).await;
     assert_eq!(scraped_backlog(&server).await, 1);
 }
+
+/// #4603 (review): the exporter of an owned partition records missing history
+/// only for a snapshot that skipped entries, not for one that adds blank ones.
+#[tokio::test]
+async fn an_owned_store_misses_history_only_after_a_snapshot_that_skipped_entries() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let handle = server.engine_handle_for(PARTITION).expect("hosted");
+    let store = Arc::new(ReadStore::open(None).expect("a store"));
+    rewire_exporter(&server, &handle, store.clone(), Arc::default()).await;
+    handle
+        .with(|j| {
+            j.begin_raft_entry();
+            j.apply_command(Command::DeployProcess(waiting())).is_ok()
+                && j.commit_raft_entry(10, String::new()).is_ok()
+        })
+        .await
+        .then_some(())
+        .expect("entry 10 commits");
+    for (index, state, incomplete) in [(11, r#"{"journaled_index":10}"#, false), (12, "{}", true)] {
+        handle
+            .with(move |j| {
+                let mut snapshot = j.engine_snapshot();
+                snapshot.raft_applied = Some((index, state.to_string()));
+                j.adopt_snapshot_as_base(snapshot, None)
+            })
+            .await
+            .expect("install the snapshot");
+        projected(&handle).await;
+        let recorded = store.history_incomplete().expect("reads");
+        assert_eq!(recorded, incomplete, "a snapshot at entry {index}");
+    }
+}
