@@ -3566,10 +3566,14 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
         .fail_observer_promotion_at
         .lock()
         .expect("probe lock") = Some(2);
-    assert!(matches!(
-        observer.promote_observer(5).await.err(),
-        Some(crate::ObserverPromotionError::Failed { partition: 2, .. })
-    ));
+    let result = observer.promote_observer(5).await;
+    assert!(
+        matches!(
+            result,
+            Err(crate::ObserverPromotionError::Failed { partition: 2, .. })
+        ),
+        "generation 5 must fail at p2, where the failure is injected: {result:?}"
+    );
     *observer
         .rebuild_depth_probe
         .fail_observer_promotion_at
@@ -3654,6 +3658,70 @@ async fn assert_restart_resumes(
             part.raft.shutdown().await.ok();
         }
     }
+}
+
+/// #5061: an observer promotion is one operator command that nothing retries,
+/// so a member whose election is slow (a starved host, a slow disk) must be
+/// waited for. It used to share the short wait of the leader-durable recovery
+/// tick, which does retry, and rolled the whole promotion back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_election_does_not_fail_an_observer_promotion() {
+    let (nodes, _root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS)
+        + std::time::Duration::from_secs(1);
+    *observer
+        .rebuild_depth_probe
+        .stall_election
+        .lock()
+        .expect("probe lock") = Some((0, stall));
+    let started = std::time::Instant::now();
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("a slow election only delays the promotion");
+    assert!(started.elapsed() >= stall, "the election was stalled");
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+}
+
+/// #5061: the same for the seed snapshot every partition needs before the
+/// promotion is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_seed_snapshot_does_not_fail_an_observer_promotion() {
+    let (nodes, _root) = observer_ready_to_promote().await;
+    let observer = nodes[OBSERVER as usize].clone();
+    let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+        + std::time::Duration::from_secs(1);
+    let arm = || {
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *observer
+            .rebuild_depth_probe
+            .pause_promotion
+            .lock()
+            .expect("probe lock") = Some(gate.clone());
+        gate
+    };
+    let at_p0 = arm();
+    let promoting = observer.clone();
+    let promotion = tokio::spawn(async move { promoting.promote_observer(1).await });
+    at_p0.0.notified().await;
+    let at_p1 = arm();
+    at_p0.1.notify_one();
+    // Once p1 is being promoted, p0 leads and has not been snapshotted.
+    at_p1.0.notified().await;
+    let p0 = observer.raft_registry().get(0).expect("p0 is promoted");
+    assert_eq!(p0.raft.metrics().borrow().purged, None);
+    let started = std::time::Instant::now();
+    p0.raft.external_request(move |_| {
+        tokio::task::block_in_place(|| std::thread::sleep(stall));
+    });
+    at_p1.1.notify_one();
+    let report = promotion
+        .await
+        .expect("join")
+        .expect("a slow snapshot only delays the promotion");
+    assert!(started.elapsed() >= stall, "the snapshot was stalled");
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
 }
 
 /// #4231: a first promotion that fails part-way at a HIGH generation, then a

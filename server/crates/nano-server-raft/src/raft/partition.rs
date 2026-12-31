@@ -294,6 +294,12 @@ impl RaftPartition {
         self.published_builds.load(Ordering::SeqCst)
     }
 
+    /// Test hook: the counter of published snapshot builds itself.
+    #[cfg(test)]
+    pub(crate) fn published_builds_for_test(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.published_builds)
+    }
+
     /// Boots a single-voter (RF=1) Raft group for `partition_id` on `node_id`,
     /// backed by `engine`, and initializes it so it elects itself leader. The
     /// returned partition is ready to accept [`propose`](Self::propose).
@@ -1815,12 +1821,12 @@ impl RaftPartition {
         // pre-#2229 deployments), and `trigger().snapshot()` only queues the
         // build. Purging before the new capture is current would let a
         // replica install the stale one.
+        //
+        // Trigger again on every pass (#5061): the core ignores a trigger while
+        // it is building, and a build counts as published before the core hears
+        // that it finished. A single trigger sent in between is lost, and the
+        // build waited for here would never start.
         let builds_before = self.published_builds.load(Ordering::SeqCst);
-        self.raft
-            .trigger()
-            .snapshot()
-            .await
-            .map_err(|e| format!("trigger snapshot: {e}"))?;
         while self.published_builds.load(Ordering::SeqCst) <= builds_before
             || self.compaction_indices().1 < applied
         {
@@ -1828,6 +1834,13 @@ impl RaftPartition {
                 return Err(format!(
                     "a fresh snapshot at index {applied} was not published in time"
                 ));
+            }
+            if self.published_builds.load(Ordering::SeqCst) <= builds_before {
+                self.raft
+                    .trigger()
+                    .snapshot()
+                    .await
+                    .map_err(|e| format!("trigger snapshot: {e}"))?;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

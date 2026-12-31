@@ -210,7 +210,14 @@ impl ServerImpl {
         // below covers whatever happened meanwhile.
         if root.is_some() {
             for (p, _, part) in promoted_parts {
-                if !self.ensure_promotion_seed_snapshot(part, *p).await {
+                if !self
+                    .ensure_promotion_seed_snapshot_within(
+                        part,
+                        *p,
+                        crate::OBSERVER_PROMOTION_WAIT_MS,
+                    )
+                    .await
+                {
                     failed = Some(*p);
                     break;
                 }

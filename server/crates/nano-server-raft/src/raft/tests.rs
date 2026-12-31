@@ -3150,6 +3150,74 @@ async fn a_held_member_replicates_nothing_until_released() {
     follower.raft.shutdown().await.ok();
 }
 
+/// Keeps the core of `raft` handling requests, which go before notifications,
+/// until `stop` is set.
+fn keep_core_on_requests(raft: openraft::Raft<RaftConfig>, stop: Arc<AtomicBool>) {
+    raft.clone().external_request(move |_| {
+        if !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            keep_core_on_requests(raft, stop);
+        }
+    });
+}
+
+/// #5061: a snapshot build that was already running counts as published before
+/// the core hears that it finished. Until then the core ignores a trigger, so
+/// a compaction that asked only once waited for a build nobody had started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let leader = Arc::new(
+        RaftPartition::bootstrap_member(0, 0, engine, Arc::new(NullTransport), None)
+            .await
+            .expect("boot leader"),
+    );
+    let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+    leader
+        .propose(deploy_command(), 1_000)
+        .await
+        .expect("deploy");
+
+    let builds = leader.published_build_count();
+    leader.raft.trigger().snapshot().await.expect("trigger");
+    // Hold the core until the build is published, then keep it on requests.
+    let (published, stop) = (
+        leader.published_builds_for_test(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (raft, stopped) = (leader.raft.clone(), stop.clone());
+    leader.raft.external_request(move |_| {
+        tokio::task::block_in_place(|| {
+            while published.load(Ordering::SeqCst) <= builds {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        keep_core_on_requests(raft, stopped);
+    });
+    assert!(
+        wait_until(10_000, || leader.published_build_count() > builds).await,
+        "the first build is published"
+    );
+    let compacting = leader.clone();
+    let compaction = tokio::spawn(async move { compacting.compact_to_applied(5_000).await });
+    // The compaction triggers its own build while the core is still unaware
+    // that the first one finished.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    stop.store(true, Ordering::SeqCst);
+    compaction
+        .await
+        .expect("join")
+        .expect("the compaction builds its own snapshot");
+    leader.raft.shutdown().await.ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() {
     // #2241: a restarted durable member re-applies its persisted (legacy)
