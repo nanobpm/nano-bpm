@@ -82,7 +82,7 @@ fn spawn_live_exporter(
         sink,
         queued,
         ShardRetention::Off,
-        server.engine.clone(),
+        server.engine.downgrade(),
         server.instances_changed.clone(),
         server.inflight.clone(),
         None,

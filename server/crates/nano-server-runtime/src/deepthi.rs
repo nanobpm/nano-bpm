@@ -466,11 +466,34 @@ impl Drop for DeepthiHandle {
     }
 }
 
+/// Reaches an engine actor without keeping it running (#5177).
+///
+/// The engine's journal owns the sending side of its exporter's queue, so an
+/// exporter with a [`DeepthiHandle`] waits for an engine that waits for the
+/// exporter: neither thread ever ends. Whatever an engine feeds must hold this
+/// instead. It can only submit jobs nobody waits for: once the last handle is
+/// gone the engine ends, and later jobs are dropped with it.
+#[derive(Clone)]
+pub struct WeakDeepthiHandle {
+    mb: Arc<Mailbox>,
+}
+
+impl WeakDeepthiHandle {
+    /// [`DeepthiHandle::spawn_job`], or nothing when the engine has ended.
+    pub fn spawn_job<F>(&self, f: F)
+    where
+        F: FnOnce(&mut Journal) + Send + 'static,
+    {
+        self.mb.push(Priority::High, Box::new(f));
+    }
+}
+
 /// Fires when the engine thread's command loop unwinds — whether by clean
 /// shutdown or (the case we hunt) a **panic inside a command**. Closes and
 /// drains the mailbox, then clears the [`ActorStats::alive`] flag and logs
 /// loudly so a silently-dead single writer can never again masquerade as a
-/// mysterious completion-freeze. The panic's payload/location is captured
+/// mysterious completion-freeze. A clean shutdown is logged at debug level only.
+/// The panic's payload/location is captured
 /// separately by the process-wide panic hook installed in `main`.
 ///
 /// It also DRAINS every still-queued request ([`Mailbox::fail_pending`]): a
@@ -498,13 +521,24 @@ impl Drop for AliveGuard {
         self.mb.fail_pending();
         self.stats.alive.store(false, Ordering::Relaxed);
         let panicking = thread::panicking();
+        let jobs = self.stats.jobs.load(Ordering::Relaxed);
+        if !panicking {
+            // The loop returns only once no handle is left: nobody can reach
+            // this engine, so nothing is down (#5177).
+            tracing::debug!(
+                partition = self.stats.partition,
+                jobs,
+                "engine actor thread ended: its last handle was dropped"
+            );
+            return;
+        }
         tracing::error!(
             partition = self.stats.partition,
-            jobs = self.stats.jobs.load(Ordering::Relaxed),
+            jobs,
             panicking,
             "engine actor thread exited: the single writer for this partition is \
              DOWN — every subsequent create/complete on it will hang forever \
-             (completion-freeze). See the panic hook for the cause if panicking=true."
+             (completion-freeze). See the panic hook for the cause."
         );
     }
 }
@@ -566,6 +600,13 @@ impl DeepthiHandle {
             })
             .expect("spawn engine thread");
         Self { mb, ended }
+    }
+
+    /// A handle that does not keep the engine running.
+    pub fn downgrade(&self) -> WeakDeepthiHandle {
+        WeakDeepthiHandle {
+            mb: Arc::clone(&self.mb),
+        }
     }
 
     /// Keeps every instance end this engine records from now on until the hold
@@ -1155,6 +1196,28 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// #5177: a weak handle reaches a running engine, and does not keep it
+    /// running.
+    #[test]
+    fn a_weak_handle_does_not_keep_the_engine_running() {
+        let handle = DeepthiHandle::spawn(Journal::in_memory(), 0, None);
+        let weak = handle.downgrade();
+        let (ran, seen) = std::sync::mpsc::channel();
+        let again = ran.clone();
+        weak.spawn_job(move |_| ran.send(()).unwrap());
+        seen.recv_timeout(Duration::from_secs(30)).unwrap();
+        let stats = Arc::clone(handle.stats());
+        drop(handle);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while stats.alive.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "the engine thread still runs");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Dropped, not queued for ever: its sender goes with it.
+        weak.spawn_job(move |_| again.send(()).unwrap());
+        assert!(seen.recv().is_err());
+    }
     use crate::journal::Journal;
 
     /// #4020: drives client commands into a saturated actor (each command

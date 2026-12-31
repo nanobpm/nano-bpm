@@ -462,13 +462,15 @@ console-dev: ## Run the console frontend dev server (Vite); proxies /console/api
 run: $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Run the stub server (PORT overrides the default 8080)
 	cd "$(PROJECT_ROOT)/server" && cargo run --bin nanobpm-gateway-rest-server
 
+# nextest, never one `cargo test` process: see AGENTS.md (#5177). It runs no
+# doctests, so those follow.
 .PHONY: server-test
 server-test: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Test the stub server (incl. journal-replay e2e tests)
-	cd "$(PROJECT_ROOT)/server" && cargo test --workspace
+	cd "$(PROJECT_ROOT)/server" && cargo nextest run --workspace && cargo test --workspace --doc
 
 .PHONY: server-test-release
 server-test-release: $(GENERATED_DIR)/Cargo.toml $(CONSOLE_GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Test the stub server with release optimizations (uses the release-test profile to avoid the panic=abort double-compile)
-	cd "$(PROJECT_ROOT)/server" && cargo test --workspace --profile release-test --features nanobpm-gateway-rest-server/console
+	cd "$(PROJECT_ROOT)/server" && cargo nextest run --workspace --cargo-profile release-test --features nanobpm-gateway-rest-server/console && cargo test --workspace --doc --profile release-test --features nanobpm-gateway-rest-server/console
 
 .PHONY: engine-build
 engine-build: ## Build the embeddable BPMN engine-core crate (no Docker, no codegen)

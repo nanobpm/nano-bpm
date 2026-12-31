@@ -251,6 +251,17 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
 - **Scope first, widen last.** Run the crate/test you touched
   (`cargo nextest run -p <crate> <filter>`, `cargo check -p <crate>`) while
   iterating; run the full suite once, at the end.
+- **Run the server suite with `cargo nextest run`, never as one `cargo test`
+  process** (#5177). nextest runs each test in its own process, as CI does, so
+  whatever a test leaves behind ends with it. `cargo test` runs the
+  ~2,400 unit tests of `nanobpm-gateway-rest-server` in one process, where
+  leftover threads and engines add up: a leak once took that process past
+  12 GB and 7,000 threads, and a 52-minute run was killed at its memory limit
+  without a result. `cargo test -p <crate> <filter>` is fine for a few tests, and
+  `cargo test --doc` for doctests, which nextest does not run. A dropped
+  server must release its threads and stores
+  (`server/src/server_release_tests.rs`): a thread that an engine or the read
+  model feeds holds a weak handle to it, never a strong one.
 - **Keep the full log.** Write long output to a file and read the end
   (`cargo nextest run > /tmp/test.log 2>&1; echo "exit $?"; tail -40 /tmp/test.log`)
   rather than `| tail`, so a failure can be inspected without re-running.
@@ -267,9 +278,9 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   name fails with `package ID specification … did not match any packages`.
 - **Anything that may outlast the bash timeout (e.g. nano-coder's 1800 s) goes
   through the harness `process` tool, not one blocking bash call.** That covers
-  any full-workspace build or test (`cargo test --workspace`, a cold `server`
+  any full-workspace build or test (`cargo nextest run --workspace`, a cold `server`
   build, a full `cargo nextest run`). Start it with `process` `start`
-  (`cd server && cargo test --workspace > /tmp/test.log 2>&1`), then poll with
+  (`cd server && cargo nextest run --workspace > /tmp/test.log 2>&1`), then poll with
   `wait_for` (a short `interval`, e.g. `until` on the exit) or `process` `tail`
   — each poll produces output, so the idle watchdog stays fed, unlike a bare
   `sleep`. Read the log file at the end.
