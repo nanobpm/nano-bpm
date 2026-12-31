@@ -361,6 +361,7 @@ jobs:
               - 'server/tests/downgrade_refusal_e2e.rs'
               # Upgrade through a standby from the previous release (#4335).
               - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/tests/standby_go_live/**'
               - 'server/src/standby.rs'
               - 'server/src/standby/**'
               - 'server/tests/support/tls_cluster.rs'
@@ -369,6 +370,7 @@ jobs:
               - 'server/crates/nano-server-net/src/cluster_link.rs'
               # Go-live from an older source (#4568).
               - 'server/tests/standby_go_live_e2e.rs'
+              - 'server/tests/standby_go_live/**'
               - 'server/src/standby.rs'
               - 'server/src/standby/**'
               - 'server/crates/nano-server-runtime/src/takeover.rs'

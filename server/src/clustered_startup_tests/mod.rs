@@ -20657,16 +20657,33 @@ async fn rf3_transfer_leadership_polling(
             // election triggered from a stale view may still be queued in the
             // target's core, and running it deposes the target. The core
             // handles its queue in order and only this loop adds elections,
-            // so its answer comes after the last of them.
-            let part = nodes[to].raft_registry().get(p).expect("target hosts it");
-            let led_term = part.raft.with_raft_state(|s| {
-                (s.server_state == openraft::ServerState::Leader)
-                    .then(|| s.vote_ref().leader_id().term)
-            });
-            let led_term = tokio::time::timeout_at(deadline.into(), led_term)
-                .await
-                .expect("the target's core answers before the deadline")
-                .expect("the target's core is running");
+            // so its answer comes after the last of them. A peer's own timer
+            // may also have started an election just before it was held back
+            // (#5077), so each peer's core must still vote for the target too.
+            let mut led_term = None;
+            for (i, n) in nodes.iter().enumerate() {
+                let part = n.raft_registry().get(p).expect("every member hosts it");
+                let vote = part
+                    .raft
+                    .with_raft_state(|s| (s.server_state, *s.vote_ref()));
+                let (state, vote) = tokio::time::timeout_at(deadline.into(), vote)
+                    .await
+                    .expect("the member's core answers before the deadline")
+                    .expect("the member's core is running");
+                let term = vote.leader_id().term;
+                let for_target = vote.is_committed() && vote.leader_id().node_id == to as u64;
+                let holds = for_target
+                    && if i == to {
+                        state == openraft::ServerState::Leader
+                    } else {
+                        led_term.is_none_or(|led| led == term)
+                    };
+                if !holds {
+                    led_term = None;
+                    break;
+                }
+                led_term = Some(term);
+            }
             if led_term.is_some()
                 && views
                     .iter()

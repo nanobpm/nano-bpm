@@ -1226,6 +1226,20 @@ test("testSourcePath: an inferred cargo integration test finds its source (#2680
   assert.equal(testSourcePath(inferredIdentity(t, excerpt), ["server/tests/upgrade_e2e.rs"]), "server/tests/upgrade_e2e.rs");
 });
 
+test("inferredIdentity: a cargo panic in a module below tests/ is an integration test (#4733)", () => {
+  const inferred = (at) => {
+    const log = [`thread 'crash::dies' (1) panicked at ${at}:10:9:`, "test crash::dies ... FAILED"].join("\n");
+    const [t] = parseLog(log);
+    return { t, excerpt: failureExcerpt(log, t), file: inferredIdentity(t, failureExcerpt(log, t)).file };
+  };
+  const { t, excerpt, file } = inferred("tests/standby_go_live/harness/node.rs");
+  assert.equal(file, "tests/standby_go_live/harness/node.rs");
+  assert.equal(classify(t, ["server/src/main.rs"], { excerpt }).intermittent, true, "no crate root holds it");
+  assert.equal(classify(t, ["server/tests/standby_go_live/harness/node.rs"], { excerpt }).intermittent, false);
+  // Unit tests, although their directory is called `tests`.
+  for (const at of ["src/raft/tests/crash.rs", "crates/x/src/raft/tests/sub/crash.rs"]) assert.equal(inferred(at).file ?? null, null, at);
+});
+
 // #2680 review: one identity per test, and an ambiguous match fails closed.
 test("a test reported under different identities in JUnit and the log maps to one identity", () => {
   const xml = `<testsuites><testsuite name="/home/runner/work/r/r/scripts/guard.test.mjs"><testcase name="guard rejects x" file="/home/runner/work/r/r/scripts/guard.test.mjs"><failure/></testcase></testsuite></testsuites>`;
