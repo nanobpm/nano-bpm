@@ -169,13 +169,15 @@ macro_rules! agent_desc_index {
 }
 
 /// A partial index of the completed agents only (#4476), in the page order of
-/// a sort on `lead` (or of the key alone).
+/// a sort on `lead` (or of the key alone). The trailing completion date makes
+/// it covering: the partial predicate proves the date is set, not that it
+/// passes the bound, and the date sits behind the wide prompt columns.
 macro_rules! agent_completed_index {
     ($name:literal, $($lead:literal),*) => {
         IndexDecl {
             name: $name,
             table: "agent_instances",
-            columns: &[$($lead,)* "(agent_instance_key < 0)", "agent_instance_key"],
+            columns: &[$($lead,)* "(agent_instance_key < 0)", "agent_instance_key", "completion_date_ms"],
             where_clause: Some("completion_date_ms IS NOT NULL"),
         }
     };
@@ -1073,6 +1075,43 @@ mod tests {
                 "{field} floor (running agents first: {running_first})"
             );
         }
+    }
+
+    /// #4476: phase 1 of every date filter, under every admitted sort and
+    /// direction, reads index entries only. A plan that is page-bounded but
+    /// not covering fetches the wide table row of each entry it tests.
+    ///
+    /// The exception is a floor on a NOT NULL date. Every row passes it, so
+    /// the rows it fetches are the page's own, which phase 2 reads anyway;
+    /// covering it would put `lastUpdatedDate` in more indexes that every
+    /// agent update maintains.
+    #[test]
+    fn date_filters_read_no_table_rows_in_phase_one() {
+        let store = store_with(&rows());
+        let mut uncovered = Vec::new();
+        for p in predicates()
+            .iter()
+            .filter(|p| p.field.ends_with("Date") && (p.field == "completionDate" || !is_floor(p)))
+        {
+            for sort in sorts() {
+                let spec = QuerySpec {
+                    predicates: vec![p.clone()],
+                    sort: sort.into_iter().collect(),
+                    limit: 50,
+                    ..QuerySpec::default()
+                };
+                let plan = store
+                    .with_read_conn(|c| explain_spec(c, &AGENT_INSTANCES, &spec))
+                    .unwrap();
+                if plan
+                    .iter()
+                    .any(|l| l.contains("agent_instances") && !l.contains("COVERING INDEX"))
+                {
+                    uncovered.push(format!("{p:?} {:?}: {plan:?}", spec.sort));
+                }
+            }
+        }
+        assert!(uncovered.is_empty(), "{}", uncovered.join("\n"));
     }
 
     /// An existing store opened by a build without the #3887 agent-instance
