@@ -26,6 +26,34 @@ use crate::raft_net::BoxFuture;
 /// a snapshot of the partition first, which its leader makes on request.
 const PARTITION_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Debug hook: names a file with one line, `start <step>` or `finish <step>`, where
+/// the step is a [`GrowStep`] as JSON. While the file says so, the runner waits
+/// before it does that step, or after the step took effect and before the layout
+/// says so. The grow harness kills members there. Unset by default; never set it
+/// in production.
+pub const DEBUG_PARK_STEP_ENV: &str = "NANOBPMN_DEBUG_PARK_LAYOUT_STEP";
+
+/// The log line once the runner waits there. The content of the file follows.
+pub const DEBUG_STEP_PARKED_LINE: &str = "debug: layout change parked at ";
+
+async fn debug_park(point: &str, step: GrowStep) {
+    let Some(file) = std::env::var_os(DEBUG_PARK_STEP_ENV).filter(|f| !f.is_empty()) else {
+        return;
+    };
+    let here = format!(
+        "{point} {}",
+        serde_json::to_string(&step).unwrap_or_default()
+    );
+    let mut parked = false;
+    while std::fs::read_to_string(&file).is_ok_and(|asked| asked.trim() == here) {
+        if !parked {
+            tracing::warn!("{DEBUG_STEP_PARKED_LINE}{here}");
+            parked = true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The copies of a partition, as its leader has them committed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,8 +195,10 @@ impl LayoutGroup {
             && let Some(change) = &layout.change
             && let Some(step) = layout.next_step()
         {
+            debug_park("start", step).await;
             match self.run_step(raft, &layout, change, step).await {
                 Ok(Progress::Finished(copies)) => {
+                    debug_park("finish", step).await;
                     let entry = LayoutEntry::StepFinished {
                         change: change.id,
                         step,

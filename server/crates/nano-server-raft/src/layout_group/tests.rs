@@ -685,3 +685,13 @@ fn every_choice_of_first_voters_is_accepted() {
     }
     assert!(made > 0);
 }
+
+/// #4337: a finished step answers `null`, which the peer link carries as a frame
+/// without a body. That is a success.
+#[test]
+fn an_answer_without_a_body_is_a_success() {
+    let answer = |status, body| read_answer(1, PeerResult { status, body });
+    assert_eq!(answer(200, None), Ok(Value::Null));
+    assert_eq!(answer(200, Some(json!(1))), Ok(json!(1)));
+    assert!(answer(503, None).is_err());
+}

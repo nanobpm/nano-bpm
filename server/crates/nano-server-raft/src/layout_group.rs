@@ -74,7 +74,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::peer::PeerSet;
+use crate::peer::{PeerResult, PeerSet};
 use crate::raft::NodeId;
 use crate::raft_net::{
     BoxFuture, MIN_CLUSTER_WS_MESSAGE_BYTES, MIN_RPC_PAYLOAD_BYTES, TransportError,
@@ -87,7 +87,7 @@ mod store;
 
 use change::GROWN_VOTERS;
 pub use change::{Copies, LayoutChange, StartedStep};
-pub use runner::{ChangeRequest, PartitionMembers, PartitionStep, PartitionView};
+pub use runner::{DEBUG_PARK_STEP_ENV, DEBUG_STEP_PARKED_LINE, ChangeRequest, PartitionMembers, PartitionStep, PartitionView};
 pub use store::{
     DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_FILE, LAYOUT_MILESTONES, LayoutStore,
 };
@@ -635,6 +635,16 @@ pub trait LayoutTransport: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Value, String>>;
 }
 
+/// The answer in a frame. The frame has no body for an answer that says nothing
+/// more than that it is done: JSON `null` and "no body" are the same there.
+fn read_answer(target: u32, answer: PeerResult) -> Result<Value, String> {
+    let body = answer.body.unwrap_or_default();
+    match answer.status {
+        200 => Ok(body),
+        status => Err(format!("member {target} answered {status}: {body}")),
+    }
+}
+
 impl LayoutTransport for PeerSet {
     fn request(
         &self,
@@ -655,13 +665,7 @@ impl LayoutTransport for PeerSet {
                     .layout_group(request, timeout)
                     .await
                     .map_err(|e| format!("member {target}: {e:?}"))?;
-                match (answer.status, answer.body) {
-                    (200, Some(body)) => Ok(body),
-                    (status, body) => Err(format!(
-                        "member {target} answered {status}: {}",
-                        body.unwrap_or_default()
-                    )),
-                }
+                read_answer(target, answer)
             };
             tokio::time::timeout(timeout, send)
                 .await
