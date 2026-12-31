@@ -4273,7 +4273,10 @@ async fn fence_all_journals(node: &ServerImpl) {
 async fn engine_fingerprint(node: &ServerImpl) -> Vec<String> {
     let mut out = Vec::new();
     for h in node.engine.all() {
-        out.push(h.with(|j| format!("{:?}", j.engine_snapshot())).await);
+        out.push(
+            h.with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+                .await,
+        );
     }
     out
 }
@@ -4351,13 +4354,17 @@ async fn fenced_sibling_refuses_replicated_deployment_install() {
             j.abort_raft_entry();
         })
         .await;
-    let before = sibling.with(|j| format!("{:?}", j.engine_snapshot())).await;
+    let before = sibling
+        .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+        .await;
     let outcome = node1
         .install_replicated_deployment(demo_deployment_events().await, None)
         .await;
     assert!(matches!(outcome, Err((503, _))), "{outcome:?}");
     assert_eq!(
-        sibling.with(|j| format!("{:?}", j.engine_snapshot())).await,
+        sibling
+            .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+            .await,
         before
     );
 }
@@ -4435,7 +4442,7 @@ async fn raft_tick_with_empty_registry_journals_nothing() {
                         assert!(activated_jobs(j) > 0, "seed leased a job");
                         assert!(!j.engine().message_correlation_ack_required());
                         assert!(!j.engine().message_correlation_ack_v2_required());
-                        format!("{:?}", j.engine_snapshot())
+                        format!("{:?}", replicated_part(j.engine_snapshot()))
                     })
                     .await,
                 );
@@ -18681,6 +18688,15 @@ async fn raft_job_completion_converges(
     }
 }
 
+/// The part of a snapshot every replica agrees on: each drops the ended
+/// elements (#4957) once it hears they are projected, on its own schedule.
+fn replicated_part(
+    mut snapshot: nanobpmn_engine_core::EngineSnapshot,
+) -> nanobpmn_engine_core::EngineSnapshot {
+    snapshot.state.ended_elements = Default::default();
+    snapshot
+}
+
 /// #1954 review: a resource deletion reaches every other partition only
 /// through that partition's own Raft log. A follower of partition 1 that
 /// is DOWN while partition 1 commits a `CreateInstance` of the definition
@@ -18876,6 +18892,7 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
 
     // Replicas keep the ended instance until its owner (node 1) reports it
     // projected (#4517); the retirement round then reaps it on all of them.
+    // So it does with the ended elements they kept for a snapshot (#4957).
     let mut resident = usize::MAX;
     for _ in 0..500 {
         nodes[1].run_retirement_digest().await;
@@ -18884,7 +18901,10 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
             resident += node
                 .engine_handle_for(1)
                 .expect("RF3 hosts p1 everywhere")
-                .with(|j| j.engine().state().instances.len())
+                .with(|j| {
+                    let state = j.engine().state();
+                    state.instances.len() + state.ended_elements.len()
+                })
                 .await;
         }
         if resident == 0 {
@@ -18914,7 +18934,8 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
                 (
                     state.deleted_resources.contains_key(&definition)
                         && state.process_by_key(definition).is_none(),
-                    serde_json::to_vec(&j.engine().snapshot()).expect("snapshot encodes"),
+                    serde_json::to_vec(&replicated_part(j.engine().snapshot()))
+                        .expect("snapshot encodes"),
                 )
             })
             .await;
@@ -23134,17 +23155,24 @@ async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
     }
     assert_eq!(node0.voter_stores_current().await, Ok(()));
     // A replica that changed while the read waited: the applied position came
-    // from another engine or another log than the one the store follows.
-    let retired: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
-        node.raft.remove_for_test(0);
+    // from another engine or another log than the one the store follows. Only
+    // partition 0's own proof changes its replica: another partition's can end
+    // while partition 0 is still in its fence, which then refuses instead.
+    type Replace = Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
+    let retired: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.raft.remove_for_test(p);
+        }
     });
-    let promoted: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
-        node.promotion_epoch
-            .lock()
-            .expect("not poisoned")
-            .entry(0)
-            .or_insert((0, 0))
-            .0 += 1;
+    let promoted: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.promotion_epoch
+                .lock()
+                .expect("not poisoned")
+                .entry(p)
+                .or_insert((0, 0))
+                .0 += 1;
+        }
     });
     for replace in [promoted, retired] {
         let refused = voter_read::VOTER_READ_BEFORE_RECHECK

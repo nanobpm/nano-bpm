@@ -130,8 +130,9 @@ const SLOW_ELECTIONS: [(&str, &str); 2] = [
     ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
     (ELECTION_MAX_ENV, "20000"),
 ];
-/// How many election rounds a wait for a leader allows for: a split vote costs
-/// one round, so a single one must not use up the wait (#5126).
+/// How many election rounds a wait for a leader allows for. A split vote costs
+/// one round, and so does a peer with a shorter log that campaigns first and
+/// loses, so a single lost round must not use up the wait (#5126).
 const ELECTION_ROUNDS: u32 = 5;
 
 /// Log line a new member writes when it refuses an old peer because the
