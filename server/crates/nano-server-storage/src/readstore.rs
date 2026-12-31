@@ -547,6 +547,10 @@ pub struct ExportSignals {
     /// Held while the orphan sweep retires rows of the shard and counts them,
     /// so no pause is acknowledged in between (#4988 review).
     retiring: std::sync::Mutex<()>,
+    /// Pause acknowledgements that found a retirement under way, so a test can
+    /// wait for one.
+    #[cfg(any(test, feature = "test-hooks"))]
+    acks_blocked: std::sync::atomic::AtomicUsize,
 }
 
 impl ExportSignals {
@@ -577,9 +581,25 @@ impl ExportSignals {
     /// Acknowledges hard-pause `revision` as in effect (monotonic), after a
     /// retirement already admitted has ended.
     pub fn ack_paused(&self, revision: u64) {
-        let _none_retiring = self.retiring.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::TryLockError::{Poisoned, WouldBlock};
+        let _none_retiring = match self.retiring.try_lock() {
+            Ok(guard) => guard,
+            Err(Poisoned(e)) => e.into_inner(),
+            Err(WouldBlock) => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                self.acks_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.retiring.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         self.paused_ack
             .fetch_max(revision, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// How many pause acknowledgements found a retirement under way.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn acks_blocked(&self) -> usize {
+        self.acks_blocked.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

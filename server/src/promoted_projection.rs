@@ -1013,17 +1013,29 @@ mod tests {
         let shard = server.store.shard_for_partition(0).unwrap();
         let signals = server.store.export_signals(0).unwrap();
         let candidates = server.store.orphan_suspects(&|k| k == key);
-        let mut acked_while_counting = None;
+        let mut while_counting = None;
         std::thread::scope(|s| {
             let scanned = candidates.of_shard(&shard).unwrap();
             let retired = scanned.retire(&BTreeSet::new(), None, |_| {
                 s.spawn(|| signals.ack_paused(1));
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                acked_while_counting = Some(signals.paused_ack());
+                // Until the acknowledgement has met the retirement, or gone
+                // past it.
+                let started = std::time::Instant::now();
+                while signals.acks_blocked() == 0
+                    && signals.paused_ack() == 0
+                    && started.elapsed().as_secs() < 30
+                {
+                    std::thread::yield_now();
+                }
+                while_counting = Some((signals.acks_blocked(), signals.paused_ack()));
             });
             assert_eq!(retired, 1);
         });
-        assert_eq!(acked_while_counting, Some(0));
+        assert_eq!(
+            while_counting,
+            Some((1, 0)),
+            "(blocked, acknowledged): the acknowledgement did not wait"
+        );
         assert_eq!(signals.paused_ack(), 1);
     }
 
