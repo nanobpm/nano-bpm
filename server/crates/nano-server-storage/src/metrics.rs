@@ -750,7 +750,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
             "Time one exported batch spent in each projection stage, by partition (#4571): \
              queue (queued to taken by the exporter), trace_ingest, lock_wait (write lock and \
              connection), apply, commit (including any WAL auto-checkpoint), after (archive \
-             retractions and correlation write-through), capture (paced archive capture) \
+             retractions and correlation write-through), capture (one hold of the archive worker) \
              and prune. The stage whose sum grows names where a lagging partition waits.",
         )
         .buckets(vec![
