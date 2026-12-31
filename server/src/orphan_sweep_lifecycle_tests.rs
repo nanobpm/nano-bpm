@@ -54,6 +54,7 @@ fn wrongly_retire(server: &ServerImpl, key: Key) {
         &candidates,
         &std::collections::BTreeSet::new(),
         &scope,
+        &|_| (),
     );
     assert_eq!(n, 1, "the running instance is wrongly retired");
     assert_eq!(state(server, key), Some(S::Completed));
@@ -196,4 +197,106 @@ async fn running_instances_survive_restart_delayed_recovery_and_rebuild_and_comp
             "completed {k} was reactivated"
         );
     }
+}
+
+/// #4988: while the sweep waits for the read model, first for the shared
+/// connection to read its suspects and then for the write lock to retire them,
+/// the runtime's only worker keeps running other tasks. In both phases the
+/// blocking pool has no thread left to take that worker over.
+#[test]
+fn a_sweep_waiting_for_the_read_model_stops_no_other_task() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = rt
+        .block_on(rt.spawn(async {
+            let server = crate::subscription_placement_tests::single_node_multi_partition();
+            assert_eq!(server.reconcile_orphans_once().await, 0);
+            server
+        }))
+        .unwrap();
+    let (probe, uses_read_model) = channel();
+    *server.sweep_uses_read_model_for_test.lock().unwrap() = Some(probe);
+    // Only from here on would a wait for the read model show on the worker.
+    let sweep_reaches_read_model = || {
+        uses_read_model
+            .recv_timeout(Duration::from_secs(30))
+            .is_ok()
+    };
+    let shard = server.store.shard_for_partition(0).unwrap();
+    let (write, connection) = (shard.hold_write_lock(), shard.hold_connection());
+
+    // Queues a job that keeps the pool's only thread until `free` is dropped,
+    // and reports when it has started.
+    let fill_pool = || {
+        let (free, busy) = channel::<()>();
+        let (started, has_started) = channel();
+        rt.spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = busy.recv();
+        });
+        (free, has_started)
+    };
+    // Whether the worker runs other tasks, and the sweep waits for no lock on
+    // it: with the pool full, that wait could only be on the worker.
+    let worker_is_free = || {
+        let responsive = (0..100).all(|_| {
+            let (ran, other) = channel();
+            rt.spawn(async move { ran.send(()) });
+            std::thread::sleep(Duration::from_millis(5));
+            other.recv_timeout(Duration::from_secs(10)).is_ok()
+        });
+        responsive && shard.lock_waiters() == 0
+    };
+    let sweep_waits = || {
+        let started = std::time::Instant::now();
+        while shard.lock_waiters() == 0 && started.elapsed().as_secs() < 30 {
+            std::thread::yield_now();
+        }
+        shard.lock_waiters() > 0
+    };
+
+    let (free, has_started) = fill_pool();
+    let pool_full = has_started.recv_timeout(Duration::from_secs(30)).is_ok();
+    let sweep = rt.spawn({
+        let server = server.clone();
+        async move { server.reconcile_orphans_once().await }
+    });
+    let read_reached = sweep_reaches_read_model();
+    let free_while_reading = pool_full && worker_is_free();
+    drop(free);
+    let read_waited = sweep_waits();
+
+    // The next job in the pool's queue fills it again as soon as the suspects
+    // are read, so before the sweep can queue their retirement.
+    let (free, has_started) = fill_pool();
+    drop(connection);
+    let pool_full = has_started.recv_timeout(Duration::from_secs(30)).is_ok();
+    let retire_reached = sweep_reaches_read_model();
+    let free_while_retiring = pool_full && worker_is_free();
+    drop(free);
+    let retire_waited = sweep_waits();
+
+    drop(write);
+    assert_eq!(rt.block_on(sweep).unwrap(), 0);
+    assert!(
+        read_reached && retire_reached,
+        "the sweep did not reach the read model with the pool full"
+    );
+    assert!(
+        free_while_reading,
+        "reading the suspects blocked the worker"
+    );
+    assert!(read_waited, "the sweep never waited for the connection");
+    assert!(
+        free_while_retiring,
+        "retiring the orphans blocked the worker"
+    );
+    assert!(retire_waited, "the sweep never waited for the write lock");
 }

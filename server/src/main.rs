@@ -1872,6 +1872,10 @@ type DurableHandoffReceivers = std::collections::HashMap<
     ),
 >;
 
+/// Told each time the orphan sweep is about to use the read model.
+#[cfg(test)]
+type SweepProbe = Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>>;
+
 /// A closure a test seam runs once.
 #[cfg(test)]
 type TestHook = Box<dyn FnOnce() + Send>;
@@ -2519,6 +2523,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#4988): when set, the orphan sweep reports each time it is
+    /// about to use the read model, first to read its suspects and then to
+    /// retire the orphans.
+    #[cfg(test)]
+    sweep_uses_read_model_for_test: SweepProbe,
     /// Test-only: fails partition 0's read barrier, so an in-request
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
@@ -2907,8 +2916,13 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled =
-            store.reconcile_orphaned_active_scoped(&reconcile_candidates, &live_keys, &collected);
+        // The gauge is seeded from the reconciled rows below.
+        let reconciled = store.reconcile_orphaned_active_scoped(
+            &reconcile_candidates,
+            &live_keys,
+            &collected,
+            &|_| (),
+        );
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -3388,6 +3402,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            sweep_uses_read_model_for_test: SweepProbe::default(),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -5651,7 +5667,9 @@ fn restore_then_publish(
     restored
 }
 
-fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
+/// Returns what this call moved the gauge by, which saturation makes smaller
+/// than `delta`. Two loads around the call would count other writers too.
+fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) -> i64 {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
         let next = if delta >= 0 {
@@ -5660,7 +5678,10 @@ fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
             cur.saturating_sub(delta.unsigned_abs() as usize)
         };
         match gauge.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => {
+                let moved = i64::try_from(next.abs_diff(cur)).unwrap_or(i64::MAX);
+                return if delta >= 0 { moved } else { -moved };
+            }
             Err(observed) => cur = observed,
         }
     }
@@ -27689,6 +27710,19 @@ impl ServerImpl {
         (live, resident, collected)
     }
 
+    #[cfg(test)]
+    fn report_sweep_uses_read_model(&self) {
+        let probe = self.sweep_uses_read_model_for_test.lock();
+        if let Some(probe) = &*probe.unwrap_or_else(|e| e.into_inner()) {
+            let _ = probe.send(());
+        }
+    }
+
+    /// One pass of the orphan sweep; returns how many rows it retired.
+    ///
+    /// It reads and writes the read model on the blocking pool, never on an
+    /// async worker: a projection may hold the store for minutes, and a member
+    /// with one worker would answer nothing meanwhile (#4988).
     async fn reconcile_orphans_once(&self) -> usize {
         if !orphan_sweep_admitted(
             self.orphan_sweep_authoritative.load(Ordering::Relaxed),
@@ -27719,9 +27753,21 @@ impl ServerImpl {
             self.collect_hosted_live_sets(want_resident).await;
         // #4311: page the SQLite Active rows and keep only those this first
         // live set does not hold, never the whole active backlog.
-        let mut sqlite_candidates = self
-            .store
-            .orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
+        let store = Arc::clone(&self.store);
+        #[cfg(test)]
+        self.report_sweep_uses_read_model();
+        let suspects = tokio::task::spawn_blocking(move || {
+            let suspects = store.orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
+            (suspects, live, resident, collected)
+        });
+        let mut sqlite_candidates;
+        (sqlite_candidates, live, resident, collected) = match suspects.await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "read-model reconcile: reading the suspects failed");
+                return 0;
+            }
+        };
         // #3106: a suspect may be a row a concurrent snapshot adoption inserted
         // after that live set (a new running instance), so suspects are judged
         // only by a live set captured AFTER them. No suspect, no second capture.
@@ -27764,20 +27810,26 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let (promoted_reconciled, static_reconciled) =
-            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
-        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
+        let live_count = live.len();
+        let server = self.clone();
+        #[cfg(test)]
+        self.report_sweep_uses_read_model();
+        // The gauge follows in the same job, so a sweep dropped while it waits
+        // cannot retire rows without counting them.
+        let retired = tokio::task::spawn_blocking(move || {
+            server.retire_orphans(sqlite_candidates, &live, &collected)
+        });
+        let reconciled = match retired.await {
+            Ok(reconciled) => reconciled,
+            Err(error) => {
+                tracing::warn!(%error, "read-model reconcile: retiring the orphans failed");
+                return 0;
+            }
+        };
         if reconciled > 0 {
-            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
-            inflight_saturating_add_signed(
-                &self.inflight,
-                // Promoted retirements already went through their gauge
-                // fences in `reconcile_orphans_split` (#3732 review).
-                reconcile_inflight_delta(adjusts, static_reconciled),
-            );
             tracing::info!(
                 reconciled,
-                live = live.len(),
+                live = live_count,
                 "read-model reconcile: retired orphaned Active rows (runtime sweep)"
             );
         }
@@ -36373,6 +36425,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // nodes (and over time) exposes it.
     let progress = raft_progress_rows(server).await;
     body.push_str(&render_raft_progress(&progress));
+    body.push_str(&crate::raft::append_timeouts_prometheus_text());
 
     // Observer replication lag (ADR 0072, #3591), from the leader's openraft
     // replication metrics.

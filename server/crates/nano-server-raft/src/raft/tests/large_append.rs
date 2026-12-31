@@ -20,8 +20,17 @@ const HELD: Duration = Duration::from_secs(5);
 /// the CPUs, so no shorter time tells a slow host from a defect (#5049).
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// What happens to a request from or to an isolated member.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// It fails at once.
+    Refused,
+    /// It is never answered.
+    Unanswered,
+}
+
 /// The members whose traffic is dropped, in both directions.
-type Isolated = Arc<Mutex<BTreeSet<NodeId>>>;
+type Isolated = Arc<Mutex<BTreeMap<NodeId, Cut>>>;
 
 /// The transport of member `from`.
 struct Link {
@@ -39,12 +48,15 @@ impl RaftTransport for Link {
     ) -> futures_util::future::BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
         let cut = {
             let isolated = self.isolated.lock().expect("isolated");
-            isolated.contains(&self.from) || isolated.contains(&target)
+            [self.from, target]
+                .iter()
+                .find_map(|id| isolated.get(id).copied())
         };
-        if cut {
-            return Box::pin(async { Err(TransportError("isolated".into())) });
+        match cut {
+            Some(Cut::Refused) => Box::pin(async { Err(TransportError("isolated".into())) }),
+            Some(Cut::Unanswered) => Box::pin(std::future::pending()),
+            None => self.cluster.send(target, partition, req),
         }
-        self.cluster.send(target, partition, req)
     }
 }
 
@@ -263,7 +275,11 @@ impl Group {
     }
 
     fn isolate(&self, id: NodeId) {
-        self.isolated.lock().expect("isolated").insert(id);
+        self.cut(id, Cut::Refused);
+    }
+
+    fn cut(&self, id: NodeId, how: Cut) {
+        self.isolated.lock().expect("isolated").insert(id, how);
     }
 
     fn reconnect(&self, id: NodeId) {
@@ -789,5 +805,76 @@ async fn a_leader_keeps_its_leadership_with_one_follower_cut_off_during_its_appe
     // Member 2 campaigned alone, so its higher term may cost an election now.
     group.reconnect(2);
     group.assert_same_state(&["p", "held", "cut"], &[]).await;
+    group.stop().await;
+}
+
+/// Every AppendEntries request of the replication that is not answered in time
+/// is counted by its kind, a heartbeat sent during a log read included: that
+/// one is reported in no other way than a log line.
+///
+/// The counters are shared by every Raft group of the process, so the test runs
+/// itself in a child process, where no other test can count a timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unanswered_append_requests_are_counted() {
+    const CHILD: &str = "NANO_TEST_APPEND_TIMEOUTS_CHILD";
+    const NAME: &str = "raft::tests::large_append::unanswered_append_requests_are_counted";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([NAME, "--exact"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the child");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        // A child that found no test of this name succeeds too.
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{}\n{stdout}\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let group = boot_group("4988-timeouts").await;
+    let (heartbeats, _) = openraft::append_entries_timeouts();
+    group.cut(1, Cut::Unanswered);
+    let more_heartbeats = |than: u64| openraft::append_entries_timeouts().0 >= than + 2;
+    group
+        .wait_for(|| more_heartbeats(heartbeats), "idle heartbeats time out")
+        .await;
+
+    // Both replication tasks wait for the entry, so they send no other request.
+    let reads = append_gate::hold_reads(&group.dirs[0]);
+    let proposal = group.propose(0, deploy_command());
+    group
+        .wait_for(|| reads.waiting() == 2, "the replication reads are held")
+        .await;
+    let (heartbeats, _) = openraft::append_entries_timeouts();
+    group
+        .wait_for(
+            || more_heartbeats(heartbeats),
+            "heartbeats during the log read time out",
+        )
+        .await;
+
+    // No request with the entry is sent before the reads are released.
+    let (_, entries) = openraft::append_entries_timeouts();
+    drop(reads);
+    group
+        .wait_for(
+            || openraft::append_entries_timeouts().1 > entries,
+            "a request with the entry times out",
+        )
+        .await;
+    proposal
+        .await
+        .expect("join")
+        .expect("the other two members commit");
+    let text = append_timeouts_prometheus_text();
+    for kind in ["heartbeat", "entries"] {
+        let series = format!("nanobpm_raft_append_timeouts_total{{kind=\"{kind}\"}} ");
+        let value = text.lines().find_map(|l| l.strip_prefix(&series));
+        assert!(value.is_some_and(|v| v != "0"), "{kind} in:\n{text}");
+    }
     group.stop().await;
 }
