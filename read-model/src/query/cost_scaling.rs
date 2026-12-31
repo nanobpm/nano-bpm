@@ -31,6 +31,7 @@ use super::read::{
     ReadOptions, RowBudget, count_matching_capped_stats, count_matching_stats, exact_where,
     select_page,
 };
+use super::step_budget::{STEP_GRANULARITY, STEPS_PER_ROW};
 
 /// Rows every filter shape matches (the fixed matching set).
 pub const MATCHING: usize = 20;
@@ -182,6 +183,15 @@ pub struct CostGap {
 /// Non-matching rows of the small fixture (the large one holds four times
 /// as many).
 pub const HISTORY: usize = 250;
+
+/// The fewest non-matching rows a shape that a sparse filter may drive is
+/// measured over. Its page first tries the ordinary plan for one granule of
+/// VM steps ([`trial_steps`](super::negation::trial_steps)), and only then
+/// pays for the driven read. A history that fits the trial would compare a
+/// read before that one step up with a read after it. A walk spends at least
+/// two steps a row, so this many rows never fit.
+const TRIAL_HISTORY: usize = STEP_GRANULARITY as usize / 2;
+const _: () = assert!((PAGE as u64 + 1) * STEPS_PER_ROW <= STEP_GRANULARITY);
 
 /// Why a shape could not be measured.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1298,7 +1308,7 @@ pub fn measure(
 }
 
 /// Measures one fixture `variant` of `shape` at `n` and `4n` non-matching
-/// rows.
+/// rows, `n` raised to [`TRIAL_HISTORY`] for a negation or a floor.
 pub fn measure_variant(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -1306,6 +1316,13 @@ pub fn measure_variant(
     n: usize,
     variant: usize,
 ) -> Result<CostVerdict, String> {
+    let n = match shape {
+        CostShape::Filter {
+            op: Op::Neq | Op::NotIn | Op::Gt,
+            ..
+        } => n.max(TRIAL_HISTORY),
+        _ => n,
+    };
     let small = match shape_cost(conn, resource, shape, n, variant) {
         Ok(s) => s,
         Err(CostError::Unseedable(why)) => return Ok(CostVerdict::Unseedable(why)),
