@@ -837,17 +837,17 @@ fn the_step_budget_is_shared_by_the_segments() {
     }
     rig.catch_up();
     rig.drain();
+    // Too many values to be read through its matches (#4180): every row is.
+    let mut excluded = vec![Sql::Text("work".into())];
+    excluded.extend((0..100).map(|i| Sql::Text(format!("x{i}"))));
+    let nothing = Predicate::new("elementId", Op::NotIn, excluded);
     let count = |cap| {
         rig.store()
             .with_read_conn(|c| {
                 crate::query::count_matching_capped_steps(
                     c,
                     &JOBS,
-                    &[Predicate::new(
-                        "elementId",
-                        Op::Neq,
-                        vec![Sql::Text("work".into())],
-                    )],
+                    std::slice::from_ref(&nothing),
                     cap,
                     20_000,
                 )
