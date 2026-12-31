@@ -4,6 +4,8 @@
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
 //! read-model query layer edits this file, never `main.rs`.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+
 #[allow(
     unused_imports,
     reason = "handlers moved verbatim from main.rs share its imports"
@@ -69,6 +71,41 @@ pub(crate) mod interleave {
                 hook(point);
             }
         });
+    }
+}
+
+/// One element-instance wait state (job, message, user task, timer, signal
+/// or condition), as `searchElementInstanceWaitStates` and
+/// `getProcessInstanceWaitStateStatistics` (#3206) both read it.
+pub(crate) struct WaitState {
+    pub(crate) element_instance_key: u64,
+    /// The key of the wait's own source (job / subscription / user task /
+    /// timer), all from one engine key space. An element instance can
+    /// hold several waits (a job plus its boundary timer), so the
+    /// tiebreak and the pagination cursor are `(element_instance_key,
+    /// source_key)` — unique per row, as `query::paginate` requires.
+    pub(crate) source_key: u64,
+    pub(crate) process_instance_key: u64,
+    /// The owning instance's process id, from the snapshot that yielded
+    /// `element_id`: authorize and report this one, never a later re-read
+    /// (#4136 review). `None` (unresolved) is hidden from a restricted caller.
+    pub(crate) process_id: Option<String>,
+    /// `element_id` is not known to belong to `process_id`: hidden from a
+    /// restricted caller ([`readstore::OpenWait::unattributed`]).
+    pub(crate) unattributed: bool,
+    pub(crate) element_id: String,
+    pub(crate) element_type: String,
+    pub(crate) tenant_id: String,
+    /// The discriminated wait-state details; the wait-state type is
+    /// derived from it (`wait_state_type_of`), never stored alongside.
+    pub(crate) details: models::WaitStateDetails,
+}
+
+impl WaitState {
+    /// Whether `scope` admits the wait's process.
+    pub(crate) fn visible_in(&self, scope: &ReadScope) -> bool {
+        scope.is_all()
+            || (!self.unattributed && self.process_id.as_deref().is_some_and(|p| scope.admits(p)))
     }
 }
 
@@ -491,8 +528,7 @@ impl ServerImpl {
             .await;
         // A scope admitting no process reads no wait, so hidden waits never
         // exhaust the page budget. The cursor is the search's own composite one.
-        if matches!(&visible, nanobpmn_engine_core::identity::read_scope::ReadScope::Only(ids) if ids.is_empty())
-        {
+        if matches!(&visible, ReadScope::Only(ids) if ids.is_empty()) {
             use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
             let page_request = body.as_ref().and_then(|q| q.page.as_ref());
             let sort = wait_state_sort(body);
@@ -563,7 +599,7 @@ impl ServerImpl {
     pub(crate) fn search_element_instance_wait_states_observed(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
-        visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+        visible: &ReadScope,
         scanned: &std::sync::atomic::AtomicUsize,
         scan_admitted: bool,
     ) -> Option<Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()>> {
@@ -579,7 +615,7 @@ impl ServerImpl {
     fn wait_states_body(
         &self,
         body: &Option<models::ElementInstanceWaitStateQuery>,
-        visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+        visible: &ReadScope,
         scanned: &std::sync::atomic::AtomicUsize,
         scan_admitted: bool,
         needs_scan: &std::cell::Cell<bool>,

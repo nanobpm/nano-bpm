@@ -21,8 +21,7 @@ use nanobpmn_engine_core::identity::read_scope::{
 };
 use nanobpmn_engine_core::identity::{AuthorizationResourceType, PermissionType};
 
-use crate::ServerImpl;
-use crate::models;
+use crate::{JobErrorEntry, ServerImpl, instance_collection, models};
 
 /// The read families and the permission each one needs (Camunda's
 /// `AuthorizationResourceType` table). One definition per family, shared by
@@ -139,6 +138,46 @@ impl ServerImpl {
         .await
     }
 
+    /// The processes whose instances the caller may read (#4136), bounded by
+    /// [`Self::statistics_read_timeout`]: a stalled engine actor fails the
+    /// statistics request closed instead of hanging it.
+    pub(crate) async fn statistics_read_scope(&self) -> Result<ReadScope, (u16, String)> {
+        let deadline = self.statistics_read_timeout();
+        tokio::time::timeout(deadline, self.try_read_scope(ReadFamily::ProcessInstance))
+            .await
+            .map_err(|_| {
+                (
+                    503,
+                    format!(
+                        "the engine did not answer within {deadline:?}; cannot read the \
+                         caller's authorizations, retry later"
+                    ),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    503,
+                    "the engine is unavailable; cannot read the caller's authorizations, \
+                     retry later"
+                        .to_string(),
+                )
+            })
+    }
+
+    /// Every active process instance on EVERY owner, of the processes the
+    /// caller may read (#4136): the facts both process-definition instance
+    /// statistics endpoints (#3206) aggregate. Fails closed.
+    pub(crate) async fn active_instance_facts(
+        &self,
+    ) -> Result<Vec<instance_collection::InstanceFact>, (u16, String)> {
+        let visible = self.statistics_read_scope().await?;
+        let mut facts: Vec<instance_collection::InstanceFact> = self
+            .statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveInstances)
+            .await?;
+        facts.retain(|f| visible.admits(&f.process_definition_id));
+        Ok(facts)
+    }
+
     /// Whether the request's caller may read the aggregate job metrics.
     pub(crate) async fn job_metrics_readable(&self) -> bool {
         self.read_scope(ReadFamily::JobMetrics).await.is_all()
@@ -246,6 +285,19 @@ impl ServerImpl {
                 e,
             ))),
         }
+    }
+}
+
+impl JobErrorEntry {
+    /// Whether `scope` admits the job's process (#4136). An unresolved
+    /// process is visible only to a caller who may read every one.
+    pub(crate) fn visible_in(&self, scope: &ReadScope) -> bool {
+        scope.is_all()
+            || self
+                .meta
+                .process_id
+                .as_deref()
+                .is_some_and(|p| scope.admits(p))
     }
 }
 
