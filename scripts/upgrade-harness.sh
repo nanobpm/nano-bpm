@@ -34,6 +34,12 @@
 #                                                     # build them + downgrade refusal
 #                                                     # (server/tests/downgrade_refusal_e2e.rs,
 #                                                     # #4005, #4563, #4730, #4814, #4717)
+#   scripts/upgrade-harness.sh go-live-ref            # newest v* tag whose `standby go-live` HEAD can use
+#                                                     # (until one exists: the commit that added it)
+#   scripts/upgrade-harness.sh go-live-run OUTDIR [REF] # go-live from REF to HEAD
+#                                                     # (server/tests/standby_go_live_e2e.rs, #4568);
+#                                                     # a release tag runs its published binary (#5033),
+#                                                     # a commit is built from source
 #   scripts/upgrade-harness.sh standby-ref            # newest v* tag, if it can be a standby's source
 #                                                     # (empty: it has no standby source side yet)
 #   scripts/upgrade-harness.sh standby-run OUTDIR     # build it + upgrade through a standby
@@ -46,8 +52,8 @@
 # previous-build <-> HEAD rolling upgrade (the build just before the latch
 # landed), instead of being skipped until the next release.
 #
-# OUTDIR/bin/<tag>/nanobpm-gateway-rest-server is reused when present, so CI
-# caches OUTDIR/bin keyed by the tag.
+# OUTDIR/bin/<commit>/nanobpm-gateway-rest-server is reused when present, so CI
+# caches OUTDIR/bin keyed by REF's commit (a tag or `HEAD~1` can move).
 #
 # The old tag must also be rolling-upgradable to HEAD: if it and HEAD's
 # workspace version straddle a boundary in the determinism ledger
@@ -136,6 +142,19 @@ ref_has_feature() {
     ref_file_contains "$1" "$MODEL_FEATURES_SRC" "\"$2\""
 }
 
+# Whether HEAD's history has REF. Only exit 1 of `merge-base` means that it
+# has not; any other failure is an error, never a "no" that would pick another
+# build and pass.
+in_history() {
+  local rc=0
+  git -C "$ROOT" merge-base --is-ancestor "$1" HEAD || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) echo "::error::could not tell whether $1 is in HEAD's history (git exit $rc)" >&2; exit 1 ;;
+  esac
+}
+
 # Prints the published release tags in HEAD's history, newest first. Published
 # means origin has the tag: `fetch --tags` keeps tags that exist only in this
 # clone, and one of those could make a command test HEAD against itself. Any
@@ -145,7 +164,7 @@ ref_has_feature() {
 # output (`tags=$(release_tags) || return 1`): a `for` over it hides a failure.
 # To run offline, pass REF where the command takes one.
 release_tags() {
-  local listing ref tag rc
+  local listing ref
   if ! listing="$(git -C "$ROOT" ls-remote --tags --refs --sort=-v:refname origin 'refs/tags/v[0-9]*')" ||
     ! git -C "$ROOT" fetch --quiet --tags origin >&2; then
     echo "::error::could not refresh the release tags from origin; not choosing a release from stale tags" >&2
@@ -153,14 +172,7 @@ release_tags() {
   fi
   while read -r _ ref; do
     [ -n "$ref" ] || continue
-    tag="${ref#refs/tags/}"
-    rc=0
-    git -C "$ROOT" merge-base --is-ancestor "$ref" HEAD || rc=$?
-    case "$rc" in
-      0) echo "$tag" ;;
-      1) ;;
-      *) echo "::error::could not check whether $tag is in HEAD's history" >&2; return 1 ;;
-    esac
+    if in_history "$ref"; then echo "${ref#refs/tags/}"; fi
   done <<<"$listing"
 }
 
@@ -218,10 +230,11 @@ ref_version() {
 # commits may carry a half-built protocol under no feature name. Prints nothing
 # when there is none.
 unreleased_old_ref() {
-  local feature="$1" commit version rc base="${NANO_UPGRADE_BASE_REF:-origin/main}"
+  local feature="$1" commit commits version rc base="${NANO_UPGRADE_BASE_REF:-origin/main}"
   git -C "$ROOT" rev-parse --verify --quiet "$base^{commit}" >/dev/null || base=HEAD
-  for commit in $(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base"); do
-    git -C "$ROOT" merge-base --is-ancestor "$commit" HEAD 2>/dev/null || continue
+  commits=$(git -C "$ROOT" rev-list --first-parent --max-count=2000 "$base") || return 1
+  for commit in $commits; do
+    in_history "$commit" || continue
     if ! ref_has_feature "$commit" "$feature"; then
       version=$(ref_version "$commit") || return 1
       rc=0
@@ -261,25 +274,28 @@ cmd_build_old() {
   build_ref "$out" "$tag"
 }
 
-# Builds REF's server into OUTDIR/bin/REF (reused when present) and prints its
-# path. No rolling-upgrade check: callers that mix it into a cluster check first.
+# Builds REF's server into OUTDIR/bin/<its commit> (reused when present) and
+# prints its path. REF is resolved once, so the check, the build and the cache
+# all use the same commit. No rolling-upgrade check: callers that mix it into a
+# cluster check first.
 build_ref() {
-  local out="$1" tag="$2"
+  local out="$1" tag="$2" commit
+  commit=$(older_commit "$tag")
   mkdir -p "$out"
   out=$(cd "$out" && pwd -P)
   case "$out" in
     *" "*) echo "::error::OUTDIR contains a space ($out); tikv-jemalloc-sys cannot build (#1716)" >&2; exit 1 ;;
   esac
-  local dest="$out/bin/$tag/$BIN_NAME"
+  local dest="$out/bin/$commit/$BIN_NAME"
   if [ -x "$dest" ]; then
-    echo "old binary ($tag) cached at $dest" >&2
+    echo "old binary ($tag, $commit) cached at $dest" >&2
     echo "$dest"
     return 0
   fi
   local src="$out/old-src"
   git -C "$ROOT" worktree remove --force "$src" 2>/dev/null || true
   rm -rf "$src"
-  git -C "$ROOT" worktree add --detach "$src" "$tag" >&2
+  git -C "$ROOT" worktree add --detach "$src" "$commit" >&2
   # Isolated target dir: a shared absolute CARGO_TARGET_DIR would let the old
   # build overwrite HEAD's binary (same trap as determinism-ci.sh prev-release).
   local target="$out/old-target"
@@ -323,8 +339,109 @@ cmd_run() {
     cargo test --test upgrade_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The commit REF names now. A REF that does not resolve is an error.
+commit_of() {
+  git -C "$ROOT" rev-parse --verify "$1^{commit}"
+}
+
+# Whether REF names HEAD's own commit.
+is_head() {
+  local commit head
+  commit=$(commit_of "$1") || exit 1
+  head=$(commit_of HEAD) || exit 1
+  [ "$commit" = "$head" ]
+}
+
+# The commit REF names. Every scenario gets its older binary through this, so
+# this is where a REF that is HEAD itself (passed explicitly) is refused: it
+# would pair the build with itself and pass without testing two builds.
+older_commit() {
+  local commit
+  commit=$(commit_of "$1")
+  if is_head "$commit"; then
+    echo "::error::$1 is HEAD itself, so it is not an older build" >&2
+    exit 1
+  fi
+  echo "$commit"
+}
+
+# Whether REF is exactly the name of a release tag. Another REF can start the
+# same way (`v0.31.0^{commit}`, a branch `v0.31.0-fix`), so the shape of the name
+# is not enough.
+is_release_tag() {
+  case "$1" in
+    v[0-9]*) git -C "$ROOT" show-ref --verify --quiet "refs/tags/$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Where publish-c8ctl-binaries.yml publishes the server binaries of release
+# vX.Y.Z: the release `nanobpmn-vX.Y.Z` of this repository.
+PUBLISHED_REPO=jwulf/c8ctl-plugin-nano
+PUBLISHED_PREFIX=nanobpmn-
+BUILD_MATRIX=.github/c8ctl-build-matrix.json
+
+sha256_of() {
+  local sum
+  if command -v sha256sum >/dev/null; then sum=$(sha256sum "$1"); else sum=$(shasum -a 256 "$1"); fi
+  echo "${sum%% *}"
+}
+
+# Downloads the published server binary of release TAG for this platform (#5033)
+# to OUTDIR/published/TAG, checks it against the release's SHA256SUMS and prints
+# its path. A binary from an earlier run is kept if it still matches. Anything
+# missing or different is an error, never a reason to build from source.
+published_binary() {
+  local out="$1" tag="$2" matrix host asset url dir want got
+  older_commit "$tag" >/dev/null
+  # The release's own build matrix names the asset of each target.
+  matrix=$(git -C "$ROOT" show "$tag:$BUILD_MATRIX")
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  asset=$(node -e 'const [matrix, host] = process.argv.slice(1);
+    console.log(JSON.parse(matrix).find((leg) => leg.target === host)?.asset ?? "")' "$matrix" "$host")
+  if [ -z "$asset" ]; then
+    echo "::error::release $tag publishes no server binary for $host; pass a commit as REF to build the source instead" >&2
+    exit 1
+  fi
+  url="https://github.com/$PUBLISHED_REPO/releases/download/$PUBLISHED_PREFIX$tag"
+  dir="$out/published/$tag"
+  mkdir -p "$dir"
+  dir=$(cd "$dir" && pwd -P)
+  fetch_published "$url/SHA256SUMS" "$dir/SHA256SUMS"
+  want=$(awk -v asset="$asset" '$2 == asset || $2 == "*" asset { print $1 }' "$dir/SHA256SUMS")
+  if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::error::the SHA256SUMS of release $tag does not list $asset exactly once ($url/SHA256SUMS)" >&2
+    exit 1
+  fi
+  got=''
+  if [ -f "$dir/$asset" ]; then got=$(sha256_of "$dir/$asset"); fi
+  if [ "$got" != "$want" ]; then
+    fetch_published "$url/$asset" "$dir/$asset"
+    got=$(sha256_of "$dir/$asset")
+  fi
+  if [ "$got" != "$want" ]; then
+    rm -f "$dir/$asset"
+    echo "::error::$asset of release $tag has SHA-256 $got, but its SHA256SUMS says $want; not running it, and not building from source instead" >&2
+    exit 1
+  fi
+  chmod +x "$dir/$asset"
+  echo "published binary of $tag: $url/$asset (SHA-256 $got, as in SHA256SUMS)" >&2
+  echo "$dir/$asset"
+}
+
+# Downloads URL to FILE, which is left absent on a failure.
+fetch_published() {
+  rm -f "$2"
+  if ! curl -fsSL --connect-timeout 30 --retry 5 --retry-all-errors --retry-delay 5 -o "$2.part" "$1"; then
+    rm -f "$2.part"
+    echo "::error::could not download $1; not building from source instead. A release that was just tagged may still be publishing its binaries (publish-c8ctl-binaries.yml)" >&2
+    exit 1
+  fi
+  mv "$2.part" "$2"
+}
+
 # The previous release for the /cluster TLS interop scenarios (#2742): the
-# newest v* release tag in HEAD's history that can roll onto HEAD. Unlike a
+# newest v* release tag older than HEAD that can roll onto HEAD. Unlike a
 # capability latch there is no feature to predate: the interop contract is
 # "the release operators run today links with this build". Prints nothing
 # (with a notice) when the newest release cannot roll onto HEAD.
@@ -332,6 +449,7 @@ cmd_tls_ref() {
   local tag tags boundary rc
   tags=$(release_tags) || return 1
   for tag in $tags; do
+    is_head "$tag" && continue
     rc=0
     boundary=$(check_straddle "$tag") || rc=$?
     case "$rc" in
@@ -341,7 +459,7 @@ cmd_tls_ref() {
     esac
     return 0
   done
-  echo "::error::no release tag in HEAD's history" >&2
+  echo "::error::no release tag older than HEAD in its history" >&2
   return 1
 }
 
@@ -464,13 +582,106 @@ cmd_downgrade_run() {
     cargo test --test downgrade_refusal_e2e -- --include-ignored --test-threads=1 --nocapture)
 }
 
+# The older source for the cross-release go-live (#4568): the newest v* release
+# tag older than HEAD whose `standby go-live` HEAD can take over from. Until a
+# release has it, the commit that added it, the oldest such build, so the scenarios
+# are never skipped and move to a real release by themselves. A standby applies
+# events and never mixes into a cluster, so the upgrade-boundary ledger does
+# not apply (ADR 0074 section 1).
+#
+# The marker is the file that came with the current handover messages (the
+# history comparison, #4608, unreleased until then): HEAD cannot go live from
+# an older build, which answers 404 to it. If the messages change again, these
+# scenarios fail: keep a released build's messages readable, or name a newer
+# file here if none was released.
+GO_LIVE_SRC=server/src/standby/history_check.rs
+# Prints `yes` when REF has that go-live, else `no`. A tree that cannot be listed is
+# an error, never proof of absence.
+ref_has_go_live() {
+  local listing
+  if ! listing=$(git -C "$ROOT" ls-tree --name-only "$1" -- "$GO_LIVE_SRC"); then
+    echo "::error::could not list $GO_LIVE_SRC at $1" >&2
+    return 1
+  fi
+  if [ -n "$listing" ]; then echo yes; else echo no; fi
+}
+cmd_go_live_ref() {
+  local tag tags has shallow commits added
+  # A shallow checkout hides releases, and makes its oldest commit look like
+  # the one that added go-live.
+  shallow=$(git -C "$ROOT" rev-parse --is-shallow-repository) || return 1
+  if [ "$shallow" != false ]; then
+    echo "::error::this checkout is shallow, so the older source cannot be derived; fetch the full history (git fetch --unshallow) or pass REF" >&2
+    return 1
+  fi
+  has=$(ref_has_go_live HEAD) || return 1
+  if [ "$has" != yes ]; then
+    echo "::error::HEAD has no $GO_LIVE_SRC; update GO_LIVE_SRC if it moved" >&2
+    return 1
+  fi
+  tags=$(release_tags) || return 1
+  for tag in $tags; do
+    # A tag on HEAD would pair the build with itself.
+    is_head "$tag" && continue
+    has=$(ref_has_go_live "$tag") || return 1
+    if [ "$has" = yes ]; then
+      echo "$tag"
+      return 0
+    fi
+    # Version order is not history order: an older tag can still carry a
+    # backport, so keep scanning.
+  done
+  commits=$(git -C "$ROOT" rev-list HEAD -- "$GO_LIVE_SRC") || return 1
+  added=$(tail -n1 <<<"$commits")
+  if is_head "$added"; then
+    echo "::error::no build older than HEAD has \`standby go-live\`" >&2
+    return 1
+  fi
+  echo "::notice::no release has a \`standby go-live\` that HEAD can take over from yet; using the unreleased commit that added it" >&2
+  echo "$added"
+}
+
+# A release tag runs the binary that release published (#5033), any other REF a
+# build of its source. The handover crash points are in every build, switched on
+# by an environment variable, so both run every scenario.
+cmd_go_live_run() {
+  local out="$1" tag="${2:-}" has
+  [ -n "$tag" ] || tag=$(cmd_go_live_ref)
+  tag="${tag#refs/tags/}"
+  has=$(ref_has_go_live "$tag")
+  if [ "$has" != yes ]; then
+    echo "::error::$tag has no \`standby go-live\` that HEAD can take over from, so it cannot be the source" >&2
+    exit 1
+  fi
+  echo "older source for the cross-release go-live: $tag" >&2
+  local old listed kind
+  if is_release_tag "$tag"; then
+    kind="the published binary of $tag"
+    old=$(published_binary "$out" "$tag")
+  else
+    kind="a source build of $tag"
+    old=$(build_ref "$out" "$tag")
+  fi
+  cd "$ROOT/server"
+  # A filter that matches no test passes, so check that it matches.
+  listed=$(cargo test --test standby_go_live_e2e -- --ignored --list cross_release_)
+  if ! grep -q '^cross_release_.*: test$' <<<"$listed"; then
+    echo "::error::standby_go_live_e2e has no cross_release_ tests" >&2
+    exit 1
+  fi
+  echo "these scenarios all run with $kind as the older source:" >&2
+  sed -n 's/^\(cross_release_.*\): test$/  \1/p' <<<"$listed" >&2
+  NANO_UPGRADE_OLD_BIN="$old" \
+    cargo test --test standby_go_live_e2e -- --ignored --test-threads=1 --nocapture cross_release_
+}
+
 # The source of an upgrade through a standby (#4335): the newest v* release tag
 # in HEAD's history, if its server has the standby source side. Derived from the
 # tag's own code, not from HEAD's version, which is bumped before that release
 # is tagged. Prints nothing (with a notice) while the newest release predates
 # the source side; no release tag at all is an error, never a skip. A standby
 # copies the journal instead of joining a cluster, so the upgrade-boundary
-# ledger does not apply.
+# ledger does not apply. A tag on HEAD is skipped: it is not an older build.
 STANDBY_SRC=server/src/standby/handover.rs
 STANDBY_MARK='"/standby/v1/handover/drain"'
 cmd_standby_ref() {
@@ -481,6 +692,7 @@ cmd_standby_ref() {
     return 1
   fi
   for tag in $tags; do
+    is_head "$tag" && continue
     if ref_file_contains "$tag" "$STANDBY_SRC" "$STANDBY_MARK"; then
       echo "$tag"
     else
@@ -488,7 +700,7 @@ cmd_standby_ref() {
     fi
     return 0
   done
-  echo "::error::no release tag in HEAD's history" >&2
+  echo "::error::no release tag older than HEAD in its history" >&2
   return 1
 }
 
@@ -503,6 +715,8 @@ cmd_standby_run() {
 }
 
 case "${1:-}" in
+  go-live-ref) cmd_go_live_ref ;;
+  go-live-run) shift; cmd_go_live_run "$@" ;;
   standby-ref) cmd_standby_ref ;;
   standby-run) shift; cmd_standby_run "$@" ;;
   downgrade-ref) shift; cmd_downgrade_ref "$@" ;;
@@ -514,5 +728,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,56p' "$0"; exit 2 ;;
+  *) sed -n '2,62p' "$0"; exit 2 ;;
 esac

@@ -86,6 +86,11 @@ function runCi(github, { changed = filters, failing = [], results = {} } = {}) {
       if (gateFailures(JSON.stringify(needs), args).length)
         result = "failure";
     }
+    // An inline guard on a needed job's result (`determinism`).
+    const guard = (s) =>
+      /\bneeds\./.test(s.if ?? "") && /^exit 1\s*$/m.test(s.run ?? "");
+    if (runs && job.steps?.some((s) => guard(s) && evaluate(s.if, context)))
+      result = "failure";
     const name = String(job.name ?? id);
     done[id] = {
       result,
@@ -156,12 +161,13 @@ function blocking(...runs) {
     .map((c) => c.name);
 }
 
-// `schemas` and `website-snippet` have no `if`: always-on guards.
+// `schemas`, `nano-coder-docs-live` and `website-snippet` have no `if`: always-on.
 const QUICK = [
   "changes",
   "fmt",
   "intermittent-tests-gate",
   "merge-gates",
+  "nano-coder-docs-live",
   "schemas",
   "server-build",
   "server-clippy",
@@ -266,6 +272,33 @@ test("the gate fails when any required job, the guards or `changes` fails", () =
   // `changes` dying before the tier is known fails under the required name.
   const context = { needs: { changes: { result: "failure", outputs: {} } } };
   assert.equal(evaluate(gate.name, context), GATE);
+});
+
+// Jobs that may fail without blocking a merge. Both depend on something outside
+// the repository; optionalChecks in AGENTS.md gives each reason.
+const NON_BLOCKING = ["nano-coder-docs-live", "parity-runtime"];
+
+test("every ci.yml job fails the gate when it fails, unless exempt (#5021)", () => {
+  const passing = Object.keys(workflow.jobs).filter(
+    (id) =>
+      runCi(batch, { failing: [id] })["merge-gates"].result !== "failure",
+  );
+  assert.deepEqual(passing.sort(), NON_BLOCKING);
+});
+
+test("no blocking job fetches the live nano-coder docs (#5021)", () => {
+  const live = Object.entries(workflow.jobs)
+    .filter(([, job]) =>
+      job.steps?.some(
+        (s) =>
+          (/website\/build\.mjs/.test(s.run ?? "") &&
+            s.env?.NANO_CODER_DOCS_OFFLINE !== "1") ||
+          (s.uses === "./.github/actions/site-build" &&
+            s.with?.["nano-coder-docs-offline"] !== "true"),
+      ),
+    )
+    .map(([id]) => id);
+  assert.deepEqual(live, ["nano-coder-docs-live"]);
 });
 
 test("the server gates fail unless every test shard succeeds (#4882)", () => {
