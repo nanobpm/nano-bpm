@@ -10,6 +10,9 @@
     reason = "non-production target (integration tests / examples)"
 )]
 
+/// Its own tests run here too: how it reports the crash of a child it has reaped.
+#[path = "../../../tests/support/reaping_guard.rs"]
+mod reaping_guard;
 #[allow(dead_code, reason = "only the crash classification is used here")]
 #[path = "../../../tests/server_guard/mod.rs"]
 mod server_guard;
