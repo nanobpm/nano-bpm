@@ -84,9 +84,10 @@ fn assert_refused(bin: &Path, data: &Path, log: &Path, port: u16, why: &str) {
 }
 
 /// Every file below `dir` with its content, and of a database every table with
-/// its rows: opening one may move rows from its WAL to its main file. Left out
-/// are the stamps of the read model's schema: a build brings that schema up to
-/// date, by additions only, before it looks at the history files.
+/// its rows and their rowids: opening one may move rows from its WAL to its
+/// main file. Left out are the stamps of the read model's schema: a build
+/// brings that schema up to date, by additions only, before it looks at the
+/// history files.
 fn contents(dir: &Path) -> BTreeMap<(PathBuf, String), Vec<u8>> {
     let mut out = BTreeMap::new();
     for path in files(dir, |n| !n.ends_with("-wal") && !n.ends_with("-shm")) {
@@ -107,17 +108,24 @@ fn contents(dir: &Path) -> BTreeMap<(PathBuf, String), Vec<u8>> {
 fn tables(database: &Path) -> Vec<(String, Vec<u8>)> {
     let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut names = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .prepare(
+            "SELECT m.name, l.wr FROM sqlite_master m
+             JOIN pragma_table_list l ON l.schema = 'main' AND l.name = m.name
+             WHERE m.type = 'table'",
+        )
         .unwrap();
-    let names = names.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let names = names
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+        .unwrap();
     names
-        .map(|name| {
-            let name = name.unwrap();
+        .map(|table| {
+            let (name, without_rowid) = table.unwrap();
+            let rowid = if without_rowid { "" } else { "rowid, " };
             let but = match name.as_str() {
                 "meta" => " WHERE k NOT IN ('schema_version', 'schema_fingerprint')",
                 _ => "",
             };
-            let sql = format!("SELECT * FROM \"{name}\"{but}");
+            let sql = format!("SELECT {rowid}* FROM \"{name}\"{but}");
             let mut stmt = conn.prepare(&sql).unwrap();
             let columns = stmt.column_count();
             let mut rows = stmt.query([]).unwrap();
@@ -131,6 +139,35 @@ fn tables(database: &Path) -> Vec<(String, Vec<u8>)> {
             (name, out)
         })
         .collect()
+}
+
+/// Of every kind of table: a rowid is part of a row, though `SELECT *` leaves
+/// it out unless a column stands for it.
+#[test]
+fn a_changed_rowid_is_a_changed_row() {
+    let scratch = Scratch::new();
+    let database = scratch.0.join("a.sqlite");
+    let conn = Connection::open(&database).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE hidden (a, b, PRIMARY KEY (a, b));
+         CREATE TABLE named (id INTEGER PRIMARY KEY, a);
+         CREATE TABLE without (a PRIMARY KEY) WITHOUT ROWID;
+         INSERT INTO hidden VALUES (1, 2);
+         INSERT INTO named VALUES (1, 2);
+         INSERT INTO without VALUES (1);",
+    )
+    .unwrap();
+    let before = contents(&scratch.0);
+    assert_eq!(before.len(), 3);
+    assert!(before.values().all(|rows| !rows.is_empty()));
+    assert_eq!(before, contents(&scratch.0));
+    for (table, column) in [("hidden", "rowid"), ("named", "rowid"), ("without", "a")] {
+        let of_table = (database.clone(), table.to_owned());
+        let rows = contents(&scratch.0)[&of_table].clone();
+        conn.execute(&format!("UPDATE {table} SET {column} = 7"), [])
+            .unwrap();
+        assert_ne!(rows, contents(&scratch.0)[&of_table], "{table}");
+    }
 }
 
 fn copy_dir(from: &Path, to: &Path) {

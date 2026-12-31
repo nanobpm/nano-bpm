@@ -263,10 +263,10 @@ jobs:
           # The server guard's own unit tests are compiled into the harness too.
           # Those marked `#[cfg(unix)]` do not exist on Windows.
           all=$(awk '/^#\[test\]/ && prev !~ /^#\[cfg\(unix\)\]/ { n++ } { prev = $0 } END { print n + 0 }' \
-            server/tests/history_split_e2e.rs server/tests/server_guard/mod.rs)
+            server/tests/history_split_e2e.rs server/tests/history_split/*.rs server/tests/server_guard/mod.rs)
           # These need the previous release's binary (upgrade-harness.yml).
           ignored=$(grep -c '^#\[ignore' server/tests/history_split/cross_release.rs)
           cargo test --manifest-path server/Cargo.toml -p nanobpm-gateway-rest-server \
             --test history_split_e2e 2>&1 | tee "$RUNNER_TEMP/e2e.log"
-          grep -qF "test result: ok. $all passed; 0 failed; $ignored ignored" "$RUNNER_TEMP/e2e.log" ||
-            { echo "::error::expected exactly $all tests to run and pass"; exit 1; }
+          grep -qF "test result: ok. $((all - ignored)) passed; 0 failed; $ignored ignored" "$RUNNER_TEMP/e2e.log" ||
+            { echo "::error::expected exactly $((all - ignored)) tests to run and pass"; exit 1; }
