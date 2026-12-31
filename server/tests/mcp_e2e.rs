@@ -13,17 +13,19 @@ clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests
 )]
 
 mod common;
+#[path = "support/server_env.rs"]
+mod server_env;
 mod server_guard;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::server_command;
 use serde_json::{Value, json};
+use server_env::{is_server_config_var, scrub_inherited_server_env};
 use server_guard::ServerGuard;
 
 const FIXTURE: &str = include_str!("../../engine-core/tests/fixtures/mcp-process-with-inputs.bpmn");
@@ -53,23 +55,6 @@ impl Drop for ScratchDir {
     }
 }
 
-/// True for an inherited variable the server reads as configuration: every
-/// `NANOBPM_*` / `NANOBPMN_*` knob (e.g. `NANOBPMN_DATA_DIR`, which outranks
-/// `NANOBPMN_JOURNAL`; `NANOBPMN_READ_DB`; `NANOBPM_MCP_ENABLED`) plus `PORT`.
-fn is_server_config_var(name: &str) -> bool {
-    name.starts_with("NANOBPM") || name == "PORT"
-}
-
-/// Remove every inherited server-config variable so a test node is isolated
-/// to its scratch dir and the test's explicit env, never the runner's.
-fn scrub_inherited_server_env(command: &mut Command) {
-    for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(is_server_config_var) {
-            command.env_remove(&name);
-        }
-    }
-}
-
 #[test]
 fn server_config_env_class_is_scrubbed() {
     for name in [
@@ -78,6 +63,8 @@ fn server_config_env_class_is_scrubbed() {
         "NANOBPMN_JOURNAL",
         "NANOBPM_MCP_ENABLED",
         "PORT",
+        "Nanobpmn_Raft_Election_Min_Ms",
+        "Port",
     ] {
         assert!(is_server_config_var(name), "{name} must be scrubbed");
     }
