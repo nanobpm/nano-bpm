@@ -179,6 +179,9 @@ pub enum FieldRule {
     Exact,
     /// The snapshot's key allocator: every later mint shifts it, so dropped.
     Allocator,
+    /// Retained on the replica's own schedule and ignored by the consistency
+    /// digests (`ended_elements`, #4957), so dropped.
+    ReplicaLocal,
     /// The `State` itself: projected field by field with [`STATE_FIELD_RULES`].
     State,
     /// A `BTreeMap<Key, T>` entity map: each entry is re-keyed by its entity
@@ -361,6 +364,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("pending_orphan_supersedes", FieldRule::EntityMap),
     ("settled_orphan_episodes", FieldRule::EntityKeyMap),
     ("recently_terminated", FieldRule::KeyList),
+    ("ended_elements", FieldRule::ReplicaLocal),
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
     ("exporting_phase", FieldRule::Exact),
@@ -834,7 +838,7 @@ fn project_fields(
                 )
             })?;
         let projected = match rule {
-            FieldRule::Allocator => continue,
+            FieldRule::Allocator | FieldRule::ReplicaLocal => continue,
             FieldRule::State => {
                 let state = v.as_object().ok_or("snapshot state is not an object")?;
                 let mut projected = project_fields(
@@ -1489,6 +1493,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/state/types.rs"),
     // `UsageLedger::buckets` (#3278), the usage ledger carried by `State`.
     include_str!("../../src/state/usage.rs"),
+    // `EndedElements::by_position` (#4957) serializes as a sequence; listed so
+    // the map-field coverage guard stays a superset.
+    include_str!("../../src/state/ended_elements.rs"),
     include_str!("../../src/engine/mod.rs"),
     include_str!("../../src/engine/memory.rs"),
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not

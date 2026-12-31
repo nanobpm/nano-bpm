@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
 use crate::shared_map::{SharedMap, SharedQueue, SharedSet};
+use crate::state::ended_elements::EndedElements;
 
 /// A globally-unique identifier for instances, element instances and jobs.
 ///
@@ -4718,6 +4719,14 @@ pub struct State {
     /// `serde(default)`: older snapshots load empty.
     #[cfg_attr(feature = "serde", serde(default))]
     pub recently_terminated: SharedQueue<Key>,
+    /// Element instances that ended but are not projected into the read model
+    /// yet (#4957), so a replica that installs this state as a snapshot can
+    /// report them. Not part of the state's identity: see [`EndedElements`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "EndedElements::is_empty")
+    )]
+    pub ended_elements: EndedElements,
     /// Total terminal transitions ever applied (`ProcessInstanceCompleted` /
     /// `ProcessInstanceTerminated`) — a **replicated** monotonic epoch
     /// (#1574 review). The [`recently_terminated`](Self::recently_terminated)

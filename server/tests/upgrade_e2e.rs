@@ -1012,7 +1012,7 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
         .collect();
     wait_for(
         &format!("the peers of node {id} to elect a leader without it"),
-        Duration::from_secs(60),
+        reelection_limit(&c.env),
         || {
             survivors.iter().all(|&j| {
                 raft_status(c, j).is_some_and(|s| {
@@ -1023,6 +1023,28 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
         },
         c,
     );
+}
+
+/// How long the peers of a killed leader may take to elect another one: a
+/// minute for a slow host, plus the elections themselves when `env` slows them.
+/// A follower campaigns at the latest two maximum election timeouts after it
+/// last heard from the leader (openraft's leader lease, then its own timeout).
+/// A peer with a shorter log can campaign first, lose, and take the term with
+/// it; the other peer then wins one more timeout later.
+fn reelection_limit(env: &[(&str, &str)]) -> Duration {
+    // A later entry overrides an earlier one.
+    let slowed = env.iter().rev().find(|(key, _)| *key == ELECTION_MAX_ENV);
+    let max = slowed.map_or(0, |(_, ms)| ms.parse().expect("an election timeout in ms"));
+    Duration::from_secs(60) + 3 * Duration::from_millis(max)
+}
+
+/// With elections of 15 to 20 s, partition 2 got its new leader 60.1 s after
+/// the kill, in the second term tried: a fixed minute was too short.
+#[test]
+fn a_reelection_may_take_a_lost_term_at_the_configured_election_timeout() {
+    assert_eq!(reelection_limit(&PURGE_TUNING), Duration::from_secs(60));
+    let slowed = [(ELECTION_MAX_ENV, "1000"), (ELECTION_MAX_ENV, "20000")];
+    assert_eq!(reelection_limit(&slowed), Duration::from_secs(120));
 }
 
 /// The member every live node reports as partition 0's leader, if they agree.
@@ -2009,7 +2031,7 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
         ("NANOBPMN_RAFT_KEEP_LOGS", "0"),
         // No follower may start an election while the answers are held.
         ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
-        ("NANOBPMN_RAFT_ELECTION_MAX_MS", "20000"),
+        (ELECTION_MAX_ENV, "20000"),
     ]);
     for id in 0..NODES {
         c.start(id, Bin::New);
@@ -5354,6 +5376,9 @@ const PURGE_TUNING: [(&str, &str); 4] = [
     ("NANOBPMN_RAFT_KEEP_LOGS", "5"),
     ("NANOBPMN_RAFT_LAGGING_RETAIN", "0"),
 ];
+/// The longest silence before a follower campaigns. A scenario that raises it
+/// also gets longer waits for a new leader ([`reelection_limit`]).
+const ELECTION_MAX_ENV: &str = "NANOBPMN_RAFT_ELECTION_MAX_MS";
 /// The log line openraft writes once a follower installed a snapshot it was
 /// sent (`core/sm/worker.rs`, info level: the server's default filter keeps
 /// openraft at `warn`, so the restarted member runs with [`INSTALL_LOG_FILTER`]).
@@ -9677,7 +9702,7 @@ impl SlowBroadcast {
         // follower may start an election meanwhile.
         c.env.extend([
             ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
-            ("NANOBPMN_RAFT_ELECTION_MAX_MS", "20000"),
+            (ELECTION_MAX_ENV, "20000"),
         ]);
         for id in 0..c.members.len() {
             c.start(id, Bin::Old);
