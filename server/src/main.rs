@@ -34774,138 +34774,6 @@ impl ServerImpl {
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
         ))
     }
-
-    /// `GET /v2/batch-operations/{batchOperationKey}`.
-    async fn get_batch_operation_impl(
-        &self,
-        path_params: &models::GetBatchOperationPathParams,
-    ) -> Result<apis::batch_operation::GetBatchOperationResponse, ()> {
-        use apis::batch_operation::GetBatchOperationResponse as Resp;
-        // Camunda looks a non-numeric id up as a (legacy) string id: 404.
-        let Ok(key) = parse_batch_operation_key(&path_params.batch_operation_key) else {
-            return Ok(Resp::Status404_TheBatchOperationIsNotFound(rejection(
-                ProblemKind::NotFound,
-                format!(
-                    "Batch Operation with id '{}' not found",
-                    path_params.batch_operation_key
-                ),
-            )));
-        };
-        match self.batch_operations.get(key) {
-            Some(rec) => Ok(Resp::Status200_TheBatchOperationWasFound(
-                batch_operation_response(&rec),
-            )),
-            None => Ok(Resp::Status404_TheBatchOperationIsNotFound(rejection(
-                ProblemKind::NotFound,
-                format!("Batch operation with key '{key}' not found."),
-            ))),
-        }
-    }
-
-    /// `POST /v2/batch-operations/{batchOperationKey}/suspension`.
-    async fn suspend_batch_operation_impl(
-        &self,
-        path_params: &models::SuspendBatchOperationPathParams,
-    ) -> Result<apis::batch_operation::SuspendBatchOperationResponse, ()> {
-        use apis::batch_operation::SuspendBatchOperationResponse as Resp;
-        let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
-            Ok(k) => k,
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
-                    400,
-                    detail,
-                )));
-            }
-        };
-        Ok(
-            match self
-                .batch_operations
-                .transition(key, models::BatchOperationStateEnum::Suspended)
-            {
-                BatchLifecycleOutcome::Ok => {
-                    Resp::Status204_TheBatchOperationPauseRequestWasCreated
-                }
-                BatchLifecycleOutcome::Invalid { detail } => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem("INVALID_STATE", 400, detail))
-                }
-                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("Batch operation with key '{key}' not found."),
-                )),
-            },
-        )
-    }
-
-    /// `POST /v2/batch-operations/{batchOperationKey}/resumption`.
-    async fn resume_batch_operation_impl(
-        &self,
-        path_params: &models::ResumeBatchOperationPathParams,
-    ) -> Result<apis::batch_operation::ResumeBatchOperationResponse, ()> {
-        use apis::batch_operation::ResumeBatchOperationResponse as Resp;
-        let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
-            Ok(k) => k,
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
-                    400,
-                    detail,
-                )));
-            }
-        };
-        Ok(
-            match self
-                .batch_operations
-                .transition(key, models::BatchOperationStateEnum::Active)
-            {
-                BatchLifecycleOutcome::Ok => {
-                    Resp::Status204_TheBatchOperationResumeRequestWasCreated
-                }
-                BatchLifecycleOutcome::Invalid { detail } => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem("INVALID_STATE", 400, detail))
-                }
-                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("Batch operation with key '{key}' not found."),
-                )),
-            },
-        )
-    }
-
-    /// `POST /v2/batch-operations/{batchOperationKey}/cancellation`.
-    async fn cancel_batch_operation_impl(
-        &self,
-        path_params: &models::CancelBatchOperationPathParams,
-    ) -> Result<apis::batch_operation::CancelBatchOperationResponse, ()> {
-        use apis::batch_operation::CancelBatchOperationResponse as Resp;
-        let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
-            Ok(k) => k,
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
-                    400,
-                    detail,
-                )));
-            }
-        };
-        Ok(
-            match self
-                .batch_operations
-                .transition(key, models::BatchOperationStateEnum::Canceled)
-            {
-                BatchLifecycleOutcome::Ok => {
-                    Resp::Status204_TheBatchOperationCancelRequestWasCreated
-                }
-                BatchLifecycleOutcome::Invalid { detail } => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem("INVALID_STATE", 400, detail))
-                }
-                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("Batch operation with key '{key}' not found."),
-                )),
-            },
-        )
-    }
 }
 
 /// Whether a user-task update carries an `action` or a non-null `changeset`
@@ -34914,17 +34782,6 @@ impl ServerImpl {
 fn user_task_update_has_data(body: Option<&models::UserTaskUpdateRequest>) -> bool {
     body.and_then(|b| serde_json::to_value(b).ok())
         .is_some_and(|v| nanobpmn_request_diagnostics::user_task_update_has_data(&v))
-}
-
-/// Parses a `batchOperationKey` path value into a numeric key. Camunda answers
-/// a non-numeric key on the lifecycle endpoints with `400 Bad Request` and this
-/// wording, and on `GET` with a `404` (#2237, observed on 8.10.6).
-fn parse_batch_operation_key(raw: &str) -> Result<u64, String> {
-    raw.parse::<u64>().map_err(|_| {
-        format!(
-            "Batch operation id '{raw}' is not a valid number. Legacy Batch Operation IDs are not supported!"
-        )
-    })
 }
 
 /// Converts an epoch-millis instant into a nullable REST date-time.
@@ -44056,9 +43913,6 @@ mod task_result_mapping_tests;
 
 #[cfg(test)]
 mod expression_conditional_tests;
-
-#[cfg(test)]
-mod batch_operation_tests;
 
 #[cfg(test)]
 mod search_process_instances_variable_filter_tests;
