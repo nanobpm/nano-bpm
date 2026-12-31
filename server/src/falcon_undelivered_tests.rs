@@ -165,7 +165,7 @@ async fn a_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
         let server = single_node().await;
         let instance = create(&server).await;
         let (registry, _conn, rx) = subscribed(&server, "gone", with_lease).await;
-        // The writer is gone but the reader has not unregistered yet.
+        // The writer has just stopped: the connection is not unregistered yet.
         drop(rx);
         dispatch_jobs(&server, &registry).await;
         assert!(
@@ -177,6 +177,57 @@ async fn a_job_refused_by_a_gone_connection_is_offered_to_the_next_worker() {
             "with_lease={with_lease}: the job stayed leased to a worker that never got it"
         );
     }
+}
+
+/// A write fails while the reader still awaits a command, so only the writer
+/// notices. The connection must be gone BEFORE its queued job is released, or
+/// the dispatcher leases that job to the dead stream again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_ends_the_connection_before_its_jobs_are_released() {
+    let (server, key) = raft_node_with_a_job().await;
+    let (registry, conn, rx) = subscribed(&server, "gone", true).await;
+    // The write that fails is this frame or the writer's own first heartbeat,
+    // so the job behind it is still queued.
+    assert!(conn.send(ServerFrame::Heartbeat));
+    dispatch_jobs(&server, &registry).await;
+    assert!(
+        lock_deadline(&server, key).await.is_some(),
+        "the job is leased to the worker"
+    );
+    let broken = Box::pin(futures_util::sink::unfold(
+        (),
+        |(), _: Message| async move { Err::<(), ()>(()) },
+    ));
+    let writer = writer_task(
+        conn.wants_redispatch.clone(),
+        broken,
+        rx,
+        Arc::new(Notify::new()),
+        conn.disconnected.subscribe(),
+    );
+    let park = crate::rest::JobPark::default();
+    let ended = tokio::spawn(crate::rest::BEFORE_LOCK_END.scope(
+        park.clone(),
+        end_with_writer(server.clone(), registry.clone(), conn.clone(), writer),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), park.reached.notified())
+        .await
+        .expect("the queued job is being released");
+    assert_eq!(
+        registry.connection_count(),
+        0,
+        "no pass can lease a job to the dead stream once its jobs are released"
+    );
+    tokio::time::timeout(Duration::from_secs(10), conn.shutdown.notified())
+        .await
+        .expect("the reader is told to stop");
+
+    park.resume.notify_one();
+    ended.await.expect("the release ends");
+    server.clock_tick(TickPath::Raft, now_millis(), true).await;
+    dispatch_jobs(&server, &registry).await;
+    let next = activated(&server, "next", LOCK_MS, true).await;
+    assert_eq!(next.job_key, key.to_string());
 }
 
 /// Activates the one job for `worker`; returns it as the gateway saw it.

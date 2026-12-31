@@ -532,6 +532,13 @@ impl Registry {
         true
     }
 
+    /// Ends a connection from outside its reader: unregisters it (no more
+    /// dispatched jobs) and wakes the reader to stop after any in-flight command.
+    fn end(&self, conn: &Connection) {
+        self.unregister(conn.id);
+        conn.shutdown.notify_one();
+    }
+
     /// Indexes `id` under `job_type` for dispatch (idempotent).
     ///
     /// Serialized against the reaper / `unregister`: a connection is indexed only
@@ -1216,10 +1223,12 @@ async fn handle_socket(
         server.dispatch_wake_handle(),
         conn.disconnected.subscribe(),
     );
-    let releaser = server.clone();
-    tokio::spawn(async move {
-        release_undelivered_jobs(&releaser, writer.await).await;
-    });
+    tokio::spawn(end_with_writer(
+        server.clone(),
+        registry.clone(),
+        conn.clone(),
+        writer,
+    ));
     // A console-session socket (#2706) is revoked independently of the reader:
     // a command the reader is awaiting, or a writer stalled on a peer that
     // stops reading, must not keep the connection registered (and receiving
@@ -1255,11 +1264,27 @@ async fn handle_socket(
     )
     .await;
 
-    // Disconnect: drop the connection from the registry. The writer gives up
-    // the jobs it never wrote (#4902). Jobs already written but not completed
+    // Disconnect: drop the connection from the registry. That stops the writer,
+    // whose unwritten jobs `end_with_writer` gives up (#4902). Jobs already written but not completed
     // are reclaimed by lease-deadline expiry (the periodic tick): the worker may
     // hold them, and may still complete them on a new connection.
     registry.unregister(id);
+}
+
+/// Ends a connection as soon as its `writer` stops, then gives up the jobs the
+/// writer never wrote (#4902). In that order: a failed write stops the writer
+/// while the reader may still await a command, and a connection that stays
+/// registered would be leased the released jobs again, only to refuse them.
+async fn end_with_writer(
+    server: ServerImpl,
+    registry: Arc<Registry>,
+    conn: Arc<Connection>,
+    writer: impl Future<Output = Vec<UndeliveredJob>>,
+) {
+    let undelivered = writer.await;
+    registry.end(&conn);
+    drop(conn);
+    release_undelivered_jobs(&server, undelivered).await;
 }
 
 /// Drains outbound frames to the socket and emits periodic heartbeats. Exits when
@@ -1354,8 +1379,7 @@ async fn connection_watchdog(
         biased;
         () = ended => {
             on_end();
-            registry.unregister(conn.id);
-            conn.shutdown.notify_one();
+            registry.end(&conn);
         }
         _ = disconnected.wait_for(|gone| *gone) => {}
     }
