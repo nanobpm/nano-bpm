@@ -23142,11 +23142,19 @@ async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
     }
     assert_eq!(node0.voter_stores_current().await, Ok(()));
     // A replica that changed while the read waited: the applied position came
-    // from another engine or another log than the one the store follows.
-    let retired: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
-        node.raft.remove_for_test(0);
+    // from another engine or another log than the one the store follows. Only
+    // once partition 0 itself waited: another partition's proof can get there
+    // first, and partition 0 would then be refused by an earlier check.
+    type Replace = Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
+    let retired: Replace = Arc::new(|node, waited| {
+        if waited == 0 {
+            node.raft.remove_for_test(0);
+        }
     });
-    let promoted: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
+    let promoted: Replace = Arc::new(|node, waited| {
+        if waited != 0 {
+            return;
+        }
         node.promotion_epoch
             .lock()
             .expect("not poisoned")
