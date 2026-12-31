@@ -209,7 +209,8 @@ fn the_process_of_a_correlation_is_not_compared() {
     assert_eq!(before, full(&b));
     sql(
         &b,
-        "UPDATE correlated_message_subscriptions SET process_definition_id = 'p'",
+        "UPDATE correlated_message_subscriptions SET process_definition_id = 'p', \
+         process_definition_key = 7, process_definition_version = 2",
     );
     assert_eq!(before, full(&b));
     // The rest of the row is still compared.

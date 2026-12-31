@@ -80,6 +80,16 @@ const NODE_LOCAL_COLUMNS: &[(i64, &str, &str)] = &[
         "correlated_message_subscriptions",
         "process_definition_id",
     ),
+    (
+        62,
+        "correlated_message_subscriptions",
+        "process_definition_key",
+    ),
+    (
+        62,
+        "correlated_message_subscriptions",
+        "process_definition_version",
+    ),
 ];
 
 /// The plan two live nodes compare: [`DigestPlan::between`] without the

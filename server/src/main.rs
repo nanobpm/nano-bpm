@@ -5409,7 +5409,13 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
-    read_model_maintenance::spawn(Arc::downgrade(&server.store));
+    read_model_maintenance::spawn(
+        Arc::downgrade(&server.store),
+        server
+            .voter_reads
+            .as_ref()
+            .map(|v| Arc::downgrade(v.view())),
+    );
     if split_history::enabled() {
         split_history_tasks::spawn_exchange(server.clone());
     }
@@ -42810,28 +42816,28 @@ mod resource_deletion_tests;
 #[cfg(test)]
 mod dead_actor_command_tests;
 
-/// Definition a correlated subscription is reported against (#2045): the
-/// consumption-time snapshot when its definition still resolves, else the
-/// owning instance's current definition. An unresolvable snapshot (deleted
-/// source definition, lagging definition projection) must never hide the row.
-///
-/// A process id `recorded` on the row (#4692) always names the process: the
-/// row was authorized by it, so it is never shown under another one. Only the
-/// definition key then falls back, when the snapshot is gone.
+/// Definition a correlated subscription is reported against (#2045): the one
+/// `recorded` on the row (#4692), else the consumption-time snapshot when its
+/// definition still resolves, else the owning instance's `current` one. An
+/// unresolvable snapshot (deleted source definition, lagging definition
+/// projection) must never hide the row. The process id, key and version always
+/// come from one of them together.
 fn correlation_definition_attribution(
-    recorded: Option<&str>,
+    recorded: Option<readstore::CorrelationDefinition>,
     snapshot: Option<&String>,
-    definition_ids: &std::collections::HashMap<String, &str>,
-    current_id: &str,
-    current_key: &str,
-) -> (String, String) {
-    if let Some(id) = recorded {
-        let key = snapshot.map_or(current_key, String::as_str);
-        return (id.to_owned(), key.to_owned());
+    definitions: &std::collections::HashMap<u64, readstore::ProcessDefinitionRow>,
+    current: &readstore::ProcessInstanceRow,
+) -> (String, String, i32) {
+    if let Some(d) = recorded {
+        return (d.process_id, d.key.to_string(), d.version);
     }
-    match snapshot.and_then(|key| definition_ids.get(key).map(|id| (*id, key))) {
-        Some((id, key)) => (id.to_owned(), key.clone()),
-        None => (current_id.to_owned(), current_key.to_owned()),
+    match snapshot.and_then(|key| definitions.get(&key.parse().ok()?)) {
+        Some(d) => (d.process_id.clone(), d.key.to_string(), d.version),
+        None => (
+            current.process_definition_id.clone(),
+            current.process_definition_key.clone(),
+            current.version,
+        ),
     }
 }
 

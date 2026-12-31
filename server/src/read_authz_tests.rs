@@ -2301,6 +2301,49 @@ async fn visible_oversized_correlation_group_matches_the_unrestricted_result() {
     assert_eq!(status, 400, "the visible group alone is over the budget");
 }
 
+/// #4692: correlations a store kept after their instance was removed from
+/// another partition are never answered, so they do not fail a restricted
+/// search either, whichever path reads them.
+#[tokio::test]
+async fn correlations_of_removed_instances_never_exhaust_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_correlations_of(&f, 3, 0, f.instances["pa"]);
+    seed_correlations_of(&f, HIDDEN_ROWS, 1000, 4_000_000_000);
+    // Attributed to the process the caller may read, before the removal.
+    s.store.shards()[0]
+        .1
+        .with_read_conn(|c| {
+            c.execute(
+                "UPDATE correlated_message_subscriptions SET process_definition_id = 'pa', \
+                 process_definition_key = 1, process_definition_version = 1 \
+                 WHERE instance_key = 4000000000",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("attributed rows");
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let mut descending = sorted_by("processInstanceKey");
+    descending["sort"][0]["order"] = serde_json::json!("DESC");
+    for body in [
+        serde_json::json!({}),
+        sorted_by("messageName"),
+        sorted_by("processInstanceKey"),
+        descending,
+    ] {
+        let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(total(&page), 3, "{body}");
+        assert_eq!(field_values(&page, "processDefinitionId"), ["pa"], "{body}");
+    }
+}
+
 /// R9309 (#4136): a restricted walk pages across several SQL chunks with
 /// hidden rows interleaved, page-for-page as the unrestricted caller pages
 /// the visible rows alone.
@@ -3141,7 +3184,8 @@ async fn an_attributed_cross_partition_correlation_is_visible_to_its_process_rea
         assert_eq!(answers[0], answers[1], "both paths agree");
         answers.remove(0)
     };
-    let attribute = || s.store.attribute_correlations(&mut Vec::new(), 100, 8);
+    let attribute =
+        || crate::readstore::CorrelationAttribution::default().pass(&[&s.store], 100, 8);
     let nothing = (Vec::<String>::new(), 0);
     let pa_only = (vec!["pa".to_string()], 1);
 
@@ -3208,6 +3252,86 @@ async fn an_attributed_cross_partition_correlation_is_visible_to_its_process_rea
     .await;
     assert_eq!(as_alice(correlated()).await.1, 3);
     assert_eq!(as_alice(settled()).await.1, 2);
+}
+
+/// #4692: a routed search reads the voter's copy of the message partition,
+/// not the owned store, so the background pass attributes that copy too.
+#[tokio::test]
+async fn a_routed_search_sees_an_attributed_correlation_of_a_voter_store() {
+    use nanobpmn_engine_core::Event;
+
+    let (mut server, instances) =
+        multi_partition_instances(vec![service("pa"), service("pb")], &["pa"]).await;
+    let instance = instances[0];
+    let (owner, message_shard) = owner_and_message_shard(&server, instance);
+    let (partition, _) = server
+        .store
+        .shards()
+        .into_iter()
+        .find(|(_, s)| Arc::ptr_eq(s, &message_shard))
+        .expect("the message partition");
+    let copy = Arc::new(crate::readstore::ReadStore::open(None).expect("opens"));
+    let kind = nanobpmn_engine_core::MessageSubscriptionKind::NonInterruptingBoundary {
+        boundary_element_id: "b".to_string(),
+    };
+    let mut created = subscription_event(9_600_001, instance, instance + 1, "work");
+    if let Event::MessageSubscriptionCreated { kind: k, .. } = &mut created {
+        *k = kind.clone();
+    }
+    let correlated = Event::RemoteMessageCorrelation {
+        subscription_key: 9_600_001,
+        message_key: 9_600_101,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".to_string(),
+        kind,
+        variables: Default::default(),
+        delivery_key: 0,
+        ack_partition: None,
+    };
+    copy.export(&[&created, &correlated])
+        .expect("correlation projects");
+    owner
+        .export(&[&Event::MessageCorrelated {
+            subscription_key: 9_600_001,
+            message_key: 9_600_101,
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "work".to_string(),
+            variables: Default::default(),
+            boundary_element_id: Some("b".to_string()),
+        }])
+        .expect("consumption projects");
+    let voter = crate::voter_read::VoterReads::new(&server.store, None);
+    voter
+        .view()
+        .replace_shard(partition, copy)
+        .expect("the view held the partition");
+    server.voter_reads = Some(Arc::clone(&voter));
+    let f = limited_to_pa(server).await;
+    let routed = crate::voter_route::ReadRouted::new(f.server.clone());
+    let search = || {
+        as_alice(crate::voter_route::from_voter_stores(async {
+            correlated_outcome(routed.as_ref(), serde_json::json!({})).await
+        }))
+    };
+    assert_eq!(total(&search().await.1), 0, "not attributed yet");
+
+    crate::read_model_maintenance::spawn_correlation_attribution(
+        Arc::downgrade(&f.server.store),
+        Some(Arc::downgrade(voter.view())),
+        std::time::Duration::from_millis(5),
+    );
+    for _ in 0..2000 {
+        let (status, page) = search().await;
+        assert_eq!(status, 200, "{page}");
+        if total(&page) == 1 {
+            assert_eq!(field_values(&page, "processDefinitionId"), ["pa"]);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the routed search shows the attributed correlation");
 }
 
 /// `(bpmnProcessId, elementId, elementType)` of each MESSAGE wait a

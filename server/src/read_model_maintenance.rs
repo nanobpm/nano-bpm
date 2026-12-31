@@ -2,13 +2,17 @@
 //! built: the archived-correlation orphan GC (#2291), the cold-job archiver
 //! (#3979) and the correlation attribution (#4692).
 
-use crate::readstore::ReadModel;
+use crate::readstore::{CorrelationAttribution, ReadModel};
 
 /// Starts every maintenance thread. Each holds only a weak reference to the
-/// read model and exits once it is dropped.
-pub(crate) fn spawn(store: std::sync::Weak<ReadModel>) {
+/// read model and exits once it is dropped. `voter` is the view over the
+/// stores this node keeps as a voter (#4603), when it has one.
+pub(crate) fn spawn(store: std::sync::Weak<ReadModel>, voter: Option<std::sync::Weak<ReadModel>>) {
     spawn_cold_job_archiver(store.clone());
-    spawn_correlation_attribution(store.clone());
+    match correlation_attribution_interval() {
+        Some(interval) => spawn_correlation_attribution(store.clone(), voter, interval),
+        None => tracing::info!("correlation attribution: disabled"),
+    }
     spawn_correlation_orphan_gc(store);
 }
 
@@ -166,23 +170,26 @@ fn correlation_attribution_interval() -> Option<std::time::Duration> {
 
 /// Spawns the correlation attribution (#4692): every interval, the correlation
 /// history rows without a process id get the one their instance ran under when
-/// it consumed the message ([`ReadModel::attribute_correlations`]). Until then
-/// a caller limited to certain processes does not see a row whose instance is
-/// on another partition.
-fn spawn_correlation_attribution(store: std::sync::Weak<ReadModel>) {
-    let Some(interval) = correlation_attribution_interval() else {
-        tracing::info!("correlation attribution: disabled");
-        return;
-    };
+/// it consumed the message ([`CorrelationAttribution`]), in the owned stores
+/// and in the ones `voter` serves reads from. Until then a caller limited to
+/// certain processes does not see a row whose instance is on another
+/// partition.
+pub(crate) fn spawn_correlation_attribution(
+    store: std::sync::Weak<ReadModel>,
+    voter: Option<std::sync::Weak<ReadModel>>,
+    interval: std::time::Duration,
+) {
     let spawned = std::thread::Builder::new()
         .name("nanobpmn-corr-attr".into())
         .spawn(move || {
-            let mut cursors = Vec::new();
+            let mut attribution = CorrelationAttribution::default();
             loop {
                 std::thread::sleep(interval);
                 let Some(store) = store.upgrade() else { break };
-                let filled = store.attribute_correlations(
-                    &mut cursors,
+                let voter = voter.as_ref().and_then(std::sync::Weak::upgrade);
+                let models: Vec<&ReadModel> = voter.iter().chain([&store]).map(|m| &**m).collect();
+                let filled = attribution.pass(
+                    &models,
                     CORRELATION_ATTRIBUTION_BATCH,
                     CORRELATION_ATTRIBUTION_MAX_PAGES,
                 );
@@ -290,6 +297,67 @@ mod tests {
             d.observe(5, false, false),
             Some(BacklogEvent::Ended { total: 215 })
         );
+    }
+
+    /// #4692: the attribution also fills a store this node keeps only as a
+    /// voter, and resolves an instance only a voter store holds.
+    #[test]
+    fn correlations_in_voter_stores_are_attributed() {
+        use std::sync::Arc;
+
+        use crate::readstore::{ReadModel, ReadStore};
+
+        let shard = || Arc::new(ReadStore::open(None).expect("opens"));
+        let (owned, kept, instances) = (shard(), shard(), shard());
+        let base = Arc::new(ReadModel::from_shards(vec![(0, owned.clone())]));
+        let view = Arc::new(ReadModel::from_shards(vec![
+            (0, owned.clone()),
+            (1, kept.clone()),
+            (2, instances.clone()),
+        ]));
+        for store in [&owned, &kept] {
+            store
+                .with_read_conn(|c| {
+                    c.execute(
+                        "INSERT INTO correlated_message_subscriptions (message_key, \
+                           subscription_key, instance_key, element_instance_key, element_id, \
+                           message_name, correlation_key, correlation_time_ms, partition_id) \
+                         VALUES (1, 5, ?1, 1, 'e', 'm', 'k', 0, 1)",
+                        [nanobpmn_engine_core::compose_key(2, 100) as i64],
+                    )?;
+                    Ok(())
+                })
+                .expect("a correlation");
+        }
+        instances
+            .with_read_conn(|c| {
+                c.execute_batch(
+                    "INSERT INTO process_definitions (process_id, key, version, xml) \
+                       VALUES ('p', 21, 3, ''); \
+                     INSERT INTO message_correlation_definitions \
+                       (message_key, subscription_key, instance_key, process_definition_key) \
+                       VALUES (1, 5, 1, '21');",
+                )?;
+                Ok(())
+            })
+            .expect("a consumption");
+        super::spawn_correlation_attribution(
+            Arc::downgrade(&base),
+            Some(Arc::downgrade(&view)),
+            std::time::Duration::from_millis(5),
+        );
+        let filled = |store: &ReadStore| {
+            let rows = store.correlated_message_subscriptions();
+            rows.iter()
+                .all(|r| r.definition.as_ref().is_some_and(|d| d.key == 21))
+        };
+        for _ in 0..2000 {
+            if filled(&owned) && filled(&kept) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("both stores are attributed");
     }
 
     #[test]

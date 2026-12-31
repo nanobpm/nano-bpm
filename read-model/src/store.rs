@@ -318,7 +318,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8317207762178134077;
+const SCHEMA_FINGERPRINT: i64 = 1064212191472400745;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -863,8 +863,12 @@ CREATE TABLE correlated_message_subscriptions (
     -- the owning shard's `message_correlation_definitions` snapshot
     -- (`ReadStore::attribute_correlations`), never from the instance's current
     -- row, which a migration changes. NULL = not known yet. Filled at
-    -- each node's own pace (`history_tracker::NODE_LOCAL_COLUMNS`).
+    -- each node's own pace (`history_tracker::NODE_LOCAL_COLUMNS`). The key
+    -- and version of that definition are written with the id, all three or
+    -- none, so none is ever paired with the current definition's.
     process_definition_id             TEXT,
+    process_definition_key            INTEGER,
+    process_definition_version        INTEGER,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_correlated_message_subscriptions_instance ON correlated_message_subscriptions(instance_key);
@@ -1986,6 +1990,14 @@ fn copy_correlations_to_archive(
     copy
 }
 
+/// The columns of `correlated_message_subscriptions` that
+/// [`ReadStore::attribute_correlations`] fills together (#4692).
+const CORRELATION_DEFINITION_COLS: [&str; 3] = [
+    "process_definition_id",
+    "process_definition_key",
+    "process_definition_version",
+];
+
 /// The write-through of correlation history rows into the archive: an UPSERT
 /// on the history key, so the main store's row wins over an archived row with
 /// the same key while the archived row KEEPS its `rowid`. `INSERT OR REPLACE`
@@ -1997,7 +2009,20 @@ fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String 
     let updates = cols
         .split(", ")
         .filter(|c| *c != "\"message_key\"" && *c != "\"subscription_key\"")
-        .map(|c| format!("{c} = excluded.{c}"))
+        .map(|c| {
+            if CORRELATION_DEFINITION_COLS.contains(&c.trim_matches('"')) {
+                // #4692: a row projected again has no definition yet. The one
+                // archived for the same correlation may be the last record of
+                // it, so only another definition replaces it.
+                format!(
+                    "{c} = CASE WHEN excluded.process_definition_id IS NULL \
+                       AND excluded.instance_key = correlated_message_subscriptions.instance_key \
+                     THEN correlated_message_subscriptions.{c} ELSE excluded.{c} END"
+                )
+            } else {
+                format!("{c} = excluded.{c}")
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     // `WHERE true` resolves SQLite's INSERT … SELECT … ON CONFLICT parse
@@ -5649,9 +5674,16 @@ fn terminal_capture_trigger_sql() -> Vec<CaptureTrigger> {
     for (op, tag) in [("INSERT", "ins"), ("UPDATE", "upd")] {
         for table in TERMINAL_ARCHIVE_DEP_TABLES {
             let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}{tag}_{table}");
+            // #4692: filling a correlation's definition writes the archived
+            // row itself, so the instance is not copied again.
+            let unattributed = if op == "UPDATE" && table == "correlated_message_subscriptions" {
+                "NEW.process_definition_id IS OLD.process_definition_id AND "
+            } else {
+                ""
+            };
             let ddl = format!(
                 "CREATE TRIGGER {name} AFTER {op} ON {table} \
-                 WHEN EXISTS (SELECT 1 FROM process_instances \
+                 WHEN {unattributed}EXISTS (SELECT 1 FROM process_instances \
                    WHERE key = NEW.instance_key AND {}) \
                  BEGIN {} END",
                 evictable_terminal_predicate("state"),
@@ -7671,10 +7703,18 @@ pub struct CorrelatedMessageSubscriptionRow {
     /// message-subscription view reports. Outer `None` marks a pre-upgrade row
     /// that never recorded it; inner `None` means it opened without one.
     pub subscription_business_id: Option<Option<String>>,
-    /// The BPMN process id the instance ran under when it consumed the
-    /// message (#4692). `None` until [`ReadStore::attribute_correlations`]
-    /// copied it from the owning shard.
-    pub process_definition_id: Option<String>,
+    /// The definition the instance ran when it consumed the message (#4692).
+    /// `None` until [`ReadStore::attribute_correlations`] copied it from the
+    /// owning shard.
+    pub definition: Option<CorrelationDefinition>,
+}
+
+/// The process definition an instance ran when it consumed a message (#4692).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorrelationDefinition {
+    pub process_id: String,
+    pub key: Key,
+    pub version: i32,
 }
 
 /// A correlation history row whose process is not known yet (#4692).
@@ -11662,6 +11702,20 @@ impl ReadStore {
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
                 restore_archived_rows(&conn, table, "")?;
             }
+            // #4692: the IGNORE above keeps a row projected again before the
+            // restore, which lacks the definition its archived copy records.
+            conn.execute(
+                &correlation_attribution_sql(
+                    "main",
+                    "a.process_definition_id, a.process_definition_key, \
+                     a.process_definition_version",
+                    "FROM terminal_archive.correlated_message_subscriptions AS a",
+                    "a.message_key AND c.subscription_key = a.subscription_key \
+                     AND c.instance_key = a.instance_key \
+                     AND a.process_definition_id IS NOT NULL",
+                ),
+                [],
+            )?;
             assign_decision_instance_keys(&conn)?;
             Ok(n)
         })();
@@ -13687,54 +13741,76 @@ impl ReadStore {
             let mut stmt = c.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?;
             let rows = stmt.query_map(
                 params![m, s, i64::try_from(limit).unwrap_or(i64::MAX)],
-                |r| {
-                    Ok(UnattributedCorrelation {
-                        message_key: r.get::<_, i64>(0)? as Key,
-                        subscription_key: r.get::<_, i64>(1)? as Key,
-                        instance_key: r.get::<_, i64>(2)? as Key,
-                    })
-                },
+                map_unattributed_correlation,
             )?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
-    /// Records the process id each correlation was consumed under (#4692), in
+    /// The correlation history rows without a process id (#4692) projected
+    /// after `after` (a `rowid`), oldest first, at most `limit`, and the
+    /// position to continue from. Reads only the rows after `after`, so rows
+    /// from before it that stay unattributed never delay these. `None` reads no
+    /// row and returns the current end. A position past the end (the newest rows
+    /// were deleted, or the store was rebuilt) returns to the end.
+    pub fn unattributed_correlations_since(
+        &self,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<UnattributedCorrelation>, i64), crate::query::ReadModelError> {
+        self.with_read_conn(|c| {
+            let end: i64 = c
+                .prepare_cached("SELECT MAX(rowid) FROM correlated_message_subscriptions")?
+                .query_row([], |r| r.get::<_, Option<i64>>(0))?
+                .unwrap_or(0);
+            let Some(after) = after.filter(|a| *a < end) else {
+                return Ok((Vec::new(), end));
+            };
+            let mut stmt = c.prepare_cached(FRESH_UNATTRIBUTED_CORRELATIONS_SQL)?;
+            let rows = stmt
+                .query_map(
+                    params![after, end, i64::try_from(limit).unwrap_or(i64::MAX)],
+                    |r| Ok((map_unattributed_correlation(r)?, r.get::<_, i64>(3)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next = match rows.last() {
+                Some((_, rowid)) if rows.len() >= limit => *rowid,
+                _ => end,
+            };
+            Ok((rows.into_iter().map(|(row, _)| row).collect(), next))
+        })
+    }
+
+    /// Records the definition each correlation was consumed under (#4692), in
     /// one short write transaction. The caller resolved it from the owning
     /// shard's consumption-time snapshot. The first value wins, and a row that
     /// went or was rewritten for another instance since it was listed is left
     /// alone. Returns the rows filled.
     ///
-    /// The archived copy is not updated: a row restored from the archive is
-    /// listed as unattributed again.
+    /// The archived copies are filled in the same transaction: once the
+    /// definition is deleted, a row restored from the archive could not be
+    /// attributed again.
     pub fn attribute_correlations(
         &self,
-        attributed: &[(UnattributedCorrelation, String)],
+        attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
     ) -> rusqlite::Result<usize> {
         if attributed.is_empty() {
             return Ok(0);
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut filled = 0;
-        {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE correlated_message_subscriptions SET process_definition_id = ?4 \
-                 WHERE message_key = ?1 AND subscription_key = ?2 AND instance_key = ?3 \
-                 AND process_definition_id IS NULL",
-            )?;
-            for (row, process_id) in attributed {
-                filled += stmt.execute(params![
-                    row.message_key as i64,
-                    row.subscription_key as i64,
-                    row.instance_key as i64,
-                    process_id
-                ])?;
-            }
+        let archive = match self.archive_path.as_deref() {
+            Some(archive) if archive_present(archive)? => Some(archive),
+            _ => None,
+        };
+        if let Some(archive) = archive {
+            attach_archive(&conn, archive)?;
         }
-        tx.commit()?;
-        Ok(filled)
+        let filled = attribute_correlations_in(&mut conn, attributed, archive.is_some());
+        if archive.is_some() {
+            detach_archive(&conn);
+        }
+        filled
     }
 
     /// The open message subscriptions — every one, or one process instance's
@@ -15564,10 +15640,74 @@ const UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_ke
      WHERE process_definition_id IS NULL AND (message_key, subscription_key) > (?1, ?2) \
      ORDER BY message_key, subscription_key LIMIT ?3";
 
+/// The page read of [`ReadStore::unattributed_correlations_since`]. `NOT
+/// INDEXED` makes it a `rowid` range: the partial index would read, and sort,
+/// every older unattributed row.
+const FRESH_UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, \
+     instance_key, rowid FROM correlated_message_subscriptions NOT INDEXED \
+     WHERE process_definition_id IS NULL AND rowid > ?1 AND rowid <= ?2 \
+     ORDER BY rowid LIMIT ?3";
+
+fn map_unattributed_correlation(r: &rusqlite::Row) -> rusqlite::Result<UnattributedCorrelation> {
+    Ok(UnattributedCorrelation {
+        message_key: r.get::<_, i64>(0)? as Key,
+        subscription_key: r.get::<_, i64>(1)? as Key,
+        instance_key: r.get::<_, i64>(2)? as Key,
+    })
+}
+
+/// The one statement that fills a correlation's definition in `schema`
+/// (#4692): the three `values` together, from `source`, on the unattributed
+/// rows whose key matches `key` (the rest of `c.message_key = `).
+fn correlation_attribution_sql(schema: &str, values: &str, source: &str, key: &str) -> String {
+    format!(
+        "UPDATE {schema}.correlated_message_subscriptions AS c SET ({}) = ({values}) {source} \
+         WHERE c.process_definition_id IS NULL AND c.message_key = {key}",
+        CORRELATION_DEFINITION_COLS.join(", ")
+    )
+}
+
+/// The transaction of [`ReadStore::attribute_correlations`], over the attached
+/// archive too when `archived`. Returns the live rows filled.
+fn attribute_correlations_in(
+    conn: &mut Connection,
+    attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
+    archived: bool,
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let fill = |schema: &str| -> rusqlite::Result<usize> {
+        let mut stmt = tx.prepare(&correlation_attribution_sql(
+            schema,
+            "?4, ?5, ?6",
+            "",
+            "?1 AND c.subscription_key = ?2 AND c.instance_key = ?3",
+        ))?;
+        let mut filled = 0;
+        for (row, definition) in attributed {
+            filled += stmt.execute(params![
+                row.message_key as i64,
+                row.subscription_key as i64,
+                row.instance_key as i64,
+                definition.process_id,
+                definition.key as i64,
+                definition.version,
+            ])?;
+        }
+        Ok(filled)
+    };
+    if archived {
+        fill("terminal_archive")?;
+    }
+    let filled = fill("main")?;
+    tx.commit()?;
+    Ok(filled)
+}
+
 /// Column list for `correlated_message_subscriptions` selects.
 pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
-     subscription_business_id, subscription_business_id_captured, process_definition_id";
+     subscription_business_id, subscription_business_id_captured, process_definition_id, \
+     process_definition_key, process_definition_version";
 
 pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
@@ -15588,7 +15728,14 @@ pub(crate) fn map_correlated_message_subscription(
         } else {
             None
         },
-        process_definition_id: r.get(12)?,
+        definition: match (r.get(12)?, r.get::<_, Option<i64>>(13)?, r.get(14)?) {
+            (Some(process_id), Some(key), Some(version)) => Some(CorrelationDefinition {
+                process_id,
+                key: key as Key,
+                version,
+            }),
+            _ => None,
+        },
     })
 }
 
@@ -38858,7 +39005,7 @@ mod element_instance_tests {
                    c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                    c.correlation_key, c.correlation_time_ms, c.partition_id, \
                c.subscription_business_id, c.subscription_business_id_captured, \
-               c.process_definition_id \
+               c.process_definition_id, c.process_definition_key, c.process_definition_version \
                  FROM correlated_message_subscriptions c, n",
                 rusqlite::params![extra],
             )
@@ -38895,7 +39042,7 @@ mod element_instance_tests {
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                c.correlation_key, c.correlation_time_ms, c.partition_id, \
                c.subscription_business_id, c.subscription_business_id_captured, \
-               c.process_definition_id \
+               c.process_definition_id, c.process_definition_key, c.process_definition_version \
              FROM correlated_message_subscriptions c, n",
             rusqlite::params![2 * chunk],
         )
@@ -38920,7 +39067,7 @@ mod element_instance_tests {
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                c.correlation_key, c.correlation_time_ms, c.partition_id, \
                c.subscription_business_id, c.subscription_business_id_captured, \
-               c.process_definition_id \
+               c.process_definition_id, c.process_definition_key, c.process_definition_version \
              FROM (SELECT * FROM correlated_message_subscriptions LIMIT 1) c, n",
             [],
         )
@@ -39430,6 +39577,128 @@ mod element_instance_tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].element_id, "replayed", "the replayed row wins");
         drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn definition(process_id: &str) -> super::CorrelationDefinition {
+        super::CorrelationDefinition {
+            process_id: process_id.to_string(),
+            key: 77,
+            version: 4,
+        }
+    }
+
+    /// #4692: the definition a correlation was attributed to is archived with
+    /// it, a later copy without one does not clear it, and a recovery restores
+    /// it, also onto a row that was projected again first. Nothing else could:
+    /// the definition may be deleted by then.
+    #[test]
+    fn an_attributed_definition_survives_recovery_from_the_archive() {
+        for replayed_first in [false, true] {
+            let base = temp_base("4692-archive");
+            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let events = remote_correlation_events(7_000_020, 60);
+            let events: Vec<_> = events.iter().collect();
+            store.export(&events).unwrap();
+            let rows = store.unattributed_correlations(None, 10).unwrap();
+            let attributed: Vec<_> = rows.into_iter().map(|r| (r, definition("p"))).collect();
+            assert_eq!(store.attribute_correlations(&attributed).unwrap(), 1);
+            let archived = || -> Vec<_> {
+                let rows = store.archived_correlated_message_subscriptions();
+                rows.unwrap().into_iter().map(|r| r.definition).collect()
+            };
+            assert_eq!(archived(), [Some(definition("p"))]);
+
+            if replayed_first {
+                store.reset().unwrap();
+                store.export(&events).unwrap();
+                assert_eq!(
+                    store.correlated_message_subscriptions()[0].definition,
+                    None,
+                    "projected again without its definition"
+                );
+                assert_eq!(archived(), [Some(definition("p"))]);
+            } else {
+                store.reset_for_reseed().unwrap();
+            }
+            store.replay_terminal_archive().unwrap();
+            let after = store.correlated_message_subscriptions();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].definition, Some(definition("p")));
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692: the archive keeps a definition only for the same correlation: a
+    /// replay that reuses the key for another instance clears it.
+    #[test]
+    fn an_archived_definition_is_not_kept_for_another_instance() {
+        let base = temp_base("4692-archive-reuse");
+        let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_000_021, 61);
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let rows = store.unattributed_correlations(None, 10).unwrap();
+        store
+            .attribute_correlations(&[(rows[0], definition("p"))])
+            .unwrap();
+        store.reset().unwrap();
+        let mut reused = remote_correlation_events(7_000_021, 61);
+        for e in &mut reused {
+            if let Event::RemoteMessageCorrelation { instance_key, .. }
+            | Event::MessageSubscriptionCreated { instance_key, .. } = e
+            {
+                *instance_key += 1;
+            }
+        }
+        store.export(&reused.iter().collect::<Vec<_>>()).unwrap();
+        let archived = store.archived_correlated_message_subscriptions().unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].definition, None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #4692: filling the definition of a captured instance's correlation does
+    /// not queue the instance's whole capture again; any other change does.
+    #[test]
+    fn attribution_does_not_requeue_a_terminal_capture() {
+        let base = temp_base("4692-capture");
+        let store = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        store
+            .export(&[&deploy(), &created(), &consumed(7_000_022, 62)])
+            .unwrap();
+        let sql = |sql: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(sql, [INST as i64]).unwrap();
+        };
+        sql(
+            "INSERT OR IGNORE INTO correlated_message_subscriptions (message_key, \
+               subscription_key, instance_key, element_instance_key, element_id, message_name, \
+               correlation_key, correlation_time_ms, partition_id) \
+             VALUES (62, 7000022, ?1, 1, 'e', 'm', 'k', 0, 1)",
+        );
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .unwrap();
+        sql("UPDATE terminal_capture SET stage = 7, cursor = 9 WHERE key = ?1");
+        let stage = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            let sql = "SELECT stage FROM terminal_capture WHERE key = ?1";
+            conn.query_row(sql, [INST as i64], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(stage(), 7);
+        let rows = store.unattributed_correlations(None, 10).unwrap();
+        assert_eq!(
+            store
+                .attribute_correlations(&[(rows[0], definition("p"))])
+                .unwrap(),
+            1
+        );
+        assert_eq!(stage(), 7, "attribution leaves the capture alone");
+        sql("UPDATE correlated_message_subscriptions SET element_id = 'x' WHERE instance_key = ?1");
+        assert_eq!(stage(), 0, "another change is captured");
+        drop(store);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -48973,8 +49242,12 @@ mod agent_instance_search_tests {
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(
-                "DROP INDEX idx_correlated_message_subscriptions_unattributed; \
+                "DROP TRIGGER IF EXISTS nano_capture_upd_correlated_message_subscriptions; \
+                 DROP INDEX idx_correlated_message_subscriptions_unattributed; \
                  ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_id; \
+                 ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_key; \
+                 ALTER TABLE correlated_message_subscriptions \
+                   DROP COLUMN process_definition_version; \
                  INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
                    instance_key, element_instance_key, element_id, message_name, \
                    correlation_key, correlation_time_ms, partition_id) VALUES \
@@ -48998,7 +49271,14 @@ mod agent_instance_search_tests {
             .unwrap();
         assert_eq!(rest.iter().map(|r| r.id()).collect::<Vec<_>>(), [(2, 5)]);
 
-        let as_p = |row, id: &str| (row, id.to_string());
+        let as_p = |row, id: &str| {
+            let definition = super::CorrelationDefinition {
+                process_id: id.to_string(),
+                key: u64::MAX - 1,
+                version: 3,
+            };
+            (row, definition)
+        };
         assert_eq!(
             store
                 .attribute_correlations(&[as_p(first[1], "p")])
@@ -49019,12 +49299,52 @@ mod agent_instance_search_tests {
         let recorded: Vec<_> = store
             .correlated_message_subscriptions()
             .into_iter()
-            .filter_map(|r| Some((r.message_key, r.process_definition_id?)))
+            .filter_map(|r| Some((r.message_key, r.definition?)))
             .collect();
-        assert_eq!(recorded, [(1, "p".to_string())]);
+        assert_eq!(recorded, [(1, as_p(first[1], "p").1)]);
+
+        // Rows projected from here on are read by their projection order.
+        let (none, end) = store.unattributed_correlations_since(None, 2).unwrap();
+        assert!(none.is_empty());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                   instance_key, element_instance_key, element_id, message_name, \
+                   correlation_key, correlation_time_ms, partition_id) VALUES \
+                   (9, 5, 10, 11, 'e', 'm', 'k', 0, 1), (3, 5, 10, 11, 'e', 'm', 'k', 0, 1), \
+                   (-10, 5, 10, 11, 'e', 'm', 'k', 0, 1);",
+            )
+            .unwrap();
+        }
+        let since = |after| {
+            let (rows, next) = store
+                .unattributed_correlations_since(Some(after), 2)
+                .unwrap();
+            let keys: Vec<_> = rows.iter().map(|r| r.message_key as i64).collect();
+            (keys, next)
+        };
+        assert_eq!(since(end), (vec![9, 3], end + 2));
+        assert_eq!(since(end + 2), (vec![-10], end + 3));
+        assert_eq!(since(end + 3), (vec![], end + 3));
+        assert_eq!(since(end + 99), (vec![], end + 3), "back to the end");
 
         {
             let conn = store.conn.lock().unwrap();
+            let fresh: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    super::FRESH_UNATTRIBUTED_CORRELATIONS_SQL
+                ))
+                .unwrap()
+                .query_map([0, 0, 1], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                fresh.len() == 1 && fresh[0].contains("INTEGER PRIMARY KEY (rowid>? AND rowid<?)"),
+                "{fresh:?}"
+            );
             let plan: Vec<String> = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN {}",

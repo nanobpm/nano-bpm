@@ -324,14 +324,16 @@ process-instance search still loads every instance before filtering
   process its instance ran when it consumed the message, also after a
   migration, and wherever the row is held
   (https://github.com/nanobpm/nano-bpm/issues/4692). A row held on another
-  partition than its instance gets that process from the instance's partition
-  in the background, every `NANOBPMN_CORRELATION_ATTRIBUTION_INTERVAL_SECS`
+  partition than its instance gets that process, with the key and version of
+  its definition, from the instance's partition in the background, every `NANOBPMN_CORRELATION_ATTRIBUTION_INTERVAL_SECS`
   seconds (default `5`, `0` disables), including the rows from before an
-  upgrade. Until then, a caller limited to certain processes does not see the
+  upgrade, and in the read models a node keeps as a voter. Rows that cannot be
+  filled yet do not delay newer ones. Until then, a caller limited to certain processes does not see the
   row and it is not counted. It stays that way while the answering node does
   not host the instance's partition, and for a correlation whose process was
   never recorded there (consumed before read models recorded it) or whose
-  process definition was deleted before the row was filled.
+  process definition was deleted before the row was filled. A filled row keeps
+  its process when the definition is deleted later, also in the archive.
 - **Message wait states across partitions (accepted limit).** The wait-state
   search and statistics take the process and element of a message wait from the
   partition that holds its instance. If that partition holds no such element
