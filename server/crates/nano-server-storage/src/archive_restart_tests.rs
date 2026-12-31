@@ -106,9 +106,24 @@ fn decided(key: Key) -> Event {
     decided_as(key, evaluation(key))
 }
 
+/// Instance `key` takes the sequence flow `id`. No engine snapshot has it.
+fn took(key: Key, id: &str) -> Event {
+    Event::SequenceFlowTaken {
+        flow_id: Some(id.to_string()),
+        instance_key: key,
+        from: "a".to_string(),
+        to: "b".to_string(),
+    }
+}
+
 /// What only the truncated part of a journal holds of an instance.
-fn lost_end(key: Key) -> [Event; 3] {
-    [late(key), decided_as(key, 2000 + key), completed(key)]
+fn lost_end(key: Key) -> [Event; 4] {
+    [
+        late(key),
+        decided_as(key, 2000 + key),
+        took(key, "lost"),
+        completed(key),
+    ]
 }
 
 fn state_after(events: &[Event]) -> State {
@@ -287,6 +302,7 @@ impl Node {
     fn check(&self, store: &ReadStore, log: &[Event], when: &str) {
         let mut want = BTreeMap::new();
         let mut decisions = BTreeSet::new();
+        let mut flows = BTreeSet::new();
         for event in log {
             match event {
                 Event::ProcessInstanceCreated { instance_key, .. } => {
@@ -297,6 +313,13 @@ impl Node {
                 }
                 Event::DecisionEvaluated { instance_key, .. } => {
                     decisions.insert((*instance_key, evaluation(*instance_key)));
+                }
+                Event::SequenceFlowTaken {
+                    instance_key,
+                    flow_id,
+                    ..
+                } => {
+                    flows.insert((*instance_key, flow_id.clone().unwrap()));
                 }
                 _ => unreachable!("not in these journals"),
             }
@@ -310,6 +333,14 @@ impl Node {
             .map(|r| (r.instance_key, r.decision_evaluation_key))
             .collect();
         assert_eq!(got, decisions, "decisions, {when}");
+        let got: BTreeSet<(Key, String)> = want
+            .keys()
+            .flat_map(|key| {
+                let taken = store.sequence_flow_ids_taken(*key);
+                taken.into_iter().map(|t| (*key, t.flow))
+            })
+            .collect();
+        assert_eq!(got, flows, "flows, {when}");
         for key in want.keys() {
             let names: Vec<String> = store
                 .instance_variables(*key)
@@ -341,13 +372,14 @@ impl Node {
 }
 
 /// Instance 1 completed first. The journal then lost all that followed the
-/// evaluation in 2 and the end of 3.
+/// flow taken in 2 and the end of 3.
 fn truncated_journal() -> (Vec<Event>, Vec<Event>) {
     let kept = vec![
         created(1),
         completed(1),
         created(2),
         decided(2),
+        took(2, "kept"),
         created(3),
         completed(3),
     ];
@@ -490,10 +522,11 @@ fn a_full_replay_survives_a_kill_after_every_commit() {
 ///
 /// Restarts from the first or the second half of the kills.
 fn pending_adoptions_survive_kills(second_half: bool) {
-    const FENCES: [usize; 2] = [5, 10];
+    const FENCES: [usize; 2] = [6, 11];
     let kept = vec![
         created(10),
         decided(10),
+        took(10, "kept"),
         created(1),
         completed(1),
         created(2),
@@ -515,7 +548,7 @@ fn pending_adoptions_survive_kills(second_half: bool) {
     whole.extend(lost_end(10));
     let node = Node {
         log: kept,
-        floor: 6,
+        floor: 7,
         legacy: false,
         snapshot: true,
     };
@@ -579,11 +612,19 @@ fn wiped_with_adoption(dir: &Path, whole: &[Event], fence: usize, adopted: &Stat
     mark_reseed_pending(dir, 0, fence as u64, adopted).unwrap()
 }
 
+/// Loses the live store in `dir` whole, the taken flows a reset carries over
+/// included: what is left of them is in the archive.
+fn lose_live_store(dir: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(dir.join(format!("{LIVE}{suffix}")));
+    }
+}
+
 /// If the archive cannot drop the rows of lost events, a start must fail with
 /// its cursor below the floor, so that the next one tries again.
 #[test]
 fn a_failed_retraction_stops_the_start_before_the_cursor_moves() {
-    let kept = vec![created(2), decided(2)];
+    let kept = vec![created(2), decided(2), took(2, "kept")];
     let mut whole = kept.clone();
     whole.extend(lost_end(2));
     let node = Node {
@@ -592,7 +633,8 @@ fn a_failed_retraction_stops_the_start_before_the_cursor_moves() {
         legacy: false,
         snapshot: true,
     };
-    for adoption in [false, true] {
+    for (adoption, lost) in [(false, false), (true, false), (false, true), (true, true)] {
+        let when = format!("adoption: {adoption}, live store lost: {lost}");
         let dir = temp_dir("failed-retraction");
         if adoption {
             let marker = wiped_with_adoption(&dir, &whole, node.floor, &state_after(&node.log));
@@ -603,6 +645,9 @@ fn a_failed_retraction_stops_the_start_before_the_cursor_moves() {
             let store = ReadStore::open(Some(&dir.join(LIVE))).unwrap();
             store.reset_for_reseed().unwrap();
         }
+        if lost {
+            lose_live_store(&dir);
+        }
         let archive = Connection::open(dir.join(ARCHIVE)).unwrap();
         archive
             .execute_batch(
@@ -611,11 +656,11 @@ fn a_failed_retraction_stops_the_start_before_the_cursor_moves() {
             )
             .unwrap();
         let failed = catch_unwind(AssertUnwindSafe(|| node.start(&dir)));
-        assert!(failed.is_err(), "adoption: {adoption}");
-        assert_eq!(Files::read(&dir).cursor, 0, "adoption: {adoption}");
+        assert!(failed.is_err(), "{when}");
+        assert_eq!(Files::read(&dir).cursor, 0, "{when}");
         archive.execute_batch("DROP TRIGGER fail").unwrap();
         drop(archive);
-        node.recovers(&dir, 2, &format!("adoption: {adoption}"));
+        node.recovers(&dir, 2, &when);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -229,39 +229,32 @@ fn latest_data_migration() -> MigrationChange {
 }
 
 /// Turns a current store into the shape of the version before the newest
-/// data-changing migration: the column that migration added is dropped and
+/// data-changing migration: the columns that migration added are dropped and
 /// the version rewound to just below it. Independent of how many additive
 /// versions follow it; returns the rewound version.
 fn downgrade_to_previous_version(path: &Path) -> i64 {
     // The drift guard ties this helper to the migration it undoes: a newer
     // data-changing migration needs this helper (and the test) extended.
     let latest = latest_data_migration();
+    const FLOWS: [&str; 2] = ["sequence_flows_taken", "sequence_flow_ids_taken"];
+    let changed: Vec<ChangeScope> = MIGRATION_CHANGES
+        .iter()
+        .filter(|c| c.version == latest.version)
+        .map(|c| c.scope)
+        .collect();
     assert_eq!(
-        latest.scope,
-        ChangeScope::Column("jobs", "priority"),
-        "the newest data-changing migration (v{}) is no longer \
-         jobs.priority: extend downgrade_to_previous_version \
-         (read-model/src/digest/tests.rs) to undo {:?}",
+        changed,
+        FLOWS.map(|t| ChangeScope::Column(t, "event_position")),
+        "the newest data-changing migration (v{}) is no longer the \
+         event_position of the taken flows: extend downgrade_to_previous_version \
+         (read-model/src/digest/tests.rs) to undo it",
         latest.version,
-        latest.scope
     );
     let conn = Connection::open(path).unwrap();
-    let indexes: Vec<String> = conn
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'index' \
-             AND tbl_name = 'jobs' AND sql LIKE '%priority%'",
-        )
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    for ix in indexes {
-        conn.execute_batch(&format!("DROP INDEX \"{ix}\"")).unwrap();
-    }
     let rewound = latest.version - 1;
     conn.execute_batch(&format!(
-        "ALTER TABLE jobs DROP COLUMN priority; \
+        "ALTER TABLE sequence_flows_taken DROP COLUMN event_position; \
+         ALTER TABLE sequence_flow_ids_taken DROP COLUMN event_position; \
          UPDATE meta SET v = {rewound} WHERE k = 'schema_version';"
     ))
     .unwrap();
@@ -282,11 +275,26 @@ fn digests_match_across_a_read_model_migration() {
     let (old, copy) = (dir.file("old.sqlite"), dir.file("copy.sqlite"));
     seeded_store(&old, 30);
     seed_definitions(&old);
+    exec(
+        &old,
+        "INSERT INTO sequence_flows_taken (instance_key, source_element_id, target_element_id) \
+         VALUES (1, 'a', 'b'); \
+         INSERT INTO sequence_flow_ids_taken (instance_key, flow_id) VALUES (1, 'f'); \
+         INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 7);",
+    );
     let rewound = downgrade_to_previous_version(&old);
     // The standby runs the newer release: its copy of the older store is
-    // migrated (and `priority` added) when it opens.
+    // migrated (and `event_position` added) when it opens.
     copy_store(&old, &copy);
     drop(ReadStore::open(Some(&copy)).unwrap());
+    // #4554: the cursor is at or past the event of every flow it migrated.
+    let migrated = Connection::open(&copy).unwrap();
+    for table in ["sequence_flows_taken", "sequence_flow_ids_taken"] {
+        let sql = format!("SELECT event_position FROM {table} WHERE instance_key = 1");
+        let position: i64 = migrated.query_row(&sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(position, 7, "{table}");
+    }
+    drop(migrated);
     let (co, cc) = (
         open_for_digest(&old).unwrap(),
         open_for_digest(&copy).unwrap(),
@@ -300,18 +308,21 @@ fn digests_match_across_a_read_model_migration() {
         DigestPlan::between(&sc, &so).unwrap(),
         "the plan is symmetric"
     );
-    assert!(!plan.tables["jobs"].contains("priority"));
-    assert!(plan.tables["jobs"].contains("retries"));
+    for table in ["sequence_flows_taken", "sequence_flow_ids_taken"] {
+        assert!(!plan.tables[table].contains("event_position"));
+        assert!(plan.tables[table].contains("process_definition_id"));
+    }
     let (a, b) = (digest(&co, &plan).unwrap(), digest(&cc, &plan).unwrap());
     assert!(
         a.mismatches(&b).is_empty(),
         "mismatches: {:?}",
         a.mismatches(&b)
     );
-    // Agreement is not a full pass: the result names the added column.
-    let priority = NotCompared::Column("jobs".into(), "priority".into());
-    assert_eq!(priority.to_string(), "jobs.priority");
-    let mut not_compared = BTreeSet::from([priority]);
+    // Agreement is not a full pass: the result names the added columns.
+    let position = |table: &str| NotCompared::Column(table.into(), "event_position".into());
+    let by_id = position("sequence_flow_ids_taken");
+    assert_eq!(by_id.to_string(), "sequence_flow_ids_taken.event_position");
+    let mut not_compared = BTreeSet::from([position("sequence_flows_taken"), by_id]);
     not_compared.extend(
         PROJECTION_CHANGES
             .iter()

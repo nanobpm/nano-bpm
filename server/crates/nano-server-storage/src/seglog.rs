@@ -5717,7 +5717,7 @@ pub fn catch_up_shard_legacy(
     if shard.backfill_retained_definition_versions(state)? {
         log_definition_versions_backfill();
     }
-    if shard.backfill_sequence_flows(events)? {
+    if shard.backfill_sequence_flows(0, events)? {
         log_sequence_flows_backfill();
     }
     let backfilled = shard.backfill_pending_event_waits(state)?;
@@ -5883,7 +5883,7 @@ pub fn catch_up_shard(
             // #3241: a store upgraded from before `sequence_flows_taken`
             // backfills its taken flows from the surviving journal (the tail
             // replay below then retracts any instance it deletes).
-            if shard.backfill_sequence_flows(surviving.iter().copied())? {
+            if shard.backfill_sequence_flows(floor, surviving.iter().copied())? {
                 log_sequence_flows_backfill();
             }
             if skip < surviving.len() {
@@ -6399,7 +6399,7 @@ pub fn restore_pending_reseeds_before_tail(
         reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
         if below_floor {
             // The restore above had no running instance to add these to.
-            shard.restore_kept_decisions().map_err(io::Error::other)?;
+            shard.restore_kept_history().map_err(io::Error::other)?;
         }
         // #3430 review: the adoption's phase never reaches the exporting gate
         // when its marker is restored here (no snapshot batch is replayed and
@@ -6499,6 +6499,7 @@ fn restore_terminal_archive_below_floor(
     skipped: &[&Event],
 ) -> rusqlite::Result<()> {
     if let Some((state, position)) = end {
+        shard.retract_lost_sequence_flows(position)?;
         shard.retract_archived_running(state, position)?;
     }
     // Best-effort: an archive read failure must not abort boot recovery of
@@ -6632,12 +6633,16 @@ fn reseed_from_engine_state(
     state: &nanobpmn_engine_core::State,
     surviving: &[&Event],
 ) -> rusqlite::Result<()> {
+    let floor = total.saturating_sub(surviving.len() as u64);
     shard.reset_for_reseed()?;
+    // #4554: the reset carried the taken flows over, lost ones included. Drop
+    // those before the tail's flows below merge into them.
+    shard.retract_lost_sequence_flows(total)?;
     shard.seed_from_engine_state(state)?;
     // #3206 review: the snapshot carries no traversal history, so the
     // surviving tail's taken flows are projected here, before the tail's
     // history deletions are retracted below.
-    shard.restore_surviving_sequence_flows(surviving.iter().copied())?;
+    shard.restore_surviving_sequence_flows(floor, surviving.iter().copied())?;
     // Replay the durable terminal-audit archive on top of the live snapshot
     // (issue #831): the snapshot only carries live instances. #1948: the
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
@@ -6652,7 +6657,6 @@ fn reseed_from_engine_state(
     // between the two leaves the cursor below the floor, so the next boot
     // takes the CompactedGap reseed again instead of resuming unheld.
     let phase = state.exporting_phase;
-    let floor = total.saturating_sub(surviving.len() as u64);
     shard.record_exporting_state(
         phase,
         nanobpmn_engine_core::next_exporting_hold(phase, None, floor),

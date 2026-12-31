@@ -62,7 +62,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 60;
+const SCHEMA_VERSION: i64 = 61;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -159,6 +159,11 @@ const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
 /// the engine can still update are filled from its state at boot
 /// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the others stay `NULL`.
 const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
+/// v61: `event_position` on both taken-flow tables (#4554), so a flow only a
+/// lost event took can be told from one the journal still has. A migrated live
+/// row is stamped with the warm cursor, which is at or past its event.
+/// Archived rows keep `0` (unknown).
+const FLOW_EVENT_POSITION_SCHEMA_VERSION: i64 = 61;
 /// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
 /// backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
@@ -303,7 +308,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -5127032306104806817;
+const SCHEMA_FINGERPRINT: i64 = -6756740055395901645;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -893,6 +898,9 @@ CREATE TABLE sequence_flows_taken (
     -- projected before the column, or replayed across a later migration):
     -- only a caller who may read every process sees it.
     process_definition_id TEXT NOT NULL DEFAULT '',
+    -- Journal position of the event the row stands on (#4554): the first take,
+    -- or the later event that set `process_definition_id`. 0 = unknown.
+    event_position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_key, source_element_id, target_element_id)
 );
 -- Sequence flows an instance took, by BPMN flow id (#3241): projected from a
@@ -904,6 +912,8 @@ CREATE TABLE sequence_flow_ids_taken (
     flow_id      TEXT NOT NULL,
     -- Originating process id (#2704), as on `sequence_flows_taken`.
     process_definition_id TEXT NOT NULL DEFAULT '',
+    -- As on `sequence_flows_taken`.
+    event_position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_key, flow_id)
 );
 -- The latest `SequenceFlowTaken` with a flow id this store projected (#4207):
@@ -1600,6 +1610,18 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 7] = [
     "correlated_message_subscriptions",
     "sequence_flows_taken",
     "sequence_flow_ids_taken",
+];
+
+/// The archived tables whose taken flows ([`FlowTake`]) carry a position.
+const TAKEN_FLOW_TABLES: [&str; 2] = ["sequence_flows_taken", "sequence_flow_ids_taken"];
+
+/// The archived history of an instance that no engine state carries, with the
+/// journal position of each row (`event_position`, 0 = unknown).
+/// [`ReadStore::retract_archived_running`] keeps the rows the journal has.
+const POSITIONED_HISTORY_TABLES: [&str; 3] = [
+    "decision_instances",
+    TAKEN_FLOW_TABLES[0],
+    TAKEN_FLOW_TABLES[1],
 ];
 
 /// One taken sequence flow (#2704): `flow` (a BPMN flow id, or a legacy
@@ -3676,19 +3698,20 @@ fn rebuild_schema_queueing_retractions(
                 params![key, xml],
             )?;
         }
-        for (instance_key, source, target, origin) in &flows {
+        for (instance_key, source, target, origin, position) in &flows {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id, process_definition_id) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![instance_key, source, target, origin],
+                 (instance_key, source_element_id, target_element_id, process_definition_id, \
+                 event_position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![instance_key, source, target, origin, position],
             )?;
         }
-        for (instance_key, flow_id, origin) in &flow_ids {
+        for (instance_key, flow_id, origin, position) in &flow_ids {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3)",
-                params![instance_key, flow_id, origin],
+                 (instance_key, flow_id, process_definition_id, event_position) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![instance_key, flow_id, origin, position],
             )?;
         }
         // #4207 review: the reseed restarts the journal positions, so a carried
@@ -3795,29 +3818,36 @@ fn column_or(
     })
 }
 
-/// Every taken-flow row on `conn` (#3206), read so a reseed can carry them.
-/// A carried row is `(instance, source, target, origin)`; a table from
-/// before the origin column (#2704) carries it as unknown (`''`).
-fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
+/// A carried taken-flow row: `(instance, source, target, origin, position)`.
+type CarriedFlow = (i64, String, String, String, i64);
+
+/// Every taken-flow row on `conn` (#3206), read so a reseed can carry them. A
+/// table from before the origin (#2704) or position (#4554) column carries it
+/// as unknown (`''`, `0`).
+fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<CarriedFlow>> {
     let table = "sequence_flows_taken";
     let origin = column_or(conn, table, "process_definition_id", "''")?;
+    let position = column_or(conn, table, "event_position", "0")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, source_element_id, target_element_id, {origin} FROM {table}"
+        "SELECT instance_key, source_element_id, target_element_id, {origin}, {position} FROM {table}"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
     rows.collect()
 }
 
 /// Every taken flow-id row on `conn` (#3241), read so a reseed can carry
-/// them. A carried row is `(instance, flow id, origin)`; a table from before
-/// the origin column (#2704) carries it as unknown (`''`).
-fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+/// them. A carried row is `(instance, flow id, origin, position)`, as in
+/// [`taken_sequence_flows`].
+fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, i64)>> {
     let table = "sequence_flow_ids_taken";
     let origin = column_or(conn, table, "process_definition_id", "''")?;
+    let position = column_or(conn, table, "event_position", "0")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, flow_id, {origin} FROM {table}"
+        "SELECT instance_key, flow_id, {origin}, {position} FROM {table}"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     rows.collect()
 }
 
@@ -3907,19 +3937,47 @@ enum FlowOrigin {
     /// follows, with no preceding event naming its process.
     Unknown,
 }
+/// One `SequenceFlowTaken` to project.
+struct FlowTake<'a> {
+    instance_key: Key,
+    from: &'a str,
+    to: &'a str,
+    flow_id: Option<&'a str>,
+    /// The event's journal position (#4554).
+    position: u64,
+}
+
+impl<'a> FlowTake<'a> {
+    /// The take `event` records at `position`, if it is one.
+    fn of(event: &'a Event, position: u64) -> Option<Self> {
+        match event {
+            Event::SequenceFlowTaken {
+                instance_key,
+                from,
+                to,
+                flow_id,
+            } => Some(Self {
+                instance_key: *instance_key,
+                from,
+                to,
+                flow_id: flow_id.as_deref(),
+                position,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Projects one `SequenceFlowTaken` (#3206, #3241): the single canonical
 /// write shared by the live projection, the below-floor restore and the
 /// upgrade backfill. A flow with an id is recorded by id; a legacy event
 /// without one by its `(source, target)` pair. Idempotent.
 fn project_taken_flow(
     conn: &Connection,
-    instance_key: Key,
-    from: &str,
-    to: &str,
-    flow_id: Option<&str>,
+    take: &FlowTake<'_>,
     origin: FlowOrigin,
 ) -> rusqlite::Result<()> {
-    project_taken_flow_into(conn, "main", instance_key, from, to, flow_id, origin)
+    project_taken_flow_into(conn, "main", take, origin)
 }
 
 /// [`project_taken_flow`] into the database attached as `schema` (`main`,
@@ -3930,15 +3988,18 @@ fn project_taken_flow(
 /// took the flow (#2704), and only a migration of a token parked at a join
 /// changes a known stamp (#4207): a re-projection (a replay, or the same flow
 /// taken again after a migration) only fills an unknown (`''`) stamp.
+///
+/// The row's position is that of the event that gave it its stamp, else of the
+/// earliest known take (#4554): if the journal still has that event, the row
+/// holds nothing of a lost one.
 fn project_taken_flow_into(
     conn: &Connection,
     schema: &str,
-    instance_key: Key,
-    from: &str,
-    to: &str,
-    flow_id: Option<&str>,
+    take: &FlowTake<'_>,
     origin: FlowOrigin,
 ) -> rusqlite::Result<()> {
+    let instance_key = take.instance_key as i64;
+    let position = i64::try_from(take.position).unwrap_or(i64::MAX);
     let origin: String = match origin {
         FlowOrigin::Unknown => String::new(),
         FlowOrigin::Known(id) => id,
@@ -3947,33 +4008,39 @@ fn project_taken_flow_into(
                 &format!(
                     "SELECT process_definition_id FROM {schema}.process_instances WHERE key = ?1"
                 ),
-                params![instance_key as i64],
+                params![instance_key],
                 |r| r.get::<_, String>(0),
             )
             .optional()?
             .unwrap_or_default(),
     };
-    const MERGE: &str = "process_definition_id = CASE \
+    const MERGE: &str = "event_position = CASE \
+         WHEN event_position = 0 \
+           OR (process_definition_id = '' AND excluded.process_definition_id <> '') \
+           THEN excluded.event_position \
+         ELSE MIN(event_position, excluded.event_position) END, \
+         process_definition_id = CASE \
          WHEN process_definition_id = '' THEN excluded.process_definition_id \
          ELSE process_definition_id END";
-    match flow_id {
+    match take.flow_id {
         Some(id) => conn.cexecute(
             &format!(
                 "INSERT INTO {schema}.sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3) \
+                 (instance_key, flow_id, process_definition_id, event_position) \
+                 VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, id, origin],
+            params![instance_key, id, origin, position],
         )?,
         None => conn.cexecute(
             &format!(
                 "INSERT INTO {schema}.sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id, process_definition_id) \
-                 VALUES (?1, ?2, ?3, ?4) \
+                 (instance_key, source_element_id, target_element_id, process_definition_id, \
+                 event_position) VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(instance_key, source_element_id, target_element_id) \
                  DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, from, to, origin],
+            params![instance_key, take.from, take.to, origin, position],
         )?,
     };
     Ok(())
@@ -4217,6 +4284,7 @@ fn migrate_join_waiting_flows(
     target_definition_key: &str,
     element_mappings: &[(String, String)],
     join_scoped: bool,
+    position: u64,
 ) -> rusqlite::Result<()> {
     let ik = instance_key as i64;
     if !join_scoped {
@@ -4256,9 +4324,14 @@ fn migrate_join_waiting_flows(
         let source = map(&row.source);
         let slot = (row.scope, map(&row.join));
         conn.cexecute(
-            "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3 \
+            "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3, event_position = ?4 \
              WHERE instance_key = ?1 AND flow_id = ?2",
-            params![ik, row.taken_flow_id, target_process_id],
+            params![
+                ik,
+                row.taken_flow_id,
+                target_process_id,
+                i64::try_from(position).unwrap_or(i64::MAX)
+            ],
         )?;
         let merged = merged_open.get(&slot).copied().unwrap_or(0);
         conn.cexecute(
@@ -9585,6 +9658,18 @@ impl ReadStore {
                 [],
             )?;
         }
+        if stored_version.is_none_or(|v| v < FLOW_EVENT_POSITION_SCHEMA_VERSION) {
+            for table in TAKEN_FLOW_TABLES {
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET event_position = \
+                         COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
+                         WHERE event_position = 0"
+                    ),
+                    [],
+                )?;
+            }
+        }
         if stored_version.is_none_or(|v| v < DECISION_INSTANCE_KEY_SCHEMA_VERSION) {
             assign_decision_instance_keys(conn)?;
         }
@@ -10175,7 +10260,7 @@ impl ReadStore {
         // #3165 (done BEFORE the rebuild commits cursor 0, so a crash or an
         // archive-write failure can never pair the new cursor with stale
         // positions): the cursor restarts at 0 (a rebuild from a possibly rewritten
-        // journal), so archived evaluation positions no longer order against
+        // journal), so archived row positions no longer order against
         // the positions replayed next: mark them unknown, which falls back to
         // the in-batch look-ahead instead of protecting a row from a deletion
         // that really followed it.
@@ -10183,11 +10268,16 @@ impl ReadStore {
             && archive_present(archive)?
         {
             attach_archive(&conn, archive)?;
-            let cleared = conn.execute(
-                "UPDATE terminal_archive.decision_instances SET event_position = 0 \
-                 WHERE event_position <> 0",
-                [],
-            );
+            let cleared = POSITIONED_HISTORY_TABLES.iter().try_for_each(|table| {
+                conn.execute(
+                    &format!(
+                        "UPDATE terminal_archive.{table} SET event_position = 0 \
+                         WHERE event_position <> 0"
+                    ),
+                    [],
+                )
+                .map(|_| ())
+            });
             detach_archive(&conn);
             cleared?;
         }
@@ -10228,10 +10318,15 @@ impl ReadStore {
     /// instance, a reseed then has what `state` holds. Correlation history
     /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
     ///
-    /// Decision evaluations at or before `end`, the journal's last position,
-    /// stay as well: `state` has none, so no reseed could bring them back. One
-    /// of unknown position goes: if it was lost, the instance evaluates again,
-    /// possibly under the same key, and the old row would hide the new one.
+    /// Decision evaluations and taken flows at or before `end`, the journal's
+    /// last position, stay as well: `state` has none, so no reseed could bring
+    /// them back. One of unknown position goes: a lost flow was never taken,
+    /// and a lost evaluation happens again, possibly under the same key, where
+    /// the old row would hide the new one.
+    ///
+    /// A first-capture mark hides an instance's archived rows once the parent
+    /// row is gone. A capture that has the parent is complete, so its mark is
+    /// stale and goes first, or it would hide the kept rows.
     ///
     /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
     pub fn retract_archived_running(
@@ -10253,8 +10348,9 @@ impl ReadStore {
             let tables = dependent_row_deletes("terminal_archive", |table| {
                 !archived_independently(table)
                     && table != "message_correlation_definitions"
-                    && table != "decision_instances"
+                    && !POSITIONED_HISTORY_TABLES.contains(&table)
             });
+            let marked = !capture_incomplete_filter(&conn, "terminal_archive", "key")?.is_empty();
             let end = i64::try_from(end).unwrap_or(i64::MAX);
             let mut running = state
                 .instances
@@ -10262,17 +10358,27 @@ impl ReadStore {
                 .filter(|i| !is_terminal_instance(i.state));
             let body = running.try_for_each(|i| {
                 let key = i.key as i64;
+                if marked {
+                    conn.prepare_cached(&format!(
+                        "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1 \
+                         AND EXISTS (SELECT 1 FROM terminal_archive.process_instances \
+                         WHERE key = ?1)"
+                    ))?
+                    .execute(params![key])?;
+                }
                 conn.prepare_cached(
                     "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
                 )?
                 .execute(params![key])?;
                 // Also without that row: a first capture may be half done.
                 delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
-                conn.prepare_cached(
-                    "DELETE FROM terminal_archive.decision_instances \
-                     WHERE instance_key = ?1 AND (event_position = 0 OR event_position > ?2)",
-                )?
-                .execute(params![key, end])?;
+                for table in POSITIONED_HISTORY_TABLES {
+                    conn.prepare_cached(&format!(
+                        "DELETE FROM terminal_archive.{table} WHERE instance_key = ?1 \
+                         AND (event_position = 0 OR event_position > ?2)"
+                    ))?
+                    .execute(params![key, end])?;
+                }
                 Ok(())
             });
             commit_or_rollback(&conn, body)
@@ -10281,12 +10387,28 @@ impl ReadStore {
         body
     }
 
-    /// Restores the archived decision evaluations that
+    /// Drops the live taken flows of events after `end`, the journal's last
+    /// position (#4554): [`Self::reset_for_reseed`] carries every flow over,
+    /// also those of events a truncated journal lost. Idempotent.
+    pub fn retract_lost_sequence_flows(&self, end: u64) -> rusqlite::Result<()> {
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        for table in TAKEN_FLOW_TABLES {
+            conn.execute(
+                &format!("DELETE FROM main.{table} WHERE event_position > ?1"),
+                params![end],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Restores the archived decision evaluations and taken flows that
     /// [`Self::retract_archived_running`] kept, for the instances the live
     /// store holds by now. [`Self::replay_terminal_archive`] does so too, but
     /// a pending adoption supplies its running instances only after that.
     /// Idempotent.
-    pub fn restore_kept_decisions(&self) -> rusqlite::Result<()> {
+    pub fn restore_kept_history(&self) -> rusqlite::Result<()> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(());
         };
@@ -10295,17 +10417,17 @@ impl ReadStore {
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // Never restore an evaluation whose deletion is still queued.
+        // Never restore a row whose deletion is still queued.
         drain_archive_retractions(&conn, Some(archive))?;
         attach_archive(&conn, archive)?;
         let body = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            let body = restore_archived_rows(
-                &conn,
-                "decision_instances",
-                " AND instance_key NOT IN (SELECT key FROM terminal_archive.process_instances)",
-            )
-            .and_then(|()| assign_decision_instance_keys(&conn).map(|_| ()));
+            let kept =
+                " AND instance_key NOT IN (SELECT key FROM terminal_archive.process_instances)";
+            let body = POSITIONED_HISTORY_TABLES
+                .iter()
+                .try_for_each(|table| restore_archived_rows(&conn, table, kept))
+                .and_then(|()| assign_decision_instance_keys(&conn).map(|_| ()));
             commit_or_rollback(&conn, body)
         })();
         detach_archive(&conn);
@@ -10955,9 +11077,11 @@ impl ReadStore {
     /// from carries no traversal history, so this is the only place those
     /// flows reach the read model. Run it before the tail's history
     /// deletions are retracted, so a deleted instance's flows go with it.
+    /// `floor` is the journal position before the first event.
     /// Idempotent: a flow row is a distinct `(instance, source, target)`.
     pub fn restore_surviving_sequence_flows<'a>(
         &self,
+        floor: u64,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10966,15 +11090,9 @@ impl ReadStore {
         let events: Vec<&Event> = events.into_iter().collect();
         let origins = replayed_flow_origins(&events);
         let body = (|| -> rusqlite::Result<()> {
-            for (event, origin) in events.iter().zip(origins) {
-                if let Event::SequenceFlowTaken {
-                    instance_key,
-                    from,
-                    to,
-                    flow_id,
-                } = event
-                {
-                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
+            for ((event, origin), position) in events.iter().zip(origins).zip(floor + 1..) {
+                if let Some(take) = FlowTake::of(event, position) {
+                    project_taken_flow(&conn, &take, origin)?;
                 }
             }
             Ok(())
@@ -10990,9 +11108,11 @@ impl ReadStore {
     /// and never history-deleted are backfilled, so a deleted instance's
     /// flows are not resurrected. Flows
     /// below the compaction floor are gone from the journal and stay
-    /// unknown. Idempotent; returns whether a backfill ran.
+    /// unknown. `floor` is the journal position before the first event.
+    /// Idempotent; returns whether a backfill ran.
     pub fn backfill_sequence_flows<'a>(
         &self,
+        floor: u64,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<bool> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -11020,7 +11140,7 @@ impl ReadStore {
             }
             _ => false,
         };
-        let result = Self::backfill_sequence_flows_locked(&conn, archived, events);
+        let result = Self::backfill_sequence_flows_locked(&conn, archived, floor, events);
         if archived {
             detach_archive(&conn);
         }
@@ -11036,30 +11156,25 @@ impl ReadStore {
     fn backfill_sequence_flows_locked<'a>(
         conn: &Connection,
         archived: bool,
+        floor: u64,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
         let events: Vec<&Event> = events.into_iter().collect();
         let origins = replayed_flow_origins(&events);
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            for (event, origin) in events.iter().zip(origins) {
-                let Event::SequenceFlowTaken {
-                    instance_key,
-                    from,
-                    to,
-                    flow_id,
-                } = event
-                else {
+            for ((event, origin), position) in events.iter().zip(origins).zip(floor + 1..) {
+                let Some(take) = FlowTake::of(event, position) else {
                     continue;
                 };
                 let live: bool = conn.cquery_row(
                     "SELECT EXISTS (SELECT 1 FROM process_instances WHERE key = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM deleted_process_instances WHERE key = ?1)",
-                    params![*instance_key as i64],
+                    params![take.instance_key as i64],
                     |r| r.get(0),
                 )?;
                 if live {
-                    project_taken_flow(conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
+                    project_taken_flow(conn, &take, origin)?;
                     continue;
                 }
                 if !archived {
@@ -11069,19 +11184,11 @@ impl ReadStore {
                     "SELECT EXISTS (SELECT 1 FROM terminal_archive.process_instances WHERE key = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM main.process_instances WHERE key = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM deleted_process_instances WHERE key = ?1)",
-                    params![*instance_key as i64],
+                    params![take.instance_key as i64],
                     |r| r.get(0),
                 )?;
                 if in_archive {
-                    project_taken_flow_into(
-                        conn,
-                        "terminal_archive",
-                        *instance_key,
-                        from,
-                        to,
-                        flow_id.as_deref(),
-                        origin,
-                    )?;
+                    project_taken_flow_into(conn, "terminal_archive", &take, origin)?;
                 }
             }
             if archived {
@@ -20676,19 +20783,13 @@ fn project_event(
 
         Event::SequenceFlowTaken {
             instance_key,
-            from,
-            to,
             flow_id,
+            ..
         } => {
             // `getProcessInstanceSequenceFlows` (#3206): the distinct flows taken.
-            project_taken_flow(
-                tx,
-                *instance_key,
-                from,
-                to,
-                flow_id.as_deref(),
-                FlowOrigin::Current,
-            )?;
+            if let Some(take) = FlowTake::of(event, position) {
+                project_taken_flow(tx, &take, FlowOrigin::Current)?;
+            }
             if let Some(flow_id) = flow_id {
                 remember_take(tx, *instance_key, flow_id, position)?;
             }
@@ -21147,6 +21248,7 @@ fn project_event(
                 &target_key_str,
                 element_mappings,
                 *join_scoped,
+                position,
             )?;
 
             // 1) Re-point the instance row itself.
@@ -23796,8 +23898,8 @@ mod definition_xml_tests {
         };
         let (a, b) = (flow(1), flow(2));
         store.reset_for_reseed().unwrap();
-        store.restore_surviving_sequence_flows([&a, &b]).unwrap();
-        store.restore_surviving_sequence_flows([&a]).unwrap();
+        store.restore_surviving_sequence_flows(0, [&a, &b]).unwrap();
+        store.restore_surviving_sequence_flows(0, [&a]).unwrap();
         assert_eq!(
             store.flow_pairs_plain(1),
             vec![("start".to_string(), "end".to_string())]
@@ -32371,6 +32473,92 @@ mod decision_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4554 review: the taken flows of a running instance, by id and by
+    /// endpoints, are kept like its evaluations: those of the surviving
+    /// journal, not a lost one, nor one of unknown position. A stale
+    /// first-capture mark, which the archived instance row outranks, must not
+    /// hide them once that row is gone; the mark of a capture without that
+    /// row stays.
+    #[test]
+    fn retracting_a_running_instance_keeps_its_surviving_flows() {
+        let dir = temp_dir("4554-flows");
+        let path = dir.join("read-model.sqlite");
+        let [created, completed] = instance(5);
+        let flow = |id: Option<&str>, to: &str| Event::SequenceFlowTaken {
+            flow_id: id.map(str::to_string),
+            instance_key: 5,
+            from: "a".to_string(),
+            to: to.to_string(),
+        };
+        let journal = [
+            created,
+            flow(Some("kept"), "b"),
+            flow(None, "kept"),
+            evaluated_event(5, 100, 1),
+            // Lost from here on; the second take of a kept flow included.
+            flow(Some("kept"), "b"),
+            flow(Some("lost"), "b"),
+            flow(None, "lost"),
+            completed,
+        ];
+        const END: u64 = 4;
+        let engine =
+            nanobpmn_engine_core::Engine::replay_partition(0, journal[..4].iter().cloned());
+        let archive_path = {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            // The live store drops what is lost by position, too.
+            store.retract_lost_sequence_flows(END).unwrap();
+            assert_eq!(store.flow_ids_plain(5), ["kept"]);
+            let pair = ("a".to_string(), "kept".to_string());
+            assert_eq!(store.flow_pairs_plain(5), [pair]);
+            store.archive_path.clone().unwrap()
+        };
+        let archive = rusqlite::Connection::open(&archive_path).unwrap();
+        archive
+            .execute_batch("INSERT INTO capture_incomplete (key) VALUES (5), (6)")
+            .unwrap();
+        for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+            std::fs::remove_file(path.with_extension(ext)).ok();
+        }
+        // A wiped live store.
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        store.retract_archived_running(engine.state(), END).unwrap();
+        store.restore_kept_history().unwrap();
+        assert_eq!(store.flow_ids_plain(5), ["kept"]);
+        let pair = ("a".to_string(), "kept".to_string());
+        assert_eq!(store.flow_pairs_plain(5), [pair]);
+        assert_eq!(store.decision_instances_by_evaluation_key(100).len(), 1);
+        let marks = |key: i64| -> i64 {
+            let sql = "SELECT COUNT(*) FROM capture_incomplete WHERE key = ?1";
+            archive.query_row(sql, [key], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((marks(5), marks(6)), (0, 1));
+        // The mark of an unfinished capture stays.
+        archive
+            .execute("INSERT INTO capture_incomplete (key) VALUES (5)", [])
+            .unwrap();
+        store.retract_archived_running(engine.state(), END).unwrap();
+        assert_eq!(marks(5), 1);
+        // Unknown positions prove nothing.
+        archive
+            .execute_batch(
+                "UPDATE sequence_flows_taken SET event_position = 0; \
+                 UPDATE sequence_flow_ids_taken SET event_position = 0;",
+            )
+            .unwrap();
+        store.retract_archived_running(engine.state(), END).unwrap();
+        let left = "SELECT (SELECT COUNT(*) FROM sequence_flows_taken) \
+                    + (SELECT COUNT(*) FROM sequence_flow_ids_taken)";
+        let left: i64 = archive.query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        drop(archive);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2478 (2): an evaluation archived with its completed instance (and a
     /// standalone evaluation, whichever way it reached the archive) must not
     /// come back on archive recovery after its deletion; an unrelated
@@ -35950,6 +36138,15 @@ mod element_instance_tests {
             migrated,
             "only the flow parked at the open join moves to the target"
         );
+        // #4554: a row stands on the event that set its stamp, so one that
+        // only a lost migration re-stamped can be told from the others.
+        let position = |flow: &str| -> i64 {
+            let sql = "SELECT event_position FROM sequence_flow_ids_taken WHERE flow_id = ?1";
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(sql, [flow], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(position("f_a"), store.exported_position() as i64);
+        assert!(position("f_c") < position("f_a"));
         // Retaking a flow (by id and by legacy pair) keeps its known stamp;
         // a new flow is stamped with the target.
         store
@@ -36938,7 +37135,7 @@ mod element_instance_tests {
         let (unknown, after) = (flow("unknown"), flow("after"));
         let to_q = migrated("q");
         store
-            .restore_surviving_sequence_flows([&unknown, &to_q, &after])
+            .restore_surviving_sequence_flows(0, [&unknown, &to_q, &after])
             .unwrap();
         assert_eq!(
             stamps(&store),
@@ -36949,12 +37146,12 @@ mod element_instance_tests {
         let known = flow("known");
         let to_r = migrated("r");
         store
-            .restore_surviving_sequence_flows([&created(), &known, &to_r])
+            .restore_surviving_sequence_flows(0, [&created(), &known, &to_r])
             .unwrap();
         assert!(stamps(&store).contains(&pair("known", "p")));
         // A re-projection keeps the known stamps.
         store
-            .restore_surviving_sequence_flows([&after, &to_r, &known])
+            .restore_surviving_sequence_flows(0, [&after, &to_r, &known])
             .unwrap();
         assert_eq!(
             stamps(&store),
@@ -43975,6 +44172,8 @@ mod history_deletion_tests {
             conn.execute_batch(
                 "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
                  ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
+                 ALTER TABLE sequence_flows_taken DROP COLUMN event_position;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN event_position;
                  DROP TABLE join_last_take;
                  DROP TABLE join_waiting_flows;
                  INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
@@ -44001,6 +44200,12 @@ mod history_deletion_tests {
             }]
         );
         let conn = store.conn.lock().unwrap();
+        // #4554: a migrated row is at or before the warm cursor.
+        for table in super::TAKEN_FLOW_TABLES {
+            let sql = format!("SELECT event_position FROM {table}");
+            let position: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(position, 7, "{table}");
+        }
         for table in ["join_last_take", "join_waiting_flows"] {
             assert!(
                 super::table_exists(&conn, table).unwrap(),
@@ -44115,7 +44320,7 @@ mod history_deletion_tests {
             flow(6, Some("f1")),
             flow(9, Some("f1")),
         ];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         assert_eq!(
             store.flow_pairs_plain(5),
@@ -44123,7 +44328,7 @@ mod history_deletion_tests {
         );
         assert!(store.flow_ids_plain(6).is_empty());
         assert!(store.flow_ids_plain(9).is_empty());
-        assert!(!store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(!store.backfill_sequence_flows(0, journal.iter()).unwrap());
         drop(store);
         cleanup(&path);
     }
@@ -44169,7 +44374,7 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: Some("f1".to_string()),
         }];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         // Reprojection stand-in: wipe, then recover from the archive only.
         store.reset().unwrap();
         assert!(store.flow_ids_plain(5).is_empty());
@@ -44212,7 +44417,7 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: Some("f1".to_string()),
         }];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         drop(store);
         cleanup(&path);
@@ -44271,7 +44476,7 @@ mod history_deletion_tests {
             flow_id: Some("f1".to_string()),
         };
         let journal = [flow(5), flow(6)];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         store.reset().unwrap();
         store.replay_terminal_archive().unwrap();
         assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
@@ -44291,7 +44496,7 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: Some("f".to_string()),
         };
-        assert!(!store.backfill_sequence_flows([&e]).unwrap());
+        assert!(!store.backfill_sequence_flows(0, [&e]).unwrap());
         assert!(store.flow_ids_plain(1).is_empty());
     }
 
