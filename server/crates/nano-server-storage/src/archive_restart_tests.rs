@@ -487,8 +487,9 @@ fn a_full_replay_survives_a_kill_after_every_commit() {
 /// fence and 11 since before the second, so each shows that its adoption is in
 /// the live store while the cursor is still before the fence. The journal also
 /// lost the end of 10, which no replay creates again.
-#[test]
-fn pending_adoptions_survive_a_kill_after_every_commit() {
+///
+/// Restarts from the first or the second half of the kills.
+fn pending_adoptions_survive_kills(second_half: bool) {
     const FENCES: [usize; 2] = [5, 10];
     let kept = vec![
         created(10),
@@ -554,7 +555,19 @@ fn pending_adoptions_survive_a_kill_after_every_commit() {
             }),
         ],
     );
-    node.recovers_from_all(&images, 6);
+    let (first, second) = images.split_at(images.len() / 2);
+    node.recovers_from_all(if second_half { second } else { first }, 6);
+}
+
+// One test per half: together they come too close to nextest's time limit.
+#[test]
+fn pending_adoptions_survive_a_kill_after_every_early_commit() {
+    pending_adoptions_survive_kills(false);
+}
+
+#[test]
+fn pending_adoptions_survive_a_kill_after_every_late_commit() {
+    pending_adoptions_survive_kills(true);
 }
 
 /// A read model in `dir` that lost its live rows, not its archive, and must
