@@ -328,8 +328,18 @@ fn a_store_has_one_worker_and_dropping_it_stops_it() {
     assert_eq!(Arc::strong_count(&store), 1);
     project(&store, &completes(1));
     assert!(!store.captures_pending(), "nobody captures");
-    let (_worker, _holds) = start(&store);
+    let (worker, _holds) = start(&store);
     eventually("the next worker archives", || archived(&store) == 1);
+    eventually("the next worker is idle", || !store.captures_pending());
+    let finished = store.captures_finished();
+    assert!(finished > 0, "a finished hold is counted");
+    drop(worker);
+    let (_worker, _holds) = start(&store);
+    assert_eq!(
+        store.captures_finished(),
+        finished,
+        "the count started over"
+    );
 
     let in_memory = Arc::new(ReadStore::open(None).unwrap());
     let none = in_memory.start_capture_worker(Box::new(|_| {})).unwrap();

@@ -1063,6 +1063,10 @@ impl ProjectionSink for TeeSink {
         self.local.captures_pending()
     }
 
+    fn captures_finished(&self) -> u64 {
+        self.local.captures_finished()
+    }
+
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
         self.local.last_export_stages()
     }
@@ -1950,6 +1954,7 @@ mod tests {
                 .unwrap()
                 .expect("the store has an archive");
             assert!(sink.captures_pending(), "teed={teed}");
+            assert_eq!(sink.captures_finished(), 0, "teed={teed}");
             sink.set_projection_behind(false);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while sink.captures_pending() {
@@ -1957,6 +1962,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             assert_eq!(archived(), 100, "teed={teed}");
+            assert!(sink.captures_finished() > 0, "teed={teed}");
             drop(worker);
             drop(sink);
             drop(store);

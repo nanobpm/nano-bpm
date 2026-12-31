@@ -51,6 +51,8 @@ struct State {
     /// The worker's thread while it runs a step: its own progress updates to
     /// the queue are not new work.
     stepping: Option<ThreadId>,
+    /// Steps finished so far that ran a hold. Outlives the worker.
+    finished: u64,
 }
 
 /// What the projection tells the capture worker.
@@ -135,7 +137,11 @@ impl Drop for CaptureWorker {
             tracing::error!("the terminal-capture worker panicked");
         }
         // Captures are the projecting caller's again.
-        *self.signal.state() = State::default();
+        let mut state = self.signal.state();
+        *state = State {
+            finished: state.finished,
+            ..State::default()
+        };
     }
 }
 
@@ -170,6 +176,7 @@ impl ReadStore {
                 // Whatever an earlier process left queued.
                 pending: true,
                 behind: state.behind,
+                finished: state.finished,
                 ..State::default()
             };
         }
@@ -237,6 +244,15 @@ impl ReadStore {
     pub fn captures_pending(&self) -> bool {
         self.capture_signal.is_pending()
     }
+
+    /// How many steps of the capture worker that ran a hold have finished.
+    /// Unchanged since an earlier look, and nothing [pending](Self::captures_pending)
+    /// before this one, means that nothing was archived in between: unlike
+    /// looking at what is pending, this cannot miss captures that were queued
+    /// and finished between two looks.
+    pub fn captures_finished(&self) -> u64 {
+        self.capture_signal.state().finished
+    }
 }
 
 fn run(store: &Weak<ReadStore>, signal: &CaptureSignal, observe: &CaptureObserver) {
@@ -296,11 +312,14 @@ fn run(store: &Weak<ReadStore>, signal: &CaptureSignal, observe: &CaptureObserve
         };
         // Before the worker may count as done: whoever waits for
         // `captures_pending` has then seen every hold reported.
-        if matches!(stepped, Ok(Some(_))) {
+        let held = matches!(stepped, Ok(Some(_)));
+        if held {
             observe(started.elapsed());
         }
         let mut state = signal.state();
         state.stepping = None;
+        // Together with `stepping`: no one sees a finished step uncounted.
+        state.finished = state.finished.wrapping_add(u64::from(held));
         // A paced step says nothing about a small rest: the drain finds out.
         state.pending |= !matches!((step, &stepped), (Step::Drain, Ok(None | Some(false))));
         drop(state);

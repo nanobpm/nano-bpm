@@ -147,6 +147,12 @@ pub trait ProjectionSink: Send + Sync {
         false
     }
 
+    /// How often the sink's archiving thread has finished archiving something
+    /// (#4495), to tell afterwards whether it did since an earlier look.
+    fn captures_finished(&self) -> u64 {
+        0
+    }
+
     /// Where the last [`Self::export_at`] spent its time (#4571), for the
     /// per-stage projection metrics. `None` for sinks that do not measure it.
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
@@ -278,6 +284,10 @@ impl ProjectionSink for ReadStore {
 
     fn captures_pending(&self) -> bool {
         ReadStore::captures_pending(self)
+    }
+
+    fn captures_finished(&self) -> u64 {
+        ReadStore::captures_finished(self)
     }
 
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
