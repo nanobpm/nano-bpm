@@ -105,6 +105,15 @@ async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
     }
 }
 
+/// Starts the shutdown as if [`ANSWER_LIMIT`] had already passed.
+fn begin_with_the_answer_due(down: &Shutdown) {
+    let since = Instant::now()
+        .checked_sub(ANSWER_LIMIT)
+        .expect("a valid instant");
+    down.since.set(since).expect("not started");
+    down.begin();
+}
+
 /// An activation that is still queued behind a busy engine when the shutdown
 /// starts is answered, and leases nothing when its turn comes.
 async fn assert_a_queued_activation_leases_nothing(server: ServerImpl, job: Key) {
@@ -235,11 +244,7 @@ async fn a_job_that_a_peer_grants_too_late_is_given_back() {
     let_it_wait().await;
     // The answer is due at once, so the peer grants the job well before the
     // gateway's own time limit for peer requests.
-    let since = Instant::now()
-        .checked_sub(ANSWER_LIMIT)
-        .expect("a valid instant");
-    down.since.set(since).expect("not started");
-    down.begin();
+    begin_with_the_answer_due(down);
     assert_eq!(answer(request).await.len(), 0);
     drop(resume);
 
@@ -324,4 +329,91 @@ async fn a_forwarded_create_without_an_answer_is_not_retryable() {
         }
         assert_eq!(got, asked);
     }
+}
+
+/// Well before the default time limit of one dial (2 s).
+const PROMPTLY: Duration = Duration::from_secs(1);
+
+/// A peer that accepts TCP and never answers the WebSocket handshake. Reports
+/// every accepted connection.
+async fn stalled_peer() -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (tx, dialed) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            open.push(stream);
+            let _ = tx.send(());
+        }
+    });
+    (crate::test_peer_url::peer_url(port), dialed)
+}
+
+/// Nothing was sent while the link is pending, so the client may retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_that_waits_for_the_link_to_a_peer_is_answered_as_not_sent() {
+    let (url, mut dialed) = stalled_peer().await;
+    let gateway = gateway(url);
+    let down = state();
+    let request = create_on_peer(&gateway, down);
+    dialed.recv().await.expect("the gateway dials the peer");
+    begin_with_the_answer_due(down);
+    let outcome = tokio::time::timeout(PROMPTLY, request)
+        .await
+        .expect("answered before the dial times out")
+        .expect("the request ends");
+    let ForwardCreateOutcome::Error(status, detail) = outcome else {
+        panic!("the create is neither rerouted nor done");
+    };
+    assert_eq!(status, 503);
+    assert!(detail.contains("not sent"), "{detail}");
+}
+
+/// The answer ends the reroute loop: no other peer is tried, and the caller does
+/// not create the instance locally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_that_waits_for_the_link_to_a_peer_is_not_rerouted() {
+    let (first, mut first_dialed) = stalled_peer().await;
+    let (second, mut second_dialed) = stalled_peer().await;
+    let gateway = crate::build_server_in_memory(
+        vec![crate::Journal::in_memory_partition(0)],
+        cluster_topology(vec!["http://self-unused".into(), first, second]),
+    );
+    let down = state();
+    let request = tokio::spawn(scope(down, async move {
+        gateway
+            .forward_create_rerouting(
+                Some(1),
+                Some("undelivered".into()),
+                None,
+                None,
+                Vec::new(),
+                None,
+                true,
+                None,
+                Some(60_000),
+                None,
+                "rest",
+            )
+            .await
+    }));
+    first_dialed.recv().await.expect("the gateway dials");
+    begin_with_the_answer_due(down);
+    let response = tokio::time::timeout(PROMPTLY, request)
+        .await
+        .expect("answered before the dial times out")
+        .expect("the request ends");
+    assert!(
+        matches!(
+            response,
+            Some(
+                apis::process_instance::CreateProcessInstanceResponse::Status503_TheServiceIsCurrentlyUnavailable(_)
+            )
+        ),
+        "{response:?}"
+    );
+    assert!(second_dialed.try_recv().is_err(), "no other peer is tried");
 }
