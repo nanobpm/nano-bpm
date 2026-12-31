@@ -1893,6 +1893,13 @@ impl ServerImpl {
         );
 
         loop {
+            // Answered empty, without locking a job for a client that is about
+            // to lose its connection (#5138).
+            if crate::shutdown::has_started() {
+                return Ok(Resp::Status200_TheListOfActivatedJobs(
+                    models::JobActivationResult::new(Vec::new()),
+                ));
+            }
             // Remote nodes to draw the shortfall from once local partitions are
             // drained (REST job aggregation, the analog of the stream dispatcher's
             // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
@@ -1916,7 +1923,7 @@ impl ServerImpl {
             // owner); completions route back via the cluster-aware REST complete.
             if jobs.len() < max_jobs && !peers.is_empty() {
                 for &node in &peers {
-                    if jobs.len() >= max_jobs {
+                    if jobs.len() >= max_jobs || crate::shutdown::has_started() {
                         break;
                     }
                     let want = max_jobs - jobs.len();
@@ -1977,7 +1984,10 @@ impl ServerImpl {
                         remaining.min(Duration::from_millis(PEER_ACTIVATION_POLL_MS))
                     };
                     let notified = self.jobs_available.notified();
-                    let _ = tokio::time::timeout(wait, notified).await;
+                    tokio::select! {
+                        _ = tokio::time::timeout(wait, notified) => {}
+                        () = crate::shutdown::started() => {}
+                    }
                 }
             }
         }

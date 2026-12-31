@@ -286,6 +286,10 @@ const STOP_ALL_TIMEOUT_MS: u64 = 250;
 /// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
 const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
 
+/// The longest [`ProjectSupervisor::stop_all`] waits. The server's shutdown
+/// limit must leave room for it.
+pub const STOP_ALL_BUDGET_MS: u64 = STOP_ALL_TIMEOUT_MS + APP_LOG_FLUSH_TIMEOUT_MS;
+
 /// Waits until `inner` reaches a terminal phase, polling until `deadline`
 /// (the run task owns the `Child`, so we poll rather than join). On timeout
 /// the run task is stuck or was dropped without reaping, so hard-kill the

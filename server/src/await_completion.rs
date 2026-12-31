@@ -69,7 +69,29 @@ impl ServerImpl {
     /// whose variables cannot be recovered in time is reported the same way,
     /// never as completed without variables. `held` was taken before the create,
     /// and is released once the wait can no longer miss the end.
+    ///
+    /// For an HTTP request. It is answered like a timeout when the server shuts
+    /// down, which would otherwise wait for it (#5138).
     pub(crate) async fn await_process_completion(
+        &self,
+        instance_key: Key,
+        fetch_variables: Option<&Vec<String>>,
+        request_timeout: Option<i64>,
+        held: HeldEnds,
+    ) -> (HashMap<String, types::Object>, bool) {
+        let wait =
+            self.await_completion_for_stream(instance_key, fetch_variables, request_timeout, held);
+        tokio::select! {
+            biased;
+            end = wait => end,
+            () = crate::shutdown::started() => (HashMap::new(), false),
+        }
+    }
+
+    /// [`await_process_completion`](Self::await_process_completion) for a stream
+    /// (the `InstanceCompleted` frame). A stream does not hold up the shutdown,
+    /// so its wait goes on until the connection ends.
+    pub(crate) async fn await_completion_for_stream(
         &self,
         instance_key: Key,
         fetch_variables: Option<&Vec<String>>,
