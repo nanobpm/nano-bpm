@@ -1493,7 +1493,8 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
 /// snapshot's instance) is not projected on this shard, as when the message
 /// and the instance are on different partitions, is hidden from a caller
 /// limited to certain processes and is not counted, but is visible to a
-/// caller who may read every process.
+/// caller who may read every process. Once its process is recorded on the row
+/// (#4692), it is visible to the readers of that process.
 #[test]
 fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
     with_seeded(|c| {
@@ -1527,6 +1528,19 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
         assert!(has(&limited, 8000));
         assert!(!has(&limited, 8001));
         assert_eq!(limited.len(), limited_before);
+        // #4692: once its process is recorded, the row is judged by it alone.
+        let hid = vec!["hid".to_owned()];
+        for (process, sees, not) in [("vis", &visible, &hid), ("hid", &hid, &visible)] {
+            c.execute(
+                "UPDATE correlated_message_subscriptions SET process_definition_id = ?1 \
+                 WHERE message_key IN (8000, 8001)",
+                [process],
+            )?;
+            let read = |to| correlations_visible(c, vec![], 10_000, false, Some(to));
+            let (seen, unseen) = (read(sees)?, read(not)?);
+            assert!(has(&seen, 8000) && has(&seen, 8001), "{process}");
+            assert!(!has(&unseen, 8000) && !has(&unseen, 8001), "{process}");
+        }
         Ok(())
     });
 }

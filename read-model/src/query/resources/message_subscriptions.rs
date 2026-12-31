@@ -755,11 +755,13 @@ pub fn correlations(
 /// The SQL condition admitting a correlation row whose attributed process id
 /// (#4136) is one of a JSON array bound as its single parameter. The process
 /// id is resolved in the same query, exactly as the search attributes it
-/// (#2045): the consumption-time definition snapshot's `process_id` when the
+/// (#2045): the row's own `process_definition_id` once it is recorded (#4692),
+/// else the consumption-time definition snapshot's `process_id` when the
 /// snapshot and its definition are known, else the owning instance's current
-/// `process_definition_id`. A row whose instance is not projected on this
-/// shard resolves to no process and is hidden: only a caller that may read
-/// every process (who passes no visibility) sees it. Bound by
+/// `process_definition_id`. A row without a recorded process whose instance is
+/// not projected on this shard resolves to no process and is hidden: only a
+/// caller that may read every process (who passes no visibility) sees it.
+/// Bound by
 /// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
 /// rows are never read and never count against a candidate or group budget.
 ///
@@ -769,6 +771,7 @@ pub fn correlations(
 /// a low ten-digit half so no intermediate overflows) rather than `CAST`, which
 /// saturates to `i64::MAX` and would miss the definition.
 pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
+     correlated_message_subscriptions.process_definition_id, \
      (SELECT d.process_id FROM message_correlation_definitions s \
       JOIN process_definitions d ON d.key = (CASE \
         WHEN length(s.process_definition_key) = 20 \

@@ -465,6 +465,12 @@ enum OpenMembership<'a> {
     Lookup,
 }
 
+/// A shard and the correlation rows read from it.
+type ShardCorrelations = (
+    Arc<ReadStore>,
+    Vec<readstore::CorrelatedMessageSubscriptionRow>,
+);
+
 impl ServerImpl {
     /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
     /// definition-scoped `START_EVENT` rows) matching a Zeebe
@@ -594,23 +600,44 @@ impl ServerImpl {
     /// who may not read every process, #4136) can be judged by: those whose
     /// instance `shard` itself holds. Any other instance is on a shard that
     /// commits independently, so its process may be the one it ran before a
-    /// migration the row already reflects: such a row is hidden, open or
-    /// settled (rulings R9316 and R9358). An unrestricted caller sees all.
+    /// migration the row already reflects: such a row is hidden (rulings R9316
+    /// and R9358) unless it is `recorded`, i.e. it carries the process it is
+    /// judged by, as a correlation does once attributed (#4692). An
+    /// unrestricted caller sees all.
     fn attributable<T>(
         &self,
         shard: &ReadStore,
         mut rows: Vec<T>,
         instance: impl Fn(&T) -> u64,
+        recorded: impl Fn(&T) -> bool,
         restricted: bool,
     ) -> Vec<T> {
         if restricted {
             rows.retain(|r| {
-                self.store
-                    .shard_for(instance(r))
-                    .is_some_and(|owner| std::ptr::eq(Arc::as_ptr(&owner), shard))
+                recorded(r)
+                    || self
+                        .store
+                        .shard_for(instance(r))
+                        .is_some_and(|owner| std::ptr::eq(Arc::as_ptr(&owner), shard))
             });
         }
         rows
+    }
+
+    /// [`Self::attributable`] for correlation `rows`.
+    fn attributable_correlations(
+        &self,
+        shard: &ReadStore,
+        rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
+        restricted: bool,
+    ) -> Vec<readstore::CorrelatedMessageSubscriptionRow> {
+        self.attributable(
+            shard,
+            rows,
+            |r| r.instance_key,
+            |r| r.process_definition_id.is_some(),
+            restricted,
+        )
     }
 
     /// The open (`CREATED`, `PROCESS_EVENT`) entries of `open`, read on
@@ -640,7 +667,7 @@ impl ServerImpl {
             rows,
             mut instances,
         } = open;
-        let rows = self.attributable(shard, rows, |r| r.instance_key, restricted);
+        let rows = self.attributable(shard, rows, |r| r.instance_key, |_| false, restricted);
         // Rows whose instance this shard does not hold. An instance this shard
         // owns but did not yet project stays absent: re-reading it would pair
         // the row with a later snapshot.
@@ -723,8 +750,8 @@ impl ServerImpl {
     }
 
     /// The correlation rows matching `pushed` on every shard, in shard then
-    /// projection (`rowid`) order, under `budget` per shard, less the ones
-    /// [`Self::attributable`] hides from a `restricted` caller.
+    /// projection (`rowid`) order, under `budget` per shard. `visible` hides
+    /// the rows of other processes, and those of an unknown process, in SQL.
     fn correlation_rows(
         &self,
         pushed: &Pushed,
@@ -732,8 +759,7 @@ impl ServerImpl {
         budget: usize,
         instance_scoped_only: bool,
         visible: Option<&[String]>,
-        restricted: bool,
-    ) -> Result<Vec<readstore::CorrelatedMessageSubscriptionRow>, NarrowFilter> {
+    ) -> Result<Vec<ShardCorrelations>, NarrowFilter> {
         let Some(preds) = pushed.predicates("subscriptionKey", with_message_key) else {
             return Ok(Vec::new());
         };
@@ -750,7 +776,7 @@ impl ServerImpl {
                     )
                 })
                 .map_err(narrow)?;
-            rows.extend(self.attributable(&shard, read, |r| r.instance_key, restricted));
+            rows.push((shard, read));
         }
         Ok(rows)
     }
@@ -772,6 +798,10 @@ impl ServerImpl {
     /// key; never `elementId`, which a migration can re-point), and the same
     /// pins narrowed `open`, so narrowing the history before checking open
     /// membership and picking each subscription's latest row is exact.
+    ///
+    /// A `restricted` caller sees no subscription whose latest correlation
+    /// [`Self::attributable`] hides. It is hidden only after it was picked, so
+    /// an earlier, already attributed correlation never poses as the latest.
     fn settled_history(
         &self,
         pushed: &Pushed,
@@ -779,13 +809,14 @@ impl ServerImpl {
         budget: usize,
         restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let rows = self.correlation_rows(pushed, false, budget, true, None, restricted)?;
+        let read = self.correlation_rows(pushed, false, budget, true, None)?;
         let looked_up;
         let open_keys = match membership {
             OpenMembership::Read(keys) => keys,
             OpenMembership::Lookup => {
-                let candidates: Vec<u64> = rows
+                let candidates: Vec<u64> = read
                     .iter()
+                    .flat_map(|(_, rows)| rows)
                     .map(|r| r.subscription_key)
                     .collect::<std::collections::BTreeSet<u64>>()
                     .into_iter()
@@ -794,23 +825,28 @@ impl ServerImpl {
                 &looked_up
             }
         };
-        let mut latest: std::collections::BTreeMap<
-            u64,
-            readstore::CorrelatedMessageSubscriptionRow,
-        > = std::collections::BTreeMap::new();
-        for row in rows {
-            if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
-                continue;
-            }
+        let mut settled = std::collections::BTreeMap::new();
+        for (shard, rows) in read {
+            let mut latest = std::collections::BTreeMap::new();
             // Rows arrive in durable journal (projection) order: every
             // correlation of one subscription is projected on that
             // subscription's shard, and each shard returns its rows in insert
             // (`rowid`) order. So the last row seen is the latest correlation.
             // Timestamps cannot order them (a projected batch shares one), nor
             // can message keys (they encode the minting partition).
-            latest.insert(row.subscription_key, row);
+            for row in rows {
+                if row.element_instance_key != 0 && !open_keys.contains(&row.subscription_key) {
+                    latest.insert(row.subscription_key, row);
+                }
+            }
+            let latest = latest.into_values().collect();
+            settled.extend(
+                self.attributable_correlations(&shard, latest, restricted)
+                    .into_iter()
+                    .map(|r| (r.subscription_key, r)),
+            );
         }
-        self.settled_entries(latest.into_values().collect())
+        self.settled_entries(settled.into_values().collect())
     }
 
     /// The settled entries of `rows`, each the latest correlation of a
@@ -845,6 +881,7 @@ impl ServerImpl {
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
             let (process_definition_id, process_definition_key) =
                 correlation_definition_attribution(
+                    row.process_definition_id.as_deref(),
                     snapshot,
                     &definition_ids,
                     &inst.process_definition_id,
@@ -1495,6 +1532,7 @@ impl ServerImpl {
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
             let (process_definition_id, process_definition_key) =
                 correlation_definition_attribution(
+                    row.process_definition_id.as_deref(),
                     snapshot,
                     &definition_ids,
                     &inst.process_definition_id,
@@ -1598,7 +1636,11 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
-        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible, false)?;
+        let rows = self
+            .correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible)?
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
         let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
             .into_iter()
@@ -2235,10 +2277,9 @@ impl ServerImpl {
                     read: returned,
                     kept_rows: rows.len(),
                     last,
-                    entries: self.settled_entries(self.attributable(
+                    entries: self.settled_entries(self.attributable_correlations(
                         shard,
                         latest,
-                        |r| r.instance_key,
                         walk.restricted,
                     ))?,
                 })
@@ -2374,12 +2415,7 @@ impl ServerImpl {
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
-                    .settled_entries(self.attributable(
-                        &shard,
-                        vec![row],
-                        |r| r.instance_key,
-                        restricted,
-                    ))?
+                    .settled_entries(self.attributable_correlations(&shard, vec![row], restricted))?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2733,10 +2769,10 @@ mod tests {
             CANDIDATE_BUDGET,
             false,
             None,
-            false,
         ) else {
             panic!("rows");
         };
+        let rows: Vec<_> = rows.into_iter().flat_map(|(_, rows)| rows).collect();
         let Ok(full) = server.correlated_entries(rows.clone()) else {
             panic!("hydrated");
         };

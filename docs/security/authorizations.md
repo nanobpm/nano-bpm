@@ -312,15 +312,26 @@ process-instance search still loads every instance before filtering
   the query-layer fast path, which has no restriction predicate). With
   enforcement off, or a wildcard grant, every read is unchanged and keeps the
   fast path.
-- **Message subscriptions across partitions (accepted limit).** In a
+- **Open message subscriptions across partitions (accepted limit).** In a
   multi-partition cluster, a message subscription can be held on another
   partition than its process instance. The two partitions commit independently,
   so after a migration the process known for the instance can be out of date.
-  A caller limited to certain processes therefore never sees such a row in the
-  open or correlated message subscription searches, and it is not counted, so
-  they may see fewer rows and lower counts. Rows held on the instance's own
-  partition, and callers who may read every process, are unaffected.
-  Follow-up for correlations: https://github.com/nanobpm/nano-bpm/issues/4692.
+  A caller limited to certain processes therefore never sees such an open
+  subscription, and it is not counted, so they may see fewer rows and lower
+  counts. Rows held on the instance's own partition, and callers who may read
+  every process, are unaffected.
+- **Correlated messages across partitions.** A correlation is read under the
+  process its instance ran when it consumed the message, also after a
+  migration, and wherever the row is held
+  (https://github.com/nanobpm/nano-bpm/issues/4692). A row held on another
+  partition than its instance gets that process from the instance's partition
+  in the background, every `NANOBPMN_CORRELATION_ATTRIBUTION_INTERVAL_SECS`
+  seconds (default `5`, `0` disables), including the rows from before an
+  upgrade. Until then, a caller limited to certain processes does not see the
+  row and it is not counted. It stays that way while the answering node does
+  not host the instance's partition, and for a correlation whose process was
+  never recorded there (consumed before read models recorded it) or whose
+  process definition was deleted before the row was filled.
 - **Message wait states across partitions (accepted limit).** The wait-state
   search and statistics take the process and element of a message wait from the
   partition that holds its instance. If that partition holds no such element

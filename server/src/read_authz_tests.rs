@@ -3054,6 +3054,162 @@ async fn a_subscription_projected_before_its_migration_never_leaks_to_the_source
     }
 }
 
+/// #4692: correlations on the message partition of an instance that consumed
+/// under `pa` and then migrated to `pb`, and of one that runs `pb`. Once
+/// attributed, a `pa`-only caller sees and counts exactly the first, under
+/// `pa`, in the correlated and the subscription search. A later correlation of
+/// the same subscription that is not attributed yet hides the subscription
+/// rather than showing the earlier one as its latest.
+#[tokio::test]
+async fn an_attributed_cross_partition_correlation_is_visible_to_its_process_reader() {
+    use nanobpmn_engine_core::Event;
+
+    let (server, instances) =
+        multi_partition_instances(vec![service("pa"), service("pb")], &["pa", "pb"]).await;
+    let (first, second) = (9_500_001, 9_500_002);
+    let kind = nanobpmn_engine_core::MessageSubscriptionKind::NonInterruptingBoundary {
+        boundary_element_id: "b".to_string(),
+    };
+    let remote = |subscription: u64, instance: u64, message: u64| Event::RemoteMessageCorrelation {
+        subscription_key: subscription,
+        message_key: message,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".to_string(),
+        kind: kind.clone(),
+        variables: Default::default(),
+        delivery_key: 0,
+        ack_partition: None,
+    };
+    let consumed = |subscription: u64, instance: u64, message: u64| Event::MessageCorrelated {
+        subscription_key: subscription,
+        message_key: message,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".to_string(),
+        variables: Default::default(),
+        boundary_element_id: Some("b".to_string()),
+    };
+    let subscriptions = [(first, instances[0]), (second, instances[1])];
+    for (subscription, instance) in subscriptions {
+        let (_, message_shard) = owner_and_message_shard(&server, instance);
+        let mut created = subscription_event(subscription, instance, instance + 1, "work");
+        if let Event::MessageSubscriptionCreated { kind: k, .. } = &mut created {
+            *k = kind.clone();
+        }
+        message_shard
+            .export(&[
+                &created,
+                &remote(subscription, instance, subscription + 100),
+            ])
+            .expect("correlation projects");
+    }
+    let f = limited_to_pa(server).await;
+    let s = &f.server;
+
+    // `(processDefinitionId, totalItems)` of the correlated search, walked and
+    // in memory.
+    let correlated = || async {
+        use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
+        let mut answers = Vec::new();
+        for field in ["messageKey", "messageName"] {
+            let q = serde_json::json!({ "sort": [{ "field": field }] });
+            let q = Some(serde_json::from_value(q).expect("a query"));
+            let r = ok!(
+                s.search_correlated_message_subscriptions_impl(&q),
+                Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult
+            );
+            let r = serde_json::to_value(r).expect("json");
+            answers.push((
+                field_values(&r, "processDefinitionId"),
+                r["page"]["totalItems"].as_i64().expect("a total"),
+            ));
+        }
+        assert_eq!(answers[0], answers[1], "both paths agree");
+        answers.remove(0)
+    };
+    // The same of the subscription search.
+    let settled = || async {
+        let mut answers = Vec::new();
+        for body in &subscription_searches() {
+            let r = open_subscription_search(s, body).await;
+            answers.push((
+                field_values(&r, "processDefinitionId"),
+                r["page"]["totalItems"].as_i64().expect("a total"),
+            ));
+        }
+        assert_eq!(answers[0], answers[1], "both paths agree");
+        answers.remove(0)
+    };
+    let attribute = || s.store.attribute_correlations(&mut Vec::new(), 100, 8);
+    let nothing = (Vec::<String>::new(), 0);
+    let pa_only = (vec!["pa".to_string()], 1);
+
+    // The instances' partitions have not projected the consumptions.
+    attribute();
+    assert_eq!(as_alice(correlated()).await, nothing);
+
+    let migrated = migration_event(s, instances[0], "pb", ("work", "work"));
+    project_target(s, instances[0], "pb");
+    for (subscription, instance) in subscriptions {
+        let (owner, message_shard) = owner_and_message_shard(s, instance);
+        owner
+            .export(&[&consumed(subscription, instance, subscription + 100)])
+            .expect("consumption projects");
+        message_shard
+            .export(&[&Event::MessageSubscriptionCanceled {
+                subscription_key: subscription,
+                instance_key: instance,
+                element_instance_key: instance + 1,
+                element_id: "work".to_string(),
+            }])
+            .expect("cancellation projects");
+    }
+    let (owner, message_shard) = owner_and_message_shard(s, instances[0]);
+    owner.export(&[&migrated]).expect("migration projects");
+    attribute();
+    assert_eq!(as_alice(correlated()).await, pa_only);
+    assert_eq!(as_alice(settled()).await, pa_only);
+
+    // A later correlation the instance's partition has not projected.
+    let mut reopened = subscription_event(first, instances[0], instances[0] + 1, "work");
+    if let Event::MessageSubscriptionCreated { kind: k, .. } = &mut reopened {
+        *k = kind.clone();
+    }
+    message_shard
+        .export(&[
+            &reopened,
+            &remote(first, instances[0], first + 200),
+            &Event::MessageSubscriptionCanceled {
+                subscription_key: first,
+                instance_key: instances[0],
+                element_instance_key: instances[0] + 1,
+                element_id: "work".to_string(),
+            },
+        ])
+        .expect("second correlation projects");
+    attribute();
+    assert_eq!(as_alice(correlated()).await, pa_only);
+    assert_eq!(as_alice(settled()).await, nothing);
+
+    // Consumed after the migration, so `pb`'s: only the history row is `pa`'s.
+    owner
+        .export(&[&consumed(first, instances[0], first + 200)])
+        .expect("consumption projects");
+    attribute();
+    assert_eq!(as_alice(correlated()).await, pa_only);
+    assert_eq!(as_alice(settled()).await, nothing);
+
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(as_alice(correlated()).await.1, 3);
+    assert_eq!(as_alice(settled()).await.1, 2);
+}
+
 /// `(bpmnProcessId, elementId, elementType)` of each MESSAGE wait a
 /// search with `sort` answers, checked against its `totalItems`.
 async fn message_waits(s: &ServerImpl, sorted: bool) -> Vec<(String, String, String)> {

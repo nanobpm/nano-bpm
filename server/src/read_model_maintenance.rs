@@ -1,6 +1,6 @@
 //! Background read-model maintenance threads, started once the server is
-//! built: the archived-correlation orphan GC (#2291) and the cold-job
-//! archiver (#3979).
+//! built: the archived-correlation orphan GC (#2291), the cold-job archiver
+//! (#3979) and the correlation attribution (#4692).
 
 use crate::readstore::ReadModel;
 
@@ -8,6 +8,7 @@ use crate::readstore::ReadModel;
 /// read model and exits once it is dropped.
 pub(crate) fn spawn(store: std::sync::Weak<ReadModel>) {
     spawn_cold_job_archiver(store.clone());
+    spawn_correlation_attribution(store.clone());
     spawn_correlation_orphan_gc(store);
 }
 
@@ -140,6 +141,58 @@ impl BacklogDrain {
             }
             (None, false) => None,
         }
+    }
+}
+
+/// Unattributed correlations read per shard per page (#4692), and so the most
+/// rows one write transaction fills.
+const CORRELATION_ATTRIBUTION_BATCH: usize = 512;
+
+/// Pages read per shard per attribution pass (#4692): a backlog (the first
+/// passes after the upgrade) drains over several passes.
+const CORRELATION_ATTRIBUTION_MAX_PAGES: usize = 64;
+
+/// How often correlations are attributed to their process (#4692):
+/// `NANOBPMN_CORRELATION_ATTRIBUTION_INTERVAL_SECS` (default 5 s; `0`
+/// disables it).
+fn correlation_attribution_interval() -> Option<std::time::Duration> {
+    interval_from(
+        std::env::var("NANOBPMN_CORRELATION_ATTRIBUTION_INTERVAL_SECS")
+            .ok()
+            .as_deref(),
+        5,
+    )
+}
+
+/// Spawns the correlation attribution (#4692): every interval, the correlation
+/// history rows without a process id get the one their instance ran under when
+/// it consumed the message ([`ReadModel::attribute_correlations`]). Until then
+/// a caller limited to certain processes does not see a row whose instance is
+/// on another partition.
+fn spawn_correlation_attribution(store: std::sync::Weak<ReadModel>) {
+    let Some(interval) = correlation_attribution_interval() else {
+        tracing::info!("correlation attribution: disabled");
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("nanobpmn-corr-attr".into())
+        .spawn(move || {
+            let mut cursors = Vec::new();
+            loop {
+                std::thread::sleep(interval);
+                let Some(store) = store.upgrade() else { break };
+                let filled = store.attribute_correlations(
+                    &mut cursors,
+                    CORRELATION_ATTRIBUTION_BATCH,
+                    CORRELATION_ATTRIBUTION_MAX_PAGES,
+                );
+                if filled > 0 {
+                    tracing::debug!(filled, "correlations attributed to their process (#4692)");
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("correlation attribution not started: {e}");
     }
 }
 

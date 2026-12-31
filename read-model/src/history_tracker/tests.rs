@@ -191,6 +191,35 @@ fn nodes_upgraded_at_different_cursors_have_the_same_history() {
     assert_eq!(differing(full(&a), full(&b)), ["sequence_flows_taken"]);
 }
 
+/// #4692: each node fills in a correlation's process at its own pace, so two
+/// nodes at one position compare equal whatever they have filled in.
+#[test]
+fn the_process_of_a_correlation_is_not_compared() {
+    let dir = Dir::new("attributed");
+    let (a, b) = (dir.store("a.sqlite", 3), dir.store("b.sqlite", 3));
+    for store in [&a, &b] {
+        sql(
+            store,
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+               instance_key, element_instance_key, element_id, message_name, correlation_key, \
+               correlation_time_ms, partition_id) VALUES (1, 2, 3, 4, 'e', 'm', 'k', 0, 1)",
+        );
+    }
+    let before = full(&a);
+    assert_eq!(before, full(&b));
+    sql(
+        &b,
+        "UPDATE correlated_message_subscriptions SET process_definition_id = 'p'",
+    );
+    assert_eq!(before, full(&b));
+    // The rest of the row is still compared.
+    sql(
+        &b,
+        "UPDATE correlated_message_subscriptions SET element_id = 'other'",
+    );
+    assert_ne!(before, full(&b));
+}
+
 /// #4554 review: each node derives the plan with its own release, and a
 /// table's digest covers its column names. So a v61 node must leave out only
 /// what a v60 peer leaves out, or no go-live between the two succeeds.

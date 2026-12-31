@@ -71,7 +71,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 61;
+const SCHEMA_VERSION: i64 = 62;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -318,7 +318,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -7824898895140821432;
+const SCHEMA_FINGERPRINT: i64 = -8317207762178134077;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -857,9 +857,18 @@ CREATE TABLE correlated_message_subscriptions (
     -- never recorded it.
     subscription_business_id          TEXT,
     subscription_business_id_captured INTEGER NOT NULL DEFAULT 0,
+    -- The BPMN process id the instance ran under when it CONSUMED the message
+    -- (#4692), so a read is authorized by the correlation's own process even
+    -- when the instance is on another shard. Copied after the projection from
+    -- the owning shard's `message_correlation_definitions` snapshot
+    -- (`ReadStore::attribute_correlations`), never from the instance's current
+    -- row, which a migration changes. NULL = not known yet. Filled at
+    -- each node's own pace (`history_tracker::NODE_LOCAL_COLUMNS`).
+    process_definition_id             TEXT,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_correlated_message_subscriptions_instance ON correlated_message_subscriptions(instance_key);
+CREATE INDEX idx_correlated_message_subscriptions_unattributed ON correlated_message_subscriptions(message_key, subscription_key) WHERE process_definition_id IS NULL;
 -- In-flight ack-paced (#1949) deliveries: the open wait's metadata captured at
 -- reservation time, so a consuming acknowledgement still records history after
 -- a routed close already dropped the open wait. Removed on a settling ack.
@@ -7662,6 +7671,25 @@ pub struct CorrelatedMessageSubscriptionRow {
     /// message-subscription view reports. Outer `None` marks a pre-upgrade row
     /// that never recorded it; inner `None` means it opened without one.
     pub subscription_business_id: Option<Option<String>>,
+    /// The BPMN process id the instance ran under when it consumed the
+    /// message (#4692). `None` until [`ReadStore::attribute_correlations`]
+    /// copied it from the owning shard.
+    pub process_definition_id: Option<String>,
+}
+
+/// A correlation history row whose process is not known yet (#4692).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnattributedCorrelation {
+    pub message_key: Key,
+    pub subscription_key: Key,
+    pub instance_key: Key,
+}
+
+impl UnattributedCorrelation {
+    /// The row's primary key, and its position in the attribution sweep.
+    pub fn id(&self) -> (Key, Key) {
+        (self.message_key, self.subscription_key)
+    }
 }
 
 pub struct ProcessDefinitionRow {
@@ -13646,6 +13674,69 @@ impl ReadStore {
         Ok(moved)
     }
 
+    /// The next `limit` correlation history rows without a process id (#4692),
+    /// in primary-key order after `after`, on a pooled read connection through
+    /// the partial index of exactly those rows.
+    pub fn unattributed_correlations(
+        &self,
+        after: Option<(Key, Key)>,
+        limit: usize,
+    ) -> Result<Vec<UnattributedCorrelation>, crate::query::ReadModelError> {
+        let (m, s) = after.map_or((i64::MIN, i64::MIN), |(m, s)| (m as i64, s as i64));
+        self.with_read_conn(|c| {
+            let mut stmt = c.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?;
+            let rows = stmt.query_map(
+                params![m, s, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| {
+                    Ok(UnattributedCorrelation {
+                        message_key: r.get::<_, i64>(0)? as Key,
+                        subscription_key: r.get::<_, i64>(1)? as Key,
+                        instance_key: r.get::<_, i64>(2)? as Key,
+                    })
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Records the process id each correlation was consumed under (#4692), in
+    /// one short write transaction. The caller resolved it from the owning
+    /// shard's consumption-time snapshot. The first value wins, and a row that
+    /// went or was rewritten for another instance since it was listed is left
+    /// alone. Returns the rows filled.
+    ///
+    /// The archived copy is not updated: a row restored from the archive is
+    /// listed as unattributed again.
+    pub fn attribute_correlations(
+        &self,
+        attributed: &[(UnattributedCorrelation, String)],
+    ) -> rusqlite::Result<usize> {
+        if attributed.is_empty() {
+            return Ok(0);
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut filled = 0;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE correlated_message_subscriptions SET process_definition_id = ?4 \
+                 WHERE message_key = ?1 AND subscription_key = ?2 AND instance_key = ?3 \
+                 AND process_definition_id IS NULL",
+            )?;
+            for (row, process_id) in attributed {
+                filled += stmt.execute(params![
+                    row.message_key as i64,
+                    row.subscription_key as i64,
+                    row.instance_key as i64,
+                    process_id
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(filled)
+    }
+
     /// The open message subscriptions — every one, or one process instance's
     /// (#4311). The table holds open subscriptions only (a correlated one
     /// leaves it), so the read is bounded by the live wait states, like
@@ -15467,10 +15558,16 @@ pub(crate) fn map_message_start_subscription(
     })
 }
 
+/// The page read of [`ReadStore::unattributed_correlations`].
+const UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, instance_key \
+     FROM correlated_message_subscriptions \
+     WHERE process_definition_id IS NULL AND (message_key, subscription_key) > (?1, ?2) \
+     ORDER BY message_key, subscription_key LIMIT ?3";
+
 /// Column list for `correlated_message_subscriptions` selects.
 pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
-     subscription_business_id, subscription_business_id_captured";
+     subscription_business_id, subscription_business_id_captured, process_definition_id";
 
 pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
@@ -15491,6 +15588,7 @@ pub(crate) fn map_correlated_message_subscription(
         } else {
             None
         },
+        process_definition_id: r.get(12)?,
     })
 }
 
@@ -38759,7 +38857,8 @@ mod element_instance_tests {
                  SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
                    c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                    c.correlation_key, c.correlation_time_ms, c.partition_id, \
-               c.subscription_business_id, c.subscription_business_id_captured \
+               c.subscription_business_id, c.subscription_business_id_captured, \
+               c.process_definition_id \
                  FROM correlated_message_subscriptions c, n",
                 rusqlite::params![extra],
             )
@@ -38795,7 +38894,8 @@ mod element_instance_tests {
              SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                c.correlation_key, c.correlation_time_ms, c.partition_id, \
-               c.subscription_business_id, c.subscription_business_id_captured \
+               c.subscription_business_id, c.subscription_business_id_captured, \
+               c.process_definition_id \
              FROM correlated_message_subscriptions c, n",
             rusqlite::params![2 * chunk],
         )
@@ -38819,7 +38919,8 @@ mod element_instance_tests {
              SELECT c.business_id, c.message_key + 1000000 + n.i, c.subscription_key + 1000000 + n.i, \
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                c.correlation_key, c.correlation_time_ms, c.partition_id, \
-               c.subscription_business_id, c.subscription_business_id_captured \
+               c.subscription_business_id, c.subscription_business_id_captured, \
+               c.process_definition_id \
              FROM (SELECT * FROM correlated_message_subscriptions LIMIT 1) c, n",
             [],
         )
@@ -48860,6 +48961,89 @@ mod agent_instance_search_tests {
                 .collect()
         };
         assert_eq!(sizes(1), sizes(500));
+    }
+
+    /// #4692: a store from before the correlation history recorded its process
+    /// gains the column and its index on open, keeps its rows, and lists them
+    /// for the attribution, paged through the partial index.
+    #[test]
+    fn upgrade_lists_existing_correlations_as_unattributed() {
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_correlated_message_subscriptions_unattributed; \
+                 ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_id; \
+                 INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                   instance_key, element_instance_key, element_id, message_name, \
+                   correlation_key, correlation_time_ms, partition_id) VALUES \
+                   (1, 5, 10, 11, 'e', 'm', 'k', 0, 1), (2, 5, 10, 11, 'e', 'm', 'k', 0, 1), \
+                   (-9, 6, 12, 13, 'e', 'm', 'k', 0, 1);",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        let first = store.unattributed_correlations(None, 2).unwrap();
+        let ids: Vec<_> = first.iter().map(|r| (r.id(), r.instance_key)).collect();
+        // Keys are ordered by their signed bit pattern.
+        assert_eq!(ids, [((-9i64 as u64, 6), 12), ((1, 5), 10)]);
+        let rest = store
+            .unattributed_correlations(Some(first[1].id()), 2)
+            .unwrap();
+        assert_eq!(rest.iter().map(|r| r.id()).collect::<Vec<_>>(), [(2, 5)]);
+
+        let as_p = |row, id: &str| (row, id.to_string());
+        assert_eq!(
+            store
+                .attribute_correlations(&[as_p(first[1], "p")])
+                .unwrap(),
+            1
+        );
+        // The first value wins; a row now of another instance is left alone.
+        let moved = super::UnattributedCorrelation {
+            instance_key: 99,
+            ..rest[0]
+        };
+        assert_eq!(
+            store
+                .attribute_correlations(&[as_p(first[1], "q"), as_p(moved, "q")])
+                .unwrap(),
+            0
+        );
+        let recorded: Vec<_> = store
+            .correlated_message_subscriptions()
+            .into_iter()
+            .filter_map(|r| Some((r.message_key, r.process_definition_id?)))
+            .collect();
+        assert_eq!(recorded, [(1, "p".to_string())]);
+
+        {
+            let conn = store.conn.lock().unwrap();
+            let plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    super::UNATTRIBUTED_CORRELATIONS_SQL
+                ))
+                .unwrap()
+                .query_map([0, 0, 1], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.len() == 1
+                    && plan[0].starts_with("SEARCH")
+                    && plan[0].contains("idx_correlated_message_subscriptions_unattributed"),
+                "{plan:?}"
+            );
+        }
+        drop(store);
+        remove_scratch(&path);
     }
 
     /// An index whose definition changed in `SCHEMA` is rebuilt on upgrade

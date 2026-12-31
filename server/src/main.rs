@@ -42802,12 +42802,21 @@ mod dead_actor_command_tests;
 /// consumption-time snapshot when its definition still resolves, else the
 /// owning instance's current definition. An unresolvable snapshot (deleted
 /// source definition, lagging definition projection) must never hide the row.
+///
+/// A process id `recorded` on the row (#4692) always names the process: the
+/// row was authorized by it, so it is never shown under another one. Only the
+/// definition key then falls back, when the snapshot is gone.
 fn correlation_definition_attribution(
+    recorded: Option<&str>,
     snapshot: Option<&String>,
     definition_ids: &std::collections::HashMap<String, &str>,
     current_id: &str,
     current_key: &str,
 ) -> (String, String) {
+    if let Some(id) = recorded {
+        let key = snapshot.map_or(current_key, String::as_str);
+        return (id.to_owned(), key.to_owned());
+    }
     match snapshot.and_then(|key| definition_ids.get(key).map(|id| (*id, key))) {
         Some((id, key)) => (id.to_owned(), key.clone()),
         None => (current_id.to_owned(), current_key.to_owned()),

@@ -73,6 +73,13 @@ const NODE_LOCAL_COLUMNS: &[(i64, &str, &str)] = &[
     (61, "sequence_flow_ids_taken", "origin_position"),
     // A tie-breaker each store assigns in the order it got its rows.
     (61, "decision_instances", "decision_instance_key"),
+    // Copied from the shard that owns the instance, at each node's own pace
+    // (#4692).
+    (
+        62,
+        "correlated_message_subscriptions",
+        "process_definition_id",
+    ),
 ];
 
 /// The plan two live nodes compare: [`DigestPlan::between`] without the

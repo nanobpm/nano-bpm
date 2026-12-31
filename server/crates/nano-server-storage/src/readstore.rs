@@ -914,6 +914,97 @@ impl ReadModel {
         })
     }
 
+    /// Records the process id each correlation was consumed under on the
+    /// history rows that lack it (#4692): new rows, and those projected before
+    /// the column existed. A row can be on another shard than its instance,
+    /// and the instance consumes the message after the row is projected, so
+    /// the id cannot be known at the insert. It is copied from the owning
+    /// shard's consumption-time snapshot, never from the instance's current
+    /// process, which a migration may have changed since.
+    ///
+    /// A row whose snapshot or definition is not known here (the owner lags,
+    /// is not hosted on this node, or projected the consumption before
+    /// snapshots existed) stays without one and is retried on every sweep.
+    /// Each shard reads up to `max_pages` pages of `limit` rows per call from
+    /// its entry in `cursors` and stops early once its sweep wraps. No lock is
+    /// held across pages or shards. Returns the rows filled; a shard error is
+    /// logged and that page is retried on the next call.
+    pub fn attribute_correlations(
+        &self,
+        cursors: &mut Vec<Option<(Key, Key)>>,
+        limit: usize,
+        max_pages: usize,
+    ) -> usize {
+        let shards = self.topo().shards.clone();
+        cursors.resize(shards.len(), None);
+        let mut filled = 0;
+        for (shard, cursor) in shards.iter().zip(cursors.iter_mut()) {
+            for _ in 0..max_pages {
+                match self.attribute_page(shard, *cursor, limit) {
+                    Ok((n, next)) => {
+                        filled += n;
+                        *cursor = next;
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "correlation attribution failed on a shard (#4692); retrying next pass"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        filled
+    }
+
+    /// One page of [`Self::attribute_correlations`]: the rows filled and the
+    /// next cursor, `None` once the sweep reached the end.
+    fn attribute_page(
+        &self,
+        shard: &ReadStore,
+        cursor: Option<(Key, Key)>,
+        limit: usize,
+    ) -> Result<(usize, Option<(Key, Key)>), nanobpmn_read_model::query::ReadModelError> {
+        use nanobpmn_read_model::query::resources::message_subscriptions::correlation_definitions;
+        let page = shard.unattributed_correlations(cursor, limit)?;
+        let next = if page.len() < limit {
+            None
+        } else {
+            page.last().map(UnattributedCorrelation::id)
+        };
+        let mut by_owner: BTreeMap<u64, Vec<(Key, Key)>> = BTreeMap::new();
+        for row in &page {
+            by_owner
+                .entry(partition_of(row.instance_key))
+                .or_default()
+                .push(row.id());
+        }
+        let mut snapshots = BTreeMap::new();
+        for (partition, ids) in by_owner {
+            if let Some(owner) = self.shard_for_partition(partition) {
+                snapshots.extend(owner.with_read_conn(|c| correlation_definitions(c, &ids))?);
+            }
+        }
+        let definition_of = |row: &UnattributedCorrelation| {
+            snapshots.get(&row.id()).and_then(|k| k.parse::<Key>().ok())
+        };
+        let keys: std::collections::BTreeSet<Key> = page.iter().filter_map(definition_of).collect();
+        let process_ids: BTreeMap<Key, String> = self
+            .process_definitions_by_keys(&keys.into_iter().collect::<Vec<_>>())?
+            .into_iter()
+            .map(|d| (d.key, d.process_id))
+            .collect();
+        let attributed: Vec<(UnattributedCorrelation, String)> = page
+            .iter()
+            .filter_map(|row| Some((*row, process_ids.get(&definition_of(row)?)?.clone())))
+            .collect();
+        Ok((shard.attribute_correlations(&attributed)?, next))
+    }
+
     /// Moves every shard's completed / canceled jobs that ended at or before
     /// `cutoff_ms` to its cold jobs table (#3979), in batches of at most
     /// `batch` (one short write transaction each) and at most `max_batches`
@@ -4321,6 +4412,120 @@ mod tests {
         assert_eq!(left, vec![foreign]);
         drop((model, msg, owner));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4692: a correlation on the message shard gets the process its instance
+    /// ran under at the consumption, from the owning shard, and not the one the
+    /// instance migrated to since. A row whose consumption the owner has not
+    /// projected, or whose owner is not hosted here, stays unattributed and is
+    /// retried; a full page of those does not hold up the rows after it.
+    #[test]
+    fn correlations_are_attributed_from_the_owning_shards_snapshot() {
+        use nanobpmn_engine_core::{MessageSubscriptionKind, compose_key};
+        let (msg, owner) = (shard(), shard());
+        let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
+        let deployed = |key: Key, id: &str| Event::ProcessDeployed {
+            deployment_key: 10,
+            process_definition_key: key,
+            version: 1,
+            process: nanobpmn_engine_core::ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let row = |instance: Key, sub: Key, message: Key| {
+            [
+                Event::MessageSubscriptionCreated {
+                    start_message_key: None,
+                    subscription_key: sub,
+                    instance_key: instance,
+                    element_instance_key: instance + 1,
+                    element_id: "await".to_string(),
+                    message_name: "m".to_string(),
+                    correlation_key: "k".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    process_id: None,
+                },
+                Event::RemoteMessageCorrelation {
+                    subscription_key: sub,
+                    message_key: message,
+                    instance_key: instance,
+                    element_instance_key: instance + 1,
+                    element_id: "await".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    variables: std::collections::BTreeMap::new(),
+                    delivery_key: 0,
+                    ack_partition: None,
+                },
+            ]
+        };
+        let (instance, foreign) = (compose_key(1, 100), compose_key(7, 100));
+        // The unhosted owner's row sorts first and fills a page of one.
+        let mut events = row(foreign, 501, 1).to_vec();
+        events.extend(row(instance, 502, 2));
+        msg.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let mut create = created(instance);
+        if let Event::ProcessInstanceCreated {
+            process_definition_key,
+            version,
+            ..
+        } = &mut create
+        {
+            (*process_definition_key, *version) = (21, 1);
+        }
+        owner
+            .export(&[&deployed(21, "p"), &deployed(22, "q"), &create])
+            .unwrap();
+
+        let recorded = || -> Vec<(Key, Option<String>)> {
+            msg.correlated_message_subscriptions()
+                .into_iter()
+                .map(|r| (r.instance_key, r.process_definition_id))
+                .collect()
+        };
+        let mut cursors = Vec::new();
+        assert_eq!(model.attribute_correlations(&mut cursors, 1, 8), 0);
+        assert_eq!(recorded(), [(foreign, None), (instance, None)]);
+
+        // The owner consumes under `p`, then migrates to `q`.
+        let migrated: Event = serde_json::from_value(serde_json::json!({
+            "ProcessInstanceMigrated": {
+                "instance_key": instance,
+                "target_process_id": "q",
+                "target_process_definition_key": 22,
+                "element_mappings": [],
+            }
+        }))
+        .unwrap();
+        owner
+            .export(&[
+                &Event::MessageCorrelated {
+                    subscription_key: 502,
+                    message_key: 2,
+                    instance_key: instance,
+                    element_instance_key: instance + 1,
+                    element_id: "await".to_string(),
+                    variables: Default::default(),
+                    boundary_element_id: None,
+                },
+                &migrated,
+            ])
+            .unwrap();
+        assert_eq!(
+            model
+                .process_instance(instance)
+                .unwrap()
+                .process_definition_id,
+            "q"
+        );
+        assert_eq!(model.attribute_correlations(&mut cursors, 1, 8), 1);
+        let attributed = [(foreign, None), (instance, Some("p".to_string()))];
+        assert_eq!(recorded(), attributed);
+        // Nothing is left to fill.
+        assert_eq!(model.attribute_correlations(&mut cursors, 1, 8), 0);
+        assert_eq!(recorded(), attributed);
     }
 
     /// A `ProcessInstanceCreated` carrying a parent linkage, so a call-activity
