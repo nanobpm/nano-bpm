@@ -14,6 +14,9 @@
 //! `coldspill`/`memory`/`metrics`/`seglog`/`varspill`/`varstore`, and
 //! `remote_sink` on `metrics`/`readstore`.
 
+#[cfg(test)]
+#[cfg(unix)]
+mod archive_restart_tests;
 pub mod basecopy;
 pub mod basecopy_transfer;
 pub mod caller_scope;
