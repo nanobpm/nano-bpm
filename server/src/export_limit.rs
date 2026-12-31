@@ -1,14 +1,15 @@
 //! How much the exporter projects at once (#4974).
 //!
-//! One projected batch is one hold of the read model's write lock. With the
-//! history split on, a batch that took everything queued would keep the history
-//! mover waiting the longer the further behind the projection is, so there it
-//! is limited. Without the split nothing else competes for the lock all the
-//! time, and in sustained runs with a limit of 4000 or of 16,000 events the
-//! projection did not catch up again, so there it takes all that is queued.
+//! One projected batch is one hold of the read model's write lock. A batch
+//! that took everything queued would keep the other writers waiting the longer
+//! the further behind the projection is: the history mover with the history
+//! split on, and the capture worker with it off (#5095). So every batch is
+//! limited, in both modes. Sustained runs at 300 instances/s kept up with flat
+//! latency with the limit and without it, in both modes; batches there averaged
+//! about 80 events, so they show the limit costs nothing at that rate, not how
+//! it behaves when the projection is far behind.
 
 use nano_server_storage::journal::ExportBatch;
-use nano_server_storage::readstore::ProjectionSink;
 use nanobpmn_engine_core::Event;
 
 use crate::exporting_gate::events_bytes;
@@ -16,6 +17,7 @@ use crate::exporting_gate::events_bytes;
 /// How much one projected batch takes. A trade-off: larger batches project a
 /// backlog faster, but leave the history mover fewer turns at the write lock.
 /// `read-model/examples/history_drain.rs` measures both.
+/// [`Limit::EXPORT`] is the one in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limit {
     pub(crate) events: usize,
@@ -24,23 +26,18 @@ pub(crate) struct Limit {
 }
 
 impl Limit {
-    /// The limit beside a history mover.
-    const SPLIT: Self = Self {
+    /// The limit of every export, whatever the sink.
+    pub(crate) const EXPORT: Self = Self {
         events: 4_000,
         bytes: 4 * 1024 * 1024,
     };
-
-    /// The limit for exports into `sink`; `None` when there is none.
-    pub(crate) fn of(sink: &dyn ProjectionSink) -> Option<Self> {
-        sink.splits_history().then_some(Self::SPLIT)
-    }
 
     /// How many of the leading `events` make one full batch: all of them when
     /// they stay below the limit, and at least one if there are any. A Raft
     /// entry is never cut, because its last record dates its events (#4603).
     pub(crate) fn full_batch_len<'a>(self, events: impl IntoIterator<Item = &'a Event>) -> usize {
         let ends_entry = |event: &Event| matches!(event, Event::RaftEntryApplied { .. });
-        let mut fill = Fill::new(Some(self));
+        let mut fill = Fill::new(self);
         let mut events = events.into_iter();
         for event in events.by_ref() {
             fill.add_sized(1, events_bytes(std::slice::from_ref(event)));
@@ -60,14 +57,14 @@ impl Limit {
 /// What a batch that is being put together contains so far.
 #[derive(Debug)]
 pub(crate) struct Fill {
-    limit: Option<Limit>,
+    limit: Limit,
     events: usize,
     bytes: u64,
 }
 
 impl Fill {
-    /// An empty batch; without a `limit` it is never full.
-    pub(crate) fn new(limit: Option<Limit>) -> Self {
+    /// An empty batch within `limit`.
+    pub(crate) fn new(limit: Limit) -> Self {
         Self {
             limit,
             events: 0,
@@ -76,11 +73,8 @@ impl Fill {
     }
 
     /// Counts `batch`. Not every producer charges its bytes to the exporter
-    /// queue; what is not charged is measured, unless there is no limit.
+    /// queue; what is not charged is measured.
     pub(crate) fn add(&mut self, batch: &ExportBatch) {
-        if self.limit.is_none() {
-            return;
-        }
         let bytes = match batch.bytes {
             0 => events_bytes(&batch.events),
             charged => u64::from(charged),
@@ -96,8 +90,7 @@ impl Fill {
     /// Whether the batch takes no more. The events of one command stay
     /// together, so the last command may exceed the limit.
     pub(crate) fn is_full(&self) -> bool {
-        self.limit
-            .is_some_and(|l| self.events >= l.events || self.bytes >= l.bytes)
+        self.events >= self.limit.events || self.bytes >= self.limit.bytes
     }
 }
 
@@ -136,14 +129,10 @@ mod tests {
             (1, LIMIT.bytes, true),
             (usize::MAX, u64::MAX, true),
         ] {
-            let mut fill = Fill::new(Some(LIMIT));
+            let mut fill = Fill::new(LIMIT);
             fill.add_sized(events, bytes);
             fill.add_sized(0, 0);
             assert_eq!(fill.is_full(), full, "{events} events, {bytes} bytes");
-
-            let mut unlimited = Fill::new(None);
-            unlimited.add_sized(events, bytes);
-            assert!(!unlimited.is_full(), "{events} events, {bytes} bytes");
         }
     }
 
@@ -155,7 +144,7 @@ mod tests {
             (ExportBatch::events(Arc::clone(&large), 0), true),
             (ExportBatch::events(large, 10), false),
         ] {
-            let mut fill = Fill::new(Some(LIMIT));
+            let mut fill = Fill::new(LIMIT);
             fill.add(&batch);
             assert_eq!(fill.is_full(), full);
         }
@@ -202,7 +191,7 @@ mod tests {
     /// ordinary events before the event limit does.
     #[test]
     fn ordinary_events_reach_the_event_limit() {
-        let run = vec![event(700); Limit::SPLIT.events + 1];
-        assert_eq!(Limit::SPLIT.full_batch_len(&run), Limit::SPLIT.events);
+        let run = vec![event(700); Limit::EXPORT.events + 1];
+        assert_eq!(Limit::EXPORT.full_batch_len(&run), Limit::EXPORT.events);
     }
 }

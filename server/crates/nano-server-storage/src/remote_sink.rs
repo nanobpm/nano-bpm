@@ -1116,10 +1116,6 @@ impl ProjectionSink for TeeSink {
         self.local.captures_finished()
     }
 
-    fn splits_history(&self) -> bool {
-        self.local.splits_history()
-    }
-
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
         self.local.last_export_stages()
     }
@@ -2118,32 +2114,6 @@ mod tests {
         assert!(tee.wal_bytes().is_some_and(|w| w.read_model > 0));
         drop(tee);
         drop(local);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #4974: the exporter keeps its batches short exactly when the store it
-    /// projects into has a history mover, behind a tee or not.
-    #[test]
-    fn a_sink_says_whether_its_store_splits_the_history() {
-        use nanobpmn_read_model::history::split::{LogRange, SplitConfig};
-        let dir = std::env::temp_dir().join(format!("nano-4974-split-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = LogRange { floor: 0, end: 0 };
-        let split = ReadStore::open_split(
-            &dir.join("read-model.sqlite"),
-            SplitConfig::default(),
-            log,
-            0,
-            Box::new(|| None),
-        )
-        .unwrap();
-        for (store, expected) in [(split, true), (ReadStore::open(None).unwrap(), false)] {
-            let local: Arc<dyn ProjectionSink> = Arc::new(store);
-            assert_eq!(local.splits_history(), expected);
-            let tee = TeeSink::new(0, local, Arc::new(NullTransport::default()));
-            assert_eq!(tee.splits_history(), expected);
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

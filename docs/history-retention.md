@@ -145,16 +145,16 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
 - The move shares the read model's write lock with the projection. The lock is
-  first come, first served, and with the split on one projected batch takes about
-  4000 events or 4 MiB at most (a single command's events stay together). After
-  the projection had to wait, the move rests for three times as long, at most 5 s
-  at a time. So the move goes on while the projection is behind, but slowly, and
-  the projection catches up more slowly than with unlimited batches.
-- With the split off, a projected batch has no limit: it takes everything that is
-  queued. When the projection is far behind, one batch can then hold the write
-  lock for a long time (45 s was measured), and pruning and deletions wait for
-  it. Limits of 4000 and of 16,000 events were tried there. The holds got
-  shorter, but the projection did not catch up during a sustained load.
+  first come, first served, and one projected batch takes about 4000 events or
+  4 MiB at most (a single command's events stay together). After the projection
+  had to wait, the move rests for three times as long, at most 5 s at a time. So
+  the move goes on while the projection is behind, but slowly.
+- The batch limit applies with the split off as well: there the capture worker
+  competes for the write lock. In sustained runs at 300 instances/s, with the
+  split on and off, the projection kept up with flat latency both with the limit
+  and without it. Batches there averaged about 80 events, about 2% of the limit,
+  so those runs show that the limit costs nothing at that rate. They do not show
+  how it behaves when the projection is far behind.
 - A deletion also finds the instances and decision evaluations that moved, by
   key and by every filter. What only the old terminal archive held can be
   deleted by instance, not by single decision evaluation.

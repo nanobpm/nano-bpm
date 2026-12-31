@@ -184,8 +184,6 @@ pub(crate) struct ExportingGate {
     /// What is left of the last chunk read for the run at the front of
     /// `ready`: a chunk can be larger than one export may be (#4974).
     chunk: VecDeque<Event>,
-    /// How much one export takes, if limited. Fixed per sink, so read once.
-    limit: Option<Limit>,
     /// Whether the current pause may still drop batches in favour of the
     /// journal: cleared by a snapshot adoption marker held in the pause.
     journal_backed: bool,
@@ -257,7 +255,6 @@ impl ExportingGate {
             held: VecDeque::new(),
             reader: None,
             chunk: VecDeque::new(),
-            limit: Limit::of(sink),
             journal_backed: true,
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
@@ -550,11 +547,6 @@ impl ExportingGate {
         crate::metrics::add_exporting_paused_held_bytes(-i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
-    /// How much one export takes, if limited (#4974).
-    pub(crate) fn limit(&self) -> Option<Limit> {
-        self.limit
-    }
-
     /// Encoded bytes currently held by a hard pause.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> u64 {
@@ -563,7 +555,7 @@ impl ExportingGate {
 
     /// The next released item, if one is ready. A journal-backed run is
     /// re-read one chunk at a time and handed out in batches within the export
-    /// limit, if there is one; it is popped once fully delivered.
+    /// limit; it is popped once fully delivered.
     pub(crate) fn pop(&mut self) -> Option<GateItem> {
         let run = match self.ready.front_mut()? {
             Ready::Journal(run) => run,
@@ -581,13 +573,8 @@ impl ExportingGate {
         {
             self.chunk = read_chunk(reader.as_ref(), run.from, run.to).into();
         }
-        let events: Vec<Event> = match self.limit {
-            Some(limit) => {
-                let len = limit.full_batch_len(&self.chunk);
-                self.chunk.drain(..len).collect()
-            }
-            None => std::mem::take(&mut self.chunk).into(),
-        };
+        let len = Limit::EXPORT.full_batch_len(&self.chunk);
+        let events: Vec<Event> = self.chunk.drain(..len).collect();
         run.from = if events.is_empty() {
             // Nothing left to read: release the queue charge only.
             run.to
@@ -808,13 +795,9 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         phases: Mutex<Vec<ExportingPhase>>,
-        split: bool,
     }
 
     impl ProjectionSink for Recorder {
-        fn splits_history(&self) -> bool {
-            self.split
-        }
         fn export_at(
             &self,
             _base: Option<u64>,
@@ -1686,49 +1669,41 @@ mod tests {
         assert_eq!(charges, vec![0, 0, 60]);
     }
 
-    /// #4974: a journal chunk can be a whole segment. It is read once. Beside a
-    /// history mover it is handed out in batches of limited size, in order, and
-    /// its queue charge goes with the last one; without the split it is one
-    /// batch.
+    /// #4974: a journal chunk can be a whole segment. It is read once and
+    /// handed out in batches of limited size, in order, whatever the sink (the
+    /// capture worker competes for the lock without the history split, #5095);
+    /// its queue charge goes with the last one.
     #[test]
-    fn a_long_journal_chunk_is_cut_only_with_the_history_split() {
+    fn a_long_journal_chunk_is_cut_for_every_sink() {
         let limit = 4_000;
         let n = 2 * limit + 5;
-        for (split, expected) in [
-            (
-                true,
-                vec![
-                    (limit, Some(limit), 0),
-                    (limit, Some(2 * limit), 0),
-                    (5, Some(n), 60),
-                ],
-            ),
-            (false, vec![(n, Some(n), 60)]),
-        ] {
-            let sink = Recorder {
-                split,
-                ..Default::default()
-            };
-            let (reads, reader) = journal(n, usize::MAX);
-            let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
-            gate.intake(phase(ExportingPhase::Paused), &sink);
-            gate.intake(positioned(1, n, 60), &sink);
-            gate.intake(phase(ExportingPhase::Exporting), &sink);
-            let mut batches = Vec::new();
-            let mut next = 1;
-            while let Some(GateItem::Batch(b)) = gate.pop() {
-                if phase_change(&b.events).is_some() {
-                    continue;
-                }
-                for e in b.events.iter() {
-                    assert_eq!(*e, marker(next));
-                    next += 1;
-                }
-                batches.push((b.events.len() as u64, b.position, b.bytes));
+        let sink = Recorder::default();
+        let (reads, reader) = journal(n, usize::MAX);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(1, n, 60), &sink);
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        let mut batches = Vec::new();
+        let mut next = 1;
+        while let Some(GateItem::Batch(b)) = gate.pop() {
+            if phase_change(&b.events).is_some() {
+                continue;
             }
-            assert_eq!(batches, expected, "split={split}");
-            assert_eq!(*reads.lock().unwrap(), 1);
+            for e in b.events.iter() {
+                assert_eq!(*e, marker(next));
+                next += 1;
+            }
+            batches.push((b.events.len() as u64, b.position, b.bytes));
         }
+        assert_eq!(
+            batches,
+            vec![
+                (limit, Some(limit), 0),
+                (limit, Some(2 * limit), 0),
+                (5, Some(n), 60),
+            ]
+        );
+        assert_eq!(*reads.lock().unwrap(), 1);
     }
 
     /// #4603: the last record of a Raft entry dates its events, so a phase

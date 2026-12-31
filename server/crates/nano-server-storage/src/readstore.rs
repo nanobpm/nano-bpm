@@ -147,13 +147,6 @@ pub trait ProjectionSink: Send + Sync {
         false
     }
 
-    /// Whether a history mover shares the sink's write lock (#4974), so that
-    /// one export should hold it for a short time only. `false` for sinks
-    /// without a local store.
-    fn splits_history(&self) -> bool {
-        false
-    }
-
     /// How often the sink's archiving thread has finished archiving something
     /// (#4495), to tell afterwards whether it did since an earlier look.
     fn captures_finished(&self) -> u64 {
@@ -303,10 +296,6 @@ impl ProjectionSink for ReadStore {
 
     fn captures_finished(&self) -> u64 {
         ReadStore::captures_finished(self)
-    }
-
-    fn splits_history(&self) -> bool {
-        self.is_split()
     }
 
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {

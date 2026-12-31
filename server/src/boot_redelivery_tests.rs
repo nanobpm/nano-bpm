@@ -408,7 +408,6 @@ fn metrics_after_exporting(
 struct SizeSink {
     steps: StepSink,
     sizes: mpsc::Sender<(Option<u64>, usize)>,
-    split: bool,
 }
 
 impl ProjectionSink for SizeSink {
@@ -416,52 +415,42 @@ impl ProjectionSink for SizeSink {
         self.sizes.send((base, events.len())).unwrap();
         self.steps.export_at(base, events)
     }
-    fn splits_history(&self) -> bool {
-        self.split
-    }
     fn set_projection_behind(&self, behind: bool) {
         self.steps.set_projection_behind(behind);
     }
 }
 
-/// #4974: one export is one hold of the write lock, so beside a history mover a
-/// backlog is projected in batches of limited size. Without the split there is
-/// no limit: the projection takes all that is queued, or it could not catch up.
-/// Either way in order and without a gap.
+/// #4974: one export is one hold of the write lock, so a backlog is projected
+/// in batches of limited size, whatever the sink: the history mover competes
+/// for the lock with the history split on, the capture worker with it off
+/// (#5095). In order and without a gap.
 #[tokio::test]
-async fn the_exporter_limits_its_batches_only_with_the_history_split() {
+async fn the_exporter_limits_its_batches_for_every_sink() {
     let per_command = tail().len();
     let commands = 3 * 16_000 / per_command;
-    for (split, partition) in [(true, 4974), (false, 4975)] {
-        let (steps, seen) = mpsc::channel();
-        let (sizes, exports) = mpsc::channel();
-        let batches = (1..=commands).map(|n| {
-            let mut batch = ExportBatch::events(Arc::new(tail()), 1);
-            batch.position = Some((n * per_command) as u64);
-            batch
-        });
-        let sink = SizeSink {
-            steps: StepSink { steps },
-            sizes,
-            split,
-        };
-        metrics_after_exporting(partition, Arc::new(sink), &seen, batches.collect());
-        let (mut next, mut largest) = (0, 0);
-        for (base, events) in exports.try_iter() {
-            assert_eq!(base, Some(next as u64));
-            next += events;
-            largest = largest.max(events);
-        }
-        assert_eq!(next, commands * per_command);
-        if split {
-            assert!(
-                (4_000..4_000 + per_command).contains(&largest),
-                "{largest} events in one export"
-            );
-        } else {
-            assert_eq!(largest, next, "one export takes the whole queue");
-        }
+    let (steps, seen) = mpsc::channel();
+    let (sizes, exports) = mpsc::channel();
+    let batches = (1..=commands).map(|n| {
+        let mut batch = ExportBatch::events(Arc::new(tail()), 1);
+        batch.position = Some((n * per_command) as u64);
+        batch
+    });
+    let sink = SizeSink {
+        steps: StepSink { steps },
+        sizes,
+    };
+    metrics_after_exporting(4974, Arc::new(sink), &seen, batches.collect());
+    let (mut next, mut largest) = (0, 0);
+    for (base, events) in exports.try_iter() {
+        assert_eq!(base, Some(next as u64));
+        next += events;
+        largest = largest.max(events);
     }
+    assert_eq!(next, commands * per_command);
+    assert!(
+        (4_000..4_000 + per_command).contains(&largest),
+        "{largest} events in one export"
+    );
 }
 
 /// The value of the metric line `name` (with its labels), if there is one.
