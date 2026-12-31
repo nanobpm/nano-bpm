@@ -4,14 +4,17 @@
 //! out. It is a route of its own because it reaches any instance: the security
 //! mapping, which sees only the path, asks for `SYSTEM:ADMIN` there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use nano_server_storage::journal::Journal;
-use nanobpmn_engine_core::{Key, ProcessInstance, ProcessInstanceState};
+use nanobpmn_engine_core::{Key, ProcessInstance, ProcessInstanceState, partition_of};
+
+use crate::deepthi::DeepthiHandle;
 
 /// How many instances one answer lists at most.
 const LISTED: usize = 20;
@@ -26,8 +29,51 @@ fn named_keys(keys: &str) -> Option<BTreeSet<Key>> {
     (named.len() <= LISTED).then_some(named)
 }
 
-/// `GET /debug/instances/{keys}`: the [`named()`] instances in each partition this
-/// node hosts. Read-only.
+/// How long an engine gets to answer. Shorter than a client usually waits, so
+/// that a stalled engine is reported and not taken for a node that is down.
+const ANSWER_BOUND: Duration = Duration::from_secs(10);
+
+/// The rows of a debug answer, one part per partition. An engine that is dead or
+/// stalled must neither end the request nor hold it up past [`ANSWER_BOUND`]: its
+/// partition gets an `unavailable` row, and the answer is a 503, so that nobody
+/// takes it for a complete one.
+#[derive(Default)]
+pub(crate) struct Answer {
+    pub(crate) body: String,
+    incomplete: bool,
+}
+
+impl Answer {
+    /// Notes that the engine of partition `p` did not answer.
+    pub(crate) fn unavailable(&mut self, p: u64) {
+        self.incomplete = true;
+        let _ = writeln!(self.body, "partition={p} unavailable");
+    }
+}
+
+impl IntoResponse for Answer {
+    fn into_response(self) -> Response {
+        let status = if self.incomplete {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        (status, self.body).into_response()
+    }
+}
+
+/// Runs the read-only `f` on an engine. `None`: it is dead, or did not answer
+/// within [`ANSWER_BOUND`].
+pub(crate) async fn ask<R: Send + 'static>(
+    engine: &DeepthiHandle,
+    f: impl FnOnce(&mut Journal) -> R + Send + 'static,
+) -> Option<R> {
+    engine.try_probe_within(ANSWER_BOUND, f).await
+}
+
+/// `GET /debug/instances/{keys}`: the [`named()`] instances, by partition. Only
+/// the partitions of the keys are asked, all at once. A key of a partition that
+/// this node does not host has an `unhosted=<key>` line. Read-only.
 pub(crate) async fn named_route(server: crate::ServerImpl, Path(keys): Path<String>) -> Response {
     let Some(keys) = named_keys(&keys) else {
         let why = format!("expected at most {LISTED} instance keys, separated by commas\n");
@@ -35,16 +81,36 @@ pub(crate) async fn named_route(server: crate::ServerImpl, Path(keys): Path<Stri
     };
     let now = crate::now_millis();
     let node = server.engine.topology().node_id;
-    let mut body = String::new();
-    for p in 0..server.engine.topology().num_partitions {
-        let Some(handle) = server.engine_handle_for(p) else {
-            continue;
-        };
-        let keys = keys.clone();
-        let lines = handle.with(move |journal| named(journal, now, &keys)).await;
-        let _ = write!(body, "partition={p} node={node}\n{lines}");
+    let partitions = server.engine.topology().num_partitions;
+    let mut by_partition: BTreeMap<u64, BTreeSet<Key>> = BTreeMap::new();
+    for key in keys {
+        by_partition
+            .entry(partition_of(key))
+            .or_default()
+            .insert(key);
     }
-    body.into_response()
+    let asked = by_partition.into_iter().map(|(p, keys)| {
+        let engine = (p < partitions)
+            .then(|| server.engine_handle_for(p))
+            .flatten();
+        async move {
+            let lines = match engine {
+                Some(engine) => ask(&engine, move |journal| named(journal, now, &keys)).await,
+                None => Some(keys.iter().map(|k| format!("    unhosted={k}\n")).collect()),
+            };
+            (p, lines)
+        }
+    });
+    let mut answer = Answer::default();
+    for (p, lines) in futures_util::future::join_all(asked).await {
+        match lines {
+            Some(lines) => {
+                let _ = write!(answer.body, "partition={p} node={node}\n{lines}");
+            }
+            None => answer.unavailable(p),
+        }
+    }
+    answer.into_response()
 }
 
 /// One line for each of the first active instances.
@@ -118,7 +184,10 @@ fn line(out: &mut String, journal: &Journal, now: u64, inst: &ProcessInstance) {
 mod tests {
     use std::sync::Arc;
 
+    use nanobpmn_engine_core::compose_key;
+
     use super::*;
+    use crate::ServerImpl;
     use crate::clustered_startup_tests::deploy_and_create;
 
     #[test]
@@ -171,5 +240,86 @@ mod tests {
         let key = deploy_and_create(&mut j);
         let keys = named_keys(&vec![key.to_string(); LISTED + 1].join(",")).expect("one key");
         assert_eq!(named(&j, 0, &keys).lines().count(), 1);
+    }
+
+    fn two_partitions() -> ServerImpl {
+        let journals = (0..2).map(Journal::in_memory_partition).collect();
+        crate::build_server_in_memory(journals, crate::cluster::Topology::single(2))
+    }
+
+    async fn read(answer: Response) -> (StatusCode, String) {
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = String::from_utf8(body.expect("body").to_vec()).expect("utf-8");
+        (status, body)
+    }
+
+    async fn named_answer(server: &ServerImpl, keys: &[Key]) -> (StatusCode, String) {
+        let keys: Vec<String> = keys.iter().map(Key::to_string).collect();
+        read(named_route(server.clone(), Path(keys.join(","))).await).await
+    }
+
+    /// Holds up the engine of partition `p` until the sender is dropped.
+    async fn stall(server: &ServerImpl, p: u64) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let engine = server.engine_handle_for(p).expect("hosted");
+        engine.spawn_job(move |_| {
+            let _ = started.send(());
+            let _ = held.recv();
+        });
+        running.await.expect("the engine is held up");
+        release
+    }
+
+    #[tokio::test]
+    async fn only_the_partitions_of_the_named_keys_are_asked() {
+        let server = two_partitions();
+        let _stalled = stall(&server, 0).await;
+        let key = compose_key(1, 7);
+        let keys = [key];
+        let answer = tokio::time::timeout(ANSWER_BOUND / 2, named_answer(&server, &keys));
+        let (status, body) = answer.await.expect("partition 0 is not waited for");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, format!("partition=1 node=0\n    absent={key}\n"));
+    }
+
+    #[tokio::test]
+    async fn a_key_of_a_partition_that_does_not_exist_is_unhosted() {
+        let key = compose_key(9, 7);
+        let (status, body) = named_answer(&two_partitions(), &[key]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, format!("partition=9 node=0\n    unhosted={key}\n"));
+    }
+
+    /// Both routes say which partition did not answer, and still list the other.
+    async fn assert_partition_0_is_unavailable(server: &ServerImpl) {
+        let keys = [compose_key(0, 7), compose_key(1, 7)];
+        let named = named_answer(server, &keys).await;
+        let dump = read(crate::instances_debug_body(server).await).await;
+        for (status, body) in [named, dump] {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("partition=0 unavailable\n"), "{body}");
+            assert!(body.contains("\npartition=1 "), "{body}");
+            assert!(!body.contains("partition=1 unavailable"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_engine_is_reported_and_does_not_end_the_request() {
+        let server = two_partitions();
+        let engine = server.engine_handle_for(0).expect("hosted");
+        engine.spawn_job(|_| panic!("boom: actor dies"));
+        assert_eq!(engine.try_with(|_| ()).await, None, "it is dead");
+        assert_partition_0_is_unavailable(&server).await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_engine_is_reported_and_does_not_hold_up_the_request() {
+        let server = two_partitions();
+        let _stalled = stall(&server, 0).await;
+        let answers = assert_partition_0_is_unavailable(&server);
+        let answered = tokio::time::timeout(ANSWER_BOUND * 3, answers).await;
+        assert!(answered.is_ok(), "both requests end");
     }
 }

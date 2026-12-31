@@ -35928,10 +35928,7 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// and a sample of `Active` instances with their parked element ids and each
 /// owning job's state / activation / lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
+/// A partition whose engine does not answer is `unavailable`, and the answer a 503.
 async fn instances_debug_body(server: &ServerImpl) -> Response {
     use std::fmt::Write as _;
 
@@ -35939,8 +35936,11 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
     let node_id = server.engine.topology().node_id as u64;
     let num_parts = server.engine.topology().num_partitions;
 
-    let mut body = String::new();
-    let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let mut answer = instances_debug::Answer::default();
+    let _ = writeln!(
+        answer.body,
+        "node={node_id} now={now} partitions={num_parts}"
+    );
     let projected = server
         .store
         .projected_positions_nonblocking(num_parts as usize);
@@ -35954,16 +35954,22 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
-        let (summary, journaled) = handle
-            .with(move |journal| {
-                let journaled = journal.seg_shared().and_then(|shared| {
-                    let total = shared.per_partition_total.get(p as usize)?;
-                    Some(total.load(Ordering::Acquire))
-                });
-                (instances_debug_summary(journal, now), journaled)
-            })
-            .await;
-        let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        let read = instances_debug::ask(&handle, move |journal| {
+            let journaled = journal.seg_shared().and_then(|shared| {
+                let total = shared.per_partition_total.get(p as usize)?;
+                Some(total.load(Ordering::Acquire))
+            });
+            (instances_debug_summary(journal, now), journaled)
+        })
+        .await;
+        let Some((summary, journaled)) = read else {
+            answer.unavailable(p);
+            continue;
+        };
+        let _ = writeln!(
+            answer.body,
+            "partition={p} owned={owned} led={led}\n{summary}"
+        );
         // Only an owned partition is projected here (#4575).
         if let Some(position) = projected.get(p as usize).filter(|_| owned) {
             // -1: this journal keeps no per-partition event count, or the
@@ -35971,17 +35977,13 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             let position = position.map_or(-1, i128::from);
             let journaled = journaled.map_or(-1, i128::from);
             let _ = writeln!(
-                body,
+                answer.body,
                 "  read_model_position={position} journal_position={journaled}"
             );
         }
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("instances debug response builds")
+    axum::response::IntoResponse::into_response(answer)
 }
 
 /// Per-node partition leadership/recovery counts. Moved to the shared
