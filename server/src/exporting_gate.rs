@@ -202,6 +202,9 @@ pub(crate) struct ExportingGate {
     signals: Arc<ExportSignals>,
     /// The last retention sweep kept instances the sink was still archiving.
     sweep_again: bool,
+    /// The sink was archiving at some point of the running retention sweep,
+    /// which may span many [`Self::pace_prune`] calls.
+    sweep_saw_archiving: bool,
 }
 
 impl ExportingGate {
@@ -256,6 +259,7 @@ impl ExportingGate {
             pause_revision: 0,
             signals,
             sweep_again: false,
+            sweep_saw_archiving: false,
         }
     }
 
@@ -665,9 +669,11 @@ impl ExportingGate {
         sweep: &mut Option<RetentionSweep>,
     ) -> EvictionSummary {
         let mut total = EvictionSummary::default();
-        // Archiving that ends during the sweep may come too late for it.
-        let archiving = sink.captures_pending();
         while let Some(running) = sweep.as_mut() {
+            // Archiving that ends during the sweep may come too late for it,
+            // also between two calls. Looked at around each step: a step keeps
+            // instances that were queued before it, or queues them itself.
+            self.sweep_saw_archiving |= sink.captures_pending();
             let over = match sink.prune_terminal_step(max_keep, running) {
                 Ok(Some(evicted)) => {
                     total.merge(evicted);
@@ -679,9 +685,10 @@ impl ExportingGate {
                     true
                 }
             };
+            self.sweep_saw_archiving |= sink.captures_pending();
             if over {
-                self.sweep_again =
-                    running.kept_uncaptured() && (archiving || sink.captures_pending());
+                let archiving = std::mem::take(&mut self.sweep_saw_archiving);
+                self.sweep_again = running.kept_uncaptured() && archiving;
                 *sweep = None;
             }
             // Looked at after the step, so a batch that arrived during it is
@@ -904,6 +911,108 @@ mod tests {
             assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e2"));
         });
         assert_eq!(*sink.behind.lock().unwrap(), [false]);
+    }
+
+    /// A real read model whose capture worker leaves its queue alone, with
+    /// scripted answers to whether archiving is pending (`false` afterwards).
+    struct ArchivesBetween {
+        store: Arc<nano_server_storage::readstore::ReadStore>,
+        pending: Mutex<std::collections::VecDeque<bool>>,
+    }
+
+    impl ProjectionSink for ArchivesBetween {
+        fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            ProjectionSink::export_at(&*self.store, base, events)
+        }
+        fn captures_pending(&self) -> bool {
+            self.pending.lock().unwrap().pop_front().unwrap_or(false)
+        }
+        fn prune_terminal_step(
+            &self,
+            max_keep: usize,
+            sweep: &mut RetentionSweep,
+        ) -> anyhow::Result<Option<EvictionSummary>> {
+            ProjectionSink::prune_terminal_step(&*self.store, max_keep, sweep)
+        }
+    }
+
+    /// Review of #4495: a sweep that kept unarchived instances is repeated even
+    /// if their archiving ends while the sweep is paused for a batch, whether it
+    /// was pending before the step that kept them or queued by that step. A
+    /// sweep that saw no archiving is not repeated: it would find the same.
+    #[test]
+    fn a_sweep_is_repeated_when_archiving_ends_between_its_calls() {
+        for (pending, repeats) in [
+            (vec![true], true),
+            (vec![false, true], true),
+            (vec![], false),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "nanobpm-4495-between-{}-{}-{repeats}",
+                std::process::id(),
+                pending.len()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Arc::new(
+                nano_server_storage::readstore::ReadStore::open(Some(
+                    &dir.join("read-model.sqlite"),
+                ))
+                .unwrap(),
+            );
+            // The worker archives so few only once no batch waits.
+            store.set_projection_behind(true);
+            let worker = store.start_capture_worker(Box::new(|_| {})).unwrap();
+            assert!(worker.is_some());
+            let events: Vec<Event> = (1..=3)
+                .flat_map(|instance_key| {
+                    [
+                        Event::ProcessInstanceCreated {
+                            instance_key,
+                            process_id: "p".to_string(),
+                            variables: std::collections::BTreeMap::new(),
+                            created_at: 1,
+                            tags: Vec::new(),
+                            business_id: None,
+                            process_definition_key: 1,
+                            version: 1,
+                            parent_process_instance_key: None,
+                            parent_element_instance_key: None,
+                        },
+                        Event::ProcessInstanceCompleted { instance_key },
+                    ]
+                })
+                .collect();
+            let sink = ArchivesBetween {
+                store: Arc::clone(&store),
+                pending: Mutex::new(pending.clone().into()),
+            };
+            sink.export_at(None, &events.iter().collect::<Vec<_>>())
+                .unwrap();
+            let mut gate = ExportingGate::new(&sink);
+            let (_tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            let mut sweep = Some(RetentionSweep::new(100));
+            // One step, then the sweep pauses for the carried batch.
+            gate.pace_prune(&rx, &sink, true, 1, &mut sweep);
+            assert!(sweep.as_ref().is_some_and(RetentionSweep::kept_uncaptured));
+            // Archiving ends before the call that finishes the sweep.
+            while store.drain_terminal_captures(1).unwrap() {}
+            gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+            assert!(sweep.is_none());
+            assert_eq!(store.instance_count(), 3, "{pending:?}: behind the cursor");
+            assert_eq!(gate.sweep_again, repeats, "{pending:?}");
+            if repeats {
+                assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("sweep"));
+                let mut sweep = Some(RetentionSweep::new(100));
+                gate.pace_prune(&rx, &sink, false, 1, &mut sweep);
+                assert_eq!(store.instance_count(), 1, "{pending:?}");
+                assert!(!gate.sweep_again, "{pending:?}: nothing was kept");
+            }
+            drop(worker);
+            drop(sink);
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A sink whose phase read fails `failures` times before returning `phase`.
