@@ -817,6 +817,78 @@ async fn a_retry_after_an_onward_hand_off_succeeds(mode: ReplicationMode) {
     t.stop().await;
 }
 
+/// The register and the proof that its vote moved are one snapshot, for the
+/// tick that publishes them and for the retry that reads them: no announcement
+/// gets in between and leaves the retry with a later register and no proof.
+/// Each side is stopped at the proof by holding its lock; the register must
+/// then be locked too. Red before the fix, on either side (#5244).
+async fn a_moved_register_is_never_seen_without_its_proof(mode: ReplicationMode) {
+    use std::time::{Duration, Instant};
+
+    use crate::promoted_lineage::faults;
+    let t = DurableHandBack::start(mode).await;
+    for p in 0..3u64 {
+        t.prepare(p).await;
+    }
+    let observer = t.observer();
+    let marker = crate::promoted_lineage::marker_path(t.observer_root.path());
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        if p == 2 {
+            // Nothing follows the last vote until its proof's lock is held.
+            faults::arm(&marker, faults::Op::Remove);
+        }
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        let reserved = observer
+            .drive_durable_hand_back(p, &part, 0, Duration::from_secs(30))
+            .await;
+        observer.release_handoff_lease(p);
+        assert_eq!(reserved, Ok(epoch + 1), "p{p}");
+        let applied = || part.applied_membership().membership().voter_ids().eq([0]);
+        assert!(eventually(applied).await, "p{p}: applied");
+        observer.follow_moved_vote(p);
+    }
+    // Whether the register stays locked for a second within the next 30. No
+    // `await` here: the caller holds the proof's lock.
+    let register_stays_locked = || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut locked_since = None;
+        while Instant::now() < deadline {
+            if observer.promotion_epoch.try_lock().is_ok() {
+                locked_since = None;
+            } else if locked_since.get_or_insert_with(Instant::now).elapsed()
+                > Duration::from_secs(1)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+
+    let (tick, atomic) = {
+        let _proof = observer.lineage.moved_votes.lock().expect("proof");
+        faults::clear(&marker);
+        let node = observer.clone();
+        let tick = tokio::task::spawn_blocking(move || node.follow_moved_vote(2));
+        (tick, register_stays_locked())
+    };
+    tick.await.expect("tick");
+    assert!(atomic, "the tick published the register before its proof");
+    let (epoch, _) = t.promoted[2];
+    assert_eq!(observer.promotion_register(2), Some((epoch + 1, 0)));
+
+    let (retry, atomic) = {
+        let _proof = observer.lineage.moved_votes.lock().expect("proof");
+        let node = observer.clone();
+        let retry = tokio::spawn(async move { node.hand_back_observer_promotion().await });
+        (retry, register_stays_locked())
+    };
+    assert_eq!(retry.await.expect("retry"), Ok(Vec::new()));
+    assert!(atomic, "the register could move on while the retry read");
+    t.stop().await;
+}
+
 /// Voter 0 promotes itself with a fresh log over the observer, at the epoch a
 /// second reservation would also get. No vote was handed back, so the command
 /// does not report a completed hand-back (#5244).
@@ -1356,6 +1428,9 @@ in_both_modes! {
     a_retry_after_an_onward_hand_off_succeeds:
         a_durable_hand_back_retry_onward_hand_off_quorum,
         a_durable_hand_back_retry_onward_hand_off_leader_durable;
+    a_moved_register_is_never_seen_without_its_proof:
+        a_durable_hand_back_register_with_proof_quorum,
+        a_durable_hand_back_register_with_proof_leader_durable;
     a_fresh_lineage_is_not_a_finished_hand_back:
         a_durable_hand_back_fresh_lineage_quorum,
         a_durable_hand_back_fresh_lineage_leader_durable;

@@ -59,6 +59,7 @@ pub(crate) struct LineageState {
         Mutex<HashMap<u64, crate::observer_hand_back::HandBackReservation>>,
     /// The promotion epoch this observer gave up for each partition whose
     /// committed membership showed that the vote moved to a voter (#5244).
+    /// Written and read with the promotion register's lock held, taken first.
     pub(crate) moved_votes: Mutex<HashMap<u64, u64>>,
     /// Promotions from their reservation until their lineage is durable.
     promotions: Mutex<HashMap<u64, Promotion>>,

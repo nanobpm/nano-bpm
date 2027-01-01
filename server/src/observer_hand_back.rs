@@ -444,15 +444,17 @@ impl ServerImpl {
             // (none in memory) fences nothing this lifetime.
             self.pin_followed_lineage(p, (epoch, voter));
         }
-        map.insert(p, (epoch, voter));
-        drop(map);
         if register.1 == me {
+            // With the register's lock held: whoever sees the register moved
+            // also sees the proof ([`Self::handed_back`]).
             self.lineage
                 .moved_votes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(p, register.0);
         }
+        map.insert(p, (epoch, voter));
+        drop(map);
         tracing::warn!(
             "observer hand-back: partition {p}'s promotion identity moved from node {} to node \
              {voter} (epoch {epoch})",
@@ -617,33 +619,33 @@ impl ServerImpl {
 
     /// Whether the promotion identity of every partition of the completed
     /// promotion `report` moved to a voter by a hand-back
-    /// ([`hand_back_completed`]).
+    /// ([`hand_back_completed`]). The register's lock is held while the proof is
+    /// read, so an announcement cannot move the register on in between.
     fn handed_back(&self, report: &[crate::ObserverPromotion]) -> bool {
+        let registers = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let moved = self
+            .lineage
+            .moved_votes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reservations = self
+            .lineage
+            .hand_back_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         report.iter().all(|r| {
-            let reservation = self
-                .lineage
-                .hand_back_reservations
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&r.partition)
-                .copied();
-            let moved = self
-                .lineage
-                .moved_votes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&r.partition)
-                .copied();
-            self.promotion_register(r.partition)
-                .is_some_and(|register| {
-                    hand_back_completed(
-                        r.epoch,
-                        register,
-                        self.is_observer_node(register.1),
-                        moved,
-                        reservation,
-                    )
-                })
+            registers.get(&r.partition).is_some_and(|&register| {
+                hand_back_completed(
+                    r.epoch,
+                    register,
+                    self.is_observer_node(register.1),
+                    moved.get(&r.partition).copied(),
+                    reservations.get(&r.partition).copied(),
+                )
+            })
         })
     }
 
