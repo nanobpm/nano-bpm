@@ -331,47 +331,47 @@ pub struct LogRetention {
     pub max_in_snapshot_log_to_keep: u64,
     /// openraft `purge_batch_size`.
     pub purge_batch_size: u64,
+    /// The window to purge down to while no replication target is behind.
+    pub level_purge: Option<LevelPurge>,
 }
 
-/// P3 lagging retention, config-only interim (#3404).
+/// Lagging retention (#3404; the vendored openraft 0.9 patch P3).
 ///
-/// The vendored openraft 0.9.24 patch (P3, `max_extra_log_to_keep_for_lagging`)
-/// kept up to `lagging_retain` already-snapshotted entries below the purge point
-/// *while* a replication target lagged, so a rejoining follower streamed the
-/// retained tail instead of installing a full snapshot. Stock openraft 0.10 has
-/// no such hook, so the interim keeps that window unconditionally: the
-/// in-snapshot window is `keep_logs + lagging_retain` (saturating). A follower
-/// whose gap fits the window catches up by log replication, exactly as under
-/// P3; a larger gap installs a snapshot, which P3 also did once its cap was hit.
-/// The cost is that the window is retained on disk even with no lagging target.
-/// The unit of that cost is one **disk-backed partition replica**: every
-/// replica keeps its own window, so a node hosting `n` disk-backed replicas
-/// retains up to `n` windows (at 0.5–2 KiB per entry, the 400_000-entry
-/// default is roughly 200–800 MiB per replica, not per node). In-memory
-/// partitions keep only `keep_logs`.
+/// A rejoining follower should stream the log it missed instead of installing a
+/// full snapshot, so up to `lagging_retain` already-snapshotted entries are kept
+/// *while* a replication target is behind. Stock openraft has only one window,
+/// kept at all times, so it gets the hard cap `keep_logs + lagging_retain`
+/// (saturating), and `level_purge` tells the cadence driver to purge down to
+/// `keep_logs` after a snapshot, sparing what a target still needs (see
+/// [`LevelPurge`]). With `lagging_retain` 0, openraft's window is `keep_logs`
+/// already and the driver purges nothing.
 ///
-/// The purge batch is sized to the window (`window / 16`, at least 1) so a large
-/// window is purged in a few large deletes rather than many small ones. openraft
-/// purges nothing until a whole batch is eligible, so a log holds up to one batch
+/// A purge batch is 1/16 of the window it applies to (at least 1), so a large
+/// window is purged in a few large deletes rather than many small ones. Nothing
+/// is purged until a whole batch is eligible, so a log holds up to one batch
 /// more than its window: a fixed floor would override a small window.
-/// `purge_batch` (`NANOBPMN_RAFT_PURGE_BATCH`) overrides it, at least 1. Pure and
-/// total.
+/// `purge_batch` (`NANOBPMN_RAFT_PURGE_BATCH`) overrides both, at least 1. Pure
+/// and total.
 pub fn log_retention(
     keep_logs: u64,
     lagging_retain: u64,
     purge_batch: Option<u64>,
 ) -> LogRetention {
-    let window = keep_logs.saturating_add(lagging_retain);
-    let derived = window / 16;
+    let cap = keep_logs.saturating_add(lagging_retain);
+    let batch = |window: u64| purge_batch.unwrap_or(window / 16).max(1);
     LogRetention {
-        max_in_snapshot_log_to_keep: window,
-        purge_batch_size: purge_batch.unwrap_or(derived).max(1),
+        max_in_snapshot_log_to_keep: cap,
+        purge_batch_size: batch(cap),
+        level_purge: (lagging_retain > 0).then(|| LevelPurge {
+            keep_logs,
+            batch: batch(keep_logs),
+        }),
     }
 }
 
-/// What backs a partition's Raft log. The P3 interim window (#3404) only applies
+/// What backs a partition's Raft log. The lagging window (#3404) only applies
 /// to a disk-backed log: an in-memory log ([`MemLogStore`]) would hold the whole
-/// extra window as full entries in RAM even after every follower caught up, so it
+/// extra window as full entries in RAM while a follower is down, so it
 /// keeps the plain `NANOBPMN_RAFT_KEEP_LOGS` window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogBacking {
@@ -438,9 +438,9 @@ pub(super) fn raft_config(retention: LogRetention) -> Config {
         // catches up from the (lean) snapshot, which for big payloads is cheaper
         // than shipping the retained log tail.
         //
-        // P3 config-only interim (#3404): the window also covers the lagging
-        // retention (`NANOBPMN_RAFT_LAGGING_RETAIN`) on a disk-backed log, see
-        // [`log_retention_for`].
+        // On a disk-backed log this is the hard cap, lagging retention
+        // (`NANOBPMN_RAFT_LAGGING_RETAIN`) included; the cadence driver purges
+        // further while no target is behind (#3404, see [`log_retention`]).
         max_in_snapshot_log_to_keep: retention.max_in_snapshot_log_to_keep,
         // Purge in batches sized to the retained window (see [`log_retention`]).
         purge_batch_size: retention.purge_batch_size,
@@ -647,7 +647,7 @@ pub fn replicated_command_limit_bytes() -> u64 {
 
 #[cfg(test)]
 mod log_retention_tests {
-    use super::{DEFAULT_KEEP_LOGS, LogRetention, log_retention};
+    use super::{DEFAULT_KEEP_LOGS, LevelPurge, LogRetention, log_retention};
 
     /// openraft 0.10's purge point for a snapshot at `snapshot_last_index`: the
     /// first index it may NOT purge (`calc_purge_upto`:
@@ -691,6 +691,7 @@ mod log_retention_tests {
             LogRetention {
                 max_in_snapshot_log_to_keep: DEFAULT_KEEP_LOGS,
                 purge_batch_size: DEFAULT_KEEP_LOGS / 16,
+                level_purge: None,
             }
         );
         // openraft purges nothing until a whole batch is eligible, so the batch
@@ -705,6 +706,19 @@ mod log_retention_tests {
         );
         assert_eq!(log_retention(1_000, 400_000, Some(64)).purge_batch_size, 64);
         assert_eq!(log_retention(1_000, 400_000, Some(0)).purge_batch_size, 1);
+        // The level window has its own, smaller batch.
+        let level = |batch| LevelPurge {
+            keep_logs: 1_000,
+            batch,
+        };
+        assert_eq!(
+            log_retention(1_000, 400_000, None).level_purge,
+            Some(level(62))
+        );
+        assert_eq!(
+            log_retention(1_000, 400_000, Some(0)).level_purge,
+            Some(level(1))
+        );
     }
 
     /// An in-memory log keeps the plain `keep_logs` window: the lagging window
