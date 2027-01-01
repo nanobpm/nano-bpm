@@ -15,6 +15,9 @@
 //! ([`superseded`]), or in a count through an index that also serves the
 //! equalities ([`index_seeks`]).
 //!
+//! A presence test (`col IS NOT NULL`, see [`presence_range`]) is a floor too: the
+//! range of every value of its column (#4194). "Floor" means either below.
+//!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks at the [`candidates`]: it reads at most
 //! [`SPARSE_ROWS`] entries of the ranges. Negations are always probed, before
@@ -39,7 +42,9 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Predicate, ROWID, is_presence_floor, operand};
+use super::compiler::{
+    Predicate, ROWID, is_presence_floor, is_presence_test, operand, presence_range,
+};
 use super::field::{ColumnType, Op, ResourceDecl, Value};
 use super::resources::indexes_on;
 use super::step_budget::{
@@ -105,6 +110,14 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     let f = resource.field(&predicate.field)?;
     if !f.ops.contains(&predicate.op) {
         return None;
+    }
+    if is_presence_test(predicate) {
+        return Some(Driver {
+            table: resource.table,
+            negation: false,
+            sql: arm(resource, &presence_range(resource, f, predicate)?),
+            params: Vec::new(),
+        });
     }
     if is_presence_floor(f, predicate) {
         let [Value::Int(cutoff)] = predicate.values.as_slice() else {
@@ -193,11 +206,25 @@ fn least_admitted(p: &Predicate) -> Option<i64> {
 /// another filter on the same field: an equality or a tighter lower bound
 /// implies the floor, and an upper bound closes its range. An equal bound
 /// that is not itself a floor supersedes it in either order; of equal floors
-/// the first stands for the rest.
+/// the first stands for the rest. Any other operator on the field decides a
+/// presence test, as it never matches an absent value or only matches those.
 fn superseded(resource: &ResourceDecl, predicates: &[Predicate], at: usize) -> bool {
     let Some(floor) = predicates.get(at) else {
         return false;
     };
+    if is_presence_test(floor) {
+        return predicates.iter().enumerate().any(|(i, p)| {
+            p.field == floor.field
+                && resource
+                    .field(&p.field)
+                    .is_some_and(|f| f.ops.contains(&p.op))
+                && if is_presence_test(p) {
+                    i < at
+                } else {
+                    p.op != Op::Like
+                }
+        });
+    }
     let (Some(f), Some(least)) = (resource.field(&floor.field), least_admitted(floor)) else {
         return false;
     };
@@ -309,10 +336,14 @@ pub(crate) fn candidates(
     let (negations, floors): (Vec<&Predicate>, Vec<&Predicate>) = useful
         .iter()
         .copied()
-        .partition(|p| matches!(p.op, Op::Neq | Op::NotIn));
+        .partition(|p| matches!(p.op, Op::Neq | Op::NotIn) && !is_presence_test(p));
+    // The compiler spells a count's only presence test as a range.
+    let sought = |p: &Predicate| {
+        (is_presence_test(p) && predicates.len() == 1) || index_seeks(resource, &useful, p)
+    };
     let floors = floors
         .into_iter()
-        .filter(|p| purpose == Purpose::Page || !index_seeks(resource, &useful, p));
+        .filter(|p| purpose == Purpose::Page || !sought(p));
     negations
         .into_iter()
         .chain(floors)
