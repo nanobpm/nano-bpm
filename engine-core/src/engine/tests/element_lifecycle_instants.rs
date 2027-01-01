@@ -171,10 +171,10 @@ fn a_replicated_partition_keeps_ended_elements_until_they_are_projected() {
         at_ms: 0,
     };
     let mut engine = Engine::new();
-    engine.set_raft_applied(1, String::new());
+    engine.set_raft_applied(1, String::new(), 0);
     let mut log = vec![applied(1)];
     log.extend(run(&mut engine));
-    engine.set_raft_applied(2, String::new());
+    engine.set_raft_applied(2, String::new(), CANCELLED);
     log.push(applied(2));
     let want = [
         ("start".to_string(), START, START, true),
@@ -216,7 +216,7 @@ fn a_replicated_partition_keeps_ended_elements_until_they_are_projected() {
 fn an_ended_element_names_the_definition_a_legacy_instance_resolves_to() {
     for legacy in [false, true] {
         let mut engine = Engine::new();
-        engine.set_raft_applied(1, String::new());
+        engine.set_raft_applied(1, String::new(), 0);
         let deploy = |engine: &mut Engine, definition| {
             engine
                 .apply_command_at(Command::DeployProcess(definition), 1)
@@ -262,7 +262,7 @@ fn deleted_history_leaves_no_ended_elements() {
     };
     for evict in [false, true] {
         let mut engine = Engine::new();
-        engine.set_raft_applied(1, String::new());
+        engine.set_raft_applied(1, String::new(), 0);
         let mut log = vec![Event::RaftEntryApplied {
             index: 1,
             raft_state: String::new(),
@@ -289,5 +289,105 @@ fn deleted_history_leaves_no_ended_elements() {
         apply(&mut engine, delete);
         assert_eq!(instances(&engine), [other], "evicted: {evict}");
         assert_eq!(instances(&Engine::replay(log)), [other], "evicted: {evict}");
+    }
+}
+
+/// #4791: a replica dates an ended process instance with the instant of the
+/// Raft entry that ended it, whichever way it got its state, so a member that
+/// answers from its engine reports the end date the read model projects.
+#[test]
+fn every_replica_dates_an_ended_instance_with_its_raft_entry() {
+    const PROPOSED: u64 = CANCELLED + 7;
+    let ended_at = |e: &Engine| -> Vec<Option<u64>> {
+        e.state().instances.values().map(|i| i.ended_at).collect()
+    };
+    #[cfg(feature = "serde")]
+    let mut digests = std::collections::BTreeSet::new();
+    for (at_ms, want) in [(PROPOSED, Some(PROPOSED)), (0, None)] {
+        let entry = |index, at_ms| Event::RaftEntryApplied {
+            index,
+            raft_state: String::new(),
+            start_dispatch_rr: 0,
+            at_ms,
+        };
+        let mut live = Engine::new();
+        live.set_raft_applied(1, String::new(), 1);
+        let mut log = vec![entry(1, 1)];
+        log.extend(run(&mut live));
+        assert_eq!(ended_at(&live), [None], "the instant follows the events");
+        live.set_raft_applied(2, String::new(), at_ms);
+        log.push(entry(2, at_ms));
+        // A later entry does not date it again.
+        live.set_raft_applied(3, String::new(), PROPOSED + 1);
+        log.push(entry(3, PROPOSED + 1));
+
+        let mut tail = Engine::new();
+        tail.apply_replayed_events(log.clone());
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&live.snapshot()).expect("encode");
+            digests.insert(crate::digest::full_engine_digest(&live.snapshot()).expect("digest"));
+            assert!(!json.contains("\"ended_at\":null"));
+            let decoded = Engine::from_snapshot(serde_json::from_str(&json).expect("decode"));
+            assert_eq!(ended_at(&decoded), [want], "decoded");
+        }
+        for (case, engine) in [
+            ("restored", Engine::from_snapshot(live.snapshot())),
+            ("live", live),
+            ("replayed", Engine::replay(log)),
+            ("tail", tail),
+        ] {
+            assert_eq!(ended_at(&engine), [want], "{case}");
+        }
+    }
+
+    // A member upgraded after the end has no date. That is no divergence.
+    #[cfg(feature = "serde")]
+    assert_eq!(digests.len(), 1, "the digest covers the end date");
+
+    let mut alone = Engine::new();
+    run(&mut alone);
+    assert_eq!(ended_at(&alone), [None], "no Raft log, no entry instant");
+}
+
+/// #4791 review: the first Raft entry a partition applies dates the instances it
+/// ended too, live and on every replay path. What ended before the partition was
+/// replicated did not end in that entry.
+#[test]
+fn the_first_raft_entry_dates_what_it_ended() {
+    const PROPOSED: u64 = CANCELLED + 7;
+    let ended_at = |e: &Engine| -> Vec<Option<u64>> {
+        e.state().instances.values().map(|i| i.ended_at).collect()
+    };
+    let mut live = Engine::new();
+    live.begin_raft_entry();
+    let mut log = run(&mut live);
+    live.set_raft_applied(1, String::new(), PROPOSED);
+    log.push(Event::RaftEntryApplied {
+        index: 1,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+        at_ms: PROPOSED,
+    });
+    let mut tail = Engine::new();
+    tail.apply_replayed_events(log.clone());
+    for (case, engine) in [
+        ("live", live),
+        ("replayed", Engine::replay(log)),
+        ("tail", tail),
+    ] {
+        assert_eq!(ended_at(&engine), [Some(PROPOSED)], "{case}");
+    }
+
+    let mut alone = Engine::new();
+    let log = run(&mut alone);
+    for (case, mut engine) in [("live", alone), ("replayed", Engine::replay(log))] {
+        engine.begin_raft_entry();
+        engine.set_raft_applied(1, String::new(), PROPOSED);
+        assert_eq!(
+            ended_at(&engine),
+            [None],
+            "ended before replication: {case}"
+        );
     }
 }

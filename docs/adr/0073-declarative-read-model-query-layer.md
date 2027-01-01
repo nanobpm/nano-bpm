@@ -101,6 +101,17 @@ connection, so one whole-table read, or a prune, stalled every other search unti
 - the unfiltered process-instance total falls back to the count published by the last export
   commit when the writer is busy (`instance_total`).
 
+Reads are synchronous, and the server calls them from async code. The rule (#4791):
+
+- a short keyed read may run inline: if it has to wait, the Tokio worker's other tasks move on (#4988);
+- a read under a deadline runs on a blocking worker (`store_read::read`), because a wait inside the
+  task would also stop the deadline. The worker keeps its permit until the read ends, even when the
+  caller gave up;
+- a read that may walk a table runs on a blocking worker too, under scan admission.
+
+Production deadlines are set with `store_read::within` / `within_at`, which a source guard enforces. A
+store read made directly under one panics in debug builds.
+
 ### 7. Observability, harnesses and benchmark
 
 - Every search returns `QueryStats` (rows scanned, rows returned, statements, residual predicates

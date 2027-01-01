@@ -32,6 +32,7 @@ pub(super) enum BootGate {
     /// between the snapshot pointer's publication and the engine's adoption),
     /// and its `LogId` is not comparable with the new lineage's, so the
     /// snapshot always wins and openraft replays the durable log after it.
+    /// Outbound replication is held until the member is published (#4673).
     RefuseDivergedSnapshotLineage,
 }
 
@@ -620,13 +621,17 @@ impl RaftPartition {
     /// the engine adopted it leaves the journal on the superseded lineage,
     /// whose `LogId`s (an old, higher term) would otherwise outrank the new
     /// lineage's snapshot. Fails when `log_dir` has no published snapshot.
+    ///
+    /// Outbound replication is HELD until the member is published (#4673): the
+    /// restored snapshot may require features that nothing scanned yet, and an
+    /// `InstallSnapshot` names none.
     pub async fn bootstrap_handoff_target_member(
         node_id: NodeId,
         partition_id: u64,
         engine: DeepthiHandle,
         transport: Arc<dyn RaftTransport>,
         log_dir: std::path::PathBuf,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<HeldPartition> {
         anyhow::ensure!(
             durable_snapshot_index(&log_dir).is_some(),
             "partition {partition_id}: a hand-off target resumes only from a published \
@@ -642,6 +647,7 @@ impl RaftPartition {
             BootGate::RefuseDivergedSnapshotLineage,
         )
         .await
+        .map(HeldPartition)
     }
 
     /// [`bootstrap_member`](Self::bootstrap_member) with outbound replication
@@ -739,7 +745,10 @@ impl RaftPartition {
         log_dir: Option<std::path::PathBuf>,
         gate: BootGate,
     ) -> anyhow::Result<Self> {
-        let outbound_held = gate == BootGate::RefuseDivergedHeld;
+        let outbound_held = matches!(
+            gate,
+            BootGate::RefuseDivergedHeld | BootGate::RefuseDivergedSnapshotLineage
+        );
         let journal_durable_dir = journal_durable_dir(&engine).await;
         // Anchor snapshots next to the durable log when there is one, else a temp
         // dir for the volatile (in-memory-log) deployments.

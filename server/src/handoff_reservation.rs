@@ -121,7 +121,7 @@ async fn committed_durable_role(
         let members = voters.len() + m.learner_ids().count();
         committed_role(committed.log_id().is_some(), &voters, members, me)
     });
-    match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
+    match crate::store_read::within(std::time::Duration::from_secs(2), read).await {
         Ok(Ok(role)) => role,
         _ => DurableRole::Unknown,
     }
@@ -198,8 +198,7 @@ impl ServerImpl {
             reserved,
             seen_register: seen,
             register: self.promotion_register(partition),
-            record_required: root.is_some()
-                && self.replication_mode == crate::ReplicationMode::LeaderDurable,
+            record_required: root.is_some() && self.handoff_lands_on_disk(incumbent_node),
             record,
             installed,
         };

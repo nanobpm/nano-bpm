@@ -382,6 +382,7 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("state", FieldRule::Exact),
     ("terminated_epoch", FieldRule::TerminatedEpoch),
     ("suspended_at", FieldRule::Exact),
+    ("ended_at", FieldRule::Exact),
     ("created_at", FieldRule::Exact),
     ("tags", FieldRule::Exact),
     ("business_id", FieldRule::Exact),
