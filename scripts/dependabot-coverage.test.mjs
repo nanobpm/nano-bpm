@@ -30,8 +30,6 @@ const EXEMPT = new Map([
   // that Dependabot cannot build; see the header of .github/dependabot.yml.
   ["cargo /server", "needs `make generate` codegen crates"],
   ["cargo /engine-wasm", "needs `make generate` codegen crates"],
-  // A vendored, patched upstream crate: updated by re-vendoring, not by bumps.
-  ["cargo /third_party/openraft-0.9.24", "vendored upstream source"],
 ]);
 
 function dirOf(ecosystem, file) {

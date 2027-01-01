@@ -63,22 +63,26 @@ use nano_server_runtime::cluster_layout::{
     PartitionPlacement, StartDecision, first_layout_voters, genesis_placement, is_majority,
 };
 use nano_server_runtime::layout_change::GrowStep;
-use openraft::error::{InstallSnapshotError, PayloadTooLarge, RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::async_runtime::{Instant as _, WatchReceiver};
+use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::v2::RaftNetworkV2;
+use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, Config, LogId, SnapshotPolicy};
+use openraft::{BasicNode, Config, SnapshotPolicy, alias};
+use openraft_legacy::network_v1::{ChunkedSnapshotReceiver, InstallSnapshotRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+use crate::oraft::LogId;
 use crate::peer::{PeerResult, PeerSet};
-use crate::raft::NodeId;
+use crate::raft::{NodeId, retry_while_leader_log_uncommitted};
 use crate::raft_net::{
-    BoxFuture, MIN_CLUSTER_WS_MESSAGE_BYTES, MIN_RPC_PAYLOAD_BYTES, TransportError,
-    append_entries_split_hint, snapshot_chunk_bytes_for_cap,
+    AppendEntriesResponse, BoxFuture, MIN_CLUSTER_WS_MESSAGE_BYTES, MIN_RPC_PAYLOAD_BYTES,
+    TransportError, append_entries_split_hint, append_result, prefix_response,
+    send_snapshot_in_chunks, snapshot_chunk_bytes_for_cap,
 };
 
 mod change;
@@ -106,10 +110,9 @@ openraft::declare_raft_types!(
     pub LayoutConfig:
         D = LayoutEntry,
         R = Option<String>,
-        SnapshotData = Cursor<Vec<u8>>,
 );
 
-type LayoutRaft = openraft::Raft<LayoutConfig>;
+type LayoutRaft = openraft::Raft<LayoutConfig, LayoutStore>;
 
 /// How long a member waits for the answer to a [`Hello`].
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -154,6 +157,24 @@ pub enum LayoutEntry {
     Cancel {
         change: u64,
     },
+}
+
+impl std::fmt::Display for LayoutEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LayoutEntry::Genesis(genesis) => write!(f, "Genesis({})", genesis.cluster_id),
+            LayoutEntry::StartGrow { base_version, .. } => {
+                write!(f, "StartGrow(from version {base_version})")
+            }
+            LayoutEntry::StepStarted {
+                change, started, ..
+            } => write!(f, "StepStarted({change}, {:?})", started.step),
+            LayoutEntry::StepFinished { change, step, .. } => {
+                write!(f, "StepFinished({change}, {step:?})")
+            }
+            LayoutEntry::Cancel { change } => write!(f, "Cancel({change})"),
+        }
+    }
 }
 
 /// All that version 1 is computed from. Its size does not depend on the number of
@@ -730,7 +751,7 @@ enum LayoutRequest {
     Change {
         partition: u64,
         step: PartitionStep,
-        expected: LogId<NodeId>,
+        expected: LogId,
     },
     /// Fails until this member's searchable copy of the partition is complete.
     Store {
@@ -742,7 +763,7 @@ enum LayoutRequest {
 #[serde(rename_all = "camelCase", bound = "")]
 enum RaftMessage {
     Append(AppendEntriesRequest<LayoutConfig>),
-    Vote(VoteRequest<NodeId>),
+    Vote(VoteRequest<LayoutConfig>),
     Snapshot(InstallSnapshotRequest<LayoutConfig>),
 }
 
@@ -861,15 +882,13 @@ impl RaftNetworkFactory<LayoutConfig> for Network {
 }
 
 impl Connection {
-    #[allow(clippy::result_large_err, reason = "openraft's own error type")]
-    async fn send<T, E>(
+    async fn send<T>(
         &self,
         message: RaftMessage,
         option: &RPCOption,
-    ) -> Result<T, RPCError<NodeId, BasicNode, E>>
+    ) -> Result<T, RPCError<LayoutConfig>>
     where
         T: serde::de::DeserializeOwned,
-        E: std::error::Error,
     {
         let send = async {
             let target = u32::try_from(self.target).map_err(|e| e.to_string())?;
@@ -884,46 +903,70 @@ impl Connection {
                 .await?;
             serde_json::from_value(answer).map_err(|e| e.to_string())
         };
-        send.await
-            .map_err(|e: String| RPCError::Unreachable(Unreachable::new(&TransportError(e))))
+        send.await.map_err(unreachable)
     }
 }
 
-type RpcError<E = openraft::error::Infallible> = RPCError<NodeId, BasicNode, RaftError<NodeId, E>>;
+fn unreachable(reason: String) -> RPCError<LayoutConfig> {
+    RPCError::Unreachable(Unreachable::new(&TransportError(reason)))
+}
 
-impl RaftNetwork<LayoutConfig> for Connection {
+impl RaftNetworkV2<LayoutConfig> for Connection {
+    type SnapshotData = Cursor<Vec<u8>>;
+
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<LayoutConfig>,
+        mut rpc: AppendEntriesRequest<LayoutConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RpcError> {
-        // The learners' entries can be too large together.
-        let entries = u64::try_from(rpc.entries.len()).unwrap_or(u64::MAX);
-        let len = serde_json::to_string(&rpc).map_or(0, |json| json.len());
+    ) -> Result<AppendResult<LayoutConfig>, RPCError<LayoutConfig>> {
+        let previous = rpc.prev_log_id;
+        let last_of = |rpc: &AppendEntriesRequest<LayoutConfig>| {
+            rpc.entries.last().map(|e| e.log_id).or(rpc.prev_log_id)
+        };
+        let last = last_of(&rpc);
+        // The learners' entries can be too large together. Then only the first
+        // ones are sent, and openraft sends the rest after them.
         let room = MAX_MESSAGE_BYTES.saturating_sub(self.group.len() + 1024);
-        let len = u64::try_from(len).unwrap_or(u64::MAX);
-        if let Some(fewer) = append_entries_split_hint(len, room, entries) {
-            return Err(RPCError::PayloadTooLarge(
-                PayloadTooLarge::new_entries_hint(fewer),
-            ));
+        let mut shortened = None;
+        loop {
+            let entries = u64::try_from(rpc.entries.len()).unwrap_or(u64::MAX);
+            let len = serde_json::to_string(&rpc).map_or(0, |json| json.len());
+            let len = u64::try_from(len).unwrap_or(u64::MAX);
+            let Some(fewer) = append_entries_split_hint(len, room, entries) else {
+                break;
+            };
+            rpc.entries
+                .truncate(usize::try_from(fewer).unwrap_or(usize::MAX));
+            shortened = Some(last_of(&rpc));
         }
-        self.send(RaftMessage::Append(rpc), &option).await
+        let answer: AppendEntriesResponse<LayoutConfig> =
+            self.send(RaftMessage::Append(rpc), &option).await?;
+        append_result(prefix_response(answer, shortened), previous, last)
+            .ok_or_else(|| unreachable("the answer names a conflict before the first entry".into()))
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<LayoutConfig>,
         option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RpcError> {
+    ) -> Result<VoteResponse<LayoutConfig>, RPCError<LayoutConfig>> {
         self.send(RaftMessage::Vote(rpc), &option).await
     }
 
-    async fn install_snapshot(
+    async fn full_snapshot(
         &mut self,
-        rpc: InstallSnapshotRequest<LayoutConfig>,
+        vote: alias::VoteOf<LayoutConfig>,
+        snapshot: alias::SnapshotOf<LayoutConfig, Cursor<Vec<u8>>>,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
-    ) -> Result<InstallSnapshotResponse<NodeId>, RpcError<InstallSnapshotError>> {
-        self.send(RaftMessage::Snapshot(rpc), &option).await
+    ) -> Result<SnapshotResponse<LayoutConfig>, StreamingError<LayoutConfig>> {
+        let chunk = usize::try_from(snapshot_chunk_bytes_for_cap(MIN_RPC_PAYLOAD_BYTES))
+            .unwrap_or(usize::MAX);
+        let (this, option) = (&*self, &option);
+        send_snapshot_in_chunks(vote, snapshot, cancel, chunk, |rpc, _| async move {
+            Ok(this.send(RaftMessage::Snapshot(rpc), option).await?)
+        })
+        .await
     }
 }
 
@@ -1225,7 +1268,8 @@ impl LayoutGroup {
                     election_timeout_max: 6_000,
                     // The log has a few entries per change. Keep all of them.
                     snapshot_policy: SnapshotPolicy::Never,
-                    snapshot_max_chunk_size: snapshot_chunk_bytes_for_cap(MIN_RPC_PAYLOAD_BYTES),
+                    // A restarted leader must not depose its successor (#4156).
+                    enable_leader_restore: Some(false),
                     ..Config::default()
                 }
                 .validate()
@@ -1259,7 +1303,7 @@ impl LayoutGroup {
     /// commits when the quorum is back, so repeating it would only grow the log.
     async fn lead(&self, raft: &LayoutRaft, record: &Genesis) -> Result<bool, String> {
         let me = NodeId::from(self.member());
-        if raft.metrics().borrow().current_leader != Some(me) {
+        if crate::raft::named_leader(&raft.metrics().borrow_watched()) != Some(me) {
             return Ok(false);
         }
         let late = |_| "the layout group has no quorum".to_string();
@@ -1285,7 +1329,9 @@ impl LayoutGroup {
         }
         for id in record.by_id().map(|(id, _)| NodeId::from(id)) {
             if !present.contains(&id) {
-                let add = raft.add_learner(id, BasicNode::default(), false);
+                let add = retry_while_leader_log_uncommitted(|| {
+                    raft.add_learner(id, BasicNode::default(), false)
+                });
                 tokio::time::timeout(PROPOSE_TIMEOUT, add)
                     .await
                     .map_err(late)?
@@ -1330,9 +1376,15 @@ impl LayoutGroup {
             .ok_or("this member is not in that layout group")?;
         let raft = self.raft(&record).await?;
         let answer = match message {
-            RaftMessage::Append(rpc) => answer(raft.append_entries(rpc).await),
+            RaftMessage::Append(rpc) => answer(
+                raft.append_entries(rpc)
+                    .await
+                    .map(AppendEntriesResponse::<LayoutConfig>::from),
+            ),
             RaftMessage::Vote(rpc) => answer(raft.vote(rpc).await),
-            RaftMessage::Snapshot(rpc) => answer(raft.install_snapshot(rpc).await),
+            RaftMessage::Snapshot(rpc) => {
+                answer(ChunkedSnapshotReceiver::install_snapshot(raft, rpc).await)
+            }
         };
         self.publish();
         answer
@@ -1365,14 +1417,17 @@ impl LayoutGroup {
         });
         if let Some(raft) = self.raft.get() {
             let metrics = raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
-            status["leader"] = json!(m.current_leader);
+            status["leader"] = json!(crate::raft::named_leader(&m));
             status["term"] = json!(m.current_term);
             // Only a leader has one. A leader without a quorum has an old one.
-            status["millisSinceQuorumAck"] = json!(m.millis_since_quorum_ack);
+            status["millisSinceQuorumAck"] = json!(
+                m.last_quorum_acked
+                    .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+            );
             status["voters"] = json!(membership.voter_ids().collect::<BTreeSet<_>>());
-            status["learners"] = json!(membership.learner_ids().collect::<BTreeSet<_>>());
+            status["learners"] = json!(membership.non_write_voter_ids().collect::<BTreeSet<_>>());
             status["error"] = json!(m.running_state.as_ref().err().map(ToString::to_string));
         }
         status

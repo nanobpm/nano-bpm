@@ -39,6 +39,10 @@ pub(super) fn record(nodes: u32) -> Genesis {
         .unwrap()
 }
 
+pub(super) fn leader(term: u64, node: NodeId) -> alias::CommittedLeaderIdOf<LayoutConfig> {
+    openraft::vote::RaftLeaderId::new(term, node)
+}
+
 /// The members of one process. A member that is not in the map is down. Like a
 /// WebSocket link with the smallest size limit, it drops a larger message.
 #[derive(Default)]
@@ -329,21 +333,48 @@ async fn a_layout_larger_than_a_message_is_stored() {
     assert!(serde_json::to_string(&layout).unwrap().len() > MIN_CLUSTER_WS_MESSAGE_BYTES);
 }
 
-/// Entries that are too large together are sent in smaller parts, and a message
-/// that cannot be made smaller is not sent.
+/// A member that accepts every append and records how many entries it got.
+#[derive(Default)]
+struct Accepts(Mutex<Vec<usize>>);
+
+impl LayoutTransport for Accepts {
+    fn request(
+        &self,
+        _target: u32,
+        request: Value,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<Value, AskError>> {
+        assert!(request.to_string().len() < MIN_CLUSTER_WS_MESSAGE_BYTES);
+        let LayoutRequest::Raft { message, .. } = serde_json::from_value(request).unwrap() else {
+            panic!("no Raft message");
+        };
+        let RaftMessage::Append(rpc) = message else {
+            panic!("no append");
+        };
+        self.0.lock().unwrap().push(rpc.entries.len());
+        Box::pin(async {
+            to_wire(&AppendEntriesResponse::<LayoutConfig>::Success).map_err(AskError::Failed)
+        })
+    }
+}
+
+/// Of entries that are too large together only the first ones are sent, and only
+/// those count as stored. A message that cannot be made smaller is not sent.
 #[tokio::test]
 async fn no_message_is_over_the_limit() {
+    let member = Arc::new(Accepts::default());
     let connection = |nodes| Connection {
-        transport: Arc::new(From(Arc::default())),
+        transport: member.clone(),
         group: record(nodes).group_id(),
         target: 1,
     };
+    let id = |index| alias::LogIdOf::<LayoutConfig>::new(leader(1, 0), index);
     let append = |nodes, entries: u64| AppendEntriesRequest {
-        vote: openraft::Vote::new(1, 0),
+        vote: openraft::alias::VoteOf::<LayoutConfig>::new(1, 0),
         prev_log_id: None,
         entries: (0..entries)
             .map(|index| openraft::Entry {
-                log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 0), index),
+                log_id: id(index),
                 payload: openraft::EntryPayload::Normal(LayoutEntry::Genesis(record(nodes))),
             })
             .collect(),
@@ -353,18 +384,52 @@ async fn no_message_is_over_the_limit() {
     let sent = connection(100)
         .append_entries(append(100, 2), option())
         .await;
-    assert!(matches!(sent, Err(RPCError::Unreachable(e)) if e.to_string().contains("down")));
+    assert_eq!(sent.unwrap(), Ok(Some(id(1))));
     let sent = connection(100)
         .append_entries(append(100, 100), option())
         .await;
-    let Err(RPCError::PayloadTooLarge(fewer)) = sent else {
-        panic!("{sent:?}");
-    };
-    assert!((1..100).contains(&fewer.entries_hint()));
+    let got = member.0.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!((1..100).contains(&got[1]), "{got:?}");
+    assert_eq!(sent.unwrap(), Ok(Some(id(got[1] as u64 - 1))));
     let sent = connection(10_000)
         .append_entries(append(10_000, 1), option())
         .await;
     assert!(matches!(sent, Err(RPCError::Unreachable(e)) if e.to_string().contains("limit")));
+    assert_eq!(member.0.lock().unwrap().len(), 2);
+}
+
+/// A snapshot larger than one message is sent in parts and installed whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_larger_than_a_message_is_installed() {
+    use openraft::RaftSnapshotBuilder;
+    use openraft::storage::RaftStateMachine;
+
+    let c = Cluster::new(3, &[]);
+    let r = record(3);
+    let group = c.open(settings(3, &[], 1));
+    group.store.agree(r.clone()).await.unwrap();
+    let mut layout = r.layout().unwrap();
+    layout.members[0].address = "a".repeat(3 * MIN_CLUSTER_WS_MESSAGE_BYTES);
+    let mut snapshot = group.store.clone().build_snapshot().await.unwrap();
+    let log_id = alias::LogIdOf::<LayoutConfig>::new(leader(1, 0), 5);
+    snapshot.meta.last_log_id = Some(log_id);
+    snapshot.snapshot = Cursor::new(serde_json::to_vec(&Some(&layout)).unwrap());
+    let vote = openraft::alias::VoteOf::<LayoutConfig>::new_committed(1, 0);
+    let mut connection = Connection {
+        transport: Arc::new(From(c.wire.clone())),
+        group: r.group_id(),
+        target: 1,
+    };
+    let never = std::future::pending();
+    let option = RPCOption::new(Duration::from_secs(10));
+    let sent = connection
+        .full_snapshot(vote, snapshot, never, option)
+        .await;
+    assert_eq!(sent.unwrap().vote, vote);
+    assert_eq!(group.store.layout(), Some(layout));
+    let (applied, _) = group.store.clone().applied_state().await.unwrap();
+    assert_eq!(applied, Some(log_id));
 }
 
 /// No group before every member answered: the record needs their directories.
@@ -632,8 +697,11 @@ async fn the_group_forms_when_the_first_candidate_dies_after_its_votes() {
     let request = serde_json::to_value(LayoutRequest::Raft {
         group: r.group_id(),
         message: RaftMessage::Vote(VoteRequest::new(
-            openraft::Vote::new(1, 0),
-            Some(openraft::LogId::default()),
+            openraft::alias::VoteOf::<LayoutConfig>::new(1, 0),
+            Some(openraft::alias::LogIdOf::<LayoutConfig>::new(
+                openraft::vote::RaftLeaderId::new(0, 0),
+                0,
+            )),
         )),
     })
     .unwrap();
@@ -667,6 +735,10 @@ async fn a_leader_without_quorum_proposes_the_first_layout_once() {
     c.stop(1).await;
     c.stop(2).await;
 
+    // Within the leader lease: openraft 0.10 refuses a proposal after it.
+    c.group(0).step().await.unwrap_err();
+    assert_eq!(c.group(0).store.genesis_entries(), 1);
+
     // While the Raft node is stalled, a proposal would only wait in its queue.
     let (resume, stalled) = std::sync::mpsc::channel::<()>();
     let raft = c.group(0).raft.get().unwrap().clone();
@@ -685,12 +757,19 @@ async fn a_leader_without_quorum_proposes_the_first_layout_once() {
     assert_eq!(c.group(0).store.genesis_entries(), 1);
     assert_eq!(c.group(0).store.log_len(), log);
 
+    let term = c.group(0).status()["term"].as_u64().unwrap();
     c.stop(0).await;
     c.open(settings(3, &[], 0));
     c.group(0).raft(&r).await.unwrap();
-    c.wait("0 leads again", |c| c.group(0).status()["leader"] == 0)
-        .await;
-    c.group(0).step().await.unwrap_err();
+    // It waits for its election timer: another member may lead by now (#4156).
+    let raft = c.group(0).raft.get().unwrap().clone();
+    let started = raft.with_raft_state(|s| s.vote_ref().leader_id.term).await;
+    assert_eq!(started.unwrap(), term, "campaigned as it started");
+    c.wait("0 campaigns again", |c| {
+        c.group(0).status()["term"].as_u64() > Some(term)
+    })
+    .await;
+    c.group(0).step().await.ok();
     assert_eq!(c.group(0).store.genesis_entries(), 1);
     assert_eq!(c.group(0).store.log_len(), log);
 

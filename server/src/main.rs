@@ -119,6 +119,7 @@ mod promotion_lineage_discovery;
 #[cfg(test)]
 mod promotion_stall_probe;
 mod self_promotion_server;
+mod store_read;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, acknowledge_projected_entry, apply_inflight,
@@ -200,7 +201,7 @@ use nano_server_raft::job_error::JobErrorMeta;
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
 pub(crate) use nano_server_raft::{
-    fence, lineage_gate, peer, raft, raft_logstore, raft_net, self_promotion,
+    fence, lineage_gate, oraft, peer, raft, raft_logstore, raft_net, self_promotion,
 };
 use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
@@ -251,6 +252,7 @@ use nanobpmn_search::process_instance::{
 use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
+use openraft::async_runtime::WatchReceiver;
 
 use crate::applied_events::AppliedEvents;
 use crate::archive_target::{ArchiveTarget, archive_target_from_env, resolve_archive_target};
@@ -776,7 +778,7 @@ impl ServerImpl {
         query: instance_collection::InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
         let deadline = self.statistics_read_timeout();
-        tokio::time::timeout(deadline, self.cluster_instance_facts(query))
+        crate::store_read::within(deadline, self.cluster_instance_facts(query))
             .await
             .unwrap_or_else(|_| {
                 Err((
@@ -814,7 +816,7 @@ impl ServerImpl {
                     })
                     .collect::<Vec<_>>()
             });
-            let metas = tokio::time::timeout(deadline, read)
+            let metas = crate::store_read::within(deadline, read)
                 .await
                 .map_err(|_| {
                     format!(
@@ -4168,7 +4170,7 @@ async fn bounded_deletion_copy_with<F, T, E>(
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
-    match tokio::time::timeout(limit, attempt).await {
+    match crate::store_read::within(limit, attempt).await {
         Ok(outcome) => outcome,
         Err(_) => Err(timed_out((
             503,
@@ -5442,7 +5444,7 @@ async fn bounded_exporting_read<T, F>(
 where
     F: std::future::Future<Output = Option<Result<T, (u16, String)>>>,
 {
-    match tokio::time::timeout(bound, read).await {
+    match crate::store_read::within(bound, read).await {
         Ok(Some(r)) => r,
         Ok(None) => Err((
             503,
@@ -6335,8 +6337,8 @@ fn raft_leads(registry: &crate::raft::RaftRegistry, me: u64, p: u64) -> bool {
     registry
         .get(p)
         .map(|part| {
-            let m = part.raft.metrics().borrow().clone();
-            m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
+            let m = part.raft.metrics().borrow_watched().clone();
+            m.state == openraft::ServerState::Leader && crate::raft::named_leader(&m) == Some(me)
         })
         .unwrap_or(false)
 }
@@ -6643,7 +6645,7 @@ async fn bound_job_proposal<T>(
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, proposal).await {
+    match crate::store_read::within(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
             503,
@@ -6701,7 +6703,7 @@ async fn bound_direct_job_round_trip(
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, &mut rx.0).await {
+    match crate::store_read::within(limit, &mut rx.0).await {
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome))) => Ok(outcome),
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
@@ -7563,7 +7565,9 @@ const IN_FLIGHT_SCAN_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 /// barrier still pending at the bound, or one that failed, is `false`
 /// (fail closed: nothing derived from the unconfirmed state is exposed).
 async fn durable_within(durable: impl std::future::Future<Output = bool>, bound: Duration) -> bool {
-    tokio::time::timeout(bound, durable).await.unwrap_or(false)
+    crate::store_read::within(bound, durable)
+        .await
+        .unwrap_or(false)
 }
 
 /// Gates each partition's scanned events on its durability barrier: every
@@ -7612,7 +7616,7 @@ async fn warn_if_stalled<T>(
     fut: impl std::future::Future<Output = T>,
 ) -> (T, bool) {
     let mut fut = std::pin::pin!(fut);
-    match tokio::time::timeout(bound, &mut fut).await {
+    match crate::store_read::within(bound, &mut fut).await {
         Ok(out) => (out, false),
         Err(_) => {
             tracing::warn!(
@@ -7657,7 +7661,7 @@ async fn bounded_install(
     p: u64,
     attempt: impl std::future::Future<Output = Result<(), (u16, String)>>,
 ) -> Result<(), (u16, String)> {
-    match tokio::time::timeout(limit, attempt).await {
+    match crate::store_read::within(limit, attempt).await {
         Ok(r) => r,
         Err(_) => Err((
             503,
@@ -9979,7 +9983,7 @@ impl ServerImpl {
     /// local Raft group's current term and the adopted promotion epoch (0
     /// when the partition was never app-promoted).
     fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
-        let term = part.raft.metrics().borrow().current_term;
+        let term = part.raft.metrics().borrow_watched().current_term;
         let register = self
             .promotion_epoch
             .lock()
@@ -10005,11 +10009,11 @@ impl ServerImpl {
             return false;
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+        if part.current_leader() != Some(me) {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.ensure_linearizable()).await,
+            crate::store_read::within(budget, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -11377,7 +11381,7 @@ impl ServerImpl {
         let peer_waits = (0..topology.num_nodes())
             .filter(|&node| node != topology.node_id)
             .map(|node| async move {
-                tokio::time::timeout(
+                crate::store_read::within(
                     budget,
                     self.probe_peer_gate(node, name, correlation_key, deadline),
                 )
@@ -12200,7 +12204,7 @@ impl ServerImpl {
         let topology = self.engine.topology();
         self.raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.current_leader())
             .and_then(|leader| u32::try_from(leader).ok())
             .unwrap_or_else(|| topology.owner_of(p))
     }
@@ -12211,10 +12215,7 @@ impl ServerImpl {
     /// static-owner fallback of a leaderless group (#1943 review).
     fn local_write_confirmed(&self, p: u64) -> bool {
         let topology = self.engine.topology();
-        let leader = self
-            .raft
-            .get(p)
-            .map(|part| part.raft.metrics().borrow().current_leader);
+        let leader = self.raft.get(p).map(|part| part.current_leader());
         local_write_confirmed_decision(
             leader,
             self.raft_replicated(),
@@ -12321,7 +12322,7 @@ impl ServerImpl {
     /// slow route is logged (the detached task still owns and finishes it)
     /// rather than reported as a failure that would hide the committed key.
     async fn await_routing_barrier(target: u64, done: tokio::sync::oneshot::Receiver<()>) {
-        if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, done)
+        if crate::store_read::within(ROUTE_ATTEMPT_OBSERVE, done)
             .await
             .is_err()
         {
@@ -12398,7 +12399,7 @@ impl ServerImpl {
                 return RoutedApply::NotHere;
             };
             let node_id = self.engine.topology().node_id as u64;
-            if part.raft.metrics().borrow().current_leader != Some(node_id) {
+            if part.current_leader() != Some(node_id) {
                 return RoutedApply::NotHere;
             }
             // Bound OBSERVATION of the local proposal (#1582): a node that still
@@ -12488,7 +12489,7 @@ impl ServerImpl {
                 }
                 let _ = done_tx.send(());
             });
-            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
+            return match crate::store_read::within(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
                 Ok(Ok(result)) => {
                     let applied = if wants_barrier {
                         signal_broadcast::classify_broadcast(result)
@@ -12660,7 +12661,7 @@ impl ServerImpl {
             }
             RouteAttempt::from_peer(result)
         };
-        let outcome = tokio::time::timeout(write_forward_timeout(), attempt).await;
+        let outcome = crate::store_read::within(write_forward_timeout(), attempt).await;
         match outcome {
             Ok(outcome) => outcome,
             Err(_) => {
@@ -13129,7 +13130,7 @@ impl ServerImpl {
             let p = partition_of(key);
             if let Some(part) = self.raft.get(p) {
                 let node_id = self.engine.topology().node_id as u64;
-                return match part.raft.metrics().borrow().current_leader {
+                return match part.current_leader() {
                     Some(l) if l == node_id => None,
                     Some(l) => Some(l as u32),
                     // Leader momentarily unknown (an election in flight during a
@@ -14102,10 +14103,7 @@ impl ServerImpl {
         if !self.raft_replicated() {
             return owner;
         }
-        let leader = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let leader = self.raft.get(p).and_then(|part| part.current_leader());
         crate::placement::create_target(owner, leader, self.engine.topology().node_id as u64)
     }
 
@@ -14919,7 +14917,7 @@ impl ServerImpl {
             }
             Ok::<(), ()>(())
         };
-        match tokio::time::timeout(timeout, projected).await {
+        match crate::store_read::within(timeout, projected).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
@@ -15011,7 +15009,7 @@ impl ServerImpl {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
-        match tokio::time::timeout_at(
+        match crate::store_read::within_at(
             deadline,
             self.remote_leader_read_index_unbounded(partition, leader, deadline),
         )
@@ -15073,10 +15071,10 @@ impl ServerImpl {
             return Err(format!("this node does not host partition {partition}"));
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+        if part.current_leader() != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
-        match tokio::time::timeout(budget, part.read_log_id()).await {
+        match crate::store_read::within(budget, part.read_log_id()).await {
             Ok(Ok((read_log_id, _applied))) => {
                 // The lineage the index belongs to (#3479 review): the
                 // asking follower compares it with its own, so an index from
@@ -15088,7 +15086,7 @@ impl ServerImpl {
                          is adopted but not yet installed)"
                     ));
                 }
-                if live_current_leader(&part.raft.metrics().borrow()) != Some(me)
+                if part.current_leader() != Some(me)
                     || !self
                         .raft
                         .get(partition)
@@ -15096,7 +15094,7 @@ impl ServerImpl {
                 {
                     return Err(format!("this node no longer leads partition {partition}"));
                 }
-                Ok((read_log_id.map(|l| l.index), lineage))
+                Ok((read_log_id.map(|id| id.index), lineage))
             }
             Ok(Err(e)) => Err(format!(
                 "partition {partition} leadership not confirmed: {e}"
@@ -15599,7 +15597,7 @@ impl ServerImpl {
         // still applies and distributes the command, in pipeline order, so a
         // late commit reaches every partition (#2702 review).
         let limit = self.resource_deletion_proposal_limit;
-        match tokio::time::timeout(limit, task).await {
+        match crate::store_read::within(limit, task).await {
             Ok(joined) => {
                 joined.map_err(|e| (500, format!("identity owner task failed: {e}"), None))?
             }
@@ -15650,7 +15648,7 @@ impl ServerImpl {
                 // Bounded: a live but wedged actor must not hold
                 // `deploy_pipeline` forever; a timeout is unknown, so the
                 // kernel refuses 503 and the lock is released.
-                Some(handle) => tokio::time::timeout(
+                Some(handle) => crate::store_read::within(
                     ENGINE_HEALTH_PROBE_BOUND,
                     handle.try_with(|journal| journal.engine().identity_revision_required()),
                 )
@@ -15701,7 +15699,7 @@ impl ServerImpl {
         let handle = self.engine_handle_for(0).ok_or_else(unavailable)?;
         let command = command.clone();
         let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
-        let checked = tokio::time::timeout(
+        let checked = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 check_identity_sync_size(&journal.engine().state().identity, &command, limit)
@@ -15881,7 +15879,7 @@ impl ServerImpl {
         let handle = self
             .engine_handle_for(0)
             .ok_or_else(|| "partition 0 is not hosted here".to_string())?;
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let identity = &journal.engine().state().identity;
@@ -16096,7 +16094,7 @@ impl ServerImpl {
         if !handle.is_alive() {
             return 0;
         }
-        let open: Vec<(Key, u64)> = tokio::time::timeout(
+        let open: Vec<(Key, u64)> = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -16139,7 +16137,7 @@ impl ServerImpl {
             let me = self.engine.topology().node_id as u64;
             self.raft
                 .get(0)
-                .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me))
+                .is_some_and(|part| part.current_leader() == Some(me))
         } else {
             self.deploy_target_node() == self.engine.topology().node_id
         }
@@ -16200,7 +16198,7 @@ impl ServerImpl {
         // closed when the writer is gone. Nothing is delivered unless it
         // does, so a remote partition never acts on a decision partition 0
         // could lose on restart.
-        let snapshot = tokio::time::timeout(
+        let snapshot = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -16233,7 +16231,7 @@ impl ServerImpl {
             }
             Some(barrier) => {
                 let durable =
-                    tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
+                    crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
                         .await
                         .unwrap_or(false);
                 if !durable {
@@ -16455,13 +16453,10 @@ impl ServerImpl {
     /// [`install_route_candidates`] over this node's view of `p`.
     fn partition_route_candidates(&self, p: u64) -> Vec<InstallRoute> {
         let topology = self.engine.topology();
-        let hosted_leader = self.raft.get(p).map(|part| {
-            part.raft
-                .metrics()
-                .borrow()
-                .current_leader
-                .and_then(|l| u32::try_from(l).ok())
-        });
+        let hosted_leader = self
+            .raft
+            .get(p)
+            .map(|part| part.current_leader().and_then(|l| u32::try_from(l).ok()));
         install_route_candidates(topology.node_id, hosted_leader, &topology.replicas_of(p))
     }
 
@@ -16839,7 +16834,7 @@ impl ServerImpl {
     fn deploy_target_node(&self) -> u32 {
         let topology = self.engine.topology();
         if let Some(part) = self.raft.get(0)
-            && let Some(leader) = part.raft.metrics().borrow().current_leader
+            && let Some(leader) = part.current_leader()
             && let Ok(leader) = u32::try_from(leader)
         {
             return leader;
@@ -17001,8 +16996,11 @@ impl ServerImpl {
                 if !pending.is_empty() {
                     failed_passes = failed_passes.saturating_add(1);
                     // Back off, but wake early when a newer state is owed.
-                    match tokio::time::timeout(identity_sync_backoff(failed_passes), owed.changed())
-                        .await
+                    match crate::store_read::within(
+                        identity_sync_backoff(failed_passes),
+                        owed.changed(),
+                    )
+                    .await
                     {
                         // `changed()` marked the newer generation seen:
                         // restart the round for it here.
@@ -17050,7 +17048,7 @@ impl ServerImpl {
             )
         });
         let (events, revision_required) =
-            match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
+            match crate::store_read::within(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return Err("partition 0 engine actor is not running".to_string()),
                 Err(_) => {
@@ -17104,7 +17102,7 @@ impl ServerImpl {
             }
             Ok(link)
         };
-        let link = match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+        let link = match crate::store_read::within(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
             Ok(Ok(link)) => link,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -17460,13 +17458,17 @@ impl ServerImpl {
                     )
                     .await
                 } else {
-                    crate::raft::RaftPartition::bootstrap_member(
+                    // Boxed: under openraft 0.10 a partition bootstrap future
+                    // is large enough to overflow a 2 MiB tokio worker stack
+                    // in debug builds when inlined into a rebuild path, so
+                    // every bootstrap call site moves it to the heap (#3401).
+                    Box::pin(crate::raft::RaftPartition::bootstrap_member(
                         topology.node_id as u64,
                         p,
                         engine,
                         transport.clone(),
                         log_dir,
-                    )
+                    ))
                     .await
                     .map(crate::raft::HeldPartition::from)
                 };
@@ -17576,12 +17578,12 @@ impl ServerImpl {
                     let hosted = if deferred {
                         // A fresh receiver (empty log/vote/committed) so the
                         // incumbent never meets a divergent committed prefix (#1454).
-                        crate::raft::RaftPartition::bootstrap_receiver_healing(
+                        Box::pin(crate::raft::RaftPartition::bootstrap_receiver_healing(
                             me,
                             p,
                             engine,
                             transport.clone(),
-                        )
+                        ))
                         .await
                         .map(crate::raft::HeldPartition::from)
                     } else {
@@ -17695,9 +17697,7 @@ impl ServerImpl {
                 if !learners.is_empty() {
                     let mut established = false;
                     for _ in 0..RAFT_BOOTSTRAP_LEADER_POLL_ITERS {
-                        if part.raft.metrics().borrow().current_leader
-                            == Some(topology.node_id as u64)
-                        {
+                        if part.current_leader() == Some(topology.node_id as u64) {
                             established = true;
                             break;
                         }
@@ -17980,9 +17980,10 @@ impl ServerImpl {
                 tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
                     server.settle_moved_vote(p).await;
-                    let leads = server.raft.get(p).is_some_and(|part| {
-                        part.raft.metrics().borrow().current_leader == Some(me)
-                    });
+                    let leads = server
+                        .raft
+                        .get(p)
+                        .is_some_and(|part| part.current_leader() == Some(me));
                     if !leads {
                         continue;
                     }
@@ -18037,7 +18038,7 @@ impl ServerImpl {
         // Only the cheap token is computed on the engine actor unless it moved,
         // so an unchanged catalog never deep-clones the retained deployments.
         let prev = *last;
-        let Some((token, events)) = tokio::time::timeout(
+        let Some((token, events)) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 let state = journal.engine().state();
@@ -18091,19 +18092,12 @@ impl ServerImpl {
                 crate::raft_logstore::set_recovery_fsync_relief(
                     server.recovery_fsync_load_active(),
                 );
-                // Fix C: stretch the Raft snapshot cadence while this node's resident
-                // state machine is large (a returning owner draining a deep reclaim
-                // backlog / failover incumbent, see `snapshot_recovery_engaged`). Its
-                // co-hosted partitions apply a large reclaim backlog in lockstep and
-                // would otherwise cross `LogsSinceLast` together and build ~80
-                // snapshots during the window; a wider effective threshold cuts that
-                // build count (and the serialize + fsync IO it inflicts on the shared
-                // disk) while the state machine is large. Keyed on SM size rather than
-                // the displacement flag, which clears the instant leadership is
-                // reclaimed — long before the expensive build storm finishes draining
-                // the backlog. Reset to 1.0x (permille 1000) once the SM is back to its
-                // lean steady-state size, so the steady-state cadence is unchanged.
-                openraft::set_snapshot_logs_multiplier_permille(
+                // Fix C: stretch the snapshot cadence while the state machine
+                // is large (a returning owner applying its reclaim backlog), so
+                // fewer large builds hit the shared disk. Reset to 1.0x once the
+                // SM is back to its lean steady-state size. The app-side cadence
+                // driver applies it (#3403; openraft runs `SnapshotPolicy::Never`).
+                crate::raft::set_snapshot_logs_multiplier_permille(
                     if crate::raft::snapshot_recovery_engaged() {
                         recovery_snapshot_logs_multiplier_permille()
                     } else {
@@ -18134,7 +18128,7 @@ impl ServerImpl {
             let leader = self
                 .raft_registry()
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader);
+                .and_then(|part| part.current_leader());
             match leader {
                 // We lead a partition we don't own: a failover incumbent.
                 Some(l) if l as u32 == me && owner != me => return true,
@@ -18180,7 +18174,7 @@ impl ServerImpl {
             // metrics borrow before touching the snapshot-progress map.
             let (last, targets): (u64, Vec<(u64, u64)>) = {
                 let metrics = part.raft.metrics();
-                let m = metrics.borrow();
+                let m = metrics.borrow_watched();
                 if m.state != openraft::ServerState::Leader {
                     continue;
                 }
@@ -18238,13 +18232,16 @@ impl ServerImpl {
             // must not wedge the sequential reconciliation of other partitions.
             // An unfinished (joint) change is re-driven on the next tick, which
             // reads the joint voter set and re-issues the same target.
-            match tokio::time::timeout(OBSERVER_DEMOTE_TIMEOUT, part.change_voters_to(keep.clone()))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
-                        "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
-                    ))
-                }) {
+            match crate::store_read::within(
+                OBSERVER_DEMOTE_TIMEOUT,
+                part.change_voters_to(keep.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
+                ))
+            }) {
                 Ok(()) => tracing::warn!(
                     "raft: node {} demoted configured observer(s) from partition {p}'s voters \
                      {voters:?} -> {keep:?} (ADR 0072)",
@@ -18287,11 +18284,11 @@ impl ServerImpl {
         };
         let present: std::collections::BTreeSet<u64> = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
             membership
                 .voter_ids()
-                .chain(membership.learner_ids())
+                .chain(membership.non_write_voter_ids())
                 .collect()
         };
         let leader_durable = self.replication_mode == ReplicationMode::LeaderDurable;
@@ -18349,10 +18346,7 @@ impl ServerImpl {
                 self.resolve_lineage(p, view).await;
                 continue;
             }
-            let leader = self
-                .raft
-                .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader);
+            let leader = self.raft.get(p).and_then(|part| part.current_leader());
             // #4303 review: a resumed hand-off target that is already the
             // committed sole voter (and possibly already leader) retires its
             // reservation here, independently of inbound traffic, so it never
@@ -19212,10 +19206,13 @@ impl ServerImpl {
         for (p, epoch) in (0..n).zip(undo.epochs.clone()) {
             // The recovery point: the last entry the observer applied on the
             // lost lineage (the fresh lineage restarts its own log).
-            let applied_index = self
-                .raft
-                .get(p)
-                .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index));
+            let applied_index = self.raft.get(p).and_then(|part| {
+                part.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            });
             // #3772 review: staging and an incumbent hand-off exclude each
             // other on the hand-off lease, so an admitted hand-off can never
             // run against (or rewrite the voters and register of) a staged
@@ -19345,7 +19342,7 @@ impl ServerImpl {
         }
         for p in 0..num_partitions {
             if let Some(part) = self.raft.get(p) {
-                let metrics = part.raft.metrics().borrow().clone();
+                let metrics = part.raft.metrics().borrow_watched().clone();
                 for v in metrics.membership_config.membership().voter_ids() {
                     if let Ok(n) = u32::try_from(v) {
                         out.push(n);
@@ -19415,7 +19412,7 @@ impl ServerImpl {
         p: u64,
         wait_ms: u64,
     ) -> bool {
-        let purged = part.raft.metrics().borrow().purged.is_some();
+        let purged = part.raft.metrics().borrow_watched().purged.is_some();
         let compaction = if purged {
             None
         } else {
@@ -19491,11 +19488,11 @@ impl ServerImpl {
         };
         let present: Vec<u64> = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
             membership
                 .voter_ids()
-                .chain(membership.learner_ids())
+                .chain(membership.non_write_voter_ids())
                 .collect()
         };
         let me = topology.node_id;
@@ -19865,10 +19862,8 @@ impl ServerImpl {
         // leaderless window here would let the recovery tick's legacy path
         // self-promote a FRESH single-voter group at a term that ties the
         // incumbent's (the two-lineage split this hand-off exists to avoid; #53).
-        if let Some(part) = self.raft.get(partition)
-            && let Err(e) = part.raft.trigger().elect().await
-        {
-            tracing::warn!(partition, "hand-off: could not trigger election: {e}");
+        if let Some(part) = self.raft.get(partition) {
+            part.trigger_election();
         }
         tracing::info!(
             partition,
@@ -20506,8 +20501,11 @@ impl ServerImpl {
                 .as_ref()
                 .is_some_and(|old| old.same_lifecycle(&current));
             if !already_held {
-                match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, current.lifecycle_exclusive())
-                    .await
+                match crate::store_read::within(
+                    ENGINE_HEALTH_PROBE_BOUND,
+                    current.lifecycle_exclusive(),
+                )
+                .await
                 {
                     Ok(guard) => guards.push(guard),
                     Err(_) => {
@@ -20565,7 +20563,7 @@ impl ServerImpl {
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
-        let fenced = match tokio::time::timeout(
+        let fenced = match crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
@@ -20677,7 +20675,7 @@ impl ServerImpl {
         // journal's writer/exporter/seg wiring is preserved by the swap because
         // only the `engine` field is replaced (see `Journal::replace_engine`).
         // BOUNDED: a wedged actor must not hang the serial recovery pass.
-        let swapped = tokio::time::timeout(
+        let swapped = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 journal.replace_engine(rebuilt);
@@ -20778,7 +20776,7 @@ impl ServerImpl {
                 "partition {p} is not locally owned; cannot rebuild it from durable state"
             ))
         })?;
-        let (seg, varstore) = match tokio::time::timeout(
+        let (seg, varstore) = match crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| (journal.seg_shared(), journal.varstore())),
         )
@@ -20799,7 +20797,7 @@ impl ServerImpl {
         };
         let _permit = match seg.as_ref() {
             Some(seg) => Some(
-                tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, seg.checkpoint_permit())
+                crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, seg.checkpoint_permit())
                     .await
                     .map_err(|_| {
                         std::io::Error::other(format!(
@@ -21090,7 +21088,7 @@ impl ServerImpl {
         let peer_leads = self
             .raft
             .get(p)
-            .and_then(|old| old.raft.metrics().borrow().current_leader)
+            .and_then(|old| crate::raft::named_leader(&old.raft.metrics().borrow_watched()))
             .map(|l| l != me)
             .unwrap_or(false);
         // #4303 review: a resumed log keeps the hand-off registration of the
@@ -21396,7 +21394,7 @@ impl ServerImpl {
         if !owner.is_alive() {
             return None;
         }
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             owner.try_with(|journal| deployment_replication_events(journal)),
         )
@@ -22006,7 +22004,7 @@ impl ServerImpl {
         self.raft.get(p).is_some_and(|part| {
             // A staged observer lineage (#3590) is not served yet.
             !part.proposals_held()
-                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && part.current_leader() == Some(u64::from(topology.node_id))
                 && node_may_serve_led_partition(
                     topology.is_local_observer(),
                     self.current_app_epoch(p),
@@ -22035,7 +22033,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.current_leader())
             .or_else(|| {
                 self.promotion_epoch
                     .lock()
@@ -22064,7 +22062,7 @@ impl ServerImpl {
     fn leads_published_manual_promotion(&self, p: u64) -> bool {
         let me = u64::from(self.engine.topology().node_id);
         self.raft.get(p).is_some_and(|part| {
-            part.raft.metrics().borrow().current_leader == Some(me)
+            part.current_leader() == Some(me)
                 && published_manual_promotion(
                     self.engine.topology().is_local_observer(),
                     self.current_app_epoch(p),
@@ -22222,7 +22220,7 @@ impl ServerImpl {
         Arc<nano_server_runtime::deepthi::LifecycleShared>,
     )> {
         let handle = self.engine_handle_for(p)?;
-        let guard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+        let guard = crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
             .await
             .ok()?;
         let current = self
@@ -22574,7 +22572,7 @@ impl ServerImpl {
                 Some(h) => h,
                 None => continue,
             };
-            let (low_water, projected) = match tokio::time::timeout(
+            let (low_water, projected) = match crate::store_read::within(
                 std::time::Duration::from_millis(200),
                 handle.try_with(move |journal| {
                     let projected = journal
@@ -22809,7 +22807,7 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(0) else {
             return Ok(());
         };
-        let latched = tokio::time::timeout(
+        let latched = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| journal.engine().deployment_install_staging_ever_used()),
         )
@@ -23027,8 +23025,8 @@ impl ServerImpl {
         let me = self.engine.topology().node_id as u64;
         self.raft.get(0).and_then(|part| {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
-            (m.current_leader == Some(me)).then_some(m.current_term)
+            let m = metrics.borrow_watched();
+            (crate::raft::named_leader(&m) == Some(me)).then_some(m.current_term)
         })
     }
 
@@ -23053,7 +23051,8 @@ impl ServerImpl {
             return false;
         };
         matches!(
-            tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable()).await,
+            crate::store_read::within(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
+                .await,
             Ok(Ok(_))
         )
     }
@@ -23202,7 +23201,7 @@ impl ServerImpl {
                     .try_with(move |journal| journal.install_deployment(&events).is_ok())
                     .await
             };
-            match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, install).await {
+            match crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, install).await {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
                     return Err(format!("partition {p} refused the repaired identity"));
@@ -23323,7 +23322,7 @@ impl ServerImpl {
         // review): if partition 0's writer died during `Initialize`, its live
         // state may hold identity that never persisted, and distributing it
         // would let bootstrap exit on state partition 0 can lose on restart.
-        let Some((events, barrier)) = tokio::time::timeout(
+        let Some((events, barrier)) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| (deployment_replication_events(journal), journal.barrier())),
         )
@@ -23336,7 +23335,7 @@ impl ServerImpl {
             );
         };
         if !matches!(
-            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
+            crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
             Ok(true)
         ) {
             return Err(
@@ -23368,7 +23367,7 @@ impl ServerImpl {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            let read = tokio::time::timeout(
+            let read = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     (
@@ -23424,7 +23423,7 @@ impl ServerImpl {
         if !handle.is_alive() {
             return ReconcileOutcome::BarrierFailed;
         }
-        let Some(events) = tokio::time::timeout(
+        let Some(events) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| deployment_replication_events(journal)),
         )
@@ -23570,7 +23569,7 @@ impl ServerImpl {
         // #3480: each ready cleanup with the `operationReference` persisted
         // with its deferral, so the batch and the completion carry it on
         // whichever leader runs them, across a restart or leader change.
-        let ready: Vec<(Key, Option<i64>)> = tokio::time::timeout(
+        let ready: Vec<(Key, Option<i64>)> = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -23723,7 +23722,7 @@ impl ServerImpl {
         resource_key: Key,
         operation_reference: Option<i64>,
     ) -> bool {
-        let proposal = tokio::time::timeout(
+        let proposal = crate::store_read::within(
             self.resource_deletion_proposal_limit,
             self.apply_partition_command_durable_ref(
                 nanobpmn_engine_core::compose_key(0, 0),
@@ -23777,7 +23776,7 @@ impl ServerImpl {
             if !handle.is_alive() {
                 continue;
             }
-            let drained: Vec<Key> = tokio::time::timeout(
+            let drained: Vec<Key> = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     let state = journal.engine().state();
@@ -23797,7 +23796,7 @@ impl ServerImpl {
                 // Bounded, so a lost quorum on one partition cannot stall
                 // the others; finalize is idempotent, so an unknown outcome
                 // is simply retried next tick.
-                let proposal = tokio::time::timeout(
+                let proposal = crate::store_read::within(
                     self.resource_deletion_proposal_limit,
                     self.apply_partition_command_durable_ref(
                         nanobpmn_engine_core::compose_key(p, 0),
@@ -24128,7 +24127,7 @@ impl ServerImpl {
             return (false, Vec::new());
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             return (false, Vec::new());
         }
         let Some(handle) = self.engine_handle_for(p) else {
@@ -24316,7 +24315,7 @@ impl ServerImpl {
                 .await;
         // Leadership re-read after the gate's await: a node deposed meanwhile
         // must not propose.
-        let still_leader = part.raft.metrics().borrow().current_leader == Some(node_id);
+        let still_leader = part.current_leader() == Some(node_id);
         if enforcement_policy_fence_proposal_due(
             still_leader,
             policy_required,
@@ -24709,10 +24708,7 @@ impl ServerImpl {
     /// falcon stream path the same spread, but leader-aware.
     fn stream_leader_placement(&self) -> Option<u32> {
         let p = self.engine.next_create_partition()?;
-        let leader = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let leader = self.raft.get(p).and_then(|part| part.current_leader());
         // Same kernel as the REST path ([`Self::create_target_of`]). The stream path
         // deliberately passes no static-owner fallback: its forward needs a node
         // that leads, so an unknown leader (mid-election) creates locally among the
@@ -25009,7 +25005,7 @@ impl ServerImpl {
             .find_map(|p| {
                 self.raft
                     .get(p)
-                    .and_then(|part| part.raft.metrics().borrow().current_leader)
+                    .and_then(|part| part.current_leader())
                     .filter(|l| *l != node_id)
             })
             .map(|l| l as u32)
@@ -25187,7 +25183,7 @@ impl ServerImpl {
             return Err((status, message, None));
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("leader_reject");
             }
@@ -26467,7 +26463,7 @@ impl ServerImpl {
         // The shared deadline wraps the whole fence too: the fence's own
         // per-partition timeout restarts for each owned partition, so on its
         // own it would let N slow partitions add up past the deadline.
-        tokio::time::timeout_at(
+        crate::store_read::within_at(
             deadline,
             self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT),
         )
@@ -26480,7 +26476,7 @@ impl ServerImpl {
             )
         })?
         .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
-        tokio::time::timeout_at(deadline, self.engine.usage_totals(start, end))
+        crate::store_read::within_at(deadline, self.engine.usage_totals(start, end))
             .await
             .map_err(|_| {
                 (
@@ -28545,11 +28541,6 @@ fn follower_fence_lineage_holds(
     same_live_group && local_before == local_after && leader == local_before
 }
 
-/// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
-/// the core has shut down or its main loop failed, because a stopped core keeps
-/// its last `current_leader` (openraft's shutdown path updates only `state` and
-/// `running_state`), so reading `current_leader` alone would report a dead
-/// group as led (#2925 review).
 /// The read index and the answering leader's lineage of a `RaftReadIndex`
 /// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
 /// "epoch": e, "promoter": p}`. `None` for any other shape (including a missing lineage),
@@ -28579,13 +28570,6 @@ pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde
         "epoch": lineage.epoch,
         "promoter": lineage.promoter,
     })
-}
-
-fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
-    if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
-        return None;
-    }
-    m.current_leader
 }
 
 /// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
@@ -29089,7 +29073,7 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let led = server
             .raft_registry()
             .get(p)
-            .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
+            .is_some_and(|part| part.current_leader() == Some(node_id));
         let read = move |journal: &mut Journal| {
             let journaled = journal.seg_shared().and_then(|shared| {
                 let total = shared.per_partition_total.get(p as usize)?;
@@ -29147,9 +29131,7 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     for p in 0..num_partitions {
         let owner = topology.owner_of(p);
         let part = server.raft_registry().get(p);
-        let live_leader = part
-            .as_ref()
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let live_leader = part.as_ref().and_then(|part| part.current_leader());
         if owner == me {
             c.owned += 1;
             match live_leader {
@@ -29282,11 +29264,11 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
         };
         let (last_applied, last_log, is_leader) = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             (
                 m.last_applied.map(|l| l.index).unwrap_or(0),
                 m.last_log_index.unwrap_or(0),
-                m.current_leader == Some(m.id),
+                crate::raft::named_leader(&m) == Some(m.id),
             )
         };
         let committed = if is_leader && tokio::time::Instant::now() < deadline {
@@ -29294,10 +29276,10 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             // core (the stalled-replica case these gauges expose) must never
             // block the whole scrape. On timeout, an expired deadline or Fatal
             // we emit no `committed` row; applied/log rows are always kept.
-            tokio::time::timeout_at(
+            crate::store_read::within_at(
                 deadline,
                 part.raft
-                    .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+                    .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0)),
             )
             .await
             .ok()
@@ -29409,7 +29391,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // than being cancelled and discarding its progress (strict mode off has no
     // other refresher).
     let refresher = server.clone();
-    let _ = tokio::time::timeout(
+    let _ = crate::store_read::within(
         ENFORCEMENT_METRICS_REFRESH_BOUND,
         nano_server_storage::caller_scope::spawn(async move {
             refresher.refresh_engine_enforcement_effective().await
@@ -33033,7 +33015,7 @@ async fn async_main() {
                         // (otherwise one transient failure strands the partition
                         // until the next process restart — issue #53 review).
                         if alarmed.insert(pid) {
-                            let m = part.raft.metrics().borrow().clone();
+                            let m = part.raft.metrics().borrow_watched().clone();
                             let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
                             let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
                             tracing::error!(
@@ -33682,10 +33664,7 @@ async fn async_main() {
             // snapshot install (matched 0 ⇒ lag ≈ head). `NANOBPMN_RECOVERY_CATCHUP_LAG`
             // overrides the derived value.
             let catchup_lag_threshold: u64 = {
-                let retain = std::env::var("NANOBPMN_RAFT_LAGGING_RETAIN")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(400_000);
+                let retain = nano_server_raft::raft::lagging_retain_entries();
                 let derived = (retain / 20).max(20_000);
                 std::env::var("NANOBPMN_RECOVERY_CATCHUP_LAG")
                     .ok()
@@ -34452,7 +34431,7 @@ async fn async_main() {
             nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
             nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
             nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
-                tokio::time::timeout(
+                crate::store_read::within(
                     std::time::Duration::from_secs(2),
                     tokio::net::TcpStream::connect(loopback),
                 )

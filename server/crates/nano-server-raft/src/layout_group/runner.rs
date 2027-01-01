@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use nano_server_runtime::cluster_layout::MemberRole;
 use nano_server_runtime::layout_change::GrowStep;
-use openraft::{BasicNode, LogId};
+use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,7 +20,8 @@ use super::{
     ClusterLayout, Copies, GROWN_VOTERS, GenesisMember, Hello, LayoutChange, LayoutEntry,
     LayoutGroup, LayoutRaft, LayoutRequest, PROPOSE_TIMEOUT, StartedStep, Waiting, to_wire,
 };
-use crate::raft::NodeId;
+use crate::oraft::LogId;
+use crate::raft::{NodeId, named_leader, retry_while_leader_log_uncommitted};
 use crate::raft_net::BoxFuture;
 
 /// How long the runner waits for a partition's leader. A new follower may need
@@ -59,7 +61,7 @@ async fn debug_park(point: &str, step: GrowStep) {
 #[serde(rename_all = "camelCase")]
 pub struct PartitionView {
     /// The membership entry in effect.
-    pub entry: LogId<NodeId>,
+    pub entry: LogId,
     /// One set, or two while the membership is joint.
     pub voters: Vec<BTreeSet<u32>>,
     pub learners: BTreeSet<u32>,
@@ -110,7 +112,7 @@ pub trait PartitionMembers: Send + Sync + 'static {
         &self,
         partition: u64,
         step: PartitionStep,
-        expected: LogId<NodeId>,
+        expected: LogId,
     ) -> BoxFuture<'_, Result<(), String>>;
 
     /// Whether this member's searchable copy of `partition` is complete.
@@ -153,7 +155,7 @@ impl LayoutGroup {
         // one would only grow the log.
         let pending = {
             let metrics = raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             m.last_log_index != m.last_applied.map(|id| id.index)
         };
         if pending {
@@ -176,7 +178,7 @@ impl LayoutGroup {
         // A runner that stopped half-way, cancelled or not, left two voter sets.
         let joint = {
             let metrics = raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let sets = m.membership_config.membership().get_joint_config().clone();
             (sets.len() > 1).then(|| sets.last().cloned().unwrap_or_default())
         };
@@ -291,7 +293,7 @@ impl LayoutGroup {
         raft: &LayoutRaft,
         change: &LayoutChange,
         step: GrowStep,
-        expected: Option<LogId<NodeId>>,
+        expected: Option<LogId>,
     ) -> Result<(), String> {
         let started = StartedStep { step, expected };
         if change.started == Some(started) {
@@ -397,11 +399,13 @@ impl LayoutGroup {
         let node = NodeId::from(id);
         let known = {
             let metrics = raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             m.membership_config.membership().get_node(&node).is_some()
         };
         if !known {
-            let add = raft.add_learner(node, BasicNode::default(), false);
+            let add = retry_while_leader_log_uncommitted(|| {
+                raft.add_learner(node, BasicNode::default(), false)
+            });
             tokio::time::timeout(PROPOSE_TIMEOUT, add)
                 .await
                 .map_err(|_| "the layout group has no quorum".to_string())?
@@ -415,13 +419,15 @@ impl LayoutGroup {
     async fn vote_layout(&self, raft: &LayoutRaft, voters: BTreeSet<NodeId>) -> Result<(), String> {
         let done = {
             let metrics = raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             *m.membership_config.membership().get_joint_config() == [voters.clone()]
         };
         if done {
             return Ok(());
         }
-        tokio::time::timeout(PROPOSE_TIMEOUT, raft.change_membership(voters, true))
+        let change =
+            retry_while_leader_log_uncommitted(|| raft.change_membership(voters.clone(), true));
+        tokio::time::timeout(PROPOSE_TIMEOUT, change)
             .await
             .map_err(|_| "the layout group has no quorum".to_string())?
             .map(|_| ())
@@ -477,7 +483,7 @@ impl LayoutGroup {
         &self,
         partition: usize,
         step: PartitionStep,
-        expected: LogId<NodeId>,
+        expected: LogId,
     ) -> Result<(), String> {
         let views = self.views(partition).await;
         let leader = views.keys().next();
@@ -494,7 +500,7 @@ impl LayoutGroup {
     /// after that. Only the leader of the layout group does it.
     pub async fn request(&self, what: ChangeRequest) -> Result<(), String> {
         let raft = self.raft.get().ok_or("the layout group is not formed")?;
-        let leader = raft.metrics().borrow().current_leader;
+        let leader = named_leader(&raft.metrics().borrow_watched());
         if leader != Some(self.member().into()) {
             return Err(match leader {
                 Some(id) => format!("member {id} leads the layout group; ask it"),
@@ -529,7 +535,7 @@ pub enum ChangeRequest {
 /// Whether member `id` has the whole layout log now.
 fn has_layout_log(raft: &LayoutRaft, id: u32) -> Result<(), String> {
     let metrics = raft.metrics();
-    let m = metrics.borrow();
+    let m = metrics.borrow_watched();
     let matched = m
         .replication
         .as_ref()

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nano_falcon_protocol::LineageSeal;
+use openraft::async_runtime::WatchReceiver as _;
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
@@ -53,6 +54,14 @@ pub(crate) struct LineageState {
     /// What the lineage gave up that this node's receiver was built for: a
     /// promotion of this node continues it.
     followed_gave_up: Mutex<HashMap<u64, FollowedLoss>>,
+    /// The last epoch a returning voter reserved for each partition this
+    /// promoted observer hands back (#5244).
+    pub(crate) hand_back_reservations:
+        Mutex<HashMap<u64, crate::observer_hand_back::HandBackReservation>>,
+    /// The promotion epoch this observer gave up for each partition whose
+    /// committed membership showed that the vote moved to a voter (#5244).
+    /// Written and read with the promotion register's lock held, taken first.
+    pub(crate) moved_votes: Mutex<HashMap<u64, u64>>,
     /// Promotions from their reservation until their lineage is durable.
     promotions: Mutex<HashMap<u64, Promotion>>,
     /// The epoch each led lineage is durably stamped with.
@@ -487,7 +496,7 @@ impl ServerImpl {
     }
 
     /// The history that ends at entry `last` of the hosted member of `p`.
-    fn history_through(&self, p: u64, last: openraft::LogId<u64>) -> History {
+    fn history_through(&self, p: u64, last: crate::oraft::LogId) -> History {
         History {
             epoch: self.lineage_epoch(p).unwrap_or(0),
             term: last.leader_id.term,
@@ -499,7 +508,13 @@ impl ServerImpl {
     /// for a member that leads or applied its log: any other one may have
     /// received more ([`Self::received_history`]).
     fn applied_history(&self, p: u64) -> Option<History> {
-        let applied = self.raft.get(p)?.raft.metrics().borrow().last_applied?;
+        let applied = self
+            .raft
+            .get(p)?
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied?;
         Some(self.history_through(p, applied))
     }
 
@@ -715,7 +730,8 @@ impl ServerImpl {
     }
 
     async fn ask_lineage(&self, node: u32, seal: Option<LineageSeal>) -> LineageAnswer {
-        let Ok(Ok(link)) = tokio::time::timeout(REPORT_BUDGET, self.peers.raft_link(node)).await
+        let Ok(Ok(link)) =
+            crate::store_read::within(REPORT_BUDGET, self.peers.raft_link(node)).await
         else {
             return LineageAnswer::Unreachable;
         };
@@ -723,7 +739,8 @@ impl ServerImpl {
             return LineageAnswer::Legacy;
         }
         let answer =
-            tokio::time::timeout(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal)).await;
+            crate::store_read::within(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal))
+                .await;
         let report = match answer {
             Ok(Ok(answer)) if answer.status == 200 => answer
                 .body
@@ -1047,7 +1064,7 @@ impl ServerImpl {
         if !part.has_durable_log() {
             return Ok(locked(&self.lineage.disk).contains_key(&p));
         }
-        let metrics = part.raft.metrics().borrow().clone();
+        let metrics = part.raft.metrics().borrow_watched().clone();
         let (term, index) = match (metrics.last_applied, metrics.last_log_index) {
             (Some(applied), _) => (applied.leader_id.term, applied.index),
             // It resumed its log and did not apply it yet.
@@ -1093,7 +1110,7 @@ impl ServerImpl {
         let votes = part
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
@@ -1205,7 +1222,7 @@ impl ServerImpl {
             let leader = self
                 .raft
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader)
+                .and_then(|part| crate::raft::named_leader(&part.raft.metrics().borrow_watched()))
                 .and_then(|leader| u32::try_from(leader).ok());
             let (Some(node), Some(copy)) = (leader, self.applied_history(p)) else {
                 continue;
@@ -1916,7 +1933,7 @@ impl ServerImpl {
         let Some(member) = self.raft.get(p) else {
             return;
         };
-        let current = member.raft.metrics().borrow().current_leader;
+        let current = crate::raft::named_leader(&member.raft.metrics().borrow_watched());
         let outdated = locked(&self.lineage.followed_gave_up)
             .get(&p)
             .is_some_and(|f| view.asked.is_some_and(|asked| asked < f.since));
@@ -2465,7 +2482,12 @@ impl ServerImpl {
         }
         // The snapshot must be this member's: a member on a volatile log has
         // none of its own in the directory.
-        let live = part.raft.metrics().borrow().snapshot.map(|id| id.index);
+        let live = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|id| id.index);
         #[cfg(test)]
         let injected = self
             .rebuild_depth_probe

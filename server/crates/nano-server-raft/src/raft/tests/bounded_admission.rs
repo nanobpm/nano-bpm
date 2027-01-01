@@ -348,7 +348,7 @@ impl Race {
         let mut report = format!("seed {}: {what}\n", self.seed);
         {
             let metrics = self.part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let _ = writeln!(
                 report,
                 "raft: {:?} in term {}, leader {:?}, last log {:?}, applied {:?}, running {:?}; \
@@ -539,7 +539,7 @@ async fn a_single_voter_leads_when_its_bootstrap_returns() {
         let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine)
             .await
             .expect("bootstrap");
-        let leader = part.raft.metrics().borrow().current_leader;
+        let leader = part.raft.metrics().borrow_watched().current_leader;
         assert_eq!(leader, Some(0), "round {round}: leaderless after bootstrap");
         part.raft.shutdown().await.expect("shutdown");
     }

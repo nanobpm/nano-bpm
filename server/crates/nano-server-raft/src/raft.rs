@@ -58,25 +58,26 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of, journaled_index};
 use nano_server_storage::durable_fs::{FileIdentity, ensure_path_names_handle};
 use nanobpmn_engine_core::{Command, Event};
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{ClientWriteError, RaftError};
 use openraft::storage::{
-    LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftStateMachine, Snapshot,
+    EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftStateMachine,
 };
-use openraft::{
-    BasicNode, Config, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, Membership,
-    OptionalSend, RaftSnapshotBuilder, SnapshotMeta, StorageError, StorageIOError,
-    StoredMembership, Vote,
-};
+use openraft::{BasicNode, Config, ErrorSubject, ErrorVerb, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::{DeepthiHandle, LifecycleExclusive, LifecycleShared, SnapshotPublishGuard};
 use crate::journal::Journal;
+use crate::oraft::{
+    Entry, EntryPayload, LogId, Membership, Snapshot, SnapshotMeta, StorageError, StoredMembership,
+    Vote, err_source,
+};
 use crate::raft_net::{NullTransport, PartitionNetwork, RaftTransport, SnapshotSendProgress};
 
 /// Raft node id. We key the cluster by the topology's `node_id` (a `u32`),
@@ -88,14 +89,24 @@ openraft::declare_raft_types!(
     pub RaftConfig:
         D = ReplicatedBatch,
         R = ReplicatedResponse,
-        SnapshotData = SnapshotFile,
+        NodeId = NodeId,
+        Node = BasicNode,
+        AsyncRuntime = TaskRuntime,
 );
+
+#[cfg(any(test, feature = "test-hooks"))]
+type TaskRuntime = abort_runtime::AbortOnPanicRuntime;
+#[cfg(not(any(test, feature = "test-hooks")))]
+type TaskRuntime = openraft::TokioRuntime;
 
 /// Tracing target for every event emitted by the `raft` submodules: the
 /// pre-split module path, so alerts/filters keyed on
 /// `nano_server_raft::raft` keep matching after the module split.
 const LOG_TARGET: &str = module_path!();
 
+#[cfg(any(test, feature = "test-hooks"))]
+mod abort_runtime;
+pub(crate) mod append_timeouts;
 mod batch;
 mod batcher;
 mod caller_gate;
@@ -104,16 +115,22 @@ mod command;
 mod debug_cut;
 mod debug_stall;
 mod digest_ledger;
+mod discarded_write;
+mod election;
 mod event_disposal;
 mod first_copy;
 mod halt;
 mod inbound;
 mod install;
+mod level_purge;
+mod live_leader;
 mod mem_log;
 mod orphan;
 mod partition;
 mod read_index;
 mod registry;
+pub(crate) mod replayed_vote;
+mod snapshot_cadence;
 mod snapshot_files;
 mod state_machine;
 mod tuning;
@@ -135,11 +152,17 @@ pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
 pub use inbound::MAX_OUTSTANDING_INBOUND_RPCS;
 pub use install::*;
+pub use level_purge::LevelPurge;
+pub use live_leader::{named_leader, running_leader};
 pub use mem_log::*;
 use orphan::*;
 pub use partition::*;
 pub use read_index::MAX_OUTSTANDING_READ_INDEX_CHECKS;
 pub use registry::*;
+use snapshot_cadence::spawn_snapshot_cadence;
+pub use snapshot_cadence::{
+    set_snapshot_logs_multiplier_permille, snapshot_logs_multiplier_permille,
+};
 pub use snapshot_files::*;
 pub use state_machine::*;
 pub use tuning::*;
@@ -230,6 +253,19 @@ mod snapshot_ptr_format_compat_tests {
             assert_eq!(serde_json::to_string(&decoded).unwrap(), golden);
         }
     }
+
+    /// openraft 0.10 has no `SnapshotMeta::snapshot_id` (#3399): the id the
+    /// pointer still records keeps the pre-0.10 `<term>-<node>-<index>` shape.
+    #[test]
+    fn written_snapshot_id_keeps_the_pre_0_10_shape() {
+        let decoded: PersistedSnapshotPtr = serde_json::from_str(PTR).unwrap();
+        let meta = SnapshotMeta {
+            last_log_id: decoded.last_log_id,
+            last_membership: decoded.last_membership,
+        };
+        assert_eq!(snapshot_id_of(&meta), "3-2-77");
+        assert_eq!(snapshot_id_of(&SnapshotMeta::default()), "--");
+    }
 }
 
 /// The leader commit an AppendEntries proves (#3723): only one Raft accepted
@@ -241,8 +277,8 @@ fn accepted_leader_commit<T>(
 ) -> Option<T> {
     match resp {
         crate::raft_net::RaftRpcResponse::AppendEntries(
-            openraft::raft::AppendEntriesResponse::Success
-            | openraft::raft::AppendEntriesResponse::PartialSuccess(_),
+            crate::raft_net::AppendEntriesResponse::Success
+            | crate::raft_net::AppendEntriesResponse::PartialSuccess(_),
         ) => leader_commit,
         _ => None,
     }
@@ -274,10 +310,68 @@ fn awaiting_leader_state(
 }
 
 #[cfg(test)]
-mod awaiting_leader_state_tests {
-    use openraft::raft::AppendEntriesResponse;
+mod leader_log_retry_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
 
+    use openraft::LogId;
+    use openraft::error::{ChangeMembershipError, ClientWriteError, ForwardToLeader, RaftError};
+    use openraft::errors::UncommittedLeaderLog;
+
+    use super::*;
+
+    fn uncommitted() -> RaftError<RaftConfig, ClientWriteError<RaftConfig>> {
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(
+            ChangeMembershipError::UncommittedLeaderLog(UncommittedLeaderLog {
+                committed: None,
+                leader_log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
+            }),
+        ))
+    }
+
+    #[test]
+    fn classifies_only_uncommitted_leader_log() {
+        assert!(is_uncommitted_leader_log(&uncommitted()));
+        let fwd = ClientWriteError::ForwardToLeader(ForwardToLeader::empty());
+        let fwd = RaftError::<RaftConfig, _>::APIError(fwd);
+        assert!(!is_uncommitted_leader_log(&fwd));
+    }
+
+    /// A membership change proposed before a new leader commits its blank log
+    /// (openraft 0.10 rejects it) succeeds once the log commits, instead of
+    /// failing the caller.
+    #[tokio::test]
+    async fn retries_until_the_leader_log_commits() {
+        let calls = AtomicU32::new(0);
+        let r = retry_while_leader_log_uncommitted(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move { if n < 3 { Err(uncommitted()) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(r.ok(), Some(3));
+    }
+
+    /// Any other error is returned at once, not retried.
+    #[tokio::test]
+    async fn does_not_retry_other_errors() {
+        let calls = AtomicU32::new(0);
+        let r = retry_while_leader_log_uncommitted::<RaftConfig, (), _, _>(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(
+                    ForwardToLeader::empty(),
+                )))
+            }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod awaiting_leader_state_tests {
     use super::{accepted_leader_commit, awaiting_leader_state};
+    use crate::raft_net::AppendEntriesResponse;
     use crate::raft_net::RaftRpcResponse;
 
     #[test]
@@ -339,7 +433,9 @@ mod awaiting_leader_state_tests {
         assert_eq!(
             accepted_leader_commit(
                 Some(9),
-                &ae(AppendEntriesResponse::HigherVote(openraft::Vote::default()))
+                &ae(AppendEntriesResponse::HigherVote(crate::oraft::Vote::new(
+                    1, 0
+                )))
             ),
             None
         );

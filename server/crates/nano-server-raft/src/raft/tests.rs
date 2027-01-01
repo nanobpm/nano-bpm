@@ -18,6 +18,8 @@ mod large_append;
 mod large_events;
 /// #4497: a gap in the durable log is never applied across.
 mod log_gap;
+/// #4156: a member that lost its log and vote, but not its engine journal.
+mod lost_vote;
 /// #4603: a voter's projection across a restart of the whole group.
 mod voter_restart;
 
@@ -32,8 +34,19 @@ mod reelect_three_voters;
 mod repeated_elect;
 #[path = "tests/replayed_sole_voter.rs"]
 mod replayed_sole_voter;
+/// #4156: a former leader restarts while another member leads.
+mod restarted_leader;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
+
+/// #3406: an old term's entry sent with a later term's commit (openraft#2245).
+mod stale_stream_commit;
+
+/// #3675: the app-side snapshot sender across real Raft groups.
+mod snapshot_transfer;
+
+/// #3404: the P3 interim log-retention window on a real openraft group.
+mod log_retention;
 
 use nanobpmn_engine_core::ProcessBuilder;
 
@@ -2000,18 +2013,32 @@ fn engine_error_status_for_command_preserves_complete_job_adhoc_contract() {
 }
 
 #[test]
+fn only_a_lease_expired_forward_is_retried_on_the_same_node() {
+    use openraft::errors::{ForwardReason, ForwardToLeader};
+    let lease: RaftError<RaftConfig, ClientWriteError<RaftConfig>> =
+        RaftError::APIError(ClientWriteError::ForwardToLeader(
+            ForwardToLeader::empty().with_reason(ForwardReason::LeaseExpired),
+        ));
+    assert!(is_lease_expired(&lease));
+    let redirect: RaftError<RaftConfig, ClientWriteError<RaftConfig>> =
+        RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+    assert!(!is_lease_expired(&redirect));
+}
+
+#[test]
 fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
     // #1306: a non-leader `client_write` surfaces openraft's `ForwardToLeader`,
     // which `from_client_write` must classify as the retryable
     // `ProposeError::Leader` (→ HTTP 503) — not collapse to `Other` (→ 500).
     // This guards the classification the forwarded-503 contract relies on.
-    use openraft::error::{ClientWriteError, ForwardToLeader, RaftError};
+    use openraft::errors::{ClientWriteError, ForwardToLeader, RaftError};
 
     let fwd = RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader {
         leader_id: Some(2),
         leader_node: Some(BasicNode {
             addr: "127.0.0.1:9002".into(),
         }),
+        reason: Default::default(),
     }));
     assert!(
         matches!(ProposeError::from_client_write(fwd), ProposeError::Leader),
@@ -2019,12 +2046,13 @@ fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
     );
 
     // A leadership hint with no known leader is still a leadership race.
-    let fwd_no_leader = RaftError::APIError(
-        ClientWriteError::<NodeId, BasicNode>::ForwardToLeader(ForwardToLeader {
+    let fwd_no_leader = RaftError::APIError(ClientWriteError::<RaftConfig>::ForwardToLeader(
+        ForwardToLeader {
             leader_id: None,
             leader_node: None,
-        }),
-    );
+            reason: Default::default(),
+        },
+    ));
     assert!(
         matches!(
             ProposeError::from_client_write(fwd_no_leader),
@@ -2035,8 +2063,8 @@ fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
 
     // A non-leader fatal error (a change-membership conflict) is NOT a
     // leadership race: it must fall to `Other`, not be mislabeled retryable.
-    use openraft::error::{ChangeMembershipError, InProgress};
-    let fatal = RaftError::APIError(ClientWriteError::<NodeId, BasicNode>::from(
+    use openraft::errors::{ChangeMembershipError, InProgress};
+    let fatal = RaftError::APIError(ClientWriteError::<RaftConfig>::from(
         ChangeMembershipError::InProgress(InProgress {
             committed: None,
             membership_log_id: None,
@@ -2049,6 +2077,52 @@ fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
         ),
         "a non-ForwardToLeader error must classify as Other, not Leader"
     );
+}
+
+/// #3404 review: the governor reads the (log-scanning) tail bytes only when
+/// they can change the decision, and the precheck agrees with `should_compact`
+/// whenever it answers on its own.
+#[test]
+fn compaction_precheck_scans_only_when_the_tail_bytes_can_decide() {
+    use super::registry::{CompactionPrecheck as P, compaction_precheck};
+    let t = 1_000;
+    // Fully snapshotted: skip, whatever the bytes or quiescence.
+    assert_eq!(
+        compaction_precheck(100, 100, i64::MAX, t, Some(100)),
+        P::Skip
+    );
+    // Quiescent with a tail: trigger without scanning.
+    assert_eq!(compaction_precheck(200, 100, 0, t, Some(200)), P::Trigger);
+    // Byte trigger disabled: no scan.
+    assert_eq!(
+        compaction_precheck(200, 100, i64::MAX, 0, Some(150)),
+        P::Skip
+    );
+    // Whole live log under the threshold: the tail cannot reach it, no scan.
+    assert_eq!(compaction_precheck(200, 100, t - 1, t, Some(150)), P::Skip);
+    // Whole log at/over the threshold, not quiescent: scan the tail.
+    assert_eq!(compaction_precheck(200, 100, t, t, None), P::ReadTailBytes);
+    // Exhaustive agreement over a small grid: whenever the precheck answers,
+    // `should_compact` with any tail <= total gives the same answer.
+    for applied in 0..4u64 {
+        for snap in 0..4u64 {
+            for total in 0..4i64 {
+                for thresh in 0..4i64 {
+                    for prev in [None, Some(0), Some(1), Some(2), Some(3)] {
+                        let pre = compaction_precheck(applied, snap, total, thresh, prev);
+                        for tail in 0..=total {
+                            let full = should_compact(applied, snap, tail, thresh, prev);
+                            match pre {
+                                P::Skip => assert!(!full),
+                                P::Trigger => assert!(full),
+                                P::ReadTailBytes => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2335,9 +2409,9 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
 async fn publication_race_fixture() -> (
     Arc<PartitionStateMachine>,
     PathBuf,
-    SnapshotMeta<NodeId, BasicNode>,
+    SnapshotMeta,
     Arc<PartitionStateMachine>,
-    Box<SnapshotFile>,
+    SnapshotFile,
 ) {
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     engine
@@ -2607,9 +2681,8 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
     }
     let leader_bytes = std::fs::read(&donor_body).expect("read leader snapshot body");
     let leader_meta = SnapshotMeta {
-        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 7)),
+        last_log_id: Some(LogId::new(crate::oraft::leader_id(1, 1), 7)),
         last_membership: StoredMembership::default(),
-        snapshot_id: "leader-7".to_string(),
     };
 
     // Phase 1: a DURABLE replica applies an entry, detects a divergence,
@@ -2939,7 +3012,11 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
     members.insert(0, BasicNode::new("local-0"));
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(3_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -2948,6 +3025,16 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
         .propose(deploy_command(), 1_000)
         .await
         .expect("deploy");
+    // openraft 0.10 answers `client_write` from inside the apply stream,
+    // before the applied-index metric moves: wait for it to settle.
+    assert!(
+        wait_until(5_000, || {
+            let m = leader.raft.metrics().borrow_watched().clone();
+            m.last_applied.map(|l| l.index) == m.last_log_index
+        })
+        .await,
+        "the deploy is applied"
+    );
     let applied = leader.compaction_indices().0;
     assert!(applied > 0);
     let compacted = leader.compact_to_applied(5_000).await.expect("compact");
@@ -2956,7 +3043,7 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
         leader
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .purged
             .is_some_and(|p| p.index >= applied),
         "the log is purged through the applied index"
@@ -2975,7 +3062,7 @@ async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
         wait_until(10_000, || follower
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some_and(|s| s.index >= applied))
         .await,
@@ -3017,7 +3104,11 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
         .collect::<BTreeMap<_, _>>();
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(5_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected without the third voter"
@@ -3050,17 +3141,17 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
             .await
     });
     held_now.await.expect("the engine turn is held");
-    let term = leader.raft.metrics().borrow().current_term;
+    let term = leader.raft.metrics().borrow_watched().current_term;
     cluster.register(0, 1, follower.raft.clone());
     assert!(
         wait_until(10_000, || {
-            let m = follower.raft.metrics().borrow().clone();
+            let m = follower.raft.metrics().borrow_watched().clone();
             m.membership_config.voter_ids().any(|v| v == 1)
         })
         .await,
         "the follower accepted the snapshot and learned it is a voter: {:?}, leader {:?}",
-        follower.raft.metrics().borrow(),
-        leader.raft.metrics().borrow()
+        follower.raft.metrics().borrow_watched(),
+        leader.raft.metrics().borrow_watched()
     );
     // Several election timeouts (at most lease + 1 s each).
     tokio::time::sleep(std::time::Duration::from_secs(6)).await;
@@ -3068,13 +3159,13 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
         follower
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .is_none_or(|l| l.index < compacted),
         "the install is still held"
     );
     assert_eq!(
-        follower.raft.metrics().borrow().current_term,
+        follower.raft.metrics().borrow_watched().current_term,
         term,
         "the installing follower campaigned"
     );
@@ -3089,7 +3180,7 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
         .expect("stall the follower's core");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert_eq!(
-        follower.raft.metrics().borrow().current_term,
+        follower.raft.metrics().borrow_watched().current_term,
         term,
         "the installing follower campaigned after its core was descheduled"
     );
@@ -3103,7 +3194,7 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
         wait_until(10_000, || follower
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .is_some_and(|l| l.index >= compacted))
         .await,
@@ -3111,7 +3202,7 @@ async fn a_slow_snapshot_install_never_makes_the_follower_campaign() {
     );
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     for part in [&leader, &peer, &follower] {
-        let m = part.raft.metrics().borrow().clone();
+        let m = part.raft.metrics().borrow_watched().clone();
         assert_eq!(
             (m.current_term, m.current_leader),
             (term, Some(0)),
@@ -3144,7 +3235,11 @@ async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
     members.insert(0, BasicNode::new("local-0"));
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(3_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3153,6 +3248,16 @@ async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
         .propose(deploy_command(), 1_000)
         .await
         .expect("deploy");
+    // openraft 0.10 answers `client_write` from inside the apply stream,
+    // before the applied-index metric moves: wait for it to settle.
+    assert!(
+        wait_until(5_000, || {
+            let m = leader.raft.metrics().borrow_watched().clone();
+            m.last_applied.map(|l| l.index) == m.last_log_index
+        })
+        .await,
+        "the deploy is applied"
+    );
     let applied = leader.compaction_indices().0;
     leader.raft.trigger().snapshot().await.expect("snapshot");
     assert!(
@@ -3193,7 +3298,11 @@ async fn a_held_member_replicates_nothing_until_released() {
     members.insert(0, BasicNode::new("local-0"));
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(3_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3220,7 +3329,7 @@ async fn a_held_member_replicates_nothing_until_released() {
         !wait_until(1_000, || follower
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .is_some())
         .await,
@@ -3232,7 +3341,7 @@ async fn a_held_member_replicates_nothing_until_released() {
         wait_until(10_000, || follower
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some_and(|s| s.index >= applied))
         .await,
@@ -3256,7 +3365,11 @@ async fn compact_to_applied_is_not_lost_while_another_build_finishes() {
     let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(10_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3315,7 +3428,11 @@ async fn compact_to_applied_builds_again_after_an_older_capture_is_published() {
     let members = BTreeMap::from([(0, BasicNode::new("local-0"))]);
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(10_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(10_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3376,7 +3493,11 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
     members.insert(0, BasicNode::new("local-0"));
     first.initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || first.raft.metrics().borrow().current_leader
+        wait_until(3_000, || first
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3385,7 +3506,12 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
         .propose(deploy_command(), 1_000)
         .await
         .expect("deploy");
-    let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+    let last_log = first
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
     assert!(last_log > 0);
     first.raft.shutdown().await.ok();
     drop(first);
@@ -3409,7 +3535,7 @@ async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() 
         rebooted
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .purged
             .is_some_and(|p| p.index >= last_log),
         "the legacy log is purged, so no replica can replay it"
@@ -3439,7 +3565,11 @@ async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succ
     members.insert(0, BasicNode::new("local-0"));
     first.initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || first.raft.metrics().borrow().current_leader
+        wait_until(3_000, || first
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3462,21 +3592,26 @@ async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succ
     });
     let committed_before = first
         .raft
-        .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+        .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0))
         .await
         .expect("state");
     assert!(
         wait_until(3_000, || first
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .unwrap_or(0)
             > committed_before)
         .await,
         "an uncommitted suffix exists"
     );
-    let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+    let last_log = first
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0);
     change.abort();
     first.raft.shutdown().await.ok();
     drop(first);
@@ -3529,7 +3664,11 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     members.insert(0, BasicNode::new("local-0"));
     leader.initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+        wait_until(3_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "leader elected"
@@ -3541,7 +3680,7 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     let applied = leader
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .expect("leader applied");
     leader.raft.trigger().snapshot().await.expect("snapshot");
@@ -3549,7 +3688,7 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
         wait_until(5_000, || leader
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some_and(|s| s.index >= applied.index))
         .await,
@@ -3562,7 +3701,13 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
         .await
         .expect("purge");
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow().purged.is_some()).await,
+        wait_until(5_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .purged
+            .is_some())
+        .await,
         "leader log purged"
     );
 
@@ -3634,7 +3779,7 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
     let target = leader
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .expect("applied")
         .index;
@@ -3642,7 +3787,7 @@ async fn a_marked_partition_self_heals_from_the_leader_snapshot() {
         wait_until(5_000, || recovering
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .is_some_and(|l| l.index >= target))
         .await,
@@ -3899,8 +4044,7 @@ async fn an_older_build_never_regresses_a_newer_installed_snapshot() {
     let mut newer_meta = donor_meta.clone();
     // The donor build captured no applied log id (None); any Some(..) is
     // strictly newer than both it and the racing build's capture.
-    newer_meta.last_log_id = Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 100));
-    newer_meta.snapshot_id = format!("{}-newer", newer_meta.snapshot_id);
+    newer_meta.last_log_id = Some(LogId::new(crate::oraft::leader_id(1, 0), 100));
 
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let build_barrier = Arc::clone(&barrier);
@@ -4434,7 +4578,7 @@ async fn single_voter_replicates_and_applies_a_command() {
     );
 
     // The Raft metrics confirm this node is the leader of a committed log.
-    let metrics = part.raft.metrics().borrow().clone();
+    let metrics = part.raft.metrics().borrow_watched().clone();
     assert_eq!(metrics.current_leader, Some(0));
     assert!(
         metrics.last_applied.map(|l| l.index).unwrap_or(0) >= 2,
@@ -4909,13 +5053,12 @@ fn unique_log_dir(tag: &str) -> std::path::PathBuf {
 /// restored from it.
 #[tokio::test]
 async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it() {
-    use openraft::CommittedLeaderId;
     let snap_dir = unique_log_dir("snap-reboot").join("snapshots");
 
     // Boot 1: a state machine over an engine that has a deployed process.
     // Simulate an applied index (as openraft's `apply` would), then snapshot —
     // which writes the `.bin` AND the durable current-snapshot pointer.
-    let applied = LogId::new(CommittedLeaderId::new(1, 0), 42);
+    let applied = LogId::new(crate::oraft::leader_id(1, 0), 42);
     {
         let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         src.with(|j| {
@@ -4983,7 +5126,6 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
 /// adopts its applied index and reads the engine state back from its body.
 #[tokio::test]
 async fn an_installed_snapshot_is_read_back_after_a_restart() {
-    use openraft::CommittedLeaderId;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = DirGuard(unique_log_dir("4059-install-restart"));
     let snap_dir = dir.0.join("snapshots");
@@ -4993,7 +5135,7 @@ async fn an_installed_snapshot_is_read_back_after_a_restart() {
                 .expect("state machine"),
         )
     };
-    let applied = LogId::new(CommittedLeaderId::new(1, 0), 42);
+    let applied = LogId::new(crate::oraft::leader_id(1, 0), 42);
 
     // The leader's snapshot at index 42, as the bytes a transfer delivers.
     let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
@@ -5070,11 +5212,10 @@ async fn an_installed_snapshot_is_read_back_after_a_restart() {
 /// the range, and an empty/uncommitted dir are all NOT holes.
 #[tokio::test]
 async fn durable_log_purge_hole_detection_pins_the_boundary() {
-    use openraft::CommittedLeaderId;
     use openraft::storage::RaftLogStorage;
 
-    fn lid(index: u64) -> LogId<NodeId> {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+    fn lid(index: u64) -> LogId {
+        LogId::new(crate::oraft::leader_id(1, 0), index)
     }
 
     // Build a durable dir with the given committed/last_purged markers (via the
@@ -5105,7 +5246,6 @@ async fn durable_log_purge_hole_detection_pins_the_boundary() {
                 SnapshotMeta {
                     last_log_id: Some(lid(s)),
                     last_membership: StoredMembership::default(),
-                    snapshot_id: "test-snap".to_string(),
                 },
                 bin,
             );
@@ -5252,14 +5392,12 @@ async fn apply_entry(
     sm: &Arc<PartitionStateMachine>,
     index: u64,
     commands: Vec<ReplicatedCommand>,
-) -> Result<Vec<ReplicatedResponse>, StorageError<NodeId>> {
-    use openraft::CommittedLeaderId;
-    let entry = Entry::<RaftConfig> {
-        log_id: LogId::new(CommittedLeaderId::new(1, 0), index),
+) -> Result<Vec<ReplicatedResponse>, StorageError> {
+    let entry = crate::oraft::Entry {
+        log_id: LogId::new(crate::oraft::leader_id(1, 0), index),
         payload: EntryPayload::Normal(ReplicatedBatch::new(commands)),
     };
-    let mut sm = sm.clone();
-    RaftStateMachine::apply(&mut sm, vec![entry]).await
+    sm.apply_entries(vec![entry]).await
 }
 
 /// #4603: an entry's journaled record carries the latest instant its commands
@@ -6920,7 +7058,7 @@ async fn engine_answers_while_an_adoption_reads_the_retained_history() {
     assert!(made.success());
 
     let meta = SnapshotMeta {
-        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 1)),
+        last_log_id: Some(LogId::new(crate::oraft::leader_id(1, 0), 1)),
         ..Default::default()
     };
     let adopting = tokio::spawn({
@@ -7148,7 +7286,12 @@ async fn bootstrap_without_snapshot_does_not_reapply_journaled_entries() {
     .await
     .expect("recover durable raft");
     assert!(
-        part.raft.metrics().borrow().last_applied.map(|l| l.index) >= Some(journaled),
+        part.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index)
+            >= Some(journaled),
         "last_applied seeded from the journal"
     );
     assert_eq!(
@@ -7166,8 +7309,7 @@ async fn bootstrap_without_snapshot_does_not_reapply_journaled_entries() {
 /// to the exact log id the seed relies on (#1405).
 #[test]
 fn journaled_raft_state_round_trips() {
-    use openraft::CommittedLeaderId;
-    let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
+    let log_id = LogId::new(crate::oraft::leader_id(3, 1), 17);
     let json = journaled_raft_state(log_id, &StoredMembership::default(), None).expect("encode");
     let back: JournaledRaftState = serde_json::from_str(&json).expect("decode");
     assert_eq!(back.log_id(), log_id);
@@ -7178,8 +7320,7 @@ fn journaled_raft_state_round_trips() {
 /// record serializes exactly as before.
 #[test]
 fn journaled_raft_state_digest_is_additive() {
-    use openraft::CommittedLeaderId;
-    let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
+    let log_id = LogId::new(crate::oraft::leader_id(3, 1), 17);
     let legacy = journaled_raft_state(log_id, &StoredMembership::default(), None).expect("e");
     assert!(
         !legacy.contains("digest"),
@@ -7334,7 +7475,11 @@ async fn rf3_leader_and_followers_record_the_same_caller() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "node 0 should win the initial election"
@@ -7426,7 +7571,11 @@ async fn three_voters_replicate_and_commit() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "node 0 should win the initial election"
@@ -7448,7 +7597,7 @@ async fn three_voters_replicate_and_commit() {
     let target = parts[0]
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -7460,7 +7609,7 @@ async fn three_voters_replicate_and_commit() {
         let raft = &p.raft;
         let applied = wait_until(3_000, || {
             raft.metrics()
-                .borrow()
+                .borrow_watched()
                 .last_applied
                 .map(|l| l.index)
                 .unwrap_or(0)
@@ -7637,7 +7786,11 @@ async fn perturbed_follower_fail_stops(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -7717,7 +7870,11 @@ async fn cancel_suspended_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -7838,7 +7995,11 @@ async fn remote_open_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -7973,7 +8134,11 @@ async fn event_gateway_runtime_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -8121,7 +8286,11 @@ async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -8319,7 +8488,11 @@ async fn policy_stamp_follows_the_applied_fence_not_peer_readiness() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -8475,7 +8648,11 @@ async fn a_rolling_upgrade_cutover_restores_divergence_detection() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -8603,7 +8780,11 @@ async fn cutover_waits_for_pre_cutover_followers_then_rebases_all() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -8672,7 +8853,11 @@ async fn an_idle_join_re_arms_the_cutover_on_membership_change() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -8813,19 +8998,25 @@ async fn applied_barrier_tells_a_slow_member_from_a_stalled_one() {
     assert!(start.elapsed() < std::time::Duration::from_secs(8) + APPLY_STALL * 2);
 }
 
+/// `meta` as the chunked transfer (0.9 wire) carries it.
+fn transfer_meta(meta: SnapshotMeta) -> openraft_legacy::network_v1::SnapshotMeta<RaftConfig> {
+    openraft_legacy::network_v1::SnapshotMeta::new(meta, "transfer".into())
+}
+
 /// Waits until every member has applied up to the leader's (node 0's)
 /// current `last_applied` — the applied-index barrier a test needs before
 /// touching a FOLLOWER's state (`propose` only waits for the leader).
 async fn wait_all_applied(parts: &[RaftPartition]) {
+    // The leader's committed index, read through the core rather than its
+    // metrics: openraft 0.10 answers a client write before it publishes the
+    // matching `last_applied` metric, so a metrics read here can miss the
+    // last proposal and let a lagging follower pass the wait (#3401).
+    let (read_log_id, _) = parts[0].read_log_id().await.expect("leader read index");
+    let target = read_log_id.map_or(0, |id| id.index);
     let applied_index = |p: &RaftPartition| {
-        p.raft
-            .metrics()
-            .borrow()
-            .last_applied
-            .map(|l| l.index)
-            .unwrap_or(0)
+        let applied = p.raft.metrics().borrow_watched().last_applied;
+        applied.map_or(0, |id| id.index)
     };
-    let target = applied_index(&parts[0]);
     for (id, p) in parts.iter().enumerate() {
         // Lagging, cut off or fail-stopped look alike without the group's state.
         assert!(
@@ -8833,7 +9024,7 @@ async fn wait_all_applied(parts: &[RaftPartition]) {
             "node {id} stalled before applying up to index {target}: {:#?}",
             parts
                 .iter()
-                .map(|p| (p.divergence(), p.raft.metrics().borrow().clone()))
+                .map(|p| (p.divergence(), p.raft.metrics().borrow_watched().clone()))
                 .collect::<Vec<_>>()
         );
     }
@@ -8891,7 +9082,11 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "node 0 wins the initial election"
@@ -8946,11 +9141,18 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
             })
             .await;
     }
-    {
-        let store = nano_server_storage::varspill::VarSpillStore::open(Some(&store_paths[1]))
+    // The reopen blocks for ~1 s; run it off the (current-thread) test
+    // runtime so the leader keeps heartbeating. openraft 0.10 refuses
+    // writes once a leader's quorum ack is older than its lease
+    // (`LeaseExpired`), so a starved heartbeat fails the next propose.
+    let node1_store = store_paths[1].clone();
+    tokio::task::spawn_blocking(move || {
+        let store = nano_server_storage::varspill::VarSpillStore::open(Some(&node1_store))
             .expect("reopen node 1 store");
         store.forget(&[instance_key]).expect("drop node 1's row");
-    }
+    })
+    .await
+    .expect("drop node 1's row off the runtime");
 
     // Replicated activation: node 1 discovers the orphan mid-apply and
     // hands it to the leader-propose channel; the command itself must
@@ -8981,15 +9183,24 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
     // the orphan-leadership flag, and the promotion drain hands the parked
     // key to its own batcher — which proposes the quarantine through the
     // log.
+    //
+    // Node 2 refuses the triggered vote while node 0's leader lease still runs,
+    // and then either survivor could stand first. Only node 1 may: the parked
+    // key is in its backlog.
+    parts[2].raft.runtime_config().elect(false);
     parts[0].raft.shutdown().await.expect("node 0 steps down");
     parts[1]
         .raft
         .trigger()
-        .elect()
+        .elect(false)
         .await
         .expect("trigger node 1 election");
     assert!(
-        wait_until(3_000, || parts[1].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[1]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(1))
         .await,
         "node 1 wins the triggered election"
@@ -9128,7 +9339,11 @@ async fn every_replica_keeps_an_ended_instance_until_it_is_projected() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "node 0 wins the initial election"
@@ -9233,9 +9448,7 @@ fn clamp_log_range_rejects_degenerate_ranges() {
 /// with a `PoisonError`; with the recovery behaviour they pass.
 #[tokio::test]
 async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
-    use openraft::CommittedLeaderId;
-
-    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     engine
         .with(|j| {
@@ -9252,7 +9465,7 @@ async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
     // Seed a membership so the applied-state tuple covers both fields.
     let membership = StoredMembership::new(
         Some(lid(2)),
-        openraft::Membership::new(vec![BTreeSet::from([0u64])], None),
+        crate::oraft::Membership::new_with_defaults(vec![BTreeSet::from([0u64])], []),
     );
     sm.meta()
         .lock()
@@ -9784,6 +9997,7 @@ async fn retire_drains_in_flight_work_and_fails_closed_past_the_bound() {
 /// writes into the durable directory after `crash` returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
+    use openraft_legacy::network_v1::ChunkedSnapshotReceiver;
     use tokio::io::AsyncWriteExt;
 
     let raft_dir = unique_log_dir("4497-receive-crash");
@@ -9797,9 +10011,9 @@ async fn a_crash_drains_a_paused_snapshot_chunk_write_and_refuses_later_ones() {
 
     // A real first chunk through openraft's receive path: the stream stays
     // open (`done: false`) and its handle outlives the RPC.
-    let chunk = |offset: u64, data: &[u8]| openraft::raft::InstallSnapshotRequest {
+    let chunk = |offset: u64, data: &[u8]| openraft_legacy::network_v1::InstallSnapshotRequest {
         vote: Vote::new_committed(99, 9),
-        meta: SnapshotMeta {
+        meta: openraft_legacy::network_v1::SnapshotMeta {
             last_log_id: None,
             last_membership: StoredMembership::default(),
             snapshot_id: "4497".into(),
@@ -9989,7 +10203,7 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
     // A predecessor state machine on a DURABLE-style dir (survives retire).
     let dir = unique_log_dir("1473-recv");
     std::fs::create_dir_all(&dir).expect("recv dir");
-    let mut predecessor: Arc<PartitionStateMachine> = Arc::new(
+    let predecessor: Arc<PartitionStateMachine> = Arc::new(
         PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0)
             .expect("predecessor sm"),
     );
@@ -10004,7 +10218,7 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
     let parked = {
         let sm = Arc::clone(&predecessor);
         tokio::spawn(async move {
-            let mut sm = sm;
+            let sm = sm;
             // Hold the shared guard across the receive's sweep + file open,
             // as the #1473 fix does, and keep it held past the open.
             let _guard = sm.enter_lifecycle().await.expect("live epoch admitted");
@@ -10043,7 +10257,7 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
 
     // A SUCCESSOR bound to the new epoch receives into the same dir without
     // any predecessor open still able to truncate its file.
-    let mut successor: Arc<PartitionStateMachine> = Arc::new(
+    let successor: Arc<PartitionStateMachine> = Arc::new(
         PartitionStateMachine::new(engine.clone(), 0, dir.clone(), None, 0)
             .expect("successor sm on the predecessor's durable dir"),
     );
@@ -10109,7 +10323,11 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -10224,7 +10442,7 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
                         j.maybe_cold_spill();
                     })
                     .await;
-                let applied = parts[0].raft.metrics().borrow().snapshot;
+                let applied = parts[0].raft.metrics().borrow_watched().snapshot;
                 if let Some(applied) = applied {
                     let _ = parts[0].raft.trigger().purge_log(applied.index).await;
                 }
@@ -10249,7 +10467,12 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
     // Force one more snapshot on every voter and wait (bounded) for its
     // publication at the final applied index, then check core health.
     for (id, p) in parts.iter().enumerate() {
-        let target = p.raft.metrics().borrow().last_applied.map(|l| l.index);
+        let target = p
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index);
         // A trigger landing while a build is in flight is a no-op, so
         // re-trigger until the publication reaches the target.
         let mut published = false;
@@ -10257,7 +10480,7 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
             p.raft.trigger().snapshot().await.expect("trigger snapshot");
             let raft = &p.raft;
             if wait_until(500, || {
-                raft.metrics().borrow().snapshot.map(|l| l.index) >= target
+                raft.metrics().borrow_watched().snapshot.map(|l| l.index) >= target
             })
             .await
             {
@@ -10268,12 +10491,12 @@ async fn three_voters_stay_convergent_under_concurrent_create_complete_load() {
         assert!(
             published,
             "node {id} did not publish a snapshot at {target:?}: {:?}",
-            p.raft.metrics().borrow()
+            p.raft.metrics().borrow_watched()
         );
         assert!(
-            p.raft.metrics().borrow().running_state.is_ok(),
+            p.raft.metrics().borrow_watched().running_state.is_ok(),
             "node {id} Raft core shut down: {:?}",
-            p.raft.metrics().borrow().running_state
+            p.raft.metrics().borrow_watched().running_state
         );
     }
     for (id, p) in parts.iter().enumerate() {
@@ -10349,7 +10572,7 @@ async fn applied_at_least(part: &RaftPartition, index: u64) -> bool {
     wait_until(10_000, || {
         part.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .is_some_and(|l| l.index >= index)
     })
@@ -10357,7 +10580,11 @@ async fn applied_at_least(part: &RaftPartition, index: u64) -> bool {
 }
 
 fn last_log_index(part: &RaftPartition) -> u64 {
-    part.raft.metrics().borrow().last_log_index.unwrap_or(0)
+    part.raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0)
 }
 
 /// Boots `voters` in-process members of partition 0 over `cluster`
@@ -10383,7 +10610,11 @@ async fn boot_staging_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "node 0 should win the initial election"
@@ -10438,7 +10669,7 @@ async fn leader_killed_mid_stage(complete: bool) {
     parts[0].raft.shutdown().await.ok();
     assert!(
         wait_until(10_000, || matches!(
-            parts[1].raft.metrics().borrow().current_leader,
+            parts[1].raft.metrics().borrow_watched().current_leader,
             Some(1) | Some(2)
         ))
         .await,
@@ -10447,7 +10678,7 @@ async fn leader_killed_mid_stage(complete: bool) {
     let new_leader = parts[1]
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .current_leader
         .and_then(|id| usize::try_from(id).ok())
         .expect("new leader");
@@ -10576,7 +10807,7 @@ async fn rf3_chunked_broadcast_resumes_exactly_once_after_failover() {
     parts[0].raft.shutdown().await.ok();
     assert!(
         wait_until(10_000, || matches!(
-            parts[1].raft.metrics().borrow().current_leader,
+            parts[1].raft.metrics().borrow_watched().current_leader,
             Some(1) | Some(2)
         ))
         .await,
@@ -10585,7 +10816,7 @@ async fn rf3_chunked_broadcast_resumes_exactly_once_after_failover() {
     let new_leader = parts[1]
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .current_leader
         .and_then(|id| usize::try_from(id).ok())
         .expect("new leader");
@@ -10698,7 +10929,11 @@ async fn teardown_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -10854,7 +11089,11 @@ async fn scope_stages_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -10991,6 +11230,7 @@ async fn scope_teardown_stages_mark_reaches_raft_apply() {
 async fn signal_output_staging_on_group(
     cluster: crate::raft_net::LocalCluster,
     transport: Arc<dyn RaftTransport>,
+    after_broadcast: impl FnOnce(),
 ) -> (bool, bool, Vec<bool>) {
     use nanobpmn_engine_core::{IoMapping, Mapping, Value};
     let mut parts = Vec::new();
@@ -11013,7 +11253,11 @@ async fn signal_output_staging_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -11067,6 +11311,7 @@ async fn signal_output_staging_on_group(
             .await
             .expect("broadcast"),
     );
+    after_broadcast();
     let mut rounds = 0;
     loop {
         let pending = engines[0]
@@ -11081,6 +11326,21 @@ async fn signal_output_staging_on_group(
             .expect("continue");
         staged |= staged_record(&events);
     }
+    // Delivered with its whole output, and nothing staged is left behind:
+    // an orphaned staging would halt the instance for good.
+    let (copies, orphaned) = engines[0]
+        .with(|j| {
+            let state = j.engine().state();
+            let copies = state
+                .instances
+                .values()
+                .flat_map(|i| i.variables.keys())
+                .filter(|k| k.starts_with("copy"))
+                .count();
+            (copies, state.staged_signal_outputs.len())
+        })
+        .await;
+    assert_eq!((copies, orphaned), (12, 0), "(copies, orphaned stagings)");
     let idx = last_log_index(&parts[0]);
     for p in &parts {
         assert!(applied_at_least(p, idx).await, "every replica applies");
@@ -11124,7 +11384,7 @@ async fn signal_output_staging_mark_reaches_raft_apply() {
         legacy: 2,
         feature: nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
     });
-    let (marked, staged, latched) = signal_output_staging_on_group(cluster, mixed).await;
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, mixed, || ()).await;
     assert!(!marked, "a mixed-version group never marks an entry");
     assert!(
         !staged,
@@ -11134,10 +11394,60 @@ async fn signal_output_staging_mark_reaches_raft_apply() {
 
     let cluster = LocalCluster::default();
     let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
-    let (marked, staged, latched) = signal_output_staging_on_group(cluster, all_new).await;
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, all_new, || ()).await;
     assert!(marked, "an all-new group marks the entry");
     assert!(staged, "the marked entry stages the output");
     assert_eq!(latched, vec![true; 3]);
+}
+
+/// A member the leader cannot reach between two chunks of a staged output
+/// closes the live capability gates. The staging has latched, so the remaining
+/// chunks stay byte-bounded and commit it; an unbounded chunk would deliver the
+/// recipient whole and orphan its staging, which halts the instance for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_signal_output_commits_while_the_live_gate_is_closed() {
+    let cluster = crate::raft_net::LocalCluster::default();
+    let closed = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn RaftTransport> = Arc::new(GateCloses {
+        inner: cluster.clone(),
+        closed: closed.clone(),
+    });
+    let (marked, staged, latched) =
+        signal_output_staging_on_group(cluster, transport, || closed.store(true, Ordering::SeqCst))
+            .await;
+    assert!(!marked, "the live gate is closed");
+    assert!(staged, "the broadcast staged the output before it closed");
+    assert_eq!(latched, vec![true; 3]);
+}
+
+/// A transport whose peers stop being known to support any capability once
+/// `closed` is set, while RPCs keep flowing.
+struct GateCloses {
+    inner: crate::raft_net::LocalCluster,
+    closed: Arc<AtomicBool>,
+}
+
+impl RaftTransport for GateCloses {
+    fn send<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: crate::raft_net::RaftRpcRequest,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+    > {
+        self.inner.send(target, partition, req)
+    }
+
+    fn peer_supports<'a>(
+        &'a self,
+        _target: NodeId,
+        _feature: &'static str,
+    ) -> futures_util::future::BoxFuture<'a, bool> {
+        let open = !self.closed.load(Ordering::SeqCst);
+        Box::pin(async move { open })
+    }
 }
 
 /// A transport over which one member is unreachable once `down` names it:
@@ -11330,7 +11640,11 @@ async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -11352,18 +11666,22 @@ async fn adhoc_container_outputs_survive_a_voter_down_and_a_leader_change() {
     // The leader goes away: a voter is unavailable and leadership changes.
     *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     parts[0].raft.shutdown().await.ok();
-    let new_leader =
-        |p: &RaftPartition| matches!(p.raft.metrics().borrow().current_leader, Some(1) | Some(2));
+    let new_leader = |p: &RaftPartition| {
+        matches!(
+            p.raft.metrics().borrow_watched().current_leader,
+            Some(1) | Some(2)
+        )
+    };
     assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
     let leader_id = parts[1]
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .current_leader
         .expect("leader");
     let leader = &parts[leader_id as usize];
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow().state
+        wait_until(5_000, || leader.raft.metrics().borrow_watched().state
             == openraft::ServerState::Leader)
         .await
     );
@@ -11417,7 +11735,11 @@ async fn a_mixed_version_group_never_activates_adhoc_container_outputs() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -11468,7 +11790,11 @@ async fn latch_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -11549,18 +11875,22 @@ async fn every_latchable_gate_survives_a_voter_down_and_a_leader_change() {
     // The leader goes away: a voter is unavailable and leadership changes.
     *down.lock().unwrap_or_else(|e| e.into_inner()) = Some(0);
     parts[0].raft.shutdown().await.ok();
-    let new_leader =
-        |p: &RaftPartition| matches!(p.raft.metrics().borrow().current_leader, Some(1) | Some(2));
+    let new_leader = |p: &RaftPartition| {
+        matches!(
+            p.raft.metrics().borrow_watched().current_leader,
+            Some(1) | Some(2)
+        )
+    };
     assert!(wait_until(10_000, || new_leader(&parts[1]) && new_leader(&parts[2])).await);
     let leader_id = parts[1]
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .current_leader
         .expect("leader");
     let leader = &parts[leader_id as usize];
     assert!(
-        wait_until(5_000, || leader.raft.metrics().borrow().state
+        wait_until(5_000, || leader.raft.metrics().borrow_watched().state
             == openraft::ServerState::Leader)
         .await
     );
@@ -11829,7 +12159,11 @@ async fn deploy_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -12409,7 +12743,11 @@ async fn broadcast_on_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );
@@ -14261,7 +14599,7 @@ async fn rf3_follower_restored_from_a_mid_stage_snapshot_publishes_identically()
         parts[0]
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .purged
             .is_some_and(|p| p.index >= applied),
         "the staged entries are purged: only the snapshot carries them"
@@ -14281,7 +14619,7 @@ async fn rf3_follower_restored_from_a_mid_stage_snapshot_publishes_identically()
         wait_until(10_000, || fresh
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some_and(|s| s.index >= applied))
         .await,
@@ -14811,6 +15149,106 @@ impl Drop for DirGuard {
     }
 }
 
+/// #3403: with `SnapshotPolicy::Never` the app-side cadence driver is the only
+/// source of automatic snapshots. Drive a real single-node Raft through its
+/// metrics-to-trigger loop (no manual triggers, no compaction governor) and
+/// check it snapshots at the normal threshold, holds off below the multiplied
+/// threshold, and snapshots again once that is crossed (successive builds).
+#[tokio::test]
+async fn snapshot_cadence_driver_snapshots_at_normal_and_multiplied_thresholds() {
+    use super::snapshot_cadence::{MULTIPLIER_TEST_LOCK, spawn_snapshot_cadence};
+
+    const THRESHOLD: u64 = 4;
+    let _lock = MULTIPLIER_TEST_LOCK.lock().await;
+    set_snapshot_logs_multiplier_permille(1000);
+
+    let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+    let leader = RaftPartition::bootstrap_member(
+        0,
+        0,
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+        transport,
+        None,
+    )
+    .await
+    .expect("boot");
+    let mut members = BTreeMap::new();
+    members.insert(0, BasicNode::new("local-0"));
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || leader
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
+            == Some(0))
+        .await,
+        "leader elected"
+    );
+    // The partition's own driver runs on the env threshold (thousands of
+    // entries), so it never fires here; this one runs on a tiny threshold.
+    let _driver = spawn_snapshot_cadence(&leader.raft, THRESHOLD, None);
+    let snapshot_index = |p: &RaftPartition| {
+        p.raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map_or(0, |l| l.index.saturating_add(1))
+    };
+    let applied_next = |p: &RaftPartition| {
+        p.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map_or(0, |l| l.index.saturating_add(1))
+    };
+    // Proposes one entry and waits until it is applied.
+    async fn propose_one(p: &RaftPartition) {
+        p.propose(deploy_command(), 1_000).await.expect("deploy");
+        assert!(
+            wait_until(5_000, || {
+                let m = p.raft.metrics().borrow_watched().clone();
+                m.last_applied.map(|l| l.index) == m.last_log_index
+            })
+            .await,
+            "the entry is applied"
+        );
+    }
+
+    // 1.0x: an automatic snapshot lands once THRESHOLD entries are applied.
+    while applied_next(&leader) < THRESHOLD {
+        propose_one(&leader).await;
+    }
+    assert!(
+        wait_until(5_000, || snapshot_index(&leader) > 0).await,
+        "the driver snapshots at the normal threshold"
+    );
+    let first = snapshot_index(&leader);
+
+    // 4.0x: no snapshot until 4 * THRESHOLD entries past the first one.
+    set_snapshot_logs_multiplier_permille(4000);
+    let multiplied = first + 4 * THRESHOLD;
+    while applied_next(&leader) < multiplied - 1 {
+        propose_one(&leader).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        first,
+        snapshot_index(&leader),
+        "no snapshot below the multiplied threshold"
+    );
+    while applied_next(&leader) < multiplied {
+        propose_one(&leader).await;
+    }
+    assert!(
+        wait_until(5_000, || snapshot_index(&leader) > first).await,
+        "the driver snapshots again at the multiplied threshold"
+    );
+
+    set_snapshot_logs_multiplier_permille(1000);
+    leader.raft.shutdown().await.ok();
+}
+
 /// #4105: a superseded lineage's leader must not reach into a fresh
 /// single-voter lineage. A reclaiming owner forms a fresh group (sole voter,
 /// low term) while the failover incumbent still leads the previous lineage
@@ -14824,7 +15262,8 @@ impl Drop for DirGuard {
 #[tokio::test]
 async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, LogId, Vote};
+
+    use crate::oraft::{LogId, Vote};
 
     let part = RaftPartition::bootstrap_single(
         0,
@@ -14835,7 +15274,7 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     .await
     .expect("bootstrap single-voter raft");
     part.propose(deploy_command(), 1_000).await.expect("deploy");
-    let before = part.raft.metrics().borrow().clone();
+    let before = part.raft.metrics().borrow_watched().clone();
     assert_eq!(before.current_leader, Some(0));
     let own_term = before.vote.leader_id().term;
     let committed = before.last_applied.expect("committed entries").index;
@@ -14845,12 +15284,12 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     let req = AppendEntriesRequest {
         vote: Vote::new_committed(foreign_term, 1),
         prev_log_id: Some(LogId::new(
-            CommittedLeaderId::new(foreign_term, 1),
+            crate::oraft::leader_id(foreign_term, 1),
             committed,
         )),
         entries: Vec::new(),
         leader_commit: Some(LogId::new(
-            CommittedLeaderId::new(foreign_term, 1),
+            crate::oraft::leader_id(foreign_term, 1),
             committed,
         )),
     };
@@ -14869,7 +15308,7 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
     part.propose(deploy_command(), 2_000)
         .await
         .expect("the fresh lineage still commits");
-    let after = part.raft.metrics().borrow().clone();
+    let after = part.raft.metrics().borrow_watched().clone();
     assert_eq!(after.current_leader, Some(0));
     assert_eq!(after.vote.leader_id().term, own_term);
     part.raft.shutdown().await.ok();
@@ -14880,7 +15319,7 @@ async fn sole_voter_refuses_append_entries_from_a_superseded_lineage() {
 /// would make the receiver elect itself beside the leader and refuse it.
 #[tokio::test]
 async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
-    use openraft::{CommittedLeaderId, LogId, SnapshotMeta, StoredMembership, Vote};
+    use crate::oraft::{LogId, StoredMembership, Vote};
 
     let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let part = RaftPartition::bootstrap_member(
@@ -14893,22 +15332,24 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
     .await
     .expect("empty receiver");
     let snapshot_naming = |voter: u64| {
-        let log_id = LogId::new(CommittedLeaderId::new(1, 2), 1);
+        let log_id = LogId::new(crate::oraft::leader_id(1, 2), 1);
         let voters = std::collections::BTreeSet::from([voter]);
-        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
-            vote: Vote::new_committed(2, 1),
-            meta: SnapshotMeta {
-                last_log_id: Some(log_id),
-                last_membership: StoredMembership::new(
-                    Some(log_id),
-                    openraft::Membership::new(vec![voters], ()),
-                ),
-                snapshot_id: format!("names-{voter}"),
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(
+            openraft_legacy::network_v1::InstallSnapshotRequest {
+                vote: Vote::new_committed(2, 1),
+                meta: openraft_legacy::network_v1::SnapshotMeta {
+                    last_log_id: Some(log_id),
+                    last_membership: StoredMembership::new(
+                        Some(log_id),
+                        crate::oraft::Membership::new_with_defaults(vec![voters], []),
+                    ),
+                    snapshot_id: format!("names-{voter}"),
+                },
+                offset: 0,
+                data: vec![0],
+                done: false,
             },
-            offset: 0,
-            data: vec![0],
-            done: false,
-        })
+        )
     };
     let refused = crate::raft_net::dispatch(&part.raft, snapshot_naming(2)).await;
     assert!(
@@ -14928,22 +15369,22 @@ async fn an_empty_receiver_refuses_a_snapshot_that_names_it_the_only_voter() {
 #[tokio::test]
 async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
 
+    use crate::oraft::{LogId, Membership, Vote};
     use crate::raft_net::{RaftRpcRequest, dispatch};
 
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
-    let membership = |index: u64, configs: &[u64]| Entry::<RaftConfig> {
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
+    let membership = |index: u64, configs: &[u64]| Entry {
         log_id: lid(index),
-        payload: EntryPayload::Membership(Membership::new(
+        payload: EntryPayload::Membership(Membership::new_with_defaults(
             configs.iter().map(|&n| BTreeSet::from([n])).collect(),
-            None,
+            [],
         )),
     };
     // Node 1 starts empty and accepts `entries` from node 0, which announces
     // that it committed `commit`.
-    let receive = |entries: Vec<Entry<RaftConfig>>, commit: Option<u64>| async move {
+    let receive = |entries: Vec<Entry>, commit: Option<u64>| async move {
         let part = RaftPartition::bootstrap_member(
             1,
             0,
@@ -14997,7 +15438,7 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
         // Nor does an election asked for there: node 1 does not lead from an
         // old membership (#5040).
         if of.is_some() {
-            prefix.raft.trigger().elect().await.expect("elect");
+            prefix.request_election_for_test();
             assert!(
                 !prefix
                     .wait_for_self_leadership(std::time::Duration::from_secs(2))
@@ -15053,16 +15494,19 @@ async fn a_joint_hand_off_membership_does_not_complete_a_first_copy() {
 #[tokio::test]
 async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
 
+    use crate::oraft::{LogId, Membership, Vote};
     use crate::raft_net::{RaftRpcRequest, dispatch};
 
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
-    let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
-    let entry = |index: u64| Entry::<RaftConfig> {
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
+    let entry = |index: u64| Entry {
         log_id: lid(index),
         payload: match index {
-            0 => EntryPayload::Membership(Membership::new(vec![BTreeSet::from([0])], None)),
+            0 => EntryPayload::Membership(Membership::new_with_defaults(
+                vec![BTreeSet::from([0])],
+                [],
+            )),
             _ => EntryPayload::Blank,
         },
     };
@@ -15077,16 +15521,19 @@ async fn a_member_stopped_before_it_applied_its_first_copy_holds_part_of_it() {
         )
         .await
         .expect("empty receiver");
-        // Node 0 announces 100 committed entries with the first `applied`; the
-        // rest arrives without a commit position, so it is not applied.
-        for (from, to, commit) in [(0, applied, Some(lid(99))), (applied, 100, None)] {
+        // Node 0 has committed 100 entries. The core hears so only of the first
+        // `applied` and so applies no more, as if it stopped too early.
+        for (from, to, commit) in [(0, applied, Some(lid(applied - 1))), (applied, 100, None)] {
             let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: (from > 0).then(|| lid(from - 1)),
                 entries: (from..to).map(entry).collect(),
                 leader_commit: commit,
             });
-            let announced = RaftPartition::leader_commit_of(&req);
+            let announced = commit.map(|_| LeaderCommit {
+                entries: 100,
+                own_term: true,
+            });
             let resp = dispatch(&part.raft, req).await.expect("accepted");
             part.observe_leader_commit(announced, &resp);
         }
@@ -15132,10 +15579,13 @@ async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
     .expect("member");
     let (resume, stalled) = std::sync::mpsc::channel::<()>();
     let (entered, core_stalled) = tokio::sync::oneshot::channel();
-    part.raft.external_request(move |_| {
-        entered.send(()).ok();
-        stalled.recv().ok();
-    });
+    part.raft
+        .external_request(move |_| {
+            entered.send(()).ok();
+            stalled.recv().ok();
+        })
+        .await
+        .expect("the core runs");
     core_stalled.await.expect("the core is stalled");
     let refreshed = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -15161,12 +15611,12 @@ async fn refreshing_a_snapshot_behind_a_stalled_core_is_bounded() {
 #[tokio::test]
 async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, LogId, Membership, Vote};
 
+    use crate::oraft::{Entry, EntryPayload, LogId, Membership, Vote};
     use crate::raft_net::{RaftRpcRequest, RaftRpcResponse, dispatch};
 
     const TERM: u64 = 3;
-    let lid = |index: u64| LogId::new(CommittedLeaderId::new(TERM, 1), index);
+    let lid = |index: u64| LogId::new(crate::oraft::leader_id(TERM, 1), index);
     let nodes: BTreeMap<NodeId, BasicNode> = [0u64, 1, 2]
         .into_iter()
         .map(|n| (n, BasicNode::new(format!("http://node-{n}"))))
@@ -15179,19 +15629,20 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
                 .collect(),
             nodes.clone(),
         )
+        .expect("every voter has a node")
     };
-    let entry = |index: u64, payload: EntryPayload<RaftConfig>| Entry::<RaftConfig> {
+    let entry = |index: u64, payload: EntryPayload| Entry {
         log_id: lid(index),
         payload,
     };
     // Elections are disabled below, so node 0 cannot elect itself and commit
     // the final entry early.
-    let send = |raft: openraft::Raft<RaftConfig>,
+    let send = |raft: crate::oraft::Raft,
                 sender: NodeId,
                 prev: Option<u64>,
-                entries: Vec<Entry<RaftConfig>>,
+                entries: Vec<Entry>,
                 commit: Option<u64>| async move {
-        let own = raft.metrics().borrow().vote.leader_id().term;
+        let own = raft.metrics().borrow_watched().vote.leader_id().term;
         let req = AppendEntriesRequest {
             vote: Vote::new_committed(own.max(TERM) + 1, sender),
             prev_log_id: prev.map(lid),
@@ -15200,7 +15651,7 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
         };
         dispatch(&raft, RaftRpcRequest::AppendEntries(req)).await
     };
-    let committed_voters = |raft: openraft::Raft<RaftConfig>| async move {
+    let committed_voters = |raft: crate::oraft::Raft| async move {
         raft.with_raft_state(|s| {
             s.membership_state
                 .committed()
@@ -15247,11 +15698,18 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
         )
         .await;
         assert!(
-            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if r.is_success()),
+            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if *r == crate::raft_net::AppendEntriesResponse::Success),
             "node 0 follows the group (got {res:?})"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while part.raft.metrics().borrow().last_applied.map(|l| l.index) != Some(2) {
+        while part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index)
+            != Some(2)
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "apply the joint config"
@@ -15263,7 +15721,14 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
             .snapshot()
             .await
             .expect("trigger snapshot");
-        while part.raft.metrics().borrow().snapshot.map(|l| l.index) != Some(2) {
+        while part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|l| l.index)
+            != Some(2)
+        {
             assert!(std::time::Instant::now() < deadline, "build the snapshot");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -15272,7 +15737,7 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
             .purge_log(2)
             .await
             .expect("trigger purge");
-        while part.raft.metrics().borrow().purged.map(|l| l.index) != Some(2) {
+        while part.raft.metrics().borrow_watched().purged.map(|l| l.index) != Some(2) {
             assert!(std::time::Instant::now() < deadline, "purge the log");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -15288,7 +15753,7 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
         )
         .await;
         assert!(
-            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if r.is_success()),
+            matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if *r == crate::raft_net::AppendEntriesResponse::Success),
             "node 0 appends the final hand-off entry (got {res:?})"
         );
         part.raft.shutdown().await.expect("clean shutdown");
@@ -15315,7 +15780,7 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
     // The departing leader is accepted and the hand-off commits.
     let res = send(part.raft.clone(), 1, Some(3), Vec::new(), Some(3)).await;
     assert!(
-        matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if r.is_success()),
+        matches!(res, Ok(RaftRpcResponse::AppendEntries(ref r)) if *r == crate::raft_net::AppendEntriesResponse::Success),
         "the departing leader's AppendEntries is accepted (got {res:?})"
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -15338,12 +15803,12 @@ async fn held_proposals_are_refused_until_released() {
         .await
         .expect("bootstrap single-voter raft");
     part.hold_proposals();
-    let before = part.raft.metrics().borrow().last_log_index;
+    let before = part.raft.metrics().borrow_watched().last_log_index;
     assert!(matches!(
         part.propose_result(wait_process_command(), 1).await,
         Err(ProposeError::Leader)
     ));
-    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
     part.release_proposals();
     part.propose(wait_process_command(), 2)
         .await
@@ -15357,7 +15822,7 @@ async fn await_leader_blank_applied(part: &RaftPartition) {
         wait_until(5_000, || part
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .is_some_and(|id| id.index >= 1))
         .await,
@@ -15407,18 +15872,18 @@ async fn no_release_reopens_a_suspended_member() {
     assert!(part.is_suspended());
     assert!(part.proposals_held());
     assert!(!part.outbound_released());
-    let before = part.raft.metrics().borrow().last_log_index;
+    let before = part.raft.metrics().borrow_watched().last_log_index;
     assert!(matches!(
         part.propose_result(wait_process_command(), 1).await,
         Err(ProposeError::Leader)
     ));
-    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
     drop(part.retire().await.expect("a suspended member retires"));
 }
 
 /// Parks `raft`'s core inside its own task until the returned sender fires, so
 /// everything sent to it meanwhile stays queued.
-async fn park_core(raft: &openraft::Raft<RaftConfig>) -> std::sync::mpsc::Sender<()> {
+async fn park_core(raft: &crate::oraft::Raft) -> std::sync::mpsc::Sender<()> {
     let (unpark, parked) = std::sync::mpsc::channel::<()>();
     let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
     raft.external_request(move |_| {
@@ -15427,7 +15892,9 @@ async fn park_core(raft: &openraft::Raft<RaftConfig>) -> std::sync::mpsc::Sender
             let _ = entered_tx.send(());
             let _ = parked.recv();
         });
-    });
+    })
+    .await
+    .expect("the core runs");
     entered.await.expect("the core is parked");
     unpark
 }
@@ -15444,10 +15911,10 @@ async fn assert_suspension_freezes(part: &Arc<RaftPartition>, unpark: std::sync:
     );
     let _ = unpark.send(());
     suspension.await.expect("join").expect("the core stops");
-    let frozen = part.raft.metrics().borrow().clone();
+    let frozen = part.raft.metrics().borrow_watched().clone();
     assert_eq!(frozen.state, openraft::ServerState::Shutdown);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(*part.raft.metrics().borrow(), frozen);
+    assert_eq!(*part.raft.metrics().borrow_watched(), frozen);
 }
 
 /// #4312 review: a client write already queued INSIDE the Raft core when the
@@ -15465,7 +15932,10 @@ async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
     await_leader_blank_applied(&part).await;
     let unpark = park_core(&part.raft).await;
     let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(wait_process_command(), 1)]);
-    let _queued = part.raft.client_write_ff(batch).await.expect("queued");
+    part.raft
+        .client_write_ff(batch, None)
+        .await
+        .expect("queued");
     assert_suspension_freezes(&part, unpark).await;
 }
 
@@ -15476,7 +15946,7 @@ async fn a_write_queued_inside_the_core_cannot_commit_after_a_suspension() {
 async fn a_quorum_reply_queued_inside_the_core_is_not_consumed_after_a_suspension() {
     /// Grants every vote, but only once the candidate's core is parked.
     struct GrantsWhenParked {
-        candidate: std::sync::OnceLock<openraft::Raft<RaftConfig>>,
+        candidate: std::sync::OnceLock<crate::oraft::Raft>,
         parked: tokio::sync::mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
     }
     impl RaftTransport for GrantsWhenParked {
@@ -15553,7 +16023,7 @@ async fn refuses_a_submission_queued_before_the_hold(suspend: bool) {
             .expect("bootstrap single-voter raft"),
     );
     await_leader_blank_applied(&part).await;
-    let before = part.raft.metrics().borrow().last_log_index;
+    let before = part.raft.metrics().borrow_watched().last_log_index;
     let (unstall_tx, unstall_rx) = std::sync::mpsc::channel::<()>();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let stalled = engine.clone();
@@ -15571,7 +16041,7 @@ async fn refuses_a_submission_queued_before_the_hold(suspend: bool) {
         tokio::spawn(async move { proposer.propose_result(wait_process_command(), 1).await });
     // The batcher reads the stalled engine before it writes the entry.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
     if suspend {
         part.suspend().await.expect("the core stops");
     } else {
@@ -15583,14 +16053,14 @@ async fn refuses_a_submission_queued_before_the_hold(suspend: bool) {
         queued.await.expect("proposer"),
         Err(ProposeError::Leader)
     ));
-    assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+    assert_eq!(part.raft.metrics().borrow_watched().last_log_index, before);
 }
 
 /// #4312: a vote or acknowledgement that arrives after the gate closed is
 /// not delivered, so an RPC in flight at a suspension completes no quorum.
 #[tokio::test]
 async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
-    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
     struct ClosesGate(Arc<AtomicBool>);
     impl RaftTransport for ClosesGate {
         fn send<'a>(
@@ -15606,7 +16076,7 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
             Box::pin(async {
                 Ok(crate::raft_net::RaftRpcResponse::Vote(
                     openraft::raft::VoteResponse {
-                        vote: openraft::Vote::new(1, 0),
+                        vote: crate::oraft::Vote::new(1, 0),
                         vote_granted: true,
                         last_log_id: None,
                     },
@@ -15623,7 +16093,7 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
     );
     let mut conn = network.new_client(1, &BasicNode::new("local-1")).await;
     let reply = conn.vote(
-        openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+        openraft::raft::VoteRequest::new(crate::oraft::Vote::new(1, 0), None),
         RPCOption::new(std::time::Duration::from_secs(1)),
     );
     assert!(
@@ -15641,7 +16111,7 @@ async fn a_reply_that_lands_after_the_gate_closes_is_withheld() {
 async fn the_latest_rpc_decides_whether_a_target_is_failing() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+    use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
 
     struct Refusing(Arc<AtomicBool>);
     impl crate::raft_net::RaftTransport for Refusing {
@@ -15661,7 +16131,7 @@ async fn the_latest_rpc_decides_whether_a_target_is_failing() {
                 }
                 Ok(crate::raft_net::RaftRpcResponse::Vote(
                     openraft::raft::VoteResponse {
-                        vote: openraft::Vote::new(1, 0),
+                        vote: crate::oraft::Vote::new(1, 0),
                         vote_granted: true,
                         last_log_id: None,
                     },
@@ -15683,7 +16153,7 @@ async fn the_latest_rpc_decides_whether_a_target_is_failing() {
             let mut conn = network.new_client(target, &BasicNode::new("local")).await;
             let reply = conn
                 .vote(
-                    openraft::raft::VoteRequest::new(openraft::Vote::new(1, 0), None),
+                    openraft::raft::VoteRequest::new(crate::oraft::Vote::new(1, 0), None),
                     RPCOption::new(std::time::Duration::from_secs(1)),
                 )
                 .await;
@@ -15792,7 +16262,7 @@ async fn held_member_never_commits_an_orphan_quarantine_until_released() {
         .expect("drop the row");
 
     part.hold_proposals();
-    let before = part.raft.metrics().borrow().last_log_index;
+    let before = part.raft.metrics().borrow_watched().last_log_index;
     let kind = nanobpmn_engine_core::OrphanKind::Resident;
     // The report reaches the leader's drainer through the journal's sink.
     engine
@@ -15816,7 +16286,7 @@ async fn held_member_never_commits_an_orphan_quarantine_until_released() {
     };
     assert_eq!(losses().await, 0, "no quarantine applied while held");
     assert_eq!(
-        part.raft.metrics().borrow().last_log_index,
+        part.raft.metrics().borrow_watched().last_log_index,
         before,
         "nothing entered a held member's log"
     );
@@ -15868,7 +16338,11 @@ async fn enforced_policy_keeps_the_caller_when_a_voter_is_unlinked() {
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await
     );

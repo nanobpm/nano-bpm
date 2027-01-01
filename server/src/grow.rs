@@ -9,9 +9,10 @@ use std::time::Duration;
 use nano_server_raft::layout_group::{
     ClusterLayout, PartitionMembers, PartitionStep, PartitionView,
 };
+use nano_server_raft::oraft::LogId;
 use nano_server_raft::raft::MembershipStep;
 use nano_server_raft::raft_net::BoxFuture;
-use openraft::{BasicNode, LogId};
+use openraft::BasicNode;
 
 use crate::ServerImpl;
 use crate::layout_group::Resolved;
@@ -58,7 +59,7 @@ impl Partitions {
     async fn leader_view(&self, p: u64) -> Option<PartitionView> {
         let part = self.0.raft_registry().get(p)?;
         let me = u64::from(self.0.engine.topology().node_id);
-        if part.raft.metrics().borrow().current_leader != Some(me) {
+        if part.current_leader() != Some(me) {
             return None;
         }
         tokio::time::timeout(LEADS_TIMEOUT, part.ensure_linearizable())
@@ -96,12 +97,7 @@ impl Partitions {
         })
     }
 
-    async fn change(
-        &self,
-        p: u64,
-        step: PartitionStep,
-        expected: LogId<u64>,
-    ) -> Result<(), String> {
+    async fn change(&self, p: u64, step: PartitionStep, expected: LogId) -> Result<(), String> {
         let part = self
             .0
             .raft_registry()
@@ -140,7 +136,7 @@ impl PartitionMembers for Partitions {
         &self,
         partition: u64,
         step: PartitionStep,
-        expected: LogId<u64>,
+        expected: LogId,
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(Partitions::change(self, partition, step, expected))
     }

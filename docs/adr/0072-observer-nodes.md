@@ -180,7 +180,12 @@ never promotes itself.
   no longer reports this node as leader: a retry waits for that commit, and the command never
   reports success, or drops the completed-promotion record, before every transfer is committed.
   When every vote has moved and only a marker retirement was missing, a retry returns 200 with an
-  empty list.
+  empty list, also when a reconciliation tick retired the marker first. Once the
+  observer has seen the committed membership without its vote, that holds whatever epoch and voter
+  the lineage reaches later. If an announcement overtook that membership, the observer recognises
+  the lineage at `e + 1`, or at the higher epoch the voter reserved for it (a voter that restarted
+  after its first reservation reserves the next one). Any other later epoch may be a fresh log, so
+  it is not reported as a finished hand-back.
   The **promotion identity moves with the vote**: the partition's promotion register goes from the
   observer to the new voter at the next epoch. No message carries this. Every node derives it from
   the replicated membership (`moved_vote_register`), because nodes other than the two involved read

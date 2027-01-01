@@ -53,7 +53,7 @@ const ME: u64 = 1;
 /// The requester's committed sole-voter role on `p`.
 fn committed_sole_voter(node: &ServerImpl, p: u64) -> bool {
     node.raft_registry().get(p).is_some_and(|r| {
-        let m = r.raft.metrics().borrow().clone();
+        let m = r.raft.metrics().borrow_watched().clone();
         m.membership_config
             .membership()
             .voter_ids()
@@ -109,7 +109,7 @@ async fn drive_from(
         eventually(|| committed_sole_voter(node, p)).await,
         "{stop:?}: the voting role commits"
     );
-    let committed = receiver.raft.metrics().borrow().last_applied?.index;
+    let committed = receiver.raft.metrics().borrow_watched().last_applied?.index;
     if stop == CrashPoint::Released {
         assert!(node.release_adoption_after_handoff(p).await, "retired");
     }
@@ -160,7 +160,7 @@ async fn crash_at(point: CrashPoint, stale_marker: bool) {
                 eventually(|| core
                     .raft
                     .metrics()
-                    .borrow()
+                    .borrow_watched()
                     .last_log_index
                     .is_some_and(|i| i >= committed))
                 .await,
@@ -200,7 +200,7 @@ async fn crash_at(point: CrashPoint, stale_marker: bool) {
             assert!(
                 core.raft
                     .metrics()
-                    .borrow()
+                    .borrow_watched()
                     .last_applied
                     .is_some_and(|l| l.index >= committed),
                 "{point:?}/{stale_marker}: the receiver completed catch-up"
@@ -301,7 +301,7 @@ async fn concurrent_promotions_host_one_receiver_that_completes_the_handoff() {
     assert!(
         core.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .is_some_and(|l| l.index >= committed),
         "the receiver completed catch-up"
@@ -676,7 +676,15 @@ fn undo_the_vote_transfer(dir: &std::path::Path) {
                 let voters = format!("\"configs\":[[{ME}]]");
                 if text.contains(&voters) {
                     let incumbent = format!("\"configs\":[[{OBSERVER}]]");
-                    std::fs::write(&path, text.replace(&voters, &incumbent)).expect("rewrite");
+                    // Every voter needs its node entry: the vote transfer
+                    // removed the incumbent's.
+                    let nodes = "\"nodes\":{";
+                    assert!(text.contains(nodes), "the pointer names the nodes: {text}");
+                    let with_incumbent = format!("{nodes}\"{OBSERVER}\":{{\"addr\":\"\"}},");
+                    let text = text
+                        .replace(&voters, &incumbent)
+                        .replace(nodes, &with_incumbent);
+                    std::fs::write(&path, text).expect("rewrite");
                     rewritten += 1;
                 }
             }
@@ -732,7 +740,9 @@ async fn a_target_that_never_got_the_vote_yields_to_the_longer_copy() {
     assert!(!crate::raft::durable_sole_voter(&dir, ME).expect("readable"));
 
     node.read_lineages_at_boot(|_| false).await;
-    let (epoch, entries) = node.known_disk_copy(p).expect("reported");
+    let (epoch, entries) = node
+        .known_disk_copy(p)
+        .unwrap_or_else(|| panic!("not reported: {}", node.held_lineage_debug()));
     assert_eq!(epoch, 99, "the incumbent's epoch, not the reserved one");
     assert!(entries > 0, "it holds a copy");
     node.settle_lineage_peers();
@@ -877,7 +887,9 @@ async fn a_renewed_offer_resumes_its_durable_receiver_after_a_restart() {
         "history": { "epoch": 102, "term": 1, "entries": 50 },
     }}});
     let view = LineageView::default().with_report(0, leads);
-    node.resolve_lineage(p, &view).await.expect("decided");
+    node.resolve_lineage(p, &view)
+        .await
+        .unwrap_or_else(|| panic!("undecided: {}", node.held_lineage_debug()));
 
     let core = node.raft_registry().get(p).expect("hosted");
     assert!(core.has_durable_log(), "the vote may still move to it");
@@ -1107,7 +1119,7 @@ async fn a_followed_copy_unreadable_at_boot_ends_as_a_receiver() {
         assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
         let core = node.raft_registry().get(p).expect("hosted");
         assert!(!core.has_durable_log(), "{adopted}: a blank receiver");
-        assert!(core.raft.metrics().borrow().last_applied.is_none());
+        assert!(core.raft.metrics().borrow_watched().last_applied.is_none());
         let pin = adopted.then_some((99, observer));
         assert_eq!(node.receiver_adopted_for(p), pin, "the pin stands");
         shutdown_cluster(&nodes, handles).await;
@@ -1176,7 +1188,13 @@ async fn a_reserved_handoff_that_cannot_be_resumed_is_retried_by_the_next_tick()
     a_failed_receiver_setup_is_retried(node, p, &both_peers_empty(p)).await;
     let core = node.raft_registry().get(p).expect("hosted");
     assert!(core.has_durable_log(), "from its own data");
-    let applied = || core.raft.metrics().borrow().last_applied.map(|l| l.index);
+    let applied = || {
+        core.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index)
+    };
     assert!(
         eventually(|| applied().is_some_and(|index| index + 1 >= entries)).await,
         "all {entries} entries are back: {:?}",

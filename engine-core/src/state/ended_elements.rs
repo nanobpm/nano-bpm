@@ -15,7 +15,7 @@
 //! timing, so this is no part of the state's identity: equality and the
 //! consistency digests ignore it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::ElementId;
 use crate::shared_map::{SharedMap, SharedQueue};
@@ -32,6 +32,10 @@ const MARKS_CAP: usize = 2 * ENDED_ELEMENTS_CAP;
 /// Newest applied entries kept whether they ended anything or not: the
 /// projecting member acknowledges the last entry it projected, by its identity.
 const RECENT_MARKS: usize = ENDED_ELEMENTS_CAP / 2;
+
+/// Most ended process instances kept before the first applied entry. They may
+/// have ended in that entry, or the partition may never be replicated.
+const UNREPLICATED_ENDS_CAP: usize = 1 << 12;
 
 /// One ended element instance, as the read model reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +119,10 @@ pub struct EndedElements {
     /// Off until a Raft entry was applied: a partition that is not replicated
     /// installs no snapshots.
     recording: bool,
+    /// The process instances that ended in the Raft entry being applied, until
+    /// its instant is known (#4791). Before the first entry, the newest
+    /// [`UNREPLICATED_ENDS_CAP`] that ended; after it, empty between entries.
+    ended_instances: VecDeque<Key>,
 }
 
 impl EndedElements {
@@ -145,6 +153,27 @@ impl EndedElements {
 
     pub(crate) fn is_recording(&self) -> bool {
         self.recording
+    }
+
+    /// A Raft entry begins. Before the first one, nothing noted so far ended in
+    /// an entry: the partition was not replicated.
+    pub(crate) fn begin_entry(&mut self) {
+        if !self.recording {
+            self.ended_instances.clear();
+        }
+    }
+
+    /// The Raft entry being applied ended `instance`.
+    pub(crate) fn note_ended_instance(&mut self, instance: Key) {
+        if !self.recording && self.ended_instances.len() >= UNREPLICATED_ENDS_CAP {
+            self.ended_instances.pop_front();
+        }
+        self.ended_instances.push_back(instance);
+    }
+
+    /// The process instances noted since the last call.
+    pub(crate) fn take_ended_instances(&mut self) -> VecDeque<Key> {
+        std::mem::take(&mut self.ended_instances)
     }
 
     pub(crate) fn push(&mut self, record: EndedElement) {
@@ -409,6 +438,23 @@ mod tests {
         q.push(ended(6));
         q.applied(entry(8));
         assert_eq!(q.first_pending_index(), Some(8));
+    }
+
+    /// #4791 review: the first entry may have ended instances, but a partition
+    /// that never applies one must not pile them up.
+    #[test]
+    fn ended_instances_are_bounded_until_the_first_entry() {
+        let many = UNREPLICATED_ENDS_CAP as Key + 2;
+        let mut q = EndedElements::default();
+        (0..many).for_each(|key| q.note_ended_instance(key));
+        assert!(q.take_ended_instances().into_iter().eq(2..many));
+        q.note_ended_instance(1);
+        q.begin_entry();
+        assert!(q.take_ended_instances().is_empty(), "ended unreplicated");
+        q.applied(entry(1));
+        q.begin_entry();
+        (0..many).for_each(|key| q.note_ended_instance(key));
+        assert!(q.take_ended_instances().into_iter().eq(0..many));
     }
 
     #[test]

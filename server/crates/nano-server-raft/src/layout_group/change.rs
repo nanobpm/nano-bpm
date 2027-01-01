@@ -9,11 +9,10 @@ use nano_server_runtime::cluster_layout::{MemberRole, MemberState};
 use nano_server_runtime::layout_change::{
     GrowProgress, GrowStep, next_cancel_step, next_grow_step,
 };
-use openraft::LogId;
 use serde::{Deserialize, Serialize};
 
 use super::{ClusterLayout, ClusterMember, GenesisMember, LayoutEntry};
-use crate::raft::NodeId;
+use crate::oraft::LogId;
 
 /// How many voting members a grow ends with.
 pub(super) const GROWN_VOTERS: usize = 3;
@@ -41,7 +40,7 @@ pub struct LayoutChange {
 pub struct StartedStep {
     pub step: GrowStep,
     /// The membership entry that the step's request expects to replace.
-    pub expected: Option<LogId<NodeId>>,
+    pub expected: Option<LogId>,
 }
 
 /// The copies of a partition, as its Raft group has them.
@@ -445,7 +444,7 @@ mod tests {
         let step = layout.next_step().unwrap();
         let newer = StartedStep {
             step,
-            expected: Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 4)),
+            expected: Some(LogId::new(crate::oraft::leader_id(1, 0), 4)),
         };
         let begun = layout
             .after(&LayoutEntry::StepStarted {

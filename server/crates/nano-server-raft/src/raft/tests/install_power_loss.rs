@@ -1,7 +1,7 @@
-//! #4531: power loss at each step of a snapshot install. openraft purges the
-//! log an install covers before the install publishes its snapshot, so the
-//! store defers the durable purge marker until the publication is durable
-//! (#4497). A stopped member keeps every write it issued; a power loss may
+//! #4531: power loss at each step of a snapshot install. openraft 0.10 purges
+//! the log an install covers once the install has ended. 0.9 did it before the
+//! install published its snapshot, so the store also defers the durable purge
+//! marker until the publication is durable (#4497). A stopped member keeps every write it issued; a power loss may
 //! also drop the ones not yet synced. These tests recover a member from each
 //! directory such a loss can leave, and pin the openraft ordering the deferral
 //! relies on.
@@ -11,8 +11,11 @@
 
 use std::ffi::OsString;
 
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
+use openraft::raft::AppendEntriesRequest;
 use openraft::storage::RaftLogStorage;
+use openraft_legacy::network_v1::{
+    ChunkedSnapshotReceiver, InstallSnapshotRequest, SnapshotReceiverFactory,
+};
 
 use super::log_gap::{
     LEADER, assert_boot_state, boot_follower, build_snapshot, engine, entry, lid,
@@ -83,7 +86,7 @@ async fn install_request(covered: u64) -> InstallSnapshotRequest<RaftConfig> {
     let _ = std::fs::remove_dir_all(&dir);
     InstallSnapshotRequest {
         vote: Vote::new_committed(2, LEADER),
-        meta: donor.meta().clone(),
+        meta: transfer_meta(donor.meta().clone()),
         offset: 0,
         data,
         done: true,
@@ -121,7 +124,7 @@ fn published(dir: &Path) -> Option<u64> {
 
 /// The two real directories of one install.
 struct Install {
-    /// openraft has purged the log; nothing is published.
+    /// Nothing is published, and nothing purged.
     parked: PathBuf,
     /// The snapshot is published, the marker written, the segments unlinked.
     finished: PathBuf,
@@ -142,10 +145,6 @@ async fn run_install(shape: &Shape) -> Install {
     tokio::time::timeout(TIMEOUT, barrier.reached())
         .await
         .expect("the install parks before it publishes");
-    // openraft's purge runs beside the install: wait for it, so the copy holds
-    // everything it made durable.
-    let purged = || member.raft.metrics().borrow().purged == Some(lid(shape.covered));
-    assert!(wait_until(10_000, purged).await, "{}: purge", shape.name);
     let parked = unique_log_dir("4531-parked");
     copy_dir(&finished, &parked);
 
@@ -155,6 +154,9 @@ async fn run_install(shape: &Shape) -> Install {
         .expect("the released install finishes")
         .expect("join")
         .expect("install");
+    // The purge follows the install.
+    let purged = || member.raft.metrics().borrow_watched().purged == Some(lid(shape.covered));
+    assert!(wait_until(10_000, purged).await, "{}: purge", shape.name);
     member.crash().await.expect("crash");
 
     // What the two points themselves guarantee.
@@ -277,10 +279,7 @@ async fn assert_recovers(dir: &Path, shape: &Shape, state: &Survivors) {
         })
         .await
         .unwrap_or_else(|e| panic!("{what}: append: {e}"));
-    assert!(
-        matches!(response, AppendEntriesResponse::Success),
-        "{what}: {response:?}"
-    );
+    assert!(response.is_ok(), "{what}: {response:?}");
     assert_boot_state(&member, log_end + 1, purged).await;
     member.crash().await.expect("crash");
 
@@ -352,15 +351,19 @@ impl RaftLogReader<RaftConfig> for RecordingLog {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         self.inner.try_get_log_entries(range).await
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        self.inner.read_vote().await
     }
 }
 
 impl RaftLogStorage<RaftConfig> for RecordingLog {
     type LogReader = RaftLogStore;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, std::io::Error> {
         self.inner.get_log_state().await
     }
 
@@ -368,35 +371,28 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         self.inner.get_log_reader().await
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         self.inner.save_vote(vote).await
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        self.inner.read_vote().await
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         if let Some(id) = committed {
             self.calls.push(Call::Commit(id.index));
         }
         self.inner.save_committed(committed).await
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         self.inner.read_committed().await
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<RaftConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<_> = entries.into_iter().collect();
@@ -406,12 +402,13 @@ impl RaftLogStorage<RaftConfig> for RecordingLog {
         self.inner.append(entries, callback).await
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.calls.push(Call::Truncate(log_id.index));
-        self.inner.truncate(log_id).await
+    async fn truncate_after(&mut self, last: Option<LogId>) -> Result<(), std::io::Error> {
+        let first_removed = last.map_or(0, |id| id.index + 1);
+        self.calls.push(Call::Truncate(first_removed));
+        self.inner.truncate_after(last).await
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         self.calls.push(Call::Purge(log_id.index));
         self.inner.purge(log_id).await
     }
@@ -423,23 +420,27 @@ struct RecordingStateMachine {
     calls: Calls,
 }
 
+impl SnapshotReceiverFactory<RaftConfig> for RecordingStateMachine {
+    type SnapshotReceiver = SnapshotFile;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotFile, std::io::Error> {
+        SnapshotReceiverFactory::begin_receiving_snapshot(&mut self.inner).await
+    }
+}
+
 impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
     type SnapshotBuilder = PartitionSnapshotBuilder;
+    type SnapshotData = SnapshotFile;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
-    {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         self.inner.applied_state().await
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> Result<Vec<ReplicatedResponse>, StorageError<NodeId>>
+    async fn apply<S>(&mut self, entries: S) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
+        S: futures_util::Stream<Item = Result<EntryResponder<RaftConfig>, std::io::Error>>
+            + Unpin
+            + OptionalSend,
     {
         self.inner.apply(entries).await
     }
@@ -448,32 +449,24 @@ impl RaftStateMachine<RaftConfig> for RecordingStateMachine {
         self.inner.get_snapshot_builder().await
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
-        self.inner.begin_receiving_snapshot().await
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
+    ) -> Result<(), std::io::Error> {
         let installed = RaftStateMachine::install_snapshot(&mut self.inner, meta, snapshot).await;
         self.calls.push(Call::InstallDone);
         installed
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<RaftConfig>>, StorageError<NodeId>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
         self.inner.get_current_snapshot().await
     }
 }
 
-/// Pins the openraft ordering the deferred purge relies on: between the purge
-/// of an install and the end of that install, no append, commit or truncate
-/// reaches the log store. Otherwise a power loss in that window could leave
+/// Pins the openraft ordering an install relies on: until it ends, no purge,
+/// append, commit or truncate reaches the log store, and its purge comes first
+/// afterwards. Otherwise a power loss in that window could leave
 /// entries, or a commit point, above a log whose recovery point is still the
 /// old one. An openraft upgrade that reorders its commands fails here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -493,7 +486,11 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     let calls = Calls::default();
     let raft = openraft::Raft::new(
         0,
-        Arc::new(raft_config(0).validate().expect("config")),
+        Arc::new(
+            raft_config(log_retention(0, 0, None))
+                .validate()
+                .expect("config"),
+        ),
         PartitionNetwork::new(
             Arc::new(NullTransport),
             0,
@@ -532,8 +529,8 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         entries,
         leader_commit: Some(commit),
     };
-    let new_lid = |index| LogId::new(openraft::CommittedLeaderId::new(100, LEADER), index);
-    let new_entry = |index| Entry::<RaftConfig> {
+    let new_lid = |index| LogId::new(crate::oraft::leader_id(100, LEADER), index);
+    let new_entry = |index| Entry {
         log_id: new_lid(index),
         payload: EntryPayload::Blank,
     };
@@ -556,13 +553,9 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
     });
     // The core has handled all three once its in-memory log holds the last
     // entry, so whatever it would run early has been run by then.
-    let handled = || raft.metrics().borrow().last_log_index == Some(end + 2);
+    let handled = || raft.metrics().borrow_watched().last_log_index == Some(end + 2);
     assert!(wait_until(10_000, handled).await, "requests handled");
-    assert_eq!(
-        calls.all(),
-        [Call::Purge(shape.covered)],
-        "while installing"
-    );
+    assert_eq!(calls.all(), [], "while installing");
 
     barrier.release();
     tokio::time::timeout(TIMEOUT, install)
@@ -576,14 +569,14 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         .expect("join")
     {
         let response = response.expect("append");
-        assert!(matches!(response, AppendEntriesResponse::Success));
+        assert!(response.is_ok());
     }
-    let applied = || raft.metrics().borrow().last_applied == Some(new_lid(end + 2));
+    let applied = || raft.metrics().borrow_watched().last_applied == Some(new_lid(end + 2));
     assert!(wait_until(10_000, applied).await, "applied");
     let calls = calls.all();
     assert_eq!(
         calls[..2],
-        [Call::Purge(shape.covered), Call::InstallDone],
+        [Call::InstallDone, Call::Purge(shape.covered)],
         "{calls:?}"
     );
     // Everything held back then ran, with the log changes in request order.
@@ -601,9 +594,9 @@ async fn openraft_holds_log_commands_back_until_an_install_ends() {
         ],
         "{calls:?}"
     );
-    for late in [Call::Commit(end), Call::Commit(end + 2)] {
-        assert!(calls[2..].contains(&late), "{late:?} in {calls:?}");
-    }
+    // openraft 0.10 may merge the commit of `end` into the later one.
+    let last = Call::Commit(end + 2);
+    assert!(calls[2..].contains(&last), "{last:?} in {calls:?}");
     raft.shutdown().await.expect("shutdown");
     let _ = std::fs::remove_dir_all(&dir);
 }

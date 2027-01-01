@@ -14,8 +14,8 @@
 #   2. seeds server/target/debug from the main checkout with a copy-on-write
 #      clone (APFS `cp -c`, or `cp --reflink=always` on btrfs/XFS). The clone
 #      itself uses no extra disk until files diverge. crates.io
-#      dependencies are then already fresh; only the path crates (ours, the
-#      generated REST crate, vendored openraft) compile, because Cargo keys
+#      dependencies are then already fresh; only the path crates (ours and the
+#      generated REST crate) compile, because Cargo keys
 #      their artifacts by absolute path. If the filesystem can't clone, it
 #      skips seeding rather than copying tens of GB;
 #   3. runs the code generation the build needs (gitignored outputs: generated/,

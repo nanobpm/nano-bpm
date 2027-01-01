@@ -6,10 +6,10 @@
 use std::time::Duration;
 
 use openraft::raft::{AppendEntriesRequest, VoteRequest};
-use openraft::{CommittedLeaderId, Membership};
 
 use super::*;
-use crate::raft_net::{RaftRpcRequest, RaftRpcResponse, dispatch};
+use crate::oraft::{Entry, EntryPayload, LogId, Membership, Vote, leader_id};
+use crate::raft_net::{AppendEntriesResponse, RaftRpcRequest, RaftRpcResponse, dispatch};
 
 const ME: NodeId = 1;
 const LEADER: NodeId = 0;
@@ -17,16 +17,16 @@ const BUDGET: Duration = Duration::from_secs(10);
 /// Many election ticks: a sole voter campaigns on the first one.
 const QUIET: Duration = Duration::from_secs(2);
 
-fn log_id(term: u64, leader: NodeId, index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(term, leader), index)
+fn log_id(term: u64, leader: NodeId, index: u64) -> LogId {
+    LogId::new(leader_id(term, leader), index)
 }
 
-fn membership(log_id: LogId<NodeId>, configs: &[NodeId]) -> Entry<RaftConfig> {
+fn membership(log_id: LogId, configs: &[NodeId]) -> Entry {
     Entry {
         log_id,
-        payload: EntryPayload::Membership(Membership::new(
+        payload: EntryPayload::Membership(Membership::new_with_defaults(
             configs.iter().map(|&n| BTreeSet::from([n])).collect(),
-            None,
+            [],
         )),
     }
 }
@@ -45,10 +45,10 @@ async fn empty_member() -> RaftPartition {
 
 async fn append(
     part: &RaftPartition,
-    vote: Vote<NodeId>,
-    prev_log_id: Option<LogId<NodeId>>,
-    entries: Vec<Entry<RaftConfig>>,
-    leader_commit: Option<LogId<NodeId>>,
+    vote: Vote,
+    prev_log_id: Option<LogId>,
+    entries: Vec<Entry>,
+    leader_commit: Option<LogId>,
 ) -> anyhow::Result<()> {
     let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
         vote,
@@ -57,7 +57,7 @@ async fn append(
         leader_commit,
     });
     match dispatch(&part.raft, req).await? {
-        RaftRpcResponse::AppendEntries(openraft::raft::AppendEntriesResponse::Success) => Ok(()),
+        RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success) => Ok(()),
         other => anyhow::bail!("not accepted: {other:?}"),
     }
 }
@@ -70,11 +70,7 @@ async fn replays(part: &RaftPartition) -> bool {
 
 /// The first batch ends after `[1]`. `old` wrote it, node 0 leads now with
 /// `vote` and committed `commit`.
-async fn copies_past_its_old_membership(
-    old: LogId<NodeId>,
-    vote: Vote<NodeId>,
-    commit: Option<LogId<NodeId>>,
-) {
+async fn copies_past_its_old_membership(old: LogId, vote: Vote, commit: Option<LogId>) {
     let part = empty_member().await;
     append(&part, vote, None, vec![membership(old, &[ME])], commit)
         .await
@@ -90,7 +86,7 @@ async fn copies_past_its_old_membership(
 
     // An explicit election, unlike the timer's, is asked for by the caller. Its
     // own vote would also end the replay state and refuse the leader for good.
-    part.raft.trigger().elect().await.expect("the core runs");
+    part.request_election_for_test();
     assert!(
         !part
             .wait_for_self_leadership(QUIET)
@@ -101,13 +97,13 @@ async fn copies_past_its_old_membership(
     assert!(replays(&part).await, "the election did not start");
 
     // Another candidate of the group is not refused either.
-    let next = vote.leader_id().term + 1;
+    let next = vote.leader_id.term + 1;
     let ask = RaftRpcRequest::Vote(VoteRequest::new(Vote::new(next, 2), commit));
     dispatch(&part.raft, ask).await.expect("a vote request");
     assert!(replays(&part).await, "a new candidate changes nothing");
 
     let vote = Vote::new_committed(next + 1, LEADER);
-    let term = vote.leader_id().term;
+    let term = vote.leader_id.term;
     let (joint, last) = (log_id(term, LEADER, 1), log_id(term, LEADER, 2));
     let rest = vec![
         membership(joint, &[ME, LEADER]),
@@ -222,23 +218,13 @@ async fn a_higher_vote_alone_does_not_make_a_sole_voter_a_copy() {
     assert!(part.wait_for_self_leadership(BUDGET).await.expect("leads"));
     part.raft.runtime_config().elect(false);
 
-    let foreign = Vote::new(50, LEADER);
-    let granted = async {
-        // The member's own leader lease has to run out first.
-        loop {
-            let ask = VoteRequest::new(foreign, Some(log_id(50, LEADER, 1_000)));
-            if part.raft.vote(ask).await.expect("answers").vote_granted {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(BUDGET, granted)
+    part.depose_for_test(LEADER)
         .await
         .expect("the higher vote is taken");
+    let term = part.raft.metrics().borrow_watched().current_term;
 
     assert!(!replays(&part).await);
-    let vote = Vote::new_committed(50, LEADER);
+    let vote = Vote::new_committed(term, LEADER);
     let refused = append(&part, vote, None, Vec::new(), None).await;
     assert!(refused.is_err_and(|e| e.to_string().contains("#4105")));
     part.raft.runtime_config().elect(true);

@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nano_server_runtime::cluster_layout::MemberState;
 use nano_server_runtime::layout_change::GrowStep;
-use openraft::{CommittedLeaderId, LogId};
 
 use super::*;
 
@@ -27,8 +26,8 @@ struct World {
     followed: Mutex<BTreeMap<u32, u64>>,
 }
 
-fn entry(index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(1, 0), index)
+fn entry(index: u64) -> LogId {
+    LogId::new(crate::oraft::leader_id(1, 0), index)
 }
 
 impl World {
@@ -80,7 +79,7 @@ impl PartitionMembers for Member {
         &self,
         partition: u64,
         step: PartitionStep,
-        expected: LogId<NodeId>,
+        expected: LogId,
     ) -> BoxFuture<'_, Result<(), String>> {
         let mut all = self.0.partitions.lock().unwrap();
         let view = &mut all[partition as usize];

@@ -6,6 +6,29 @@ use super::*;
 /// Single source for the peer fast-forward timeout invariant (#2094).
 pub const DEFAULT_APPEND_ENTRIES_TIMEOUT_MS: u64 = 1_000;
 
+/// The per-RPC AppendEntries deadline (P2, #3402), decoupled from the
+/// heartbeat cadence. openraft 0.10 hands every AppendEntries (heartbeats
+/// included) an `RPCOption` whose ttl is `heartbeat_interval`, which couples
+/// the heartbeat CADENCE to the per-RPC DEADLINE: a follower that is alive but
+/// momentarily busy (leading its own partitions, applying a large catch-up)
+/// cannot ack within one heartbeat, so every AppendEntries is aborted and
+/// re-sent, a retry storm. Our `stream_append` (raft_net.rs) replaces that ttl
+/// with this deadline, so fast heartbeats (quick failover) coexist with a
+/// longer RPC deadline. Read once (`NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS`,
+/// default [`DEFAULT_APPEND_ENTRIES_TIMEOUT_MS`], floored at 1 ms).
+pub fn append_entries_timeout() -> std::time::Duration {
+    static T: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::time::Duration::from_millis(
+            raft_env_u64(
+                "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
+                DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
+            )
+            .max(1),
+        )
+    })
+}
+
 pub(super) fn raft_env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
@@ -74,7 +97,7 @@ pub(super) fn observe_snapshot_file_size(partition_id: u64, node_id: NodeId, byt
 /// lock so the check and the publish are atomic.
 pub(super) fn published_snapshot_supersedes(
     current: &Mutex<Option<StoredSnapshot>>,
-    candidate: &SnapshotMeta<NodeId, BasicNode>,
+    candidate: &SnapshotMeta,
 ) -> Option<StoredSnapshot> {
     current
         .lock()
@@ -286,26 +309,130 @@ pub(super) fn jitter_snapshot_logs(base: u64, pct: u64, partition_id: u64) -> u6
     (base as i128 + offset).clamp(1, u64::MAX as i128) as u64
 }
 
+/// openraft's default `max_in_snapshot_log_to_keep` (`NANOBPMN_RAFT_KEEP_LOGS`).
+pub const DEFAULT_KEEP_LOGS: u64 = 1000;
+
+/// Default lagging-retention window (`NANOBPMN_RAFT_LAGGING_RETAIN`), the value
+/// the vendored P3 patch shipped with (ADR 0019, soak 4).
+pub const DEFAULT_LAGGING_RETAIN: u64 = 400_000;
+
+/// The lagging-retention window in entries (`NANOBPMN_RAFT_LAGGING_RETAIN`,
+/// default [`DEFAULT_LAGGING_RETAIN`], `0` disables it). The one reader of the
+/// variable: the openraft log-retention config and the recovery throttle's
+/// catch-up lag threshold both derive from it.
+pub fn lagging_retain_entries() -> u64 {
+    raft_env_u64("NANOBPMN_RAFT_LAGGING_RETAIN", DEFAULT_LAGGING_RETAIN)
+}
+
+/// The openraft log-retention knobs derived from the operator settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogRetention {
+    /// openraft `max_in_snapshot_log_to_keep`.
+    pub max_in_snapshot_log_to_keep: u64,
+    /// openraft `purge_batch_size`.
+    pub purge_batch_size: u64,
+    /// The window to purge down to while no replication target is behind.
+    pub level_purge: Option<LevelPurge>,
+}
+
+/// Lagging retention (#3404; the vendored openraft 0.9 patch P3).
+///
+/// A rejoining follower should stream the log it missed instead of installing a
+/// full snapshot, so up to `lagging_retain` already-snapshotted entries are kept
+/// *while* a replication target is behind. Stock openraft has only one window,
+/// kept at all times, so it gets the hard cap `keep_logs + lagging_retain`
+/// (saturating), and `level_purge` tells the cadence driver to purge down to
+/// `keep_logs` after a snapshot, sparing what a target still needs (see
+/// [`LevelPurge`]). With `lagging_retain` 0, openraft's window is `keep_logs`
+/// already and the driver purges nothing.
+///
+/// A purge batch is 1/16 of the window it applies to (at least 1), so a large
+/// window is purged in a few large deletes rather than many small ones. Nothing
+/// is purged until a whole batch is eligible, so a log holds up to one batch
+/// more than its window: a fixed floor would override a small window.
+/// `purge_batch` (`NANOBPMN_RAFT_PURGE_BATCH`) overrides both, at least 1. Pure
+/// and total.
+pub fn log_retention(
+    keep_logs: u64,
+    lagging_retain: u64,
+    purge_batch: Option<u64>,
+) -> LogRetention {
+    let cap = keep_logs.saturating_add(lagging_retain);
+    let batch = |window: u64| purge_batch.unwrap_or(window / 16).max(1);
+    LogRetention {
+        max_in_snapshot_log_to_keep: cap,
+        purge_batch_size: batch(cap),
+        level_purge: (lagging_retain > 0).then(|| LevelPurge {
+            keep_logs,
+            batch: batch(keep_logs),
+        }),
+    }
+}
+
+/// What backs a partition's Raft log. The lagging window (#3404) only applies
+/// to a disk-backed log: an in-memory log ([`MemLogStore`]) would hold the whole
+/// extra window as full entries in RAM while a follower is down, so it
+/// keeps the plain `NANOBPMN_RAFT_KEEP_LOGS` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogBacking {
+    /// A durable [`RaftLogStore`](crate::raft_logstore::RaftLogStore): retained
+    /// entries live on disk, only a bounded hot window stays resident.
+    Disk,
+    /// A volatile [`MemLogStore`]: every retained entry is resident.
+    Memory,
+}
+
+/// The lagging-retention window that applies to a log with this backing: the
+/// configured window for a disk-backed log, `0` for an in-memory one. Pure.
+pub fn lagging_retain_for(backing: LogBacking, lagging_retain: u64) -> u64 {
+    match backing {
+        LogBacking::Disk => lagging_retain,
+        LogBacking::Memory => 0,
+    }
+}
+
+/// The log-retention knobs for a log with this backing, from the operator
+/// settings (`NANOBPMN_RAFT_KEEP_LOGS`, `NANOBPMN_RAFT_LAGGING_RETAIN`,
+/// `NANOBPMN_RAFT_PURGE_BATCH`).
+pub fn log_retention_for(backing: LogBacking) -> LogRetention {
+    log_retention(
+        raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", DEFAULT_KEEP_LOGS),
+        lagging_retain_for(backing, lagging_retain_entries()),
+        std::env::var("NANOBPMN_RAFT_PURGE_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok()),
+    )
+}
+
 /// The shared openraft tuning for a nanobpmn partition group: a brisk cadence so
 /// elections settle quickly. All three timings are env-overridable for tuning
 /// (read once at bootstrap, never in the hot path) — on a heavily contended box a
 /// calmer cadence can avoid heartbeat-miss election churn, but the brisk defaults
-/// are what the failover tests and the A/B benchmark are validated against. The
-/// snapshot cadence is jittered per partition (see
-/// [`snapshot_logs_for_partition`]) so co-hosted partitions do not snapshot in
-/// lockstep.
-pub(super) fn raft_config(partition_id: u64) -> Config {
+/// are what the failover tests and the A/B benchmark are validated against.
+/// openraft's own snapshot policy is `Never`: the app-side cadence driver
+/// (`snapshot_cadence`) snapshots on the per-partition jittered threshold (see
+/// [`snapshot_logs_for_partition`]) scaled by the recovery multiplier.
+///
+/// The log-retention window depends on the log's `backing` (see
+/// [`log_retention_for`]); every other setting is shared.
+pub(super) fn raft_config(retention: LogRetention) -> Config {
     Config {
         heartbeat_interval: raft_env_u64("NANOBPMN_RAFT_HEARTBEAT_MS", 250),
         election_timeout_min: raft_env_u64("NANOBPMN_RAFT_ELECTION_MIN_MS", 500),
         election_timeout_max: raft_env_u64("NANOBPMN_RAFT_ELECTION_MAX_MS", 1000),
-        // Snapshot every N applied log entries to compact the log (openraft
-        // default 5000). Env-tunable so a deployment can trade snapshot frequency
-        // (memory/IO) against log length, and so tests can force the snapshot
-        // build/install path with a small threshold.
-        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_logs_for_partition(
-            partition_id,
-        )),
+        // A member asks whether it would win before it raises its term, so one
+        // that missed heartbeats behind its own slow I/O does not depose a
+        // healthy leader (#4711, #4156). 0.9 needed a vendored patch for this.
+        enable_pre_vote: Some(true),
+        // On by default: a former leader campaigns as it starts, without a
+        // pre-vote, and deposes the leader elected meanwhile (#4156). Off, it
+        // waits for its election timer. A sole voter still elects at once.
+        enable_leader_restore: Some(false),
+        // openraft never snapshots on its own: the app-side cadence driver
+        // (`snapshot_cadence`) triggers a snapshot every N applied entries
+        // (`snapshot_logs_for_partition`), scaled by the recovery multiplier
+        // (vendored P4, #3403).
+        snapshot_policy: openraft::SnapshotPolicy::Never,
         // Entries retained below the snapshot point for followers to catch up via
         // log replication instead of a full snapshot install. openraft's default
         // is 1000; under large variable payloads a single batched entry can be
@@ -314,20 +441,20 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
         // large-payload deployment can shrink this floor — a lagging follower then
         // catches up from the (lean) snapshot, which for big payloads is cheaper
         // than shipping the retained log tail.
-        max_in_snapshot_log_to_keep: raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", 1000),
-        // Retention accelerator for the reclaim hand-off (ADR 0019): retain up to
-        // this many extra already-snapshotted entries when a replication target is
-        // behind, so a returning owner (added as a learner on rejoin) catches up by
-        // STREAMING the retained tail instead of installing a full state-machine
-        // snapshot — which under sustained load cannot finish inside the hand-off
-        // catch-up window, so the transfer would otherwise only complete once load
-        // eased. Bounded, so a stuck/dead target cannot pin the log without bound.
-        // `0` disables it (pure `max_in_snapshot_log_to_keep` purging). Sized to
-        // cover a realistic rejoin gap (downtime × per-partition write rate); under
-        // large variable payloads a deployment should shrink it (each retained
-        // entry can be ~1 MB), trading a snapshot install for retained-log memory.
-        // (`NANOBPMN_RAFT_LAGGING_RETAIN`, default 400_000.)
-        max_extra_log_to_keep_for_lagging: raft_env_u64("NANOBPMN_RAFT_LAGGING_RETAIN", 400_000),
+        //
+        // On a disk-backed log this is the hard cap, lagging retention
+        // (`NANOBPMN_RAFT_LAGGING_RETAIN`) included; the cadence driver purges
+        // further while no target is behind (#3404, see [`log_retention`]).
+        max_in_snapshot_log_to_keep: retention.max_in_snapshot_log_to_keep,
+        // Purge in batches sized to the retained window (see [`log_retention`]).
+        purge_batch_size: retention.purge_batch_size,
+        // A wiped or rebuilt follower (fresh receiver, divergence resync,
+        // fenced/dead-actor rebuild) rejoins with a log behind what the
+        // leader last matched. openraft 0.9 re-replicated it silently; 0.10
+        // panics the leader's replication on such a reversion unless it is
+        // allowed (#3399). Rebuilding a replica from the leader is the
+        // designed recovery path here, so allow it.
+        allow_log_reversion: Some(true),
         // Cap on entries coalesced into one AppendEntries RPC. openraft's default
         // is 300; combined with large (50 KB-variable) batched entries a single
         // catch-up RPC would carry hundreds of MB and blow the ~250 ms
@@ -338,8 +465,8 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
         // Further clamped to the decoded-RPC cap (#2302 review).
         max_payload_entries: replication_bounds().payload_entries,
         // PER-CHUNK budget for an InstallSnapshot segment RPC. openraft's default
-        // is a mere 200 ms, and because `send_snapshot_timeout` is 0 that same
-        // value also bounds the FINAL segment — whose RPC only returns after the
+        // is a mere 200 ms, and openraft 0.10 has no `send_snapshot_timeout`, so
+        // that same value also bounds the FINAL segment — whose RPC only returns after the
         // receiver deserializes and applies the ENTIRE snapshot body
         // (PartitionStateMachine install_snapshot does a full serde_json read of
         // the resident engine state: every active process instance). For a large
@@ -351,29 +478,16 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
         // returning owner can never catch up via snapshot install under load.
         //
         // We DON'T fix this with a bigger fixed guess (that rots as state grows).
-        // The vendored snapshot transport derives the FINAL segment's deadline
-        // from the snapshot SIZE: it budgets `ceil(snapshot_bytes / chunk_size)`
+        // The app-side `full_snapshot` (raft_net.rs, #3400) derives the FINAL
+        // segment's deadline from the snapshot SIZE: it budgets `ceil(snapshot_bytes / chunk_size)`
         // of THIS value, so the whole-install deadline auto-scales linearly with
         // the snapshot. This knob is therefore the per-chunk unit (transfer +
         // apply of one `snapshot_max_chunk_size` chunk); pick it generously (the
         // final install is slower per byte than raw transfer). Env-tunable.
         // (`NANOBPMN_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS`, 2s per chunk.)
         install_snapshot_timeout: raft_env_u64("NANOBPMN_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS", 2_000),
-        // Per-RPC AppendEntries timeout, DECOUPLED from `heartbeat_interval`.
-        // Upstream openraft times each AppendEntries out at one heartbeat (250ms
-        // here), so a follower that is alive but momentarily busy — e.g. node18
-        // just after it rejoins, simultaneously leading its own 4 partitions,
-        // following the other 8, and draining a large catch-up — cannot ack in
-        // time, and EVERY AppendEntries is aborted + re-sent. That retry storm
-        // (thousands/sec, seen as `timeout after 250ms when AppendEntries 0->2`)
-        // burns leader CPU and makes cluster throughput oscillate long after the
-        // node is otherwise healthy. Keep fast heartbeats (quick failover) but
-        // give each RPC a generous deadline so a loaded follower applies backlog
-        // instead of thrashing. (`NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS`, 1s.)
-        append_entries_timeout: raft_env_u64(
-            "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
-            DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
-        ),
+        // P2 (per-RPC AppendEntries deadline) is not an openraft 0.10 config
+        // knob: it lives in app code, see [`append_entries_timeout`] (#3402).
         // Derived from the decoded-RPC cap so every JSON-encoded chunk fits
         // under it (#2302): a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` must never
         // reject the snapshot install a lagging follower depends on.
@@ -384,17 +498,17 @@ pub(super) fn raft_config(partition_id: u64) -> Config {
     }
 }
 
-/// Replication's AppendEntries requests (heartbeats and log entries) of this
-/// process that were not answered by their deadline, in the Prometheus text
-/// format. Counted where replication gives up, so unlike the log lines none can
-/// be missing. The leadership check of a linearizable read sends its own
-/// AppendEntries requests, which are not counted.
+/// The AppendEntries requests (heartbeats and log entries) of this process that
+/// were not answered by their deadline, in the Prometheus text format. Counted
+/// where they are sent, so unlike the log lines none can be missing. The
+/// kind `heartbeat` is every request without entries: openraft 0.10 does not
+/// say whether one is a heartbeat, a leadership check or a replication probe.
 pub fn append_timeouts_prometheus_text() -> String {
-    let (heartbeats, entries) = openraft::append_entries_timeouts();
+    let (heartbeats, entries) = super::append_timeouts::counts();
     format!(
         "# HELP nanobpm_raft_append_timeouts_total AppendEntries requests sent by this node \
-         for replication that were not answered by their deadline, by kind. Leadership checks \
-         for linearizable reads are not counted.\n\
+         that were not answered by their deadline, by kind. The kind heartbeat is every request \
+         without entries, including leadership checks for linearizable reads.\n\
          # TYPE nanobpm_raft_append_timeouts_total counter\n\
          nanobpm_raft_append_timeouts_total{{kind=\"heartbeat\"}} {heartbeats}\n\
          nanobpm_raft_append_timeouts_total{{kind=\"entries\"}} {entries}\n"
@@ -533,4 +647,104 @@ pub(super) fn submission_bytes(item: &ReplicatedCommand) -> u64 {
 /// same `command_limit_bytes` [`admit_submission`] enforces.
 pub fn replicated_command_limit_bytes() -> u64 {
     replication_bounds().command_limit_bytes
+}
+
+#[cfg(test)]
+mod log_retention_tests {
+    use super::{DEFAULT_KEEP_LOGS, LevelPurge, LogRetention, log_retention};
+
+    /// openraft 0.10's purge point for a snapshot at `snapshot_last_index`: the
+    /// first index it may NOT purge (`calc_purge_upto`:
+    /// `snapshot.next_index() - max_in_snapshot_log_to_keep`).
+    fn purge_end(snapshot_last_index: u64, r: LogRetention) -> u64 {
+        (snapshot_last_index + 1).saturating_sub(r.max_in_snapshot_log_to_keep)
+    }
+
+    /// Port of the vendored P3 `test_calc_purge_upto_retains_lagging_tail`
+    /// (#3404): a lagging target whose next index lies within `keep + retain`
+    /// below the snapshot head keeps its entries (it streams the tail), one
+    /// further behind falls back to a snapshot install, and `retain = 0` is the
+    /// stock purge point.
+    #[test]
+    fn the_retained_window_keeps_a_lagging_tail_within_the_cap() {
+        let head = 1_000_000;
+        let keep = 1_000;
+        let retain = 400_000;
+        let r = log_retention(keep, retain, None);
+        // Within the window: the target's next entry is not purged.
+        for gap in [0, 1, keep, keep + 1, keep + retain - 1] {
+            let target_next = head + 1 - gap;
+            assert!(
+                purge_end(head, r) <= target_next,
+                "gap {gap}: lagging tail must be retained"
+            );
+        }
+        // Beyond the cap: purged, so the target installs a snapshot.
+        let target_next = head - (keep + retain);
+        assert!(purge_end(head, r) > target_next, "beyond the cap is purged");
+        // Disabled: the stock window (only `keep`).
+        let stock = log_retention(keep, 0, None);
+        assert_eq!(stock.max_in_snapshot_log_to_keep, keep);
+        assert!(purge_end(head, stock) > head + 1 - (keep + 1));
+    }
+
+    #[test]
+    fn the_purge_batch_is_derived_from_the_window_and_overridable() {
+        assert_eq!(
+            log_retention(DEFAULT_KEEP_LOGS, 0, None),
+            LogRetention {
+                max_in_snapshot_log_to_keep: DEFAULT_KEEP_LOGS,
+                purge_batch_size: DEFAULT_KEEP_LOGS / 16,
+                level_purge: None,
+            }
+        );
+        // openraft purges nothing until a whole batch is eligible, so the batch
+        // is what a log may hold beyond the window the operator asked for.
+        for window in [0, 1, 20, 255, 4_096] {
+            let batch = log_retention(window, 0, None).purge_batch_size;
+            assert!(batch <= (window / 16).max(1), "window {window}: {batch}");
+        }
+        assert_eq!(
+            log_retention(1_000, 400_000, None).purge_batch_size,
+            401_000 / 16
+        );
+        assert_eq!(log_retention(1_000, 400_000, Some(64)).purge_batch_size, 64);
+        assert_eq!(log_retention(1_000, 400_000, Some(0)).purge_batch_size, 1);
+        // The level window has its own, smaller batch.
+        let level = |batch| LevelPurge {
+            keep_logs: 1_000,
+            batch,
+        };
+        assert_eq!(
+            log_retention(1_000, 400_000, None).level_purge,
+            Some(level(62))
+        );
+        assert_eq!(
+            log_retention(1_000, 400_000, Some(0)).level_purge,
+            Some(level(1))
+        );
+    }
+
+    /// An in-memory log keeps the plain `keep_logs` window: the lagging window
+    /// would pin that many full entries in RAM (#3404).
+    #[test]
+    fn only_a_disk_backed_log_gets_the_lagging_window() {
+        use super::{LogBacking, lagging_retain_for};
+        assert_eq!(lagging_retain_for(LogBacking::Disk, 400_000), 400_000);
+        assert_eq!(lagging_retain_for(LogBacking::Memory, 400_000), 0);
+        let mem = log_retention(
+            DEFAULT_KEEP_LOGS,
+            lagging_retain_for(LogBacking::Memory, 400_000),
+            None,
+        );
+        assert_eq!(mem.max_in_snapshot_log_to_keep, DEFAULT_KEEP_LOGS);
+    }
+
+    #[test]
+    fn the_window_saturates() {
+        assert_eq!(
+            log_retention(u64::MAX, u64::MAX, None).max_in_snapshot_log_to_keep,
+            u64::MAX
+        );
+    }
 }
