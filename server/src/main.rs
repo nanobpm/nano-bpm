@@ -5148,7 +5148,12 @@ fn build_server(
         bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
     }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
-        spawn_tombstone_sweeper(&server.store, dir.clone(), server.maintenance.pause());
+        spawn_tombstone_sweeper(
+            &server.store,
+            dir.clone(),
+            nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+            server.maintenance.pause(),
+        );
     }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
@@ -8538,10 +8543,12 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the history archive's retention: at boot and then hourly, drops every
-/// tombstone whose key no retained archive segment can still hold.
+/// tombstone at least `min_age_ms` old whose key no retained archive segment
+/// can still hold.
 fn spawn_tombstone_sweeper(
     store: &Arc<ReadModel>,
     dir: PathBuf,
+    min_age_ms: u64,
     pause: read_model_maintenance::Pause,
 ) {
     let store = Arc::downgrade(store);
@@ -8551,9 +8558,7 @@ fn spawn_tombstone_sweeper(
             // Holds the read model only during a sweep (#5177).
             while let Some(store) = store.upgrade() {
                 let swept = nano_server_storage::history_cold::sweep_instance_history_tombstones(
-                    &store,
-                    &dir,
-                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+                    &store, &dir, min_age_ms,
                 );
                 drop(store);
                 let mut wait = std::time::Duration::from_secs(3600);

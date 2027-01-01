@@ -112,3 +112,45 @@ async fn a_server_that_exported_events_releases_its_threads_and_stores() {
     drop(server);
     started.assert_released().await;
 }
+
+/// The tombstone sweeper runs only with a directory archive, so the servers
+/// above have none. It waits an hour between sweeps: it must neither hold the
+/// read model nor sleep on meanwhile.
+#[tokio::test]
+async fn a_server_with_an_archive_directory_releases_its_tombstone_sweeper() {
+    const DELETED: u64 = 7;
+    let archive = tempfile::tempdir().expect("an archive directory");
+    let server = server();
+    let started = started_by(&server);
+    let (_, shard) = server.store.shards().remove(0);
+    assert!((shard.bind_instance_history_deletion_coverage_archive(1)).expect("bind the archive"));
+    (shard.export(&[&Event::ProcessInstanceHistoryDeleted {
+        instance_key: DELETED,
+    }]))
+    .expect("export the deletion");
+    let deleted = || (shard.try_is_instance_history_deleted(DELETED)).expect("read the tombstone");
+    assert!(deleted());
+    let holders = Arc::strong_count(&server.store);
+    spawn_tombstone_sweeper(
+        &server.store,
+        archive.path().to_path_buf(),
+        0,
+        server.maintenance.pause(),
+    );
+    // The first sweep drops the tombstone, which no archive segment covers.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while deleted() {
+        assert!(std::time::Instant::now() < deadline, "no sweep ran");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    while Arc::strong_count(&server.store) > holders {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweeper holds the read model between sweeps"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    drop(shard);
+    drop(server);
+    started.assert_released().await;
+}
