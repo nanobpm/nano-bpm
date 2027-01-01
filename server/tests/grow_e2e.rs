@@ -5,7 +5,8 @@
 //!    cluster keeps working when the first node is lost;
 //! 2. each node in turn is killed before and after every step of the change, and
 //!    no acknowledged work is lost;
-//! 3. a cancelled grow leaves the first node working, and can be started again.
+//! 3. a cancelled grow leaves the first node working, and can be started again;
+//! 4. the three nodes can share the history archive directory of the first one.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use nano_server_raft::layout_group::{DEBUG_PARK_STEP_ENV, DEBUG_STEP_PARKED_LINE};
 use nano_server_runtime::layout_change::GrowStep;
+use nano_server_storage::handover::lock_archive;
 use raft_cluster::{Cluster, request, service_task_bpmn, wait_for};
 use serde_json::{Value, json};
 use server_guard::ServerGuard;
@@ -111,6 +113,21 @@ fn is_settled(c: &Cluster, id: usize, voters: &Value) -> bool {
     })
 }
 
+/// Starts the first node as the single node it was before the grow.
+fn start_single(c: &mut Cluster) {
+    let mut single = c.command(0);
+    for key in [
+        "NANOBPMN_NODES",
+        "NANOBPMN_NODE_ID",
+        "NANOBPMN_RF",
+        "NANOBPMN_RAFT",
+        "NANOBPMN_GROW",
+    ] {
+        single.env_remove(key);
+    }
+    c.members[0].guard = Some(ServerGuard::new(single.spawn().unwrap()));
+}
+
 impl Grow {
     /// A stopped single node with history and running instances, and the settings
     /// that let it grow.
@@ -119,17 +136,13 @@ impl Grow {
     }
 
     fn with_partitions(partitions: u64) -> Self {
-        let mut c = Cluster::new::<3>(partitions, &[]);
-        let mut single = c.command(0);
-        for key in [
-            "NANOBPMN_NODES",
-            "NANOBPMN_NODE_ID",
-            "NANOBPMN_RF",
-            "NANOBPMN_RAFT",
-        ] {
-            single.env_remove(key);
-        }
-        c.members[0].guard = Some(ServerGuard::new(single.spawn().unwrap()));
+        Self::with_env(partitions, &[])
+    }
+
+    /// `env` is for the single node and for all members after it.
+    fn with_env(partitions: u64, env: &[(&str, String)]) -> Self {
+        let mut c = Cluster::new::<3>(partitions, env);
+        start_single(&mut c);
         c.deploy(0, "demo", &service_task_bpmn("demo"));
         let mut e = Expected::default();
         for i in 0..HISTORY {
@@ -220,6 +233,26 @@ impl Grow {
             1,
             "{what}: node {id}"
         );
+    }
+
+    /// [`assert_found`](Self::assert_found) for a node that may run with `owner`:
+    /// its searches do not wait for the newest work, so this does.
+    fn wait_found(&self, id: usize, what: &str) {
+        let body = json!({"filter": {"state": "COMPLETED"}, "page": {"limit": 10_000}});
+        wait_for(
+            &format!("{what}: node {id} to find the newest work"),
+            LIMIT,
+            || {
+                let answer = post(self.c.port(id), "/v2/process-instances/search", &body);
+                let Some((200, answer)) = answer else {
+                    return false;
+                };
+                let rows = answer["items"].as_array().unwrap().iter();
+                let found: BTreeSet<_> = rows.map(|r| key_of(&r["processInstanceKey"])).collect();
+                self.e.finished.is_subset(&found)
+            },
+        );
+        self.assert_found(id, what);
     }
 
     /// All nodes answer every search from their own store, with the same rows.
@@ -468,6 +501,69 @@ fn a_node_grows_only_with_a_shared_document_directory() {
     g.c.set_env("NANOBPM_DOCUMENT_STORE_PATH", dirs[0].to_str().unwrap());
     g.c.start(2);
     g.wait_grown("with the shared directory");
+}
+
+/// A single node holds its history archive directory alone, a member shares it.
+/// So the first node of a growing cluster must share it from its first start, or
+/// the new members refuse to start.
+fn grow_with_one_history_archive_directory(replicas: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join("archive");
+    let dir = archive.to_str().unwrap().to_string();
+    let mut g = Grow::with_env(1, &[("NANOBPMN_HISTORY_ARCHIVE_DIR", dir)]);
+    let is_held = |alone: bool, what: &str| match lock_archive(&archive, alone) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(e) => panic!("{what}: {e}"),
+    };
+
+    start_single(&mut g.c);
+    g.work(0, 1, "as a single node");
+    assert!(is_held(false, "single"), "the single node holds it alone");
+    g.c.stop(0);
+
+    g.c.set_env("NANOBPMN_READ_MODEL_REPLICAS", replicas);
+    // An instance search reads the store of the asked node, and with `owner` only
+    // the first node has one for the partition.
+    let mut complete = 0..1;
+    if replicas == "voters" {
+        // Voters that delete history refuse to start.
+        g.c.set_env("NANOBPMN_HISTORY_RETENTION", "off");
+        complete = 0..3;
+    }
+    g.start_all();
+    g.wait_grown("with one archive directory");
+    assert!(is_held(true, "grown"), "the members hold the archive");
+    assert!(!is_held(false, "grown"), "the members share the archive");
+    for id in 0..3 {
+        g.work(id, 2, "with one archive directory");
+    }
+    for id in complete.clone() {
+        g.wait_found(id, "with one archive directory");
+    }
+
+    // Each member can also start again while the others hold the archive.
+    for id in 0..3 {
+        g.c.stop(id);
+        g.c.start(id);
+        g.c.wait_caught_up("a member to return to the shared archive");
+    }
+    for id in 0..3 {
+        g.work(id, 2, "after every member started again");
+    }
+    for id in complete {
+        g.wait_found(id, "after every member started again");
+    }
+}
+
+#[test]
+fn a_node_grows_to_voters_with_one_history_archive_directory() {
+    grow_with_one_history_archive_directory("voters");
+}
+
+#[test]
+fn a_node_that_archives_grows_with_one_history_archive_directory() {
+    grow_with_one_history_archive_directory("owner");
 }
 
 #[test]

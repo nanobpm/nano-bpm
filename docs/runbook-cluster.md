@@ -88,6 +88,11 @@ lost. It was not run on three machines
 
   `voters` has conditions of its own: see
   [Keep searches working when a node is lost](#keep-searches-working-when-a-node-is-lost).
+- If the node has a history archive directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`), all three
+  nodes can use that same directory. With `voters`, also set
+  `NANOBPMN_HISTORY_RETENTION=off` on all three: an archive directory turns on the
+  deletion of archived history, and a node with `voters` refuses to start with that.
+  The files already in the archive stay.
 
 ### Grow
 
