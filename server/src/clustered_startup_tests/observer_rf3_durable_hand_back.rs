@@ -11,6 +11,8 @@ use super::*;
 /// instance of the lost lineage and one the promoted observer acknowledged.
 struct DurableHandBack {
     mode: ReplicationMode,
+    /// `NANOBPMN_RECLAIM_HANDOFF` of the processes started by a restart.
+    reclaim_via_handoff: bool,
     cluster: ServedCluster,
     voter_root: tempfile::TempDir,
     observer_root: tempfile::TempDir,
@@ -63,6 +65,7 @@ impl DurableHandBack {
         let promoted = registers_of(observer).into_iter().flatten().collect();
         Self {
             mode,
+            reclaim_via_handoff: false,
             cluster,
             voter_root,
             observer_root,
@@ -103,6 +106,7 @@ impl DurableHandBack {
         self.cluster.handles[n as usize].abort();
         let mut node = restart_process(old);
         node.replication_mode = self.mode;
+        node.reclaim_via_handoff = self.reclaim_via_handoff;
         set_promotion_root(&node, root);
         for peer in (0..=OBSERVER).filter(|peer| *peer != n && !(linked && *peer == other)) {
             node.peers.fail_node(peer).await;
@@ -291,6 +295,52 @@ async fn a_durable_hand_back_survives_restarts_quorum() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_durable_hand_back_survives_restarts_leader_durable() {
     a_durable_hand_back_survives_restarts(ReplicationMode::LeaderDurable).await;
+}
+
+/// With `NANOBPMN_RECLAIM_HANDOFF=1` boot defers hosting what this node owns,
+/// but not a vote that was handed back: the owner restores its epoch, so a
+/// replica still pinned to the old observer rejoins it. Red before the fix: the
+/// deferral came first, and the owner restarted without an epoch or a fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_back_owner_restarts_fenced_with_reclaim_via_handoff_quorum() {
+    let mut t = DurableHandBack::start(ReplicationMode::Quorum).await;
+    t.reclaim_via_handoff = true;
+    assert_eq!(t.node(0).engine.topology().owner_of(0), 0, "0 owns p0");
+    // Voter 1 follows the promoted observer and misses the hand-back.
+    set_link(&t.cluster.nodes, 1, OBSERVER, true).await;
+    assert!(applies_every_log(t.node(1), t.observer()).await);
+    set_link(&t.cluster.nodes, 1, OBSERVER, false).await;
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.voter_0_serves(2, "after the hand-back").await;
+    assert!(
+        crate::adopted_lineage::read_record(t.voter_root.path())
+            .expect("readable")
+            .is_none_or(|r| r.partitions.is_empty()),
+        "voter 0 retired its adoptions"
+    );
+
+    t.restart(0).await;
+    let moved: Vec<_> = t.promoted.iter().map(|(e, _)| Some((e + 1, 0))).collect();
+    assert_eq!(registers_of(t.node(0)), moved, "its epochs are restored");
+    t.voter_0_serves(3, "after voter 0 restarted").await;
+
+    let pinned: Vec<_> = t.promoted.iter().copied().map(Some).collect();
+    assert_eq!(registers_of(t.node(1)), pinned, "voter 1 missed it all");
+    set_link(&t.cluster.nodes, 0, 1, true).await;
+    assert!(
+        eventually(|| registers_of(t.node(1)) == moved).await,
+        "voter 1 follows voter 0: {:?}",
+        registers_of(t.node(1))
+    );
+    assert!(
+        applies_every_log(t.node(1), t.node(0)).await,
+        "voter 1 rejoins"
+    );
+    for p in 0..3u64 {
+        assert!(t.node(0).i_lead_raft(p), "voter 0 still leads p{p}");
+        assert_replica_state_matches(t.node(0), t.node(1), p).await;
+    }
+    t.stop().await;
 }
 
 /// Both nodes crash after voter 0 durably reserved the hand-off and before the

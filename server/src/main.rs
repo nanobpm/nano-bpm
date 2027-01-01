@@ -18641,21 +18641,7 @@ impl ServerImpl {
             // (ADR 0072) owns nothing and hosts a learner member of EVERY
             // partition (`hosted_partitions`), each on a replica engine.
             for p in topology.hosted_partitions() {
-                // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
-                // partition this node OWNS until AFTER the incumbent probe below.
-                // Hosting it now with its restored on-disk log resurrects node's
-                // OLD single-voter lineage, which (a) immediately campaigns against
-                // a live failover incumbent (the "lost leadership during catch-up"
-                // symptom) and (b) cannot be reconciled with the incumbent's newer
-                // lineage by AppendEntries. For an incumbent-led partition we host a
-                // FRESH receiver (empty log) after the probe instead; a partition
-                // with no incumbent resumes its on-disk lineage there. Followers
-                // (non-owned replicas) host now — a learner never campaigns.
-                if server.lineage_held(p)
-                    || (server.reclaim_via_handoff
-                        && topology.leader_of(p) == topology.node_id
-                        && !adopted.contains_key(&p))
-                {
+                if server.lineage_held(p) {
                     continue;
                 }
                 let owned = server.engine.local_for_partition(p);
@@ -18682,11 +18668,25 @@ impl ServerImpl {
                         .await;
                     continue;
                 }
-                // #4673: a vote an operator hand-back moved here is resumed.
+                // #4673: a vote an operator hand-back moved here is resumed,
+                // also where the deferral below applies: no incumbent holds it.
                 if server
                     .host_handed_back_partition(p, &engine, &transport)
                     .await
                 {
+                    continue;
+                }
+                // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
+                // partition this node OWNS until AFTER the incumbent probe below.
+                // Hosting it now with its restored on-disk log resurrects node's
+                // OLD single-voter lineage, which (a) immediately campaigns against
+                // a live failover incumbent (the "lost leadership during catch-up"
+                // symptom) and (b) cannot be reconciled with the incumbent's newer
+                // lineage by AppendEntries. For an incumbent-led partition we host a
+                // FRESH receiver (empty log) after the probe instead; a partition
+                // with no incumbent resumes its on-disk lineage there. Followers
+                // (non-owned replicas) host now — a learner never campaigns.
+                if server.reclaim_via_handoff && topology.leader_of(p) == topology.node_id {
                     continue;
                 }
                 // Purge-hole → snapshot fallback (issue #111) applies only to a
