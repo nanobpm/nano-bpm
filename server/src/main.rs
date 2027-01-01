@@ -5782,21 +5782,8 @@ fn spawn_exporter(
                     p_idle += before_recv.elapsed();
                 }
                 let before_batch = std::time::Instant::now();
-                // #4974: limited, so that the other writers of the read model
-                // do not wait longer the further behind the projection is.
-                let mut fill = export_limit::Fill::new(export_limit::Limit::EXPORT);
-                // The first is always taken.
-                fill.take(&first);
-                let mut batch = vec![first];
-                while !fill.is_full()
-                    && let Some(next) = gate.try_recv_batch(&rx, store.as_ref())
-                {
-                    if next.adopted_state.is_some() || !fill.take(&next) {
-                        carried = Some(next);
-                        break;
-                    }
-                    batch.push(next);
-                }
+                let (mut batch, next) = gate.fill_batch(first, &rx, store.as_ref());
+                carried = next;
                 // #4571: how long each command's events waited to be taken.
                 let taken = std::time::Instant::now();
                 for at in batch.iter().filter_map(|b| b.queued_at) {

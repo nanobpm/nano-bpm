@@ -795,6 +795,34 @@ impl ExportingGate {
             self.intake(batch, sink);
         }
     }
+
+    /// Non-blocking: `first` and the released live batches after it that are
+    /// projected together with it, and the one taken out that starts the next
+    /// batch instead: a reseed marker (#2589), or a command that is a batch of
+    /// its own.
+    ///
+    /// Limited (#4974), so that the other writers of the read model do not wait
+    /// longer the further behind the projection is.
+    pub(crate) fn fill_batch(
+        &mut self,
+        first: ExportBatch,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+    ) -> (Vec<ExportBatch>, Option<ExportBatch>) {
+        let mut fill = Fill::new(Limit::EXPORT);
+        // The first is always taken.
+        fill.take(&first);
+        let mut batch = vec![first];
+        while !fill.is_full()
+            && let Some(next) = self.try_recv_batch(rx, sink)
+        {
+            if next.adopted_state.is_some() || !fill.take(&next) {
+                return (batch, Some(next));
+            }
+            batch.push(next);
+        }
+        (batch, None)
+    }
 }
 
 /// Re-reads the next chunk of `[from, to)`, retrying until it succeeds: the
@@ -1674,6 +1702,30 @@ mod tests {
         assert!(gate.try_recv_batch(&rx, &sink).is_none());
         assert!(matches!(gate.recv(&rx, &sink), Some(GateItem::Boot(_))));
         assert!(gate.try_recv_batch(&rx, &sink).is_some());
+    }
+
+    /// #2589, #4974: a reseed marker and a command that reaches the limit alone
+    /// start the next batch, and a full batch leaves the rest in the queue.
+    #[test]
+    fn fill_batch_ends_at_a_marker_an_oversized_command_and_the_limit() {
+        let sink = Recorder::default();
+        let sized = |events: usize| ExportBatch::events(Arc::new(vec![marker(1); events]), 0);
+        let limit = Limit::EXPORT.events;
+        for (next, taken, carries, waiting) in [
+            (plain(2), 3, false, false),
+            (adopted(ExportingPhase::Exporting), 1, true, true),
+            (sized(limit), 1, true, true),
+            (sized(limit - 1), 2, false, true),
+        ] {
+            let mut gate = ExportingGate::new(&sink);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(next).ok();
+            tx.send(plain(3)).ok();
+            let (batch, carried) = gate.fill_batch(plain(1), &rx, &sink);
+            assert_eq!(batch.len(), taken);
+            assert_eq!(carried.is_some(), carries);
+            assert_eq!(gate.has_waiting(&rx, &sink), waiting);
+        }
     }
 
     // ---- #3624: the held suffix is journal-backed ----
