@@ -35,7 +35,7 @@ pub(super) fn entry(index: u64) -> Entry {
 }
 
 /// Writes a durable log holding `indices` with the given commit point.
-async fn write_log(dir: &Path, indices: &[u64], committed: u64) {
+pub(super) async fn write_log(dir: &Path, indices: &[u64], committed: u64) {
     let mut store = RaftLogStore::open(dir).expect("open store");
     let entries: Vec<_> = indices.iter().copied().map(entry).collect();
     store.append_for_test(&entries).expect("append");
