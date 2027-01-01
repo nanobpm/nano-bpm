@@ -503,6 +503,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::PromoteSync { .. }
         | F::SetSlaMode { .. }
         | F::PressureReport { .. }
+        | F::EndCompletionWaits
         | F::SolicitPromotions { .. }
         | F::RequestHandoff { .. }
         | F::HandoffAck { .. }
@@ -605,6 +606,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::PromoteSync { .. }
         | F::SetSlaMode { .. }
         | F::PressureReport { .. }
+        | F::EndCompletionWaits
         | F::SolicitPromotions { .. }
         | F::RequestHandoff { .. }
         | F::HandoffAck { .. }

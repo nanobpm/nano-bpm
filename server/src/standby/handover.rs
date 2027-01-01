@@ -665,7 +665,7 @@ async fn serve_fenced(
     new_leader: String,
     public_tls: Option<Arc<nano_server_net::public_tls::ServerConfigTls>>,
 ) -> Result<(), String> {
-    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut listeners = Vec::new();
     if source_enabled()
         && let Some(addr) = crate::falcon::internal_addr_from_env()?
     {
@@ -681,7 +681,8 @@ async fn serve_fenced(
                 }),
             )
             .fallback(|| async { conflict("this source handed over and is fenced") });
-        serve_source(addr, routes, tls, stopped.clone()).await?;
+        let source = serve_source(addr, routes, tls, crate::shutdown::subscribe()).await?;
+        listeners.push(("standby source listener", source));
     }
     let port = std::env::var("PORT")
         .ok()
@@ -696,23 +697,19 @@ async fn serve_fenced(
     let _ = io::Write::flush(&mut io::stdout());
     tracing::warn!("this node handed over to {new_leader}; it answers 503 only");
     let app = moved_app(&new_leader);
-    let shutdown = async move {
-        crate::shutdown_signal().await;
-        let _ = stop.send(true);
-    };
     match public_tls {
         Some(tls) => {
             let listener =
                 nano_server_net::cluster_tls::TlsListener::with_loopback_plaintext(listener, tls)
                     .map_err(|e| e.to_string())?;
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown)
-                .await
+            let server =
+                axum::serve(listener, app).with_graceful_shutdown(crate::shutdown::started());
+            crate::shutdown::serve(server, listeners).await
         }
         None => {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown)
-                .await
+            let server =
+                axum::serve(listener, app).with_graceful_shutdown(crate::shutdown::started());
+            crate::shutdown::serve(server, listeners).await
         }
     }
     .map_err(|e| e.to_string())

@@ -49,7 +49,7 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_release_retry_loop",
     "ServerImpl::signal_jobs_available_in",
     "spawn_storage_usage_sampler",
-    "main",
+    "async_main",
     // A test inside a nested `#[cfg(test)]` module the scan does not skip.
     "second_pending_request_is_refused_not_parked",
 ];
