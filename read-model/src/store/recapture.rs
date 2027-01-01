@@ -13,10 +13,13 @@
 //!   is still the whole older version.
 //! * The transaction that stages the last row, the instance row, also sets
 //!   `published` to 1. From then on the newer version counts. Later
-//!   transactions move its rows over the archived ones. The staged rows are all
-//!   still there or already moved, so this can be finished at any time without
-//!   the live store. Whoever reads archived history to restore or edit it calls
-//!   [`settle_published`] first, and so never sees the move half done.
+//!   transactions copy its rows over the archived ones. Every staged row stays
+//!   until the instance row, the last one, is copied too, which sets
+//!   `published` to 2. So the copying can be finished without the live store,
+//!   and done again from the start if an older build has written over a part
+//!   of it. Only then are the staged rows deleted. Whoever reads archived
+//!   history to restore or edit it calls [`settle_published`] first, and so
+//!   never sees the version half copied.
 //!
 //! Correlation history is not staged: it is written through to the archive as
 //! it is projected, whatever version of its instance is there
@@ -45,8 +48,9 @@ const STAGED_PREFIX: &str = "recapture_";
 /// or deletes the archived instance row: a retraction, a whole-instance copy,
 /// or an older build, which knows nothing of the staged rows. Whoever replaces
 /// that row has replaced all dependent rows before it or does so in the same
-/// transaction, so no half moved history is left behind. For an older build,
-/// [`progress_epoch`] ensures it.
+/// transaction, so no half copied history is left behind. For an older build,
+/// [`progress_epoch`] ensures it. An older build that stops before that row
+/// leaves the version published, and it is copied again from the start.
 const SUPERSEDED_TRIGGERS: [(&str, &str, &str); 2] = [
     ("recapture_superseded_ins", "INSERT", "NEW"),
     ("recapture_superseded_del", "DELETE", "OLD"),
@@ -79,12 +83,14 @@ pub(super) fn tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
 
 /// Creates the staging tables in the attached archive, if absent, with the
 /// columns of the archived ones. They have no unique keys: a hold that is
-/// repeated after a crash stages the same rows twice, and moving a row twice
-/// changes nothing.
+/// repeated after a crash stages the same rows twice, and copying a row twice
+/// changes nothing. `copied_table` (an index into [`staged_dependents`]) and
+/// `copied_rowid` are how far a published version is copied.
 pub(super) fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS terminal_archive.{RECAPTURE} \
-         (key INTEGER PRIMARY KEY, published INTEGER NOT NULL)"
+         (key INTEGER PRIMARY KEY, published INTEGER NOT NULL, \
+          copied_table INTEGER NOT NULL DEFAULT 0, copied_rowid INTEGER NOT NULL DEFAULT 0)"
     ))?;
     for (table, column) in staged_dependents()
         .map(|table| (table, "instance_key"))
@@ -115,6 +121,8 @@ pub(super) enum Staged {
     Partial,
     /// A whole version that replaces the archived one.
     Published,
+    /// What is left of a version that the archive holds whole by now.
+    Copied,
 }
 
 /// What is staged of `key`. Requires the staging tables.
@@ -128,7 +136,8 @@ pub(super) fn state(conn: &Connection, key: i64) -> rusqlite::Result<Staged> {
     Ok(match published {
         None => Staged::Nothing,
         Some(0) => Staged::Partial,
-        Some(_) => Staged::Published,
+        Some(1) => Staged::Published,
+        Some(_) => Staged::Copied,
     })
 }
 
@@ -157,29 +166,58 @@ pub(super) fn publish(conn: &Connection, key: i64, cols: &str) -> rusqlite::Resu
     Ok(())
 }
 
-/// Moves at most `limit` rows of the published version of `key` over the
-/// archived ones, plus the instance row, which goes last. Returns the rows
-/// moved and whether that was all. Runs in the caller's transaction.
-pub(super) fn move_published(
-    conn: &Connection,
-    key: i64,
-    limit: usize,
-) -> rusqlite::Result<(usize, bool)> {
+/// Makes [`finish`] copy the published versions that meet `filter` (` AND …`,
+/// or empty) from the start again. Needed whenever another build may have
+/// written to the archived rows since.
+fn copy_again(conn: &Connection, filter: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE terminal_archive.{RECAPTURE} SET copied_table = 0, copied_rowid = 0 \
+             WHERE published = 1{filter}"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// [`copy_again`] for the one instance `key`.
+pub(super) fn restart_copy(conn: &Connection, key: i64) -> rusqlite::Result<()> {
+    copy_again(conn, &format!(" AND key = {key}"))
+}
+
+/// Copies at most `limit` rows of the published version of `key` over the
+/// archived ones, from where the last call stopped, plus the instance row,
+/// which goes last. Returns the rows copied and whether that was all. Runs in
+/// the caller's transaction.
+fn copy_published(conn: &Connection, key: i64, limit: usize) -> rusqlite::Result<(usize, bool)> {
+    let (first, mut after): (i64, i64) = conn
+        .prepare_cached(&format!(
+            "SELECT copied_table, copied_rowid FROM terminal_archive.{RECAPTURE} WHERE key = ?1"
+        ))?
+        .query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let mut rows = 0usize;
-    for table in staged_dependents() {
+    for (index, table) in (0i64..).zip(staged_dependents()) {
+        if index < first {
+            continue;
+        }
         let staged = staged(table);
         loop {
             let chunk = limit.saturating_sub(rows).min(DISCARD_CHUNK_ROWS);
             if chunk == 0 {
+                conn.prepare_cached(&format!(
+                    "UPDATE terminal_archive.{RECAPTURE} \
+                     SET copied_table = ?2, copied_rowid = ?3 WHERE key = ?1"
+                ))?
+                .execute(params![key, index, after])?;
                 return Ok((rows, false));
             }
             let page = rowids_page(
                 conn,
                 &format!(
                     "SELECT rowid FROM terminal_archive.{staged} \
-                     WHERE instance_key = ?1 ORDER BY rowid"
+                     WHERE instance_key = ?1 AND rowid > ?2 ORDER BY rowid"
                 ),
-                params![key],
+                params![key, after],
                 chunk,
             )?;
             let Some(&last) = page.last() else { break };
@@ -188,24 +226,23 @@ pub(super) fn move_published(
                 ("terminal_archive", &staged),
                 ("terminal_archive", table),
             )?;
-            let range = "WHERE instance_key = ?1 AND rowid <= ?2";
             conn.prepare_cached(&archive_copy_sql(
                 table,
                 table,
                 &cols,
-                &format!("SELECT {cols} FROM terminal_archive.{staged} {range}"),
+                &format!(
+                    "SELECT {cols} FROM terminal_archive.{staged} \
+                     WHERE instance_key = ?1 AND rowid > ?2 AND rowid <= ?3"
+                ),
             ))?
-            .execute(params![key, last])?;
-            conn.prepare_cached(&format!("DELETE FROM terminal_archive.{staged} {range}"))?
-                .execute(params![key, last])?;
+            .execute(params![key, after, last])?;
+            after = last;
             rows = rows.saturating_add(page.len());
             if page.len() < chunk {
                 break;
             }
         }
-    }
-    if rows >= limit {
-        return Ok((rows, false));
+        after = 0;
     }
     let parent = staged("process_instances");
     let cols = shared_columns(
@@ -220,8 +257,31 @@ pub(super) fn move_published(
         ))?
         .execute(params![key])?,
     );
-    forget(conn, key)?;
+    // After that row, whose trigger has set it to 0.
+    conn.prepare_cached(&format!(
+        "UPDATE terminal_archive.{RECAPTURE} SET published = 2 WHERE key = ?1"
+    ))?
+    .execute(params![key])?;
     Ok((rows, true))
+}
+
+/// Takes a [`Staged::Published`] or [`Staged::Copied`] version of `key`
+/// further: copies it over the archived one, then deletes the staged rows.
+/// Returns the rows written and deleted, at most `limit` plus the instance
+/// row, and whether nothing is staged any more. Runs in the caller's
+/// transaction.
+pub(super) fn finish(conn: &Connection, key: i64, limit: usize) -> rusqlite::Result<(usize, bool)> {
+    let mut rows = 0usize;
+    if state(conn, key)? == Staged::Published {
+        let (copied, whole) = copy_published(conn, key, limit)?;
+        rows = copied;
+        if !whole {
+            return Ok((rows, false));
+        }
+    }
+    let left = limit.saturating_sub(rows);
+    let deleted = discard(conn, key, left)?;
+    Ok((rows.saturating_add(deleted), deleted < left))
 }
 
 /// Removes the staged instance row of `key` and its [`RECAPTURE`] row, once no
@@ -256,8 +316,9 @@ pub(super) fn discard(conn: &Connection, key: i64, limit: usize) -> rusqlite::Re
 }
 
 /// Finishes every published re-capture, so that the attached archive holds one
-/// version of each instance. Without one it costs a lookup. Requires no open
-/// transaction.
+/// version of each instance. Copies each from the start: an older build may
+/// have written over what was copied before. Without one it costs a lookup.
+/// Requires no open transaction.
 pub(super) fn settle_published(conn: &Connection) -> rusqlite::Result<()> {
     if !tables_exist(conn)? {
         return Ok(());
@@ -268,11 +329,15 @@ pub(super) fn settle_published(conn: &Connection) -> rusqlite::Result<()> {
         ))?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    copy_again(conn, "")?;
     for key in keys {
         loop {
             conn.execute_batch("BEGIN IMMEDIATE")?;
-            let moved = move_published(conn, key, DISCARD_CHUNK_ROWS);
-            if commit_or_rollback(conn, moved)?.1 {
+            let finished = finish(conn, key, DISCARD_CHUNK_ROWS);
+            if commit_or_rollback(conn, finished)?.1 {
                 break;
             }
         }

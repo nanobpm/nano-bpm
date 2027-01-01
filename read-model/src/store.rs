@@ -6101,12 +6101,20 @@ fn capture_attached_hold(
                     // older build or before the store was reopened.
                     (stage, cursor) = (0, None);
                 }
-                if staged == recapture::Staged::Published {
+                if matches!(
+                    staged,
+                    recapture::Staged::Published | recapture::Staged::Copied
+                ) {
                     // All of it is in the archive: finish it, also when the
                     // instance has changed since and is captured again next.
+                    if !of_staged {
+                        // #4494 review: an older build may have made that
+                        // progress, and written over what was copied.
+                        recapture::restart_copy(conn, key)?;
+                    }
                     let budget = max_rows.saturating_sub(rows);
-                    let (moved, finished) = recapture::move_published(conn, key, budget)?;
-                    rows = rows.saturating_add(moved);
+                    let (n, finished) = recapture::finish(conn, key, budget)?;
+                    rows = rows.saturating_add(n);
                     if finished && (stage > 0 || cursor.is_some()) {
                         progress.push((key, Some(TERMINAL_CAPTURE_DONE), None, false));
                         continue;
@@ -6198,8 +6206,8 @@ fn capture_attached_hold(
                         if staging {
                             recapture::publish(conn, key, &cols)?;
                             let budget = max_rows.saturating_sub(rows);
-                            let (moved, finished) = recapture::move_published(conn, key, budget)?;
-                            rows = rows.saturating_add(moved);
+                            let (n, finished) = recapture::finish(conn, key, budget)?;
+                            rows = rows.saturating_add(n);
                             if finished {
                                 stage = TERMINAL_CAPTURE_DONE;
                             }
@@ -52262,8 +52270,9 @@ mod terminal_capture_tests {
 
     /// Captures instance 10 as a build without staging does: it goes on from
     /// progress of the current epoch, or else starts over, copies in place and
-    /// writes the instance row last.
-    fn capture_by_older_build(store: &ReadStore) {
+    /// writes the instance row last. Stops after `limit` dependent rows, if
+    /// there are more.
+    fn capture_by_older_build(store: &ReadStore, limit: usize) {
         let conn = store.conn.lock().unwrap();
         super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
         let live = super::live_capture_epoch(&conn).unwrap().unwrap();
@@ -52278,15 +52287,38 @@ mod terminal_capture_tests {
             (stage, cursor) = (0, None);
         }
         let cols = |t| super::shared_column_list(&conn, "main", "terminal_archive", t).unwrap();
-        for table in &super::TERMINAL_ARCHIVE_DEP_TABLES[stage as usize..] {
-            let from = cursor.take().unwrap_or(i64::MIN);
-            if super::archived_independently(table) {
+        let mut left = limit;
+        for (i, table) in super::TERMINAL_ARCHIVE_DEP_TABLES.iter().enumerate() {
+            if (i as i64) < stage || super::archived_independently(table) {
                 continue;
             }
+            let from = cursor.take().unwrap_or(i64::MIN);
+            let range = format!("FROM main.{table} WHERE instance_key = 10 AND rowid > {from}");
+            let page = super::rowids_page(
+                &conn,
+                &format!("SELECT rowid {range} ORDER BY rowid"),
+                &[],
+                left.saturating_add(1),
+            )
+            .unwrap();
             let cols = cols(table);
-            let select = format!(
-                "SELECT {cols} FROM main.{table} WHERE instance_key = 10 AND rowid > {from}"
-            );
+            let mut select = format!("SELECT {cols} {range}");
+            if page.len() > left {
+                // The hold ends within this table.
+                let last = left.checked_sub(1).map_or(from, |i| page[i]);
+                select = format!("{select} AND rowid <= {last}");
+                conn.execute(&super::archive_copy_sql(table, table, &cols, &select), [])
+                    .unwrap();
+                conn.execute(
+                    "UPDATE terminal_capture SET stage = ?1, cursor = ?2, epoch = ?3 \
+                     WHERE key = 10",
+                    [i as i64, last, live],
+                )
+                .unwrap();
+                super::detach_archive(&conn);
+                return;
+            }
+            left -= page.len();
             conn.execute(&super::archive_copy_sql(table, table, &cols, &select), [])
                 .unwrap();
         }
@@ -52329,7 +52361,7 @@ mod terminal_capture_tests {
                 hold(&store);
             }
             assert_eq!(recapture_state(&store), state);
-            capture_by_older_build(&store);
+            capture_by_older_build(&store, usize::MAX);
             // Whatever is staged is obsolete, and a rebuild does not read it.
             assert_eq!(recapture_state(&store), Staged::Partial);
             let tag = format!("{state:?}-{holds}");
@@ -52339,6 +52371,66 @@ mod terminal_capture_tests {
             assert!(!hold(&store).pending);
             assert_eq!(rebuilt_values(&store, &d, "done"), version(2, VARS));
         }
+    }
+
+    /// #4494 review: an older build may also stop before it has replaced the
+    /// whole published version. What it overwrote of it must still be staged,
+    /// or a rebuild restores rows of two versions.
+    #[test]
+    fn an_interrupted_older_build_leaves_the_published_version_whole() {
+        use super::recapture::Staged;
+        let d = dir("interrupted-older-build");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        change_to(&store, VARS, 2);
+        hold_until(&store, Staged::Published);
+        hold(&store);
+        change_to(&store, VARS, 3);
+        let mut holds = 0;
+        loop {
+            capture_by_older_build(&store, HOLD_ROWS);
+            if recapture_state(&store) != Staged::Published {
+                break;
+            }
+            holds += 1;
+            let values = rebuilt_values(&store, &d, &holds.to_string());
+            assert_eq!(values, version(2, VARS), "after {holds} holds");
+        }
+        assert!(holds > 2, "only {holds} interrupted holds");
+        assert_eq!(rebuilt_values(&store, &d, "replaced"), version(3, VARS));
+    }
+
+    /// #4494 review: if the staged version could not be settled at open, the
+    /// next holds move all of it again over what an older build wrote.
+    #[test]
+    fn a_hold_after_an_older_build_moves_the_whole_version_again() {
+        use super::recapture::Staged;
+        let d = dir("hold-after-older-build");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        change_to(&store, VARS, 2);
+        hold_until(&store, Staged::Published);
+        hold(&store);
+        change_to(&store, VARS, 3);
+        capture_by_older_build(&store, HOLD_ROWS);
+        let mut holds = 0;
+        while hold(&store).pending {
+            holds += 1;
+            assert!(holds < 100, "re-capture does not converge");
+            // The archive as it is, not as opening a copy of it would settle it.
+            let parent = archived(
+                &store,
+                "SELECT end_date_ms FROM process_instances WHERE key = 10",
+            );
+            let others =
+                format!("SELECT COUNT(*) FROM variables WHERE CAST(value AS INTEGER) <> {parent}");
+            if recapture_state(&store) != Staged::Published {
+                assert_eq!(archived(&store, &others), 0, "after {holds} holds");
+            }
+        }
+        assert_eq!(rebuilt_values(&store, &d, "done"), version(3, VARS));
+        assert_eq!(staged_rows(&store), 0);
     }
 
     /// #4494: once the archived instance is replaced whole or its row is
