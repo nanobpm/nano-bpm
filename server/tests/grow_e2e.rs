@@ -479,7 +479,8 @@ fn every_partition_of_a_grown_node_gets_three_voters_and_keeps_its_leader() {
     }
 }
 
-/// Documents are not copied, so a node with a directory of its own is not added.
+/// Documents are not copied, so a node with a directory of its own is not added,
+/// not even when that is a copy of the directory of the first node.
 #[test]
 fn a_node_grows_only_with_a_shared_document_directory() {
     let mut g = Grow::single_node_with_history();
@@ -492,6 +493,13 @@ fn a_node_grows_only_with_a_shared_document_directory() {
     g.c.set_env("NANOBPM_DOCUMENT_STORE_PATH", dirs[0].to_str().unwrap());
     g.c.start(0);
     g.c.start(1);
+    let files = || std::fs::read_dir(&dirs[0]).unwrap().map(|e| e.unwrap());
+    wait_for("a mark in the document directory", LIMIT, || {
+        files().any(|e| e.file_name().to_string_lossy().starts_with(".nano-mark-"))
+    });
+    for file in files() {
+        std::fs::copy(file.path(), dirs[1].join(file.file_name())).unwrap();
+    }
     g.c.set_env("NANOBPM_DOCUMENT_STORE_PATH", dirs[1].to_str().unwrap());
     g.c.start(2);
     wait_for("the reason to be reported", LIMIT, || {

@@ -3250,8 +3250,8 @@ impl ServerImpl {
         let server = Self {
             maintenance: read_model_maintenance::Running::default(),
             engine,
-            layout_group: Arc::default(),
-            origin_watch: Arc::default(),
+            layout_group: layout_group::Slot::default(),
+            origin_watch: layout_group::WatchSlot::default(),
             engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,

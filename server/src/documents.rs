@@ -23,6 +23,7 @@
 //! holding the URL may download the document until the link expires, and nobody
 //! can forge or extend one without the link secret.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -229,6 +230,18 @@ pub struct DocumentStore {
     /// The data directories whose handover record must name a document change
     /// before the first one is made; emptied by it.
     unnoted: Mutex<Vec<PathBuf>>,
+    /// Names this process in the directory of the `local` store; see
+    /// [`Self::directory_marks`].
+    mark: String,
+}
+
+/// The marks in a document directory: see [`DocumentStore::directory_marks`].
+#[derive(Debug)]
+pub(crate) struct DirectoryMarks {
+    /// The mark of this process.
+    pub(crate) own: String,
+    /// All marks in the directory, with that of this process.
+    pub(crate) found: BTreeSet<String>,
 }
 
 /// The documents linked for a base copy ([`DocumentStore::pin_for_copy`]).
@@ -252,6 +265,7 @@ impl DocumentStore {
             tail: DocumentTail::default(),
             paused: AtomicBool::new(false),
             unnoted: Mutex::new(Vec::new()),
+            mark: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -337,25 +351,41 @@ impl DocumentStore {
         }
     }
 
-    /// The id kept in the directory of the `local` store, made on the first call.
-    /// Two nodes have the same one only if they mount the same directory.
-    /// `None` for the in-memory store.
-    pub(crate) fn directory_id(&self) -> Result<Option<String>, DocumentError> {
-        let Backend::Local(dir) = &self.config.backend else {
+    /// Leaves the mark of this process in the directory of the `local` store, and
+    /// returns the marks of all. Two processes use one directory when each finds
+    /// the mark of the other. An id kept in the directory would not show that: a
+    /// copy of the directory has the same one. `None` for the in-memory store.
+    pub(crate) fn directory_marks(&self) -> Result<Option<DirectoryMarks>, DocumentError> {
+        let Some(dir) = self.local_dir() else {
             return Ok(None);
         };
-        let path = dir.join(DIRECTORY_ID_FILE);
-        // Under the lock, so that nodes that ask together agree.
         let _lock = Self::lock_local(dir, true)?;
-        match std::fs::read_to_string(&path) {
-            Ok(id) => return Ok(Some(id)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Self::io(e)),
+        let own = dir.join(format!("{MARK_PREFIX}{}", self.mark));
+        std::fs::write(&own, &self.mark).map_err(Self::io)?;
+        let written = |path: &Path| std::fs::metadata(path)?.modified();
+        // Both times are from the clock of the file system.
+        let now = written(&own).map_err(Self::io)?;
+        let mut found = BTreeSet::new();
+        for entry in std::fs::read_dir(dir).map_err(Self::io)? {
+            let entry = entry.map_err(Self::io)?;
+            let name = entry.file_name();
+            let Some(mark) = name.to_str().and_then(|n| n.strip_prefix(MARK_PREFIX)) else {
+                continue;
+            };
+            let age = written(&entry.path())
+                .ok()
+                .and_then(|at| now.duration_since(at).ok());
+            if age.is_some_and(|age| age > MARK_LIFETIME) {
+                // One that stays is only listed once more.
+                let _ = std::fs::remove_file(entry.path());
+                continue;
+            }
+            found.insert(mark.to_string());
         }
-        let id = uuid::Uuid::new_v4().to_string();
-        write_atomic(&path, id.as_bytes()).map_err(Self::io)?;
-        document_tail::sync_dir(dir).map_err(Self::io)?;
-        Ok(Some(id))
+        Ok(Some(DirectoryMarks {
+            own: self.mark.clone(),
+            found,
+        }))
     }
 
     /// The change log of the `local` store; `None` for the in-memory one,
@@ -797,9 +827,13 @@ impl DocumentStore {
 
 const STAGING_PREFIX: &str = ".tmp-";
 
-/// Holds [`DocumentStore::directory_id`]. It is no document: an id has no leading
-/// dot.
-const DIRECTORY_ID_FILE: &str = ".nano-directory-id";
+/// Begins the name of a mark ([`DocumentStore::directory_marks`]). It is no
+/// document: an id has no leading dot.
+const MARK_PREFIX: &str = ".nano-mark-";
+
+/// A mark this old is from a process that ended. One that still runs writes its
+/// mark again each time it looks.
+const MARK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Whether `path` names a staging file written by [`write_atomic`].
 fn is_staging_file(path: &Path) -> bool {

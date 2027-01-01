@@ -596,11 +596,33 @@ pub struct GrowOffer {
 pub enum Documents {
     #[default]
     InMemory,
-    /// In the directory that holds this id.
-    Directory(String),
-    /// In a directory whose id cannot be read, for this reason. It is not known to
-    /// be the directory of any other member, not even of one with the same reason.
+    /// In a directory where this process left `mark`, and found `found`.
+    Directory {
+        mark: String,
+        found: BTreeSet<String>,
+    },
+    /// In a directory whose marks cannot be read, for this reason. It is not known
+    /// to be the directory of any other member, not even of one with the same reason.
     Unknown(String),
+}
+
+impl Documents {
+    /// Whether two members keep their documents in one place: each finds the mark
+    /// of the other. One direction is not enough, because a directory copied from
+    /// the one to the other has the mark of the one.
+    fn is_shared_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::InMemory, Self::InMemory) => true,
+            (
+                Self::Directory { mark, found },
+                Self::Directory {
+                    mark: other_mark,
+                    found: other_found,
+                },
+            ) => found.contains(other_mark) && other_found.contains(mark),
+            _ => false,
+        }
+    }
 }
 
 /// What a member has for the copies of a grow (ADR 0076, S1).
@@ -639,15 +661,14 @@ impl Resources {
     /// Why a member with `self` cannot get a copy of all data of `source`.
     fn refusal(&self, source: &Self) -> Option<String> {
         if let Documents::Unknown(e) = &self.documents {
-            return Some(format!("cannot read the id of its document directory: {e}"));
+            return Some(format!("cannot use its document directory: {e}"));
         }
         if let Documents::Unknown(e) = &source.documents {
             return Some(format!(
-                "cannot be compared with member 0, which cannot read the id of its document \
-                 directory: {e}"
+                "cannot be compared with member 0, which cannot use its document directory: {e}"
             ));
         }
-        if self.documents != source.documents {
+        if !self.documents.is_shared_with(&source.documents) {
             return Some(
                 "does not have the same document directory as member 0. Documents are not \
                  copied: every member must mount one shared directory \

@@ -10,7 +10,7 @@
 //! without a data directory, have no layout.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use axum::http::StatusCode;
 use nano_server_raft::layout_group::{
@@ -23,13 +23,85 @@ use nano_server_runtime::cluster::{
 use nano_server_storage::{seglog, single_to_multi};
 use serde_json::{Value, json};
 
+use crate::documents::DirectoryMarks;
 use crate::{ReplicationMode, ServerImpl, grow, node_identity, promoted_lineage};
 
 /// Set once the node starts its part of the group. Empty on a single node.
-pub(crate) type Slot = Arc<OnceLock<Arc<LayoutGroup>>>;
+pub(crate) type Slot = Part<LayoutGroup>;
 
 /// Set instead of [`Slot`] on a clustered node that starts without a layout file.
-pub(crate) type WatchSlot = Arc<OnceLock<Arc<OriginWatch>>>;
+pub(crate) type WatchSlot = Part<OriginWatch>;
+
+/// A part of the server that runs in a task, once it is started. The task ends
+/// with the last owning clone. One that needs the server itself gets it with a
+/// [`Part::borrowed`] clone: an owning one would keep the server alive for ever
+/// (#5177).
+pub(crate) struct Part<T>(Held<T>);
+
+enum Held<T> {
+    Owned(Arc<OnceLock<Running<T>>>),
+    Borrowed(Weak<OnceLock<Running<T>>>),
+}
+
+struct Running<T> {
+    part: Arc<T>,
+    task: tokio::task::AbortHandle,
+}
+
+impl<T> Drop for Running<T> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl<T> Default for Part<T> {
+    fn default() -> Self {
+        Self(Held::Owned(Arc::default()))
+    }
+}
+
+impl<T> Clone for Part<T> {
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            Held::Owned(slot) => Held::Owned(slot.clone()),
+            Held::Borrowed(slot) => Held::Borrowed(slot.clone()),
+        })
+    }
+}
+
+impl<T> Part<T> {
+    /// The same part, for what the part itself holds.
+    fn borrowed(&self) -> Self {
+        Self(Held::Borrowed(match &self.0 {
+            Held::Owned(slot) => Arc::downgrade(slot),
+            Held::Borrowed(slot) => slot.clone(),
+        }))
+    }
+
+    /// `None` until it is started, and for a borrower once the server is gone.
+    pub(crate) fn get(&self) -> Option<Arc<T>> {
+        let part = |slot: &OnceLock<Running<T>>| slot.get().map(|r| r.part.clone());
+        match &self.0 {
+            Held::Owned(slot) => part(slot),
+            Held::Borrowed(slot) => part(&*slot.upgrade()?),
+        }
+    }
+
+    /// Starts `part` with the task that `run` makes, unless one is started.
+    fn start<F>(&self, part: T, run: impl FnOnce(Arc<T>) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Held::Owned(slot) = &self.0 else {
+            return;
+        };
+        slot.get_or_init(|| {
+            let part = Arc::new(part);
+            let task = tokio::spawn(run(part.clone())).abort_handle();
+            Running { part, task }
+        });
+    }
+}
 
 /// The store and settings of a node that takes part.
 pub(crate) struct Start {
@@ -402,10 +474,13 @@ fn size_of(dir: &Path) -> std::io::Result<u64> {
     Ok(size)
 }
 
-fn documents_of(directory_id: Result<Option<String>, impl Into<String>>) -> Documents {
-    match directory_id {
+fn documents_of(marks: Result<Option<DirectoryMarks>, impl Into<String>>) -> Documents {
+    match marks {
         Ok(None) => Documents::InMemory,
-        Ok(Some(id)) => Documents::Directory(id),
+        Ok(Some(marks)) => Documents::Directory {
+            mark: marks.own,
+            found: marks.found,
+        },
         Err(e) => Documents::Unknown(e.into()),
     }
 }
@@ -413,8 +488,8 @@ fn documents_of(directory_id: Result<Option<String>, impl Into<String>>) -> Docu
 /// What this node has for the copies of a grow (S1). It looks at every file, so it
 /// blocks.
 fn resources(dirs: &[PathBuf]) -> Result<Resources, String> {
-    let directory_id = crate::documents::store().directory_id();
-    let documents = documents_of(directory_id.map_err(|e| format!("{e:?}")));
+    let marks = crate::documents::store().directory_marks();
+    let documents = documents_of(marks.map_err(|e| format!("{e:?}")));
     // One data directory may be inside another.
     let outer = dirs.iter().map(|d| directory(d)).filter(|d| {
         !dirs
@@ -505,10 +580,13 @@ impl ServerImpl {
             return;
         };
         let group = LayoutGroup::new(settings, store, Arc::new(self.peers.clone()));
-        let group = Arc::new(group.with_partitions(Arc::new(grow::Partitions(self.clone()))));
-        if self.layout_group.set(group.clone()).is_ok() {
-            tokio::spawn(async move { group.run().await });
-        }
+        let server = ServerImpl {
+            layout_group: self.layout_group.borrowed(),
+            ..self.clone()
+        };
+        let group = group.with_partitions(Arc::new(grow::Partitions(server)));
+        self.layout_group
+            .start(group, |group| async move { group.run().await });
     }
 
     /// A clustered node without a layout file, such as one that runs in memory,
@@ -520,10 +598,8 @@ impl ServerImpl {
         }
         let peers = Arc::new(self.peers.clone());
         let watch = OriginWatch::new(topology.node_id, topology.peers.len(), peers);
-        let watch = Arc::new(watch);
-        if self.origin_watch.set(watch.clone()).is_ok() {
-            tokio::spawn(async move { watch.run().await });
-        }
+        self.origin_watch
+            .start(watch, |watch| async move { watch.run().await });
     }
 
     /// Whether this node may answer the Raft messages that `sender` sends for a
@@ -592,7 +668,7 @@ pub(crate) fn router(slot: Slot) -> axum::Router {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const NODES: &str = "http://a.example.com,http://b.example.com,http://c.example.com";
@@ -640,6 +716,11 @@ mod tests {
             .iter()
             .filter(|(k, _)| !changes.iter().any(|(c, _)| c == k));
         kept.chain(changes).copied().collect()
+    }
+
+    /// The first start of member 1 of three in `root`, for a test of the server.
+    pub(crate) fn first_start(root: &Path) -> Start {
+        start(root, FIRST).unwrap().unwrap()
     }
 
     /// The data directory of member 1 after its cluster agreed on a layout.
@@ -946,11 +1027,12 @@ mod tests {
 
     /// Two nodes with the same read error must not look like two with one directory.
     #[test]
-    fn an_unreadable_document_directory_has_no_id() {
-        let of = |id: Result<Option<&str>, &str>| documents_of(id.map(|i| i.map(String::from)));
-        assert_eq!(of(Ok(None)), Documents::InMemory);
-        assert_eq!(of(Ok(Some("a"))), Documents::Directory("a".into()));
-        assert_eq!(of(Err("denied")), Documents::Unknown("denied".into()));
+    fn an_unreadable_document_directory_has_no_marks() {
+        assert_eq!(documents_of(Ok::<_, &str>(None)), Documents::InMemory);
+        assert_eq!(
+            documents_of(Err("denied")),
+            Documents::Unknown("denied".into())
+        );
     }
 
     #[test]

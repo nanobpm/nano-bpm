@@ -418,6 +418,23 @@ async fn a_member_that_was_not_started_to_join_is_not_added() {
     assert_eq!(g.layout(0).unwrap().version, 1);
 }
 
+fn marked(mark: &str, found: &[&str]) -> Documents {
+    Documents::Directory {
+        mark: mark.into(),
+        found: found.iter().map(|m| m.to_string()).collect(),
+    }
+}
+
+/// A directory copied from one member to another has all the marks of the first
+/// one, so the first one must also find the mark of the other.
+#[test]
+fn a_copied_document_directory_is_not_shared() {
+    let (first, other) = (marked("a", &["a", "b"]), marked("b", &["a", "b"]));
+    assert!(first.is_shared_with(&other) && other.is_shared_with(&first));
+    let source = marked("a", &["a"]);
+    assert!(!source.is_shared_with(&other) && !other.is_shared_with(&source));
+}
+
 /// S1: a member without the shared document directory, or without room for the
 /// data, is not added, and the reason is reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -428,7 +445,7 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
         data_bytes: 100,
     };
     let has = |documents: Option<&str>, free: Option<u64>| Resources {
-        documents: documents.map_or(Documents::InMemory, |id| Documents::Directory(id.into())),
+        documents: documents.map_or(Documents::InMemory, |mark| marked(mark, &[mark])),
         free_bytes: free,
         data_bytes: 100,
     };
@@ -442,9 +459,21 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
         (has(None, None), has(Some("a"), None), "document directory"),
         (has(None, None), has(None, Some(99)), "99 bytes of free"),
         // Two members with the same read error do not have the same directory.
-        (unknown(None), unknown(None), "cannot read the id"),
-        (has(Some("a"), None), unknown(None), "cannot read the id"),
-        (unknown(None), has(Some("a"), None), "cannot read the id"),
+        (
+            unknown(None),
+            unknown(None),
+            "cannot use its document directory",
+        ),
+        (
+            has(Some("a"), None),
+            unknown(None),
+            "cannot use its document directory",
+        ),
+        (
+            unknown(None),
+            has(Some("a"), None),
+            "cannot use its document directory",
+        ),
     ] {
         let mut g = Growing::new();
         for m in 0..3 {
@@ -618,7 +647,7 @@ async fn another_layout_leader_starts_a_cancelled_grow_again() {
         let data = data.clone();
         s.resources = Arc::new(move || {
             Ok(Resources {
-                documents: Documents::Directory("shared".into()),
+                documents: marked("shared", &["shared"]),
                 free_bytes: Some(100),
                 data_bytes: match m {
                     0 => data.load(Ordering::Relaxed),

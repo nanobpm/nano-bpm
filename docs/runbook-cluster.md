@@ -75,7 +75,7 @@ lost. It was not run on three machines
   included, each with more free space than
   the existing node's data takes.
 - **Documents are not copied.** If the node keeps them in a directory, all three
-  nodes must mount that one directory (see [Document storage](#document-storage)).
+  nodes must mount that one directory, not copies of it (see [Document storage](#document-storage)).
   The growth does not start otherwise. Documents kept in memory are lost at the
   restart, as at any restart.
 - Decide on `NANOBPMN_READ_MODEL_REPLICAS`. **Set it to `voters`** unless you accept
@@ -146,13 +146,13 @@ take over when it is lost, but the load is not spread.
 |---|---|
 | `member 1 was not started with NANOBPMN_GROW=1, …` | Set it on that node, or upgrade the node, and restart it |
 | `member 1 has other settings: …` or `has another NANOBPMN_READ_MODEL_REPLICAS` | Give all three nodes the same values |
-| `does not have the same document directory as member 0` | Mount the shared directory on that node |
+| `does not have the same document directory as member 0` | Mount the shared directory on that node. A copy of the directory is not enough. If it is the same directory, wait: each node looks for the files the others leave in it (`.nano-mark-*`) every 30 seconds |
 | `has … bytes of free disk space, and the data of member 0 needs …` | Free or add disk space |
 | `needs a data directory` | Set `NANOBPMN_DATA_DIR` on that node |
 | `NANOBPMN_GROW needs NANOBPMN_RAFT=1, …` | Set it on that node, and keep it after the growth |
 | `has no data of a single node` | Node 0 must be the existing node, with its own data directory |
 | `member 0: its data is not measured: …` | Nothing if the measurement has not finished yet. For any other reason, make the data directory of that node readable. It measures again after 30 seconds |
-| `cannot read the id of its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
+| `cannot use its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
 | `a cluster reads only …journal.jsonl, not the journal …` | The node ran with an unsegmented journal under another name. Rename that file as the message says, or move it away if it is out of date |
 | `NANOBPMN_PARTITIONS is …, but the data in … has …` | Set the number of partitions the existing node has, on all three nodes |
 | `already has data` | A new node needs an empty data directory, and an empty one for `NANOBPMN_READ_DB` if that is separate. The message names a file it found |
