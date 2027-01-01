@@ -244,7 +244,9 @@ pub(super) fn reopen_without_indexes(tag: &str, names: &[&str]) -> (ReadStore, s
 /// shape still needs its entry), and the count of non-flat two-field
 /// combinations matches its `pair_cost_ratchet` exactly.
 fn family_costs_are_flat_or_listed(name: &str) {
-    use crate::query::cost_scaling::{HISTORY, cost_shapes, eq_range_shapes, measure, pair_shapes};
+    use crate::query::cost_scaling::{
+        CostVerdict, HISTORY, cost_shapes, eq_floor_shapes, eq_range_shapes, measure, pair_shapes,
+    };
     let family = FAMILIES.iter().find(|f| f.name == name).unwrap();
     let store = ReadStore::open(None).unwrap();
     let mut failures = Vec::new();
@@ -310,6 +312,16 @@ fn family_costs_are_flat_or_listed(name: &str) {
                         "{}: {grows} two-field combinations grow, PAIR_COST_RATCHET says {want}",
                         r.name
                     ));
+                }
+                for s in eq_floor_shapes(r) {
+                    let v = measure(c, r, &s, HISTORY).unwrap_or_else(|e| panic!("{} {}: {e}", r.name, s.id()));
+                    if matches!(v, CostVerdict::Grows { .. }) {
+                        failures.push(format!(
+                            "{} `{}` is not flat in the size of its group ({v:?})",
+                            r.name,
+                            s.id()
+                        ));
+                    }
                 }
                 let mut grows = 0usize;
                 for s in eq_range_shapes(r) {
@@ -840,4 +852,60 @@ fn reopening_a_pre_4182_store_reshapes_the_pair_indexes() {
     assert_eq!(rows, 1);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #5229: an equality beside a presence floor costs the same however large the
+/// group is, whether nearly all of its rows have a value or only a few. The
+/// family guards measure every such pair; this one that they find the pairs.
+#[test]
+fn a_floor_behind_an_equality_is_flat_when_dense_and_when_sparse() {
+    use crate::query::cost_scaling::{
+        CostVerdict, HISTORY, eq_floor_shapes, measure_variant, variant_count,
+    };
+    const WANT: &[(&str, &str)] = &[
+        ("jobs", "filter type Eq + creationTime Gt 0"),
+        ("jobs", "filter processInstanceKey Eq + creationTime Gt 0"),
+        // Served by partial indexes, for some values only.
+        ("jobs", "filter state Eq + creationTime Gt 0"),
+        (
+            "jobs",
+            "filter hasFailedWithRetriesLeft Eq + creationTime Gt 0",
+        ),
+        ("agent_instances", "filter status Eq + creationDate Gt 0"),
+        // No index leads with the instance and continues in key order.
+        (
+            "element_instances",
+            "filter processInstanceKey Eq + startDate Gt 0",
+        ),
+    ];
+    let store = ReadStore::open(None).unwrap();
+    let mut measured = Vec::new();
+    let mut grows = Vec::new();
+    store
+        .with_read_conn(|c| {
+            for r in FAMILIES.iter().flat_map(|f| f.resources) {
+                for s in eq_floor_shapes(r) {
+                    if !WANT.contains(&(r.name, s.id().as_str())) {
+                        continue;
+                    }
+                    for variant in 0..variant_count(r, &s) {
+                        match measure_variant(c, r, &s, HISTORY, variant).unwrap() {
+                            CostVerdict::Flat { .. } => {
+                                measured.push(format!("{} {} #{variant}", r.name, s.id()));
+                            }
+                            v => grows.push(format!("{} {} #{variant}: {v:?}", r.name, s.id())),
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(grows.is_empty(), "{}", grows.join("\n"));
+    for (name, id) in WANT {
+        for variant in 0..2 {
+            let want = format!("{name} {id} #{variant}");
+            assert!(measured.contains(&want), "{want} in {measured:#?}");
+        }
+    }
 }
