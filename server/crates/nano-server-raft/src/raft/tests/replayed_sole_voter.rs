@@ -163,6 +163,49 @@ async fn the_target_of_a_completed_hand_off_still_elects_itself() {
     part.raft.shutdown().await.ok();
 }
 
+/// #4673: the leader that wrote `[1]` restarted before that entry committed and
+/// won another election with this member's vote. Its first entry of the new
+/// term follows `[1]`, so no later membership exists and the member leads.
+#[tokio::test]
+async fn the_target_of_a_hand_off_its_leader_finished_in_a_later_term_elects_itself() {
+    let part = empty_member().await;
+    let id = |index| log_id(3, LEADER, index);
+    let entries = vec![
+        membership(id(0), &[LEADER]),
+        membership(id(1), &[LEADER, ME]),
+        membership(id(2), &[ME]),
+    ];
+    let vote = Vote::new_committed(5, LEADER);
+    append(&part, vote, None, entries, None)
+        .await
+        .expect("the hand-off");
+    assert!(
+        replays(&part).await,
+        "a newer membership may follow until the leader's own entries arrive"
+    );
+    let own = |index| Entry {
+        log_id: log_id(5, LEADER, index),
+        payload: EntryPayload::Blank,
+    };
+    // The leader committed more than it sent: still a copy.
+    let ahead = Some(log_id(5, LEADER, 4));
+    append(&part, vote, Some(id(2)), vec![own(3)], ahead)
+        .await
+        .expect("the leader's first entry");
+    assert!(replays(&part).await, "committed entries are missing");
+    let first = Some(log_id(5, LEADER, 3));
+    append(&part, vote, first, vec![own(4)], ahead)
+        .await
+        .expect("the rest");
+    assert!(
+        part.wait_for_self_leadership(BUDGET)
+            .await
+            .expect("the core runs"),
+        "the new sole voter leads"
+    );
+    part.raft.shutdown().await.ok();
+}
+
 /// #4105: a sole voter can learn a superseded leader's higher vote without
 /// having taken an entry from it, e.g. from a learner's answer. Its group is
 /// still its own: it refuses that leader and leads again.

@@ -939,20 +939,32 @@ pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId>> {
 /// only once the joint one before it committed, and nothing commits without
 /// `me` from there on. A learner's or a joint membership proves nothing.
 pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
-    if !log_dir.try_exists()? {
-        return Ok(false);
-    }
-    let sole = |m: &StoredMembership| {
+    Ok(durable_membership(log_dir)?.is_some_and(|m| {
         let configs = m.membership().get_joint_config();
         configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
-    };
+    }))
+}
+
+/// Every voter of the newest membership the member directory `log_dir` holds,
+/// of both halves of a joint one, in order. Empty without a membership.
+pub fn durable_voters(log_dir: &Path) -> std::io::Result<Vec<NodeId>> {
+    Ok(
+        durable_membership(log_dir)?
+            .map_or_else(Vec::new, |m| m.membership().voter_ids().collect()),
+    )
+}
+
+/// The newest membership in the log or the published snapshot of `log_dir`.
+fn durable_membership(log_dir: &Path) -> std::io::Result<Option<StoredMembership>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
     // An installed snapshot may be newer than the membership the log retains.
     let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
     let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
     Ok(match (log, snapshot) {
-        (Some(l), Some(s)) => sole(if l.log_id() >= s.log_id() { &l } else { &s }),
-        (Some(m), None) | (None, Some(m)) => sole(&m),
-        (None, None) => false,
+        (Some(l), Some(s)) => Some(if l.log_id() >= s.log_id() { l } else { s }),
+        (m, None) | (None, m) => m,
     })
 }
 

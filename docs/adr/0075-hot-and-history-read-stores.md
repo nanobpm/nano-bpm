@@ -111,6 +111,11 @@ history. `off` never drops a bucket. `archive` drops one when over budget **and*
 everything in it (L2). `drop` drops one when over budget. A fixed cap drops one when the newer buckets alone hold at
 least the configured number of instances. An instance counts once, also when only remote correlations of it are held.
 
+An optional age limit (https://github.com/nanobpm/nano-bpm/issues/4770) also drops any bucket in which everything ended
+longer ago than the limit, not only the oldest one. The mode decides as above whether it may be dropped and whether it is
+archived first. The limit is not measured with the wall clock alone, see
+[Age limit](../history-retention.md#age-limit).
+
 Each unit that expires leaves a record of its key in the catalogue and in its mirror. Keys expire out of order, so no
 "highest expired key" can prove an expiry. Today's archive has no record for a remote correlation, so until slice 3 a
 bucket that holds one is not dropped in `archive` mode (L2).

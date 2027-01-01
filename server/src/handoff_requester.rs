@@ -94,8 +94,12 @@ impl ServerImpl {
         // node's old voting log from that same directory (#4280). Only in
         // leader-durable mode: there the hand-off makes this node the SOLE
         // voter, and the member directory's old lineage is already superseded
-        // by the incumbent's. A quorum voter's log is never discarded here.
-        let member_dir = if self.replication_mode == ReplicationMode::LeaderDurable {
+        // by the incumbent's. A quorum voter's log is never discarded for a
+        // voting incumbent's offer.
+        // #4673: an operator hand-back from a promoted observer makes this
+        // node the sole voter in quorum mode too, and that lineage supersedes
+        // the lost quorum's.
+        let member_dir = if self.handoff_lands_on_disk(incumbent_node) {
             self.raft_member_dir(partition)
         } else {
             None

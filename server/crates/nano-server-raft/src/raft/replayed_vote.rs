@@ -30,19 +30,20 @@ fn position(id: &LogId) -> (Leader, u64) {
 ///
 /// While this node really is the only voter, nobody else can lead and nothing
 /// commits without it. So the membership is old if this node accepted entries
-/// from another leader (`source`) that is newer than the leader that wrote the
-/// membership (`written_by`), or that committed entries (`leader_committed`)
-/// past this node's log (`last`). A leader that hands the group to this node
-/// writes the membership itself, and does neither.
+/// from another leader (`source`) and its log (`last`) does not reach that
+/// leader's own entries yet, or lacks entries it committed (`leader_committed`).
+/// A leader that hands the group to this node does neither: it writes the
+/// membership itself, or, elected again before that committed (#4673), writes
+/// its first entry right after it. With that entry and no later membership, the
+/// leader was elected by this node's vote.
 fn is_old(
     source: Option<Leader>,
-    written_by: Option<Leader>,
     leader_committed: Option<(Leader, u64)>,
     last: Option<(Leader, u64)>,
 ) -> bool {
     match source {
         None => false,
-        Some(source) => written_by.is_some_and(|w| w < source) || leader_committed > last,
+        Some(source) => last.is_some_and(|(l, _)| l < source) || leader_committed > last,
     }
 }
 
@@ -158,7 +159,6 @@ async fn replays(raft: &Raft, copying: &Copying) -> anyhow::Result<bool> {
             && s.vote_ref().leader_id().node_id != me
             && is_old(
                 source,
-                effective.log_id().as_ref().map(|id| position(id).0),
                 s.cluster_committed().map(position),
                 s.log_ids.last().map(position),
             )
@@ -175,14 +175,16 @@ mod tests {
         let (old, new) = ((1, 1), (3, 0));
         let at = |index| Some((new, index));
         // Nothing accepted from another leader.
-        assert!(!is_old(None, Some(old), at(9), at(2)));
-        // A newer leader than the one that wrote it.
-        assert!(is_old(Some(new), Some(old), None, Some((old, 0))));
-        // The leader that wrote it committed more than was received.
-        assert!(is_old(Some(new), Some(new), at(9), at(2)));
+        assert!(!is_old(None, at(9), at(2)));
+        // The log ends before the newer leader's own entries.
+        assert!(is_old(Some(new), None, Some((old, 0))));
+        // The newer leader's first entry follows the membership (#4673).
+        assert!(!is_old(Some(new), None, at(3)));
+        // The leader committed more than was received.
+        assert!(is_old(Some(new), at(9), at(2)));
         // A completed hand-off, committed or not.
-        assert!(!is_old(Some(new), Some(new), at(2), at(2)));
-        assert!(!is_old(Some(new), Some(new), at(1), at(2)));
-        assert!(!is_old(Some(new), Some(new), None, at(2)));
+        assert!(!is_old(Some(new), at(2), at(2)));
+        assert!(!is_old(Some(new), at(1), at(2)));
+        assert!(!is_old(Some(new), None, at(2)));
     }
 }

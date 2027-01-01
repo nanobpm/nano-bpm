@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
 use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide, may_lack_work};
+use crate::observer_hand_back_durable::{ObserverCopy, decide_observer_copy};
 use crate::raft::{HeldPartition, PartialCopy, RaftPartition};
 use crate::self_promotion::{self, GaveUp, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
@@ -762,19 +763,16 @@ impl ServerImpl {
         (order, rank)
     }
 
-    /// Runs the gate for `p`: the verdict, the peer it is about, the reason
-    /// not to lead, and whether it leads from a copy that may lack work.
-    fn lineage_verdict(
+    /// What each of `nodes` says about `p`, in their order.
+    fn lineage_answers(
         &self,
         p: u64,
-        copy: LocalCopy,
+        nodes: &[u32],
         view: &LineageView,
         reclaim_from_leader: bool,
-    ) -> (LineageVerdict, Option<PeerLineage>, String, bool) {
-        let local = copy.history;
-        let (nodes, rank) = self.lineage_peers(p);
+    ) -> Vec<PeerLineage> {
         let register = self.promotion_register(p);
-        let peers: Vec<PeerLineage> = nodes
+        nodes
             .iter()
             .map(|&n| match view.of(n, p) {
                 // A peer that predates the report announced that it leads.
@@ -790,7 +788,21 @@ impl ServerImpl {
                 PeerLineage::Leads(h) if reclaim_from_leader => PeerLineage::Holds(h),
                 other => other,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Runs the gate for `p`: the verdict, the peer it is about, the reason
+    /// not to lead, and whether it leads from a copy that may lack work.
+    fn lineage_verdict(
+        &self,
+        p: u64,
+        copy: LocalCopy,
+        view: &LineageView,
+        reclaim_from_leader: bool,
+    ) -> (LineageVerdict, Option<PeerLineage>, String, bool) {
+        let local = copy.history;
+        let (nodes, rank) = self.lineage_peers(p);
+        let peers = self.lineage_answers(p, &nodes, view, reclaim_from_leader);
         let mut verdict = decide(local, copy.partial.is_none(), &peers, rank);
         // Nobody holds anything: the owner, which answers, forms the partition.
         if verdict == LineageVerdict::Lead
@@ -1521,8 +1533,24 @@ impl ServerImpl {
                 }
                 _ => false,
             };
-            if resumes {
+            let (nodes, rank) = self.lineage_peers(p);
+            let observers = decide_observer_copy(
+                self.is_observer_node(entry.leader),
+                local.history.epoch >= entry.offered_handoff_epoch(),
+                entry.incumbent_epoch(),
+                local.history,
+                &self.lineage_answers(p, &nodes, view, false),
+                rank,
+            );
+            if resumes || observers == ObserverCopy::Resume {
                 self.resume_reserved_handoff(p, entry, local).await;
+                return Some(verdict);
+            }
+            if observers == ObserverCopy::Hold {
+                let reason = "another voter holds a longer copy of the lineage an observer was \
+                              handing back; hand it back to that voter"
+                    .to_string();
+                self.hold_lineage(p, reason);
                 return Some(verdict);
             }
         }
@@ -1768,9 +1796,8 @@ impl ServerImpl {
                     .raft_member_dir(p)
                     .ok_or_else(|| anyhow::anyhow!("no data directory"))?;
                 let transport = self.raft_transport_for_start().await;
-                RaftPartition::bootstrap_handoff_target_member(me, p, engine, transport, dir)
+                self.resume_handoff_target(p, engine, transport, dir)
                     .await?
-                    .into()
             }
             _ => self
                 .host_owned_from_disk(p, engine)
@@ -1801,6 +1828,11 @@ impl ServerImpl {
         not_suspended()?;
         if voters? != [me] {
             return Ok(false);
+        }
+        if local.kind == LocalKind::Stamped && !self.engine.topology().observers.is_empty() {
+            // An observer may have handed this lineage back (#4673), and the
+            // previous process may have stopped before it compacted past that.
+            self.start_handed_back_lineage(p, local.history.epoch);
         }
         tracing::info!(
             partition = p,
@@ -2526,12 +2558,29 @@ impl ServerImpl {
     /// before the vote moves and before proposals are released: work
     /// acknowledged under a lower stamp would lose to a superseded copy after
     /// a restart. `false`: not durable, do neither.
+    ///
+    /// In `quorum` mode only the receiver of an observer's hand-back is stamped
+    /// (#4673): boot then knows the log for one that was handed back. What a
+    /// lineage gave up is not tracked there, so the stamp leaves it unknown.
     pub(crate) fn stamp_transferred_epoch(&self, p: u64, part: &RaftPartition) -> bool {
         let reserved = locked(&self.handoff_reservation).get(&p).map(|h| h.epoch);
         let (Some(epoch), Some(dir)) = (reserved, self.raft_member_dir(p)) else {
             return true;
         };
-        if !self.lineage_gated() || !part.has_durable_log() {
+        if !part.has_durable_log() {
+            return true;
+        }
+        if !self.lineage_gated() {
+            if self.takes_vote_from_observer(p)
+                && let Err(e) = self_promotion::stamp(&dir, epoch, GaveUp::Unknown)
+            {
+                tracing::error!(
+                    partition = p,
+                    "observer hand-back: the epoch {epoch} is not durable; the vote stays with \
+                     the observer: {e} (#4673)"
+                );
+                return false;
+            }
             return true;
         }
         // The stamp may know more than this process, e.g. after a restart.
@@ -2571,7 +2620,8 @@ impl ServerImpl {
         if !self.stamp_transferred_epoch(p, part) {
             return false;
         }
-        if !self.lineage_gated()
+        // In `quorum` mode only an observer's hand-back is stamped (#4673).
+        if !(self.lineage_gated() || self.takes_vote_from_observer(p))
             || !part.has_durable_log()
             || self.adoption_record_state(p) != RecordState::HandoffReserved
         {
@@ -2612,10 +2662,15 @@ impl ServerImpl {
             return true;
         }
         let me = u64::from(self.engine.topology().node_id);
-        match crate::promoted_lineage_server::voting_role_evidence(&part, me).await {
-            Some(true) => self.take_over_transferred_lineage(p, &part),
-            _ => true,
+        if crate::promoted_lineage_server::voting_role_evidence(&part, me).await != Some(true) {
+            return true;
         }
+        // #4673: in the joint membership of a hand-back the observer still
+        // votes, so the register must not name this node yet.
+        if !self.lineage_gated() && self.shares_vote_with_observer(&part).await {
+            return true;
+        }
+        self.take_over_transferred_lineage(p, &part)
     }
 
     /// Raises the promotion register of `p` to this node's own lineage at
@@ -2626,13 +2681,21 @@ impl ServerImpl {
             return;
         }
         let me = u64::from(self.engine.topology().node_id);
+        // Read before the register's lock, which is a leaf.
+        let from_observer = self.takes_vote_from_observer(p);
         let mut register = locked(&self.promotion_epoch);
         let (seen, leader) = register
             .get(&p)
             .copied()
             .unwrap_or((0, crate::fence::NO_LEADER));
-        if crate::fence::wins(seen, leader, epoch, me) {
-            register.insert(p, (epoch, me));
+        if !crate::fence::wins(seen, leader, epoch, me) {
+            return;
+        }
+        register.insert(p, (epoch, me));
+        drop(register);
+        if from_observer {
+            // The completion finds the register moved and starts nothing.
+            self.start_handed_back_lineage(p, epoch);
         }
     }
 }

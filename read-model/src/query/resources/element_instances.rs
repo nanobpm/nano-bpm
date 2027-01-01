@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::query::compiler::drive;
-use crate::query::negation::{self, Floors, Purpose};
+use crate::query::negation::{self, Floors, Purpose, SPARSE_ROWS};
 use crate::query::read::where_sql;
 use crate::query::step_budget::settle;
 use crate::query::testing::QueryShape;
@@ -565,7 +565,7 @@ pub fn count_matched_capped(
             let (driver, planned) = left.choose(
                 c,
                 &mut negation::candidates(named, &spec.predicates, Purpose::Count),
-                Floors::All,
+                Floors::UpTo(SPARSE_ROWS),
             )?;
             stats.add(&planned);
             let more = left.pay(|cost| {

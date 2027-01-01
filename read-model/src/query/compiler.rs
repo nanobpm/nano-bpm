@@ -9,6 +9,7 @@
 use super::ReadModelError;
 use super::field::{ColumnType, FieldDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value};
 use super::negation::Driver;
+use super::resources::indexes_on;
 
 /// One filter predicate: `field op values`.
 ///
@@ -187,21 +188,25 @@ pub struct WhereClauses {
 /// Compiles `predicates` into [`WhereClauses`]: the one predicate compiler
 /// behind [`compile`] and the layer's count and membership reads, so they
 /// can never disagree on what a predicate selects. For rows only counted or
-/// read in key order; [`compile`] tells [`ordered_clauses`] its own order.
+/// ordered by the caller; [`compile`] tells [`ordered_clauses`] its own order.
 pub fn predicate_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<WhereClauses, ReadModelError> {
-    ordered_clauses(resource, predicates, true)
+    ordered_clauses(resource, predicates, true, false)
 }
 
 /// [`predicate_clauses`] of rows read in key order (or only counted) when
-/// `key_ordered`. The order only decides whether a `sole` [`LiteralGuard`]'s
-/// planner term is emitted, never which rows match.
+/// `key_ordered`, and of a `page` that stops at its limit. Both only decide on
+/// planner terms, never which rows match: `key_ordered` whether a `sole`
+/// [`LiteralGuard`]'s is emitted, and `page` whether a presence floor is hinted.
+/// A count has no order to keep, so the hint would only make it walk the absent
+/// rows (#5108).
 fn ordered_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
     key_ordered: bool,
+    page: bool,
 ) -> Result<WhereClauses, ReadModelError> {
     let sole = key_ordered && predicates.len() == 1;
     let mut clauses: Vec<String> = Vec::new();
@@ -227,10 +232,17 @@ fn ordered_clauses(
         // walking the key-order index and testing every row, a cost that
         // grows with the rows outside the range. `likelihood` is a planner
         // hint only; SQLite still uses the wrapped term for an index seek.
-        // A presence floor gets no hint ([`is_presence_floor`]).
+        // A presence floor of a page is planned as the opposite
+        // ([`is_presence_floor`]), unless an index reaches it behind an equality.
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
-            _ if is_presence_floor(f, p) => format!("{c} {op} ?"),
+            _ if is_presence_floor(f, p) => {
+                if !page || sought_behind_equality(resource, predicates, f) {
+                    format!("{c} {op} ?")
+                } else {
+                    format!("likely({c} {op} ?)")
+                }
+            }
             _ => format!("likelihood({c} {op} ?, {RANGE_LIKELIHOOD})"),
         };
         let clause = match p.op {
@@ -394,11 +406,45 @@ pub(crate) fn matching_rows_sql(
     Some(arms.join(" UNION ALL "))
 }
 
+/// Whether a declared index leads with columns that `predicates` hold equal and
+/// continues with the column of `floor`. Such an index finds the few rows of a
+/// large group that have a value, which [`negation`](super::negation) does not
+/// always probe for, so the floor is then left without a hint: as `likely`,
+/// SQLite would walk the whole group in key order instead (#5108).
+fn sought_behind_equality(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    floor: &FieldDecl,
+) -> bool {
+    let equal = |column: &str| {
+        predicates.iter().any(|p| {
+            matches!(p.op, Op::Eq | Op::In)
+                && resource
+                    .field(&p.field)
+                    .is_some_and(|f| f.column == column && f.ops.contains(&p.op))
+        })
+    };
+    indexes_on(resource.table).any(|idx| {
+        let mut columns = idx
+            .columns
+            .iter()
+            .map(|c| c.strip_suffix(" DESC").unwrap_or(c))
+            .skip_while(|c| equal(c));
+        columns.next() == Some(floor.column)
+            && idx
+                .columns
+                .first()
+                .is_some_and(|c| c.strip_suffix(" DESC").unwrap_or(c) != floor.column)
+    })
+}
+
 /// Whether `p` is a presence floor on `f`: a lower bound at or below zero on
 /// a non-key column (the gateway spells `$exists: true` and its "0 means
 /// absent" guard as `> 0`). It usually matches nearly every row, so it is
-/// planned without the selectivity hint of other ranges, keeping the
-/// key-ordered scan that stops at `LIMIT` (#3983). When it matches few rows
+/// planned as `likely` in a page (but see [`sought_behind_equality`]), keeping the
+/// key-ordered scan that stops at `LIMIT` (#3983). With no hint at all SQLite
+/// assumes that a range drops most rows, and for a small `LIMIT` it then reads
+/// the range and sorts every match (#5108). When it matches few rows
 /// that scan walks the whole history, so [`negation`](super::negation) probes
 /// for that case and drives the read through the matches (#5072).
 pub(crate) fn is_presence_floor(f: &FieldDecl, p: &Predicate) -> bool {
@@ -525,7 +571,7 @@ pub(crate) fn compile_driven(
         mut clauses,
         mut params,
         residual,
-    } = ordered_clauses(resource, &spec.predicates, key_ordered)?;
+    } = ordered_clauses(resource, &spec.predicates, key_ordered, true)?;
     let from = drive(resource, driver, &mut clauses, &mut params);
 
     let criteria = sort_fields(resource, spec)?;
