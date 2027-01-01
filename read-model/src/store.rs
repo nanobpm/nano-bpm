@@ -2600,10 +2600,7 @@ fn delete_archived_history(
             return Ok((rows, finished));
         }
         if marked {
-            conn.prepare_cached(&format!(
-                "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
-            ))?
-            .execute(params![k as i64])?;
+            clear_capture_mark(conn, k as i64)?;
         }
     }
     Ok((rows, keys.len()))
@@ -3520,10 +3517,7 @@ fn drain_archive_retractions_up_to(
                 (rows, finished) = delete_archived_history(conn, &keys, max_rows)?;
                 let staging = recapture::tables_exist(conn)?;
                 for &(_, k) in &parents {
-                    conn.execute(
-                        "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
-                        params![k],
-                    )?;
+                    retract_archived_parent(conn, k)?;
                     // #4494: a reopened instance has no capture queued that
                     // would discard what is staged of it. The archived
                     // dependent rows stay.
@@ -6082,10 +6076,7 @@ fn capture_attached_hold(
                     // the recapture, so it becomes a first capture (marked
                     // incomplete below) and the queued retraction, consumed
                     // in the progress commit, cannot delete the new parent.
-                    conn.prepare_cached(
-                        "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
-                    )?
-                    .execute(params![key])?;
+                    retract_archived_parent(conn, key)?;
                     retracted.push(key);
                     retracted_now = true;
                 }
@@ -6220,10 +6211,7 @@ fn capture_attached_hold(
                                  WHERE key = ?1"
                             ))?
                             .execute(params![key])?;
-                        conn.prepare_cached(&format!(
-                            "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
-                        ))?
-                        .execute(params![key])?;
+                        clear_capture_mark(conn, key)?;
                         stage = TERMINAL_CAPTURE_DONE;
                         cursor = None;
                         break;
@@ -6462,6 +6450,33 @@ fn pending_captures_selecting(cols: &str) -> [String; 3] {
 /// lose the older complete version on a rebuild. It is staged instead
 /// ([`recapture`]).
 const CAPTURE_INCOMPLETE: &str = "capture_incomplete";
+
+/// Removes the [`CAPTURE_INCOMPLETE`] mark of `key` from the attached archive,
+/// which must have the marks table.
+fn clear_capture_mark(conn: &Connection, key: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1"
+    ))?
+    .execute(params![key])?;
+    Ok(())
+}
+
+/// Deletes the archived instance row of `key` but keeps its dependent rows, in
+/// the caller's transaction. Every path that keeps them must use this.
+///
+/// A mark hides the dependent rows once the instance row is gone. A capture
+/// that has the instance row is complete, so its mark is stale and goes first,
+/// or it would hide the kept rows. Without that row the mark stays.
+fn retract_archived_parent(conn: &Connection, key: i64) -> rusqlite::Result<()> {
+    let archived = conn
+        .prepare_cached("DELETE FROM terminal_archive.process_instances WHERE key = ?1")?
+        .execute(params![key])?
+        > 0;
+    if archived && !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty() {
+        clear_capture_mark(conn, key)?;
+    }
+    Ok(())
+}
 
 /// Whether `table`'s archived rows are written independently of the
 /// instance's capture (the cross-shard correlation write-through,
@@ -10865,10 +10880,6 @@ impl ReadStore {
     /// the old row would hide the new one. A kept flow whose process id a lost
     /// migration set loses that id ([`retract_lost_flows`]).
     ///
-    /// A first-capture mark hides an instance's archived rows once the parent
-    /// row is gone. A capture that has the parent is complete, so its mark is
-    /// stale and goes first, or it would hide the kept rows.
-    ///
     /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
     pub fn retract_archived_running(
         &self,
@@ -10891,21 +10902,9 @@ impl ReadStore {
             let tables = dependent_row_deletes("terminal_archive", |table| {
                 !archived_independently(table) && !kept_for_running(table)
             });
-            let marked = !capture_incomplete_filter(&conn, "terminal_archive", "key")?.is_empty();
             let end = i64::try_from(end).unwrap_or(i64::MAX);
             let body = running_instances(state).try_for_each(|key| {
-                if marked {
-                    conn.prepare_cached(&format!(
-                        "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1 \
-                         AND EXISTS (SELECT 1 FROM terminal_archive.process_instances \
-                         WHERE key = ?1)"
-                    ))?
-                    .execute(params![key])?;
-                }
-                conn.prepare_cached(
-                    "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
-                )?
-                .execute(params![key])?;
+                retract_archived_parent(&conn, key)?;
                 // Also without that row: a first capture may be half done.
                 delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
                 conn.prepare_cached(
@@ -52510,6 +52509,85 @@ mod terminal_capture_tests {
             }
             assert_eq!(recapture_state(&store), Staged::Nothing);
             assert_eq!(archived_vars(&store), VARS, "archived dependents deleted");
+        }
+    }
+
+    /// #4494 review: a stale first-capture mark under an archived instance goes
+    /// once a staged re-capture replaces that row, or at the latest when a
+    /// reopen retracts it. It must not hide the history that the reopen keeps.
+    #[test]
+    fn a_reopen_under_a_stale_mark_keeps_the_history_visible() {
+        use super::recapture::Staged;
+        #[derive(Debug)]
+        enum Until {
+            NoRecapture,
+            Reached(Staged),
+            /// Published, then finished by opening the store again.
+            Settled,
+            Done,
+        }
+        for until in [
+            Until::NoRecapture,
+            Until::Reached(Staged::Partial),
+            Until::Reached(Staged::Published),
+            Until::Settled,
+            Until::Done,
+        ] {
+            let d = dir("reopen-stale-mark");
+            let path = d.0.join("read-model.sqlite");
+            let _no_auto = NoAutoHolds::new();
+            let mut store = archived_large(&path);
+            rusqlite::Connection::open(store.archive_path.as_ref().unwrap())
+                .unwrap()
+                .execute("INSERT INTO capture_incomplete (key) VALUES (10)", [])
+                .unwrap();
+            let marks =
+                |store: &ReadStore| archived(store, "SELECT COUNT(*) FROM capture_incomplete");
+            match until {
+                Until::NoRecapture => {}
+                Until::Reached(state) => {
+                    change_to(&store, VARS, 2);
+                    hold_until(&store, state);
+                }
+                Until::Settled => {
+                    change_to(&store, VARS, 2);
+                    hold_until(&store, Staged::Published);
+                    drop(store);
+                    store = ReadStore::open(Some(&path)).unwrap();
+                    assert_eq!(marks(&store), 0, "the mark outlived the settling");
+                }
+                Until::Done => {
+                    change_to(&store, VARS, 2);
+                    finish(&store);
+                    assert_eq!(marks(&store), 0, "the mark outlived the re-capture");
+                }
+            }
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute("UPDATE process_instances SET state = 0 WHERE key = 10", [])
+                    .unwrap();
+                super::drain_archive_retractions(&conn, store.archive_path.as_deref()).unwrap();
+            }
+            assert_eq!(archived_parent(&store), 0);
+            assert_eq!(marks(&store), 0, "{until:?}: stale mark kept");
+
+            // The live store is lost; its replacement holds the running instance.
+            drop(store);
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                std::fs::remove_file(path.with_extension(ext)).ok();
+            }
+            let rebuilt = ReadStore::open(Some(&path)).unwrap();
+            rebuilt.export(&[&created(10)]).unwrap();
+            rebuilt.replay_terminal_archive().unwrap();
+            let conn = rebuilt.conn.lock().unwrap();
+            let restored: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM variables WHERE instance_key = 10",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(restored, VARS, "{until:?}: kept history hidden");
         }
     }
 

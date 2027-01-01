@@ -35,7 +35,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{
     DISCARD_CHUNK_ROWS, TERMINAL_ARCHIVE_DEP_TABLES, archive_copy_sql, archived_independently,
-    commit_or_rollback, delete_dependent_rows, rowids_page, shared_columns,
+    clear_capture_mark, commit_or_rollback, delete_dependent_rows, rowids_page, shared_columns,
 };
 
 /// The archive table with one row for each instance that has staged rows.
@@ -257,6 +257,9 @@ fn copy_published(conn: &Connection, key: i64, limit: usize) -> rusqlite::Result
         ))?
         .execute(params![key])?,
     );
+    // A stale mark goes with that row, as in a direct capture. The hold that
+    // staged the version has created the marks table.
+    clear_capture_mark(conn, key)?;
     // After that row, whose trigger has set it to 0.
     conn.prepare_cached(&format!(
         "UPDATE terminal_archive.{RECAPTURE} SET published = 2 WHERE key = ?1"
