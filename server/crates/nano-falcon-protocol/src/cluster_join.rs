@@ -849,6 +849,17 @@ pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process
 /// asked in the owner's place. Forwards to the owner itself do not need it.
 pub const FEATURE_FENCED_INSTANCE_READ: &str = "fenced-instance-read-v1";
 
+/// Release of an undelivered job activation (#4902): this binary answers the
+/// intra-cluster `ReleaseJobActivation` frame. An older binary decodes no such
+/// frame, so it is never sent to one: the job then waits for its lock timeout.
+pub const FEATURE_JOB_ACTIVATION_RELEASE: &str = "job-activation-release-v1";
+
+/// Shutdown of a gateway with forwarded `awaitCompletion` creates (#5138): this
+/// binary answers them at once on the intra-cluster `EndCompletionWaits` frame.
+/// An older binary decodes no such frame, so it is never sent to one: the
+/// gateway then answers without the instance key.
+pub const FEATURE_END_COMPLETION_WAITS: &str = "end-completion-waits-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -939,6 +950,8 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICA_LINEAGE,
     FEATURE_REPLICA_STATUS,
     FEATURE_FENCED_INSTANCE_READ,
+    FEATURE_JOB_ACTIVATION_RELEASE,
+    FEATURE_END_COMPLETION_WAITS,
     FEATURE_ADHOC_COMPENSATION,
     FEATURE_ADHOC_EVENT_SUBPROCESS,
     FEATURE_NESTED_ADHOC_END_LISTENERS,

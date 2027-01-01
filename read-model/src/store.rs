@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
@@ -35,6 +35,11 @@ use crate::backend;
 use crate::hold::{HeldGuard, HeldMutex};
 
 mod audit;
+#[cfg(feature = "native")]
+mod capture_worker;
+#[cfg(test)]
+#[cfg(feature = "native")]
+mod capture_worker_tests;
 #[cfg(test)]
 mod cold_jobs_latency_tests;
 #[cfg(test)]
@@ -51,11 +56,13 @@ mod projection_work_tests;
 #[cfg(test)]
 mod statement_cache_tests;
 pub use audit::{AuditLogRow, fetch_audit_logs};
+#[cfg(feature = "native")]
+pub use capture_worker::{CAPTURE_IDLE, CaptureObserver, CaptureWorker};
 #[cfg(test)]
 mod shared_wait_tests;
 pub use open_waits::{
-    OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitKinds, OpenWaitQuery,
-    merge_open_wait_pages,
+    OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitElement, OpenWaitKinds,
+    OpenWaitQuery, OpenWaitSource, merge_open_wait_pages,
 };
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
@@ -64,7 +71,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 60;
+pub(crate) const SCHEMA_VERSION: i64 = 61;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -161,6 +168,12 @@ const PROCESS_DEFINITION_IS_LATEST_SCHEMA_VERSION: i64 = 54;
 /// the engine can still update are filled from its state at boot
 /// ([`JOB_PRIORITY_BACKFILL_KEY`]), and the others stay `NULL`.
 const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
+/// v61: `event_position` and `origin_position` on both taken-flow tables
+/// (#4554), so a flow only a lost event took, or a stamp only a lost event set,
+/// can be told from one the journal still has. A migrated live row gets the
+/// warm cursor, which is at or past its events. Archived rows keep `0`
+/// (unknown).
+const FLOW_EVENT_POSITION_SCHEMA_VERSION: i64 = 61;
 /// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
 /// backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
@@ -305,7 +318,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -5127032306104806817;
+const SCHEMA_FINGERPRINT: i64 = -7824898895140821432;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -895,6 +908,11 @@ CREATE TABLE sequence_flows_taken (
     -- projected before the column, or replayed across a later migration):
     -- only a caller who may read every process sees it.
     process_definition_id TEXT NOT NULL DEFAULT '',
+    -- Journal position of the first known take (#4554). 0 = unknown.
+    event_position INTEGER NOT NULL DEFAULT 0,
+    -- Journal position of the event that set `process_definition_id`: a take,
+    -- or a later migration (#4554). 0 = unknown, or no process id.
+    origin_position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_key, source_element_id, target_element_id)
 );
 -- Sequence flows an instance took, by BPMN flow id (#3241): projected from a
@@ -906,6 +924,9 @@ CREATE TABLE sequence_flow_ids_taken (
     flow_id      TEXT NOT NULL,
     -- Originating process id (#2704), as on `sequence_flows_taken`.
     process_definition_id TEXT NOT NULL DEFAULT '',
+    -- Both as on `sequence_flows_taken`.
+    event_position INTEGER NOT NULL DEFAULT 0,
+    origin_position INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (instance_key, flow_id)
 );
 -- The latest `SequenceFlowTaken` with a flow id this store projected (#4207):
@@ -1527,6 +1548,21 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 /// Creates the full [`SCHEMA`] on an empty database and stamps the current
 /// version/fingerprint with `exported_position = 0`.
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
+    #[cfg(all(test, feature = "native"))]
+    in_memory_open_tests::SCHEMA_BUILDS.with(|n| n.set(n.get() + 1));
+    // One commit, not one per statement: a node creates two databases per
+    // partition while its boot waits, and on a busy disk every commit can wait
+    // (#5188). A savepoint, because some callers are already in a transaction.
+    conn.execute_batch("SAVEPOINT fresh_schema")?;
+    let filled = fill_fresh_schema(conn).and_then(|()| conn.execute_batch("RELEASE fresh_schema"));
+    if filled.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO fresh_schema; RELEASE fresh_schema");
+    }
+    filled
+}
+
+/// The statements of [`create_fresh_schema`].
+fn fill_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     // ADR 0073 / #3933: the search families' declared indexes live outside
     // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
@@ -1561,6 +1597,12 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
         params![INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
     )?;
     Ok(())
+}
+
+/// Brings an empty database to the state of a new store that was just opened.
+fn create_empty_store(conn: &Connection) -> rusqlite::Result<()> {
+    create_fresh_schema(conn)?;
+    audit::adopt_journaled_at_open(conn)
 }
 
 // --- durable terminal-audit archive (issue #831) ---
@@ -1603,6 +1645,67 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 7] = [
     "sequence_flows_taken",
     "sequence_flow_ids_taken",
 ];
+
+/// The archived tables whose taken flows ([`FlowTake`]) carry a position.
+const TAKEN_FLOW_TABLES: [&str; 2] = ["sequence_flows_taken", "sequence_flow_ids_taken"];
+
+/// The archived history of an instance that no engine state carries, with the
+/// journal position of each row (`event_position`, 0 = unknown).
+/// [`ReadStore::retract_archived_running`] keeps the rows the journal has.
+const POSITIONED_HISTORY_TABLES: [&str; 3] = [
+    "decision_instances",
+    TAKEN_FLOW_TABLES[0],
+    TAKEN_FLOW_TABLES[1],
+];
+
+/// The archived history [`ReadStore::retract_archived_running`] leaves in place
+/// for a running instance: [`POSITIONED_HISTORY_TABLES`], and the
+/// consumption-time definition snapshots, which correlation history refers to.
+/// [`ReadStore::restore_kept_history`] restores exactly these. (Correlation
+/// history itself stays as well, but needs no instance to be restored.)
+fn kept_for_running(table: &str) -> bool {
+    table == "message_correlation_definitions" || POSITIONED_HISTORY_TABLES.contains(&table)
+}
+
+/// The statement that copies the taken flows `select` yields into
+/// `schema.table`, between the live store and the archive (#4554 review). Both
+/// may have a flow, each from another take: the live store can have a repeat
+/// from the surviving tail while the first take, below the compaction floor, is
+/// only in the archive. A plain replace or ignore would lose the first one's
+/// position, and a later truncation then the flow.
+///
+/// `live` and `archived` say how the statement names each side's row: `""` for
+/// the row already in `table`, `"excluded."` for the copied one.
+///
+/// The position is the earliest known one. The archived stamp wins, as it is
+/// the first take's or that of a migration, unless its position is unknown or a
+/// later migration set the live one (its position is then past its take's).
+fn taken_flow_copy_sql(
+    schema: &str,
+    table: &str,
+    cols: &str,
+    select: &str,
+    live: &str,
+    archived: &str,
+) -> String {
+    let archived_wins = format!(
+        "(({live}process_definition_id = '' AND {archived}process_definition_id <> '') \
+          OR ({archived}origin_position <> 0 \
+              AND ({live}origin_position <= {live}event_position \
+                   OR {live}origin_position < {archived}origin_position)))"
+    );
+    format!(
+        "INSERT INTO {schema}.{table} ({cols}) {select} ON CONFLICT DO UPDATE SET \
+         event_position = CASE \
+         WHEN {live}event_position = 0 THEN {archived}event_position \
+         WHEN {archived}event_position = 0 THEN {live}event_position \
+         ELSE MIN({live}event_position, {archived}event_position) END, \
+         origin_position = CASE WHEN {archived_wins} \
+         THEN {archived}origin_position ELSE {live}origin_position END, \
+         process_definition_id = CASE WHEN {archived_wins} \
+         THEN {archived}process_definition_id ELSE {live}process_definition_id END"
+    )
+}
 
 /// One taken sequence flow (#2704): `flow` (a BPMN flow id, or a legacy
 /// `(source, target)` pair) and the process id the instance ran under when it
@@ -3683,19 +3786,27 @@ fn rebuild_schema_queueing_retractions(
                 params![key, xml],
             )?;
         }
-        for (instance_key, source, target, origin) in &flows {
+        for (instance_key, source, target, origin, position, origin_position) in &flows {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id, process_definition_id) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![instance_key, source, target, origin],
+                 (instance_key, source_element_id, target_element_id, process_definition_id, \
+                 event_position, origin_position) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    instance_key,
+                    source,
+                    target,
+                    origin,
+                    position,
+                    origin_position
+                ],
             )?;
         }
-        for (instance_key, flow_id, origin) in &flow_ids {
+        for (instance_key, flow_id, origin, position, origin_position) in &flow_ids {
             conn.execute(
                 "INSERT OR IGNORE INTO sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3)",
-                params![instance_key, flow_id, origin],
+                 (instance_key, flow_id, process_definition_id, event_position, \
+                 origin_position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![instance_key, flow_id, origin, position, origin_position],
             )?;
         }
         // #4207 review: the reseed restarts the journal positions, so a carried
@@ -3802,29 +3913,52 @@ fn column_or(
     })
 }
 
-/// Every taken-flow row on `conn` (#3206), read so a reseed can carry them.
-/// A carried row is `(instance, source, target, origin)`; a table from
-/// before the origin column (#2704) carries it as unknown (`''`).
-fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String, String)>> {
+/// A carried taken-flow row: `(instance, source, target, origin, position,
+/// origin position)`.
+type CarriedFlow = (i64, String, String, String, i64, i64);
+
+/// A carried taken flow-id row: `(instance, flow id, origin, position, origin
+/// position)`.
+type CarriedFlowId = (i64, String, String, i64, i64);
+
+/// Every taken-flow row on `conn` (#3206), read so a reseed can carry them. A
+/// table from before the origin (#2704) or position (#4554) columns carries them
+/// as unknown (`''`, `0`).
+fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<CarriedFlow>> {
     let table = "sequence_flows_taken";
     let origin = column_or(conn, table, "process_definition_id", "''")?;
+    let position = column_or(conn, table, "event_position", "0")?;
+    let origin_position = column_or(conn, table, "origin_position", "0")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, source_element_id, target_element_id, {origin} FROM {table}"
+        "SELECT instance_key, source_element_id, target_element_id, {origin}, {position}, \
+         {origin_position} FROM {table}"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    })?;
     rows.collect()
 }
 
 /// Every taken flow-id row on `conn` (#3241), read so a reseed can carry
-/// them. A carried row is `(instance, flow id, origin)`; a table from before
-/// the origin column (#2704) carries it as unknown (`''`).
-fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+/// them, as in [`taken_sequence_flows`].
+fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<CarriedFlowId>> {
     let table = "sequence_flow_ids_taken";
     let origin = column_or(conn, table, "process_definition_id", "''")?;
+    let position = column_or(conn, table, "event_position", "0")?;
+    let origin_position = column_or(conn, table, "origin_position", "0")?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT instance_key, flow_id, {origin} FROM {table}"
+        "SELECT instance_key, flow_id, {origin}, {position}, {origin_position} FROM {table}"
     ))?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
     rows.collect()
 }
 
@@ -3914,19 +4048,47 @@ enum FlowOrigin {
     /// follows, with no preceding event naming its process.
     Unknown,
 }
+/// One `SequenceFlowTaken` to project.
+struct FlowTake<'a> {
+    instance_key: Key,
+    from: &'a str,
+    to: &'a str,
+    flow_id: Option<&'a str>,
+    /// The event's journal position (#4554).
+    position: u64,
+}
+
+impl<'a> FlowTake<'a> {
+    /// The take `event` records at `position`, if it is one.
+    fn of(event: &'a Event, position: u64) -> Option<Self> {
+        match event {
+            Event::SequenceFlowTaken {
+                instance_key,
+                from,
+                to,
+                flow_id,
+            } => Some(Self {
+                instance_key: *instance_key,
+                from,
+                to,
+                flow_id: flow_id.as_deref(),
+                position,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Projects one `SequenceFlowTaken` (#3206, #3241): the single canonical
 /// write shared by the live projection, the below-floor restore and the
 /// upgrade backfill. A flow with an id is recorded by id; a legacy event
 /// without one by its `(source, target)` pair. Idempotent.
 fn project_taken_flow(
     conn: &Connection,
-    instance_key: Key,
-    from: &str,
-    to: &str,
-    flow_id: Option<&str>,
+    take: &FlowTake<'_>,
     origin: FlowOrigin,
 ) -> rusqlite::Result<()> {
-    project_taken_flow_into(conn, "main", instance_key, from, to, flow_id, origin)
+    project_taken_flow_into(conn, "main", take, origin)
 }
 
 /// [`project_taken_flow`] into the database attached as `schema` (`main`,
@@ -3937,15 +4099,19 @@ fn project_taken_flow(
 /// took the flow (#2704), and only a migration of a token parked at a join
 /// changes a known stamp (#4207): a re-projection (a replay, or the same flow
 /// taken again after a migration) only fills an unknown (`''`) stamp.
+///
+/// The take and the stamp each have the position of their own event (#4554), so
+/// [`retract_lost_flows`] can drop a lost stamp and keep the flow. The take's
+/// is the earliest known one. The stamp's moves only with the stamp, or from
+/// unknown: a re-projected take must not vouch for a stamp a migration set.
 fn project_taken_flow_into(
     conn: &Connection,
     schema: &str,
-    instance_key: Key,
-    from: &str,
-    to: &str,
-    flow_id: Option<&str>,
+    take: &FlowTake<'_>,
     origin: FlowOrigin,
 ) -> rusqlite::Result<()> {
+    let instance_key = take.instance_key as i64;
+    let position = i64::try_from(take.position).unwrap_or(i64::MAX);
     let origin: String = match origin {
         FlowOrigin::Unknown => String::new(),
         FlowOrigin::Known(id) => id,
@@ -3954,35 +4120,94 @@ fn project_taken_flow_into(
                 &format!(
                     "SELECT process_definition_id FROM {schema}.process_instances WHERE key = ?1"
                 ),
-                params![instance_key as i64],
+                params![instance_key],
                 |r| r.get::<_, String>(0),
             )
             .optional()?
             .unwrap_or_default(),
     };
-    const MERGE: &str = "process_definition_id = CASE \
+    let origin_position = if origin.is_empty() { 0 } else { position };
+    const MERGE: &str = "event_position = CASE \
+         WHEN event_position = 0 THEN excluded.event_position \
+         ELSE MIN(event_position, excluded.event_position) END, \
+         origin_position = CASE \
+         WHEN process_definition_id = '' \
+           OR (origin_position = 0 \
+               AND process_definition_id = excluded.process_definition_id) \
+           THEN excluded.origin_position \
+         ELSE origin_position END, \
+         process_definition_id = CASE \
          WHEN process_definition_id = '' THEN excluded.process_definition_id \
          ELSE process_definition_id END";
-    match flow_id {
+    match take.flow_id {
         Some(id) => conn.cexecute(
             &format!(
                 "INSERT INTO {schema}.sequence_flow_ids_taken \
-                 (instance_key, flow_id, process_definition_id) VALUES (?1, ?2, ?3) \
+                 (instance_key, flow_id, process_definition_id, event_position, \
+                 origin_position) VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(instance_key, flow_id) DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, id, origin],
+            params![instance_key, id, origin, position, origin_position],
         )?,
         None => conn.cexecute(
             &format!(
                 "INSERT INTO {schema}.sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id, process_definition_id) \
-                 VALUES (?1, ?2, ?3, ?4) \
+                 (instance_key, source_element_id, target_element_id, process_definition_id, \
+                 event_position, origin_position) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT(instance_key, source_element_id, target_element_id) \
                  DO UPDATE SET {MERGE}"
             ),
-            params![instance_key as i64, from, to, origin],
+            params![
+                instance_key,
+                take.from,
+                take.to,
+                origin,
+                position,
+                origin_position
+            ],
         )?,
     };
+    Ok(())
+}
+
+/// The keys of the instances that have not ended in `state`.
+fn running_instances(state: &nanobpmn_engine_core::State) -> impl Iterator<Item = i64> + '_ {
+    state
+        .instances
+        .values()
+        .filter(|i| !is_terminal_instance(i.state))
+        .map(|i| i.key as i64)
+}
+
+/// Removes from the taken flows of `schema` what the journal, which ends at
+/// `end`, does not have (#4554). A flow whose take is lost goes. A flow whose
+/// take survives but whose stamp is lost, as by a lost migration, stays with
+/// an unknown stamp: it may be the only record of a take below the compaction
+/// floor.
+///
+/// With `running`, only that instance's rows, and an unknown position counts as
+/// lost: the instance has not ended, so its rows may be from a lost suffix.
+/// Without it, every row, by known position only.
+fn retract_lost_flows(
+    conn: &Connection,
+    schema: &str,
+    running: Option<i64>,
+    end: i64,
+) -> rusqlite::Result<()> {
+    let lost = |column: &str| match running {
+        Some(_) => format!("instance_key = ?2 AND ({column} = 0 OR {column} > ?1)"),
+        None => format!("?2 IS NULL AND {column} > ?1"),
+    };
+    let (take, stamp) = (lost("event_position"), lost("origin_position"));
+    for table in TAKEN_FLOW_TABLES {
+        conn.prepare_cached(&format!("DELETE FROM {schema}.{table} WHERE {take}"))?
+            .execute(params![end, running])?;
+        conn.prepare_cached(&format!(
+            "UPDATE {schema}.{table} SET process_definition_id = '', origin_position = 0 \
+             WHERE process_definition_id <> '' AND {stamp}"
+        ))?
+        .execute(params![end, running])?;
+    }
     Ok(())
 }
 
@@ -4224,6 +4449,7 @@ fn migrate_join_waiting_flows(
     target_definition_key: &str,
     element_mappings: &[(String, String)],
     join_scoped: bool,
+    position: u64,
 ) -> rusqlite::Result<()> {
     let ik = instance_key as i64;
     if !join_scoped {
@@ -4263,9 +4489,17 @@ fn migrate_join_waiting_flows(
         let source = map(&row.source);
         let slot = (row.scope, map(&row.join));
         conn.cexecute(
-            "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3 \
-             WHERE instance_key = ?1 AND flow_id = ?2",
-            params![ik, row.taken_flow_id, target_process_id],
+            // A stamp that already names the target stands on its own event
+            // (#4554): a lost migration must not take it along.
+            "UPDATE sequence_flow_ids_taken SET process_definition_id = ?3, origin_position = ?4 \
+             WHERE instance_key = ?1 AND flow_id = ?2 \
+             AND (process_definition_id <> ?3 OR origin_position = 0)",
+            params![
+                ik,
+                row.taken_flow_id,
+                target_process_id,
+                i64::try_from(position).unwrap_or(i64::MAX)
+            ],
         )?;
         let merged = merged_open.get(&slot).copied().unwrap_or(0);
         conn.cexecute(
@@ -5180,6 +5414,17 @@ fn backfill_terminal_rows(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The statement that archives the live rows of the dependent `table` that
+/// `select` yields, over the archived ones. Not for correlation history, see
+/// [`archive_correlation_upsert`].
+fn archive_copy_sql(table: &str, cols: &str, select: &str) -> String {
+    if TAKEN_FLOW_TABLES.contains(&table) {
+        taken_flow_copy_sql("terminal_archive", table, cols, select, "excluded.", "")
+    } else {
+        format!("INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) {select}")
+    }
+}
+
 /// The row copies of [`copy_terminal_to_archive`]; the caller owns the
 /// enclosing savepoint and the archive attachment.
 fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
@@ -5236,14 +5481,11 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
                 )?;
                 continue;
             }
-            conn.execute(
-                &format!(
-                    "INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) \
-                     SELECT {cols} FROM main.{table} \
-                     WHERE instance_key IN (SELECT key FROM _terminal_copy)"
-                ),
-                [],
-            )?;
+            let select = format!(
+                "SELECT {cols} FROM main.{table} \
+                 WHERE instance_key IN (SELECT key FROM _terminal_copy)"
+            );
+            conn.execute(&archive_copy_sql(table, &cols, &select), [])?;
         }
         if !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty() {
             conn.execute(
@@ -5350,9 +5592,9 @@ const TERMINAL_CAPTURE_HOLD_ROWS: usize = 4096;
 /// of statements even when it has no rows).
 const TERMINAL_CAPTURE_HOLD_INSTANCES: usize = 64;
 
-/// Most capture holds an export runs after its projection; the locks are
-/// released between holds, and what is left continues on the next export or
-/// prune pass.
+/// Most capture holds an export (without a capture worker, #4495) or a prune
+/// pass runs; the locks are released between holds, and what is left continues
+/// on the next export or prune pass.
 const TERMINAL_CAPTURE_EXPORT_HOLDS: usize = 16;
 
 /// Most instances one eviction hold deletes (#4571). The projection waits for
@@ -5364,11 +5606,13 @@ pub const EVICT_HOLD_INSTANCES: usize = 128;
 /// Exported batches after which a paced capture ([`ReadStore::pace_terminal_captures`])
 /// runs a hold for a backlog that never filled one, so captures do not wait
 /// forever behind a steady trickle of batches (#4534).
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_PACE_BATCHES: usize = 64;
 
 /// Most pending captures a projection that is behind leaves queued before a
 /// paced capture spends a hold on them anyway (#4534): from here on, one hold
 /// per exported batch.
+#[cfg(feature = "native")]
 const TERMINAL_CAPTURE_BACKLOG_MAX: usize = 4096;
 
 #[cfg(test)]
@@ -5912,9 +6156,10 @@ fn capture_attached_hold(
                             ),
                         )
                     } else {
-                        format!(
-                            "INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) \
-                             SELECT {cols} FROM main.{table} WHERE {range}"
+                        archive_copy_sql(
+                            table,
+                            &cols,
+                            &format!("SELECT {cols} FROM main.{table} WHERE {range}"),
                         )
                     };
                     conn.prepare_cached(&sql)?
@@ -6135,6 +6380,39 @@ fn discard_abandoned_in_chunks(
         )?);
     }
     Ok(deleted)
+}
+
+/// Copies the rows of the dependent `table` that the live store lacks from the
+/// attached archive, if they meet `filter` (` AND …`, or empty). A taken flow
+/// both have is merged ([`taken_flow_copy_sql`]).
+fn restore_archived_rows(conn: &Connection, table: &str, filter: &str) -> rusqlite::Result<()> {
+    let mut cols = shared_column_list(conn, "terminal_archive", "main", table)?;
+    if table == "decision_instances" {
+        // An archived key was minted by this store's live table at projection
+        // time and may now be held by another live row: restore without it and
+        // mint fresh ones (#3871).
+        cols = without_column(&cols, "decision_instance_key");
+    }
+    // #4467 review: never restore the parentless rows of an incomplete first
+    // capture, nor any dependent row whose instance the rebuilt store lacks
+    // (e.g. a reopened inferred completion retracted its archived parent).
+    let hide = if archived_independently(table) {
+        String::new()
+    } else {
+        format!(
+            "{} AND instance_key IN (SELECT key FROM main.process_instances)",
+            capture_incomplete_filter(conn, "terminal_archive", "instance_key")?
+        )
+    };
+    let select =
+        format!("SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide}{filter} ORDER BY rowid");
+    let sql = if TAKEN_FLOW_TABLES.contains(&table) {
+        taken_flow_copy_sql("main", table, &cols, &select, "", "excluded.")
+    } else {
+        format!("INSERT OR IGNORE INTO main.{table} ({cols}) {select}")
+    };
+    conn.execute(&sql, [])?;
+    Ok(())
 }
 
 /// For each dependent archive table `include` accepts, the statement selecting
@@ -7796,6 +8074,7 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
             .entry(name)
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
         for row in &t.rows {
+            // The rowid of a correlation moves with it, but is no column.
             let cells = row.iter().map(|c| {
                 sql_cell_json(match c {
                     Cell::Null => ValueRef::Null,
@@ -7806,7 +8085,8 @@ fn archive_line(key: Key, rows: &[history::TableRows]) -> String {
                 })
             });
             if let Some(list) = entry.as_array_mut() {
-                list.push(t.columns.iter().cloned().zip(cells).collect());
+                let row = t.columns.iter().cloned().zip(cells);
+                list.push(row.filter(|(c, _)| c != "rowid").collect());
             }
         }
     }
@@ -8569,6 +8849,8 @@ pub struct RetentionSweep {
     /// The last key visited when some candidates were kept (their capture is
     /// not complete), so the sweep moves past them instead of stopping there.
     after: Option<i64>,
+    /// Whether any candidate was kept because it is not archived yet.
+    kept: bool,
     /// Whether rows were deleted since the WAL size was last checked.
     wal_unchecked: bool,
     done: bool,
@@ -8586,6 +8868,7 @@ impl RetentionSweep {
             },
             capture_holds: capture_pass_holds(),
             after: None,
+            kept: false,
             wal_unchecked: false,
             done: false,
         }
@@ -8594,6 +8877,12 @@ impl RetentionSweep {
     /// Whether the sweep has nothing left to do.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Whether the sweep passed over instances beyond the cap because the
+    /// archive does not hold them yet: a sweep after their capture evicts them.
+    pub fn kept_uncaptured(&self) -> bool {
+        self.kept
     }
 }
 
@@ -8621,6 +8910,17 @@ fn count_evictable_up_to(conn: &Connection, key: i64) -> rusqlite::Result<usize>
         .prepare_cached(&evictable_sql("COUNT(*)", "key <= ?1"))?
         .query_row(params![key], |r| r.get(0))?;
     Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Takes a store lock for a capture step: callers already waiting for it go
+/// first (#4495), so repeated holds never add up for the projection.
+#[track_caller]
+fn lock_for_capture<T>(lock: &HeldMutex<T>) -> HeldGuard<'_, T> {
+    #[cfg(feature = "native")]
+    let locked = lock.lock_yielding();
+    #[cfg(not(feature = "native"))]
+    let locked = lock.lock();
+    locked.unwrap_or_else(|e| e.into_inner())
 }
 
 /// Locks the main connection whose `TEMP` counter a prune chunk reconciles.
@@ -8701,19 +9001,24 @@ pub struct ReadStore {
     /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
     /// searches never hold `conn`. `None` for an in-memory store, which reads
     /// through `conn`. Declared before `conn` so its readers close first.
-    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) read_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// Read-only connections for reads that may walk a whole table
     /// (`ReadStore::scan_conn`, #4392): separate from `read_pool`, so any number of
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
-    pub(crate) scan_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
     capture_conn: CaptureSlot,
-    /// Batches [`Self::export_at_deferring_capture`] projected since the last
-    /// paced capture hold ([`Self::pace_terminal_captures`], #4534).
+    /// What the projection tells the capture worker (#4495).
+    #[cfg(feature = "native")]
+    capture_signal: std::sync::Arc<capture_worker::CaptureSignal>,
+    /// Batches projected since the last paced capture hold
+    /// ([`Self::pace_terminal_captures`], #4534).
     batches_since_capture: std::sync::atomic::AtomicUsize,
+    /// Batches projected since the pending captures were last counted.
+    batches_since_count: std::sync::atomic::AtomicUsize,
     /// Estimate of the pending captures: the last count plus the instances
     /// completed since. A projection that is behind counts the queue again
     /// only when this reaches the backlog limit, or every
@@ -8746,6 +9051,9 @@ pub struct ReadStore {
     /// nothing outside the projection deletes history. Changed only under
     /// [`Self::copy_barrier`]; read under the write lock or the prune gate.
     pub(crate) history_hold: std::sync::atomic::AtomicU64,
+    /// See [`Self::engine_state_projections`]. Changed only under the write
+    /// lock.
+    engine_state_projections: std::sync::atomic::AtomicU64,
     /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
     /// boot tail was handed to the exporting-phase gate, so the suffix the
     /// engine state reflects has not replayed yet. Applied by
@@ -8761,7 +9069,7 @@ pub struct ReadStore {
     /// queueing behind an export batch that holds `conn`.
     active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// Total instance count published with `active_count_snapshot`, read by
-    /// [`Self::instance_count_nonblocking`] (#4392).
+    /// [`Self::instance_total`] (#4392).
     total_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
@@ -8772,7 +9080,7 @@ pub struct ReadStore {
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     path: Option<PathBuf>,
     /// The history side (ADR 0075), when the split is on.
-    split: Option<history::split::Split>,
+    pub(crate) split: Option<history::split::Split>,
     /// Path of the co-located **durable terminal-audit archive** (issue #831), or
     /// `None` for `:memory:` stores and for the archive store itself (which never
     /// nests an archive). Completed/terminal instances are copied here as they
@@ -9029,11 +9337,14 @@ impl ReadStore {
         with_archive: bool,
         split: Option<history::split::Split>,
     ) -> rusqlite::Result<Self> {
-        let conn = backend::open_connection(path)?;
+        let mut conn = backend::open_connection(path)?;
         if path.is_some() {
             backend::size_projection_cache(&conn)?;
+        } else {
+            backend::init_in_memory(&mut conn, create_empty_store)?;
         }
         let search_file = search_file_for(path, conn.path());
+        let sources = split.as_ref().map(|s| Arc::clone(&s.sources));
         #[cfg(feature = "native")]
         let wal_file = wal_file_for(path, conn.path())?;
         let archive_path = match (with_archive, path) {
@@ -9051,6 +9362,7 @@ impl ReadStore {
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
             history_hold: std::sync::atomic::AtomicU64::new(0),
+            engine_state_projections: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
@@ -9060,18 +9372,27 @@ impl ReadStore {
             archive_path,
             search_conn: HeldMutex::new("agent search connection", None),
             capture_conn: CaptureSlot(HeldMutex::new("terminal capture connection", None)),
+            #[cfg(feature = "native")]
+            capture_signal: Default::default(),
             batches_since_capture: std::sync::atomic::AtomicUsize::new(0),
+            batches_since_count: std::sync::atomic::AtomicUsize::new(0),
             // Unknown until counted: a restart may have found a backlog.
             captures_pending_estimate: std::sync::atomic::AtomicUsize::new(usize::MAX),
             last_export_stages: Mutex::new(ExportStages::default()),
             read_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                Arc::new(
+                    crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+                        .over(sources.clone()),
+                )
             }),
             scan_pool: search_file.clone().map(|file| {
-                crate::query::conn::ReadPool::named(
-                    "scan pool",
-                    file,
-                    crate::query::conn::SCAN_POOL_SIZE,
+                Arc::new(
+                    crate::query::conn::ReadPool::named(
+                        "scan pool",
+                        file,
+                        crate::query::conn::SCAN_POOL_SIZE,
+                    )
+                    .over(sources.clone()),
                 )
             }),
             search_file,
@@ -9079,18 +9400,17 @@ impl ReadStore {
             wal_file,
             delete_on_drop: DeleteOnDrop::default(),
         };
-        store.ensure_schema()?;
-        // A persistent store whose schema already matched is opened without any
-        // write so far, so a read-only file (or directory) would not surface
-        // until the first exporter batch — where it logs "attempt to write a
-        // readonly database" every time and silently never advances the read
-        // model. Probe writability now so that case fails fast at startup.
+        // An in-memory store is new, so it is complete already.
         if path.is_some() {
+            store.ensure_schema()?;
+            // A persistent store whose schema already matched is opened without any
+            // write so far, so a read-only file (or directory) would not surface
+            // until the first exporter batch — where it logs "attempt to write a
+            // readonly database" every time and silently never advances the read
+            // model. Probe writability now so that case fails fast at startup.
             store.check_writable()?;
-        }
-        // ADR 0073: each search family's declared indexes, applied idempotently
-        // (outside SCHEMA and the migration list, so families never edit them).
-        {
+            // ADR 0073: each search family's declared indexes, applied idempotently
+            // (outside SCHEMA and the migration list, so families never edit them).
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             crate::query::resources::apply_indexes(&conn)?;
             audit::adopt_journaled_at_open(&conn)?;
@@ -9651,6 +9971,25 @@ impl ReadStore {
                  WHERE event_position = 0",
                 [],
             )?;
+        }
+        if stored_version.is_none_or(|v| v < FLOW_EVENT_POSITION_SCHEMA_VERSION) {
+            for table in TAKEN_FLOW_TABLES {
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET event_position = \
+                         COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
+                         WHERE event_position = 0"
+                    ),
+                    [],
+                )?;
+                conn.execute(
+                    &format!(
+                        "UPDATE {table} SET origin_position = event_position \
+                         WHERE origin_position = 0 AND process_definition_id <> ''"
+                    ),
+                    [],
+                )?;
+            }
         }
         if stored_version.is_none_or(|v| v < DECISION_INSTANCE_KEY_SCHEMA_VERSION) {
             assign_decision_instance_keys(conn)?;
@@ -10242,7 +10581,7 @@ impl ReadStore {
         // #3165 (done BEFORE the rebuild commits cursor 0, so a crash or an
         // archive-write failure can never pair the new cursor with stale
         // positions): the cursor restarts at 0 (a rebuild from a possibly rewritten
-        // journal), so archived evaluation positions no longer order against
+        // journal), so archived row positions no longer order against
         // the positions replayed next: mark them unknown, which falls back to
         // the in-batch look-ahead instead of protecting a row from a deletion
         // that really followed it.
@@ -10250,11 +10589,28 @@ impl ReadStore {
             && archive_present(archive)?
         {
             attach_archive(&conn, archive)?;
-            let cleared = conn.execute(
-                "UPDATE terminal_archive.decision_instances SET event_position = 0 \
-                 WHERE event_position <> 0",
-                [],
-            );
+            let cleared = POSITIONED_HISTORY_TABLES.iter().try_for_each(|table| {
+                conn.execute(
+                    &format!(
+                        "UPDATE terminal_archive.{table} SET event_position = 0 \
+                         WHERE event_position <> 0"
+                    ),
+                    [],
+                )
+                .map(|_| ())
+            });
+            let cleared = cleared.and_then(|()| {
+                TAKEN_FLOW_TABLES.iter().try_for_each(|table| {
+                    conn.execute(
+                        &format!(
+                            "UPDATE terminal_archive.{table} SET origin_position = 0 \
+                             WHERE origin_position <> 0"
+                        ),
+                        [],
+                    )
+                    .map(|_| ())
+                })
+            });
             detach_archive(&conn);
             cleared?;
         }
@@ -10285,6 +10641,130 @@ impl ReadStore {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = enqueue_archive_retractions(&conn, &keys);
         commit_or_rollback(&conn, body)
+    }
+
+    /// Deletes the archived copy of every instance not ended in `state`, the
+    /// engine state at the end of the journal (#4554). Such a copy was captured
+    /// at a completion the truncated journal lost, so it holds rows of lost
+    /// events. A restore would merge them into the live instance, and a later
+    /// capture only upserts, so they would outlive that too. As for any running
+    /// instance, a reseed then has what `state` holds. Correlation history
+    /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
+    ///
+    /// Decision evaluations and taken flows at or before `end`, the journal's
+    /// last position, stay as well: `state` has none, so no reseed could bring
+    /// them back. One of unknown position goes: a lost flow was never taken,
+    /// and a lost evaluation happens again, possibly under the same key, where
+    /// the old row would hide the new one. A kept flow whose process id a lost
+    /// migration set loses that id ([`retract_lost_flows`]).
+    ///
+    /// A first-capture mark hides an instance's archived rows once the parent
+    /// row is gone. A capture that has the parent is complete, so its mark is
+    /// stale and goes first, or it would hide the kept rows.
+    ///
+    /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
+    pub fn retract_archived_running(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        end: u64,
+    ) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        if !archive_present(archive)? {
+            return Ok(());
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        attach_archive(&conn, archive)?;
+        let body = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let tables = dependent_row_deletes("terminal_archive", |table| {
+                !archived_independently(table) && !kept_for_running(table)
+            });
+            let marked = !capture_incomplete_filter(&conn, "terminal_archive", "key")?.is_empty();
+            let end = i64::try_from(end).unwrap_or(i64::MAX);
+            let body = running_instances(state).try_for_each(|key| {
+                if marked {
+                    conn.prepare_cached(&format!(
+                        "DELETE FROM terminal_archive.{CAPTURE_INCOMPLETE} WHERE key = ?1 \
+                         AND EXISTS (SELECT 1 FROM terminal_archive.process_instances \
+                         WHERE key = ?1)"
+                    ))?
+                    .execute(params![key])?;
+                }
+                conn.prepare_cached(
+                    "DELETE FROM terminal_archive.process_instances WHERE key = ?1",
+                )?
+                .execute(params![key])?;
+                // Also without that row: a first capture may be half done.
+                delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
+                conn.prepare_cached(
+                    "DELETE FROM terminal_archive.decision_instances WHERE instance_key = ?1 \
+                     AND (event_position = 0 OR event_position > ?2)",
+                )?
+                .execute(params![key, end])?;
+                retract_lost_flows(&conn, "terminal_archive", Some(key), end)
+            });
+            commit_or_rollback(&conn, body)
+        })();
+        detach_archive(&conn);
+        body
+    }
+
+    /// Drops from the live taken flows what the journal lost (#4554): `state` is
+    /// the engine state at its end, `end` its last position.
+    /// [`Self::reset_for_reseed`] carries every flow over, lost ones included.
+    /// One of unknown position (restored from an archive older than the
+    /// positions) goes only if its instance runs in `state`: an ended
+    /// instance's events are all in the journal. See [`retract_lost_flows`].
+    /// Idempotent.
+    pub fn retract_lost_sequence_flows(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        end: u64,
+    ) -> rusqlite::Result<()> {
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = retract_lost_flows(&conn, "main", None, end).and_then(|()| {
+            running_instances(state)
+                .try_for_each(|key| retract_lost_flows(&conn, "main", Some(key), end))
+        });
+        commit_or_rollback(&conn, body)
+    }
+
+    /// Restores the archived history that [`Self::retract_archived_running`]
+    /// kept ([`kept_for_running`]), for the instances the live
+    /// store holds by now. [`Self::replay_terminal_archive`] does so too, but
+    /// a pending adoption supplies its running instances only after that.
+    /// Idempotent.
+    pub fn restore_kept_history(&self) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        if !archive_present(archive)? {
+            return Ok(());
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Never restore a row whose deletion is still queued.
+        drain_archive_retractions(&conn, Some(archive))?;
+        attach_archive(&conn, archive)?;
+        let body = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let kept =
+                " AND instance_key NOT IN (SELECT key FROM terminal_archive.process_instances)";
+            let body = TERMINAL_ARCHIVE_DEP_TABLES
+                .iter()
+                .filter(|table| kept_for_running(table))
+                .try_for_each(|table| restore_archived_rows(&conn, table, kept))
+                .and_then(|()| assign_decision_instance_keys(&conn).map(|_| ()));
+            commit_or_rollback(&conn, body)
+        })();
+        detach_archive(&conn);
+        body
     }
 
     /// Like [`ReadStore::reset`], but keeps the consumption-time correlation
@@ -10329,13 +10809,16 @@ impl ReadStore {
     /// own connection ([`CaptureConnection`], #4515), so they do not expire the
     /// projection's prepared statements, and they block readers of `conn` only
     /// for the small commit of each hold's progress (#4571).
-    /// Returns whether capture work is left. A no-op without an archive.
+    ///
+    /// Callers already waiting for the write lock, a projection above all, go
+    /// before each hold. Returns whether capture work is left. A no-op without
+    /// an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
-        drain_terminal_captures_with(archive, max_holds, || {
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = || {
+            let _write = lock_for_capture(&self.write_lock);
             // A `file:` URI may name a database only `conn` can see
             // ([`search_file_for`]): capture on `conn` itself then.
             let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
@@ -10361,6 +10844,12 @@ impl ReadStore {
                 *slot = Some(capture);
             }
             held
+        };
+        drain_terminal_captures_with(archive, max_holds, || {
+            let held = hold()?;
+            self.batches_since_capture
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            Ok(held)
         })
     }
 
@@ -10390,55 +10879,69 @@ impl ReadStore {
 
     /// Runs one capture hold if enough work waits to be worth its fixed cost
     /// (#4534). Every hold costs an archive fsync; paying that per exported
-    /// batch halved export throughput. The exporter
-    /// calls this after each [`Self::export_at_deferring_capture`]:
+    /// batch halved export throughput. The capture worker (#4495) calls this
+    /// after projected batches:
     ///
     /// - keeping up (`behind == false`): a hold runs once it can fill itself
     ///   ([`TERMINAL_CAPTURE_HOLD_INSTANCES`] pending), or every
     ///   [`TERMINAL_CAPTURE_PACE_BATCHES`] batches for a smaller backlog;
     /// - behind (more batches wait): the projection goes first, and captures
     ///   stay queued up to [`TERMINAL_CAPTURE_BACKLOG_MAX`]. Past that, one
-    ///   hold runs per batch.
+    ///   hold runs per call.
     ///
     /// Deferring loses nothing: the queue commits in the projection's own
     /// transaction, and eviction deletes only instances whose capture is
-    /// complete, capturing the queue itself first. Returns whether a hold ran
-    /// and left work.
-    pub fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<bool> {
+    /// complete. Returns `None` if no hold ran, else whether it left work.
+    #[cfg(feature = "native")]
+    fn pace_terminal_captures(&self, behind: bool) -> rusqlite::Result<Option<bool>> {
         use std::sync::atomic::Ordering::Relaxed;
         if self.archive_path.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let enough = if behind {
             TERMINAL_CAPTURE_BACKLOG_MAX
         } else {
             TERMINAL_CAPTURE_HOLD_INSTANCES
         };
-        let batches = self.batches_since_capture.load(Relaxed);
         if behind
             && self.captures_pending_estimate.load(Relaxed) < enough
-            && !batches.is_multiple_of(TERMINAL_CAPTURE_PACE_BATCHES)
+            && self.batches_since_count.load(Relaxed) < TERMINAL_CAPTURE_PACE_BATCHES
         {
-            return Ok(false);
+            return Ok(None);
         }
+        let batches = self.batches_since_capture.load(Relaxed);
         let pending = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            count_pending_captures(&conn, enough)?
+            let conn = lock_for_capture(&self.conn);
+            let pending = count_pending_captures(&conn, enough)?;
+            if behind {
+                // Under `conn`, so no batch is projected between the count
+                // and this correction.
+                self.captures_pending_estimate.store(pending, Relaxed);
+                self.batches_since_count.store(0, Relaxed);
+            }
+            pending
         };
-        if behind {
-            self.captures_pending_estimate.store(pending, Relaxed);
-        }
         if pending == 0 {
             self.batches_since_capture.store(0, Relaxed);
-            return Ok(false);
+            return Ok(None);
         }
         let waited = !behind && batches >= TERMINAL_CAPTURE_PACE_BATCHES;
         if pending < enough && !waited {
-            return Ok(false);
+            return Ok(None);
         }
-        let left = self.drain_terminal_captures(1)?;
-        self.batches_since_capture.store(0, Relaxed);
-        Ok(left)
+        self.drain_terminal_captures(1).map(Some)
+    }
+
+    /// Whether a capture worker runs this store's captures (#4495).
+    fn has_capture_worker(&self) -> bool {
+        #[cfg(feature = "native")]
+        {
+            self.capture_signal.is_running()
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            false
+        }
     }
 
     /// Projects a batch of consecutive journal `events` appended at the current
@@ -10472,26 +10975,18 @@ impl ReadStore {
         self.export_at_time(base, events, now_ms())
     }
 
-    /// [`Self::export_at`] without the capture pass that follows it: newly
-    /// terminal instances are queued for the terminal archive, durably with
-    /// the projection, and copied when the caller next runs
-    /// [`Self::pace_terminal_captures`] or [`Self::drain_terminal_captures`]
-    /// (#4534). For the exporter, which must not archive before it caught up.
+    /// [`Self::export_at`] without the capture pass that follows it when no
+    /// capture worker runs: newly terminal instances are queued for the
+    /// terminal archive, durably with the projection, and copied by the
+    /// capture worker ([`Self::start_capture_worker`], #4495) or the next
+    /// [`Self::drain_terminal_captures`]. For the exporter, which never
+    /// archives itself.
     pub fn export_at_deferring_capture(
         &self,
         base: Option<u64>,
         events: &[&Event],
     ) -> rusqlite::Result<ExportOutcome> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let outcome = self.project_at_time(base, events, now_ms())?;
-        self.batches_since_capture.fetch_add(1, Relaxed);
-        // Only the exporter thread writes it; the count corrects it.
-        let estimate = self.captures_pending_estimate.load(Relaxed);
-        self.captures_pending_estimate.store(
-            estimate.saturating_add(outcome.terminal_keys.len()),
-            Relaxed,
-        );
-        Ok(outcome)
+        self.project_at_time(base, events, now_ms())
     }
 
     /// [`Self::export_at`] with the batch's projection time supplied by the
@@ -10502,6 +10997,9 @@ impl ReadStore {
     /// received from a source, stamped with the source exporter's time for
     /// that batch, writes the same dates as the source did. This is the only
     /// clock the event projection reads.
+    ///
+    /// Captures the instances the batch completed in a bounded number of holds
+    /// afterwards, unless a capture worker (#4495) does that.
     pub fn export_at_time(
         &self,
         base: Option<u64>,
@@ -10512,6 +11010,7 @@ impl ReadStore {
         // Best-effort: a capture failure must never fail the (already
         // committed) projection, so it is logged and swallowed.
         if self.archive_path.is_some()
+            && !self.has_capture_worker()
             && let Err(e) = self.drain_terminal_captures(capture_pass_holds())
         {
             tracing::warn!(
@@ -10645,8 +11144,20 @@ impl ReadStore {
             .unwrap_or_else(|e| e.into_inner()) = stages;
         // #4467: the capture of newly terminal instances (issue #831: their
         // audit history must survive a below-floor snapshot reprojection) was
-        // queued durably by the projection. The caller copies it in bounded
-        // holds; until then the eviction gate keeps the instances live.
+        // queued durably by the projection. The capture worker or the caller
+        // copies it in bounded holds; until then the eviction gate keeps the
+        // instances live.
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.batches_since_capture.fetch_add(1, Relaxed);
+            self.batches_since_count.fetch_add(1, Relaxed);
+            // Unknown (`usize::MAX`) until counted; the count corrects it.
+            let estimate = self.captures_pending_estimate.load(Relaxed);
+            self.captures_pending_estimate
+                .store(estimate.saturating_add(terminal_keys.len()), Relaxed);
+        }
+        #[cfg(feature = "native")]
+        self.capture_signal.projected();
         Ok(ExportOutcome {
             terminal_keys,
             inflight_delta,
@@ -10942,9 +11453,11 @@ impl ReadStore {
     /// from carries no traversal history, so this is the only place those
     /// flows reach the read model. Run it before the tail's history
     /// deletions are retracted, so a deleted instance's flows go with it.
+    /// `floor` is the journal position before the first event.
     /// Idempotent: a flow row is a distinct `(instance, source, target)`.
     pub fn restore_surviving_sequence_flows<'a>(
         &self,
+        floor: u64,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -10953,15 +11466,9 @@ impl ReadStore {
         let events: Vec<&Event> = events.into_iter().collect();
         let origins = replayed_flow_origins(&events);
         let body = (|| -> rusqlite::Result<()> {
-            for (event, origin) in events.iter().zip(origins) {
-                if let Event::SequenceFlowTaken {
-                    instance_key,
-                    from,
-                    to,
-                    flow_id,
-                } = event
-                {
-                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
+            for ((event, origin), position) in events.iter().zip(origins).zip(floor + 1..) {
+                if let Some(take) = FlowTake::of(event, position) {
+                    project_taken_flow(&conn, &take, origin)?;
                 }
             }
             Ok(())
@@ -10977,9 +11484,11 @@ impl ReadStore {
     /// and never history-deleted are backfilled, so a deleted instance's
     /// flows are not resurrected. Flows
     /// below the compaction floor are gone from the journal and stay
-    /// unknown. Idempotent; returns whether a backfill ran.
+    /// unknown. `floor` is the journal position before the first event.
+    /// Idempotent; returns whether a backfill ran.
     pub fn backfill_sequence_flows<'a>(
         &self,
+        floor: u64,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<bool> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -11007,7 +11516,7 @@ impl ReadStore {
             }
             _ => false,
         };
-        let result = Self::backfill_sequence_flows_locked(&conn, archived, events);
+        let result = Self::backfill_sequence_flows_locked(&conn, archived, floor, events);
         if archived {
             detach_archive(&conn);
         }
@@ -11023,30 +11532,25 @@ impl ReadStore {
     fn backfill_sequence_flows_locked<'a>(
         conn: &Connection,
         archived: bool,
+        floor: u64,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
         let events: Vec<&Event> = events.into_iter().collect();
         let origins = replayed_flow_origins(&events);
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
-            for (event, origin) in events.iter().zip(origins) {
-                let Event::SequenceFlowTaken {
-                    instance_key,
-                    from,
-                    to,
-                    flow_id,
-                } = event
-                else {
+            for ((event, origin), position) in events.iter().zip(origins).zip(floor + 1..) {
+                let Some(take) = FlowTake::of(event, position) else {
                     continue;
                 };
                 let live: bool = conn.cquery_row(
                     "SELECT EXISTS (SELECT 1 FROM process_instances WHERE key = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM deleted_process_instances WHERE key = ?1)",
-                    params![*instance_key as i64],
+                    params![take.instance_key as i64],
                     |r| r.get(0),
                 )?;
                 if live {
-                    project_taken_flow(conn, *instance_key, from, to, flow_id.as_deref(), origin)?;
+                    project_taken_flow(conn, &take, origin)?;
                     continue;
                 }
                 if !archived {
@@ -11056,19 +11560,11 @@ impl ReadStore {
                     "SELECT EXISTS (SELECT 1 FROM terminal_archive.process_instances WHERE key = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM main.process_instances WHERE key = ?1) \
                      AND NOT EXISTS (SELECT 1 FROM deleted_process_instances WHERE key = ?1)",
-                    params![*instance_key as i64],
+                    params![take.instance_key as i64],
                     |r| r.get(0),
                 )?;
                 if in_archive {
-                    project_taken_flow_into(
-                        conn,
-                        "terminal_archive",
-                        *instance_key,
-                        from,
-                        to,
-                        flow_id.as_deref(),
-                        origin,
-                    )?;
+                    project_taken_flow_into(conn, "terminal_archive", &take, origin)?;
                 }
             }
             if archived {
@@ -11171,34 +11667,7 @@ impl ReadStore {
                 )?;
             }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
-                let mut cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
-                if table == "decision_instances" {
-                    // An archived key was minted by this store's live table
-                    // at projection time and may now be held by another live
-                    // row: restore without it and mint fresh ones (#3871).
-                    cols = without_column(&cols, "decision_instance_key");
-                }
-                // #4467 review: never restore the parentless rows of an
-                // incomplete first capture.
-                // #4467 review: nor any dependent row whose instance the
-                // rebuilt store lacks (e.g. a reopened inferred completion
-                // retracted its archived parent).
-                let hide = if archived_independently(table) {
-                    String::new()
-                } else {
-                    format!(
-                        "{} AND instance_key IN (SELECT key FROM main.process_instances)",
-                        capture_incomplete_filter(&conn, "terminal_archive", "instance_key")?
-                    )
-                };
-                conn.execute(
-                    &format!(
-                        "INSERT OR IGNORE INTO main.{table} ({cols}) \
-                         SELECT {cols} FROM terminal_archive.{table} WHERE 1{hide} \
-                         ORDER BY rowid"
-                    ),
-                    [],
-                )?;
+                restore_archived_rows(&conn, table, "")?;
             }
             assign_decision_instance_keys(&conn)?;
             Ok(n)
@@ -11535,6 +12004,8 @@ impl ReadStore {
         // #3491: the pure provenance derivation runs before the lock.
         let prov = MigrationProvenance::derive(state);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.engine_state_projections
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         project_engine_state(&tx, state, now_ms())?;
@@ -11591,6 +12062,8 @@ impl ReadStore {
         // lock, once, instead of per pass under it.
         let prov = MigrationProvenance::derive(state);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.engine_state_projections
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let active = instance_state_code(ProcessInstanceState::Active);
         let count_active = |c: &Connection| {
@@ -11745,8 +12218,9 @@ impl ReadStore {
 
     /// Advances `sweep` (see [`Self::prune_terminal_instances`]) by one bounded
     /// step (#4618) and returns what it evicted. A step is one terminal-capture
-    /// hold, one eviction of at most [`EVICT_HOLD_INSTANCES`] instances, or one
-    /// size-gated WAL checkpoint, never two of them. The cap is re-evaluated in
+    /// hold (only without a capture worker, #4495), one eviction of at most
+    /// [`EVICT_HOLD_INSTANCES`] instances, or one size-gated WAL checkpoint,
+    /// never two of them. The cap is re-evaluated in
     /// every step, so events projected between the steps are accounted for. An
     /// error ends the sweep; what earlier steps evicted stays evicted.
     #[cfg(feature = "native")]
@@ -11775,8 +12249,9 @@ impl ReadStore {
         sweep: &mut RetentionSweep,
     ) -> Result<EvictionSummary, PruneError> {
         let nothing = EvictionSummary::default();
-        // #4467: advance queued terminal captures first.
-        if sweep.capture_holds > 0 && self.archive_path.is_some() {
+        // #4467: advance queued terminal captures first. #4495: not with a
+        // capture worker, since the exporter runs this and never captures.
+        if sweep.capture_holds > 0 && self.archive_path.is_some() && !self.has_capture_worker() {
             sweep.capture_holds -= 1;
             match self.drain_terminal_captures(1) {
                 Ok(true) => {}
@@ -11839,6 +12314,7 @@ impl ReadStore {
         sweep.left = sweep.left.saturating_sub(keys.len());
         if evicted.count < keys.len() {
             sweep.after = Some(last);
+            sweep.kept = true;
         }
         sweep.wal_unchecked |= evicted.count > 0;
         Ok(evicted)
@@ -11964,7 +12440,7 @@ impl ReadStore {
                 if self.retention_held() {
                     break;
                 }
-                match prune_oldest_terminal_gated(
+                let pruned = prune_oldest_terminal_gated(
                     conn,
                     want,
                     archive.as_deref_mut(),
@@ -11972,7 +12448,11 @@ impl ReadStore {
                     ARCHIVE_HOOK_MAX_BYTES,
                     self.archive_path.as_deref(),
                     Some(&self.conn),
-                ) {
+                );
+                // The gate queues candidates that have no capture yet, and
+                // makes every capture stale if the archive was recreated.
+                self.captures_queued_elsewhere();
+                match pruned {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
@@ -12048,8 +12528,33 @@ impl ReadStore {
     /// `ProcessInstanceCreated` events over-counts the deduplicated rows and
     /// inflates the keep target until pruning silently evicts nothing.
     pub fn instance_count(&self) -> usize {
+        if self.is_split() {
+            return self.split_instance_count();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         self.count_total_on(&conn)
+    }
+
+    /// The instances of a split store, wherever they are, without the writer's
+    /// connection.
+    fn split_instance_count(&self) -> usize {
+        let n = crate::query::count_matching(
+            &self.read_conn(),
+            &crate::query::resources::process::PROCESS_INSTANCES,
+            &[],
+        )
+        .or_corrupt("count the instances of a split store");
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// A connection that sees every row of this store: the shared one, or on a
+    /// split store one that also reads the history (ADR 0075).
+    #[track_caller]
+    fn whole_conn(&self) -> crate::query::conn::ReadConn<'_> {
+        if self.is_split() {
+            return self.read_conn();
+        }
+        crate::query::conn::ReadConn::Shared(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn count_total_on(&self, conn: &Connection) -> usize {
@@ -12059,17 +12564,37 @@ impl ReadStore {
         n
     }
 
-    /// [`Self::instance_count`] for searches, which must never queue behind
-    /// whoever holds `conn` (#4392): the live count when `conn` is free,
-    /// otherwise the count published by the last export commit.
-    pub fn instance_count_nonblocking(&self) -> usize {
-        match self.conn.try_lock() {
+    /// [`Self::instance_count`] for searches: `(count, more)`, where `more`
+    /// means the count is a lower bound.
+    pub fn instance_total(&self) -> (usize, bool) {
+        self.instance_total_within(&mut crate::query::Allowance::for_files(0))
+    }
+
+    /// [`Self::instance_total`], where a count over several files is paid from
+    /// `split`, which the stores of one request share. One table has its count
+    /// ready and pays nothing.
+    ///
+    /// It never queues behind whoever holds `conn` (#4392): it is the live
+    /// count when `conn` is free, otherwise the one the last export published.
+    pub fn instance_total_within(&self, split: &mut crate::query::Allowance) -> (usize, bool) {
+        if self.is_split() {
+            let (n, more) = crate::query::count_matching_within(
+                &self.read_conn(),
+                &crate::query::resources::process::PROCESS_INSTANCES,
+                &[],
+                split,
+            )
+            .or_corrupt("count the instances of a split store");
+            return (usize::try_from(n).unwrap_or(usize::MAX), more);
+        }
+        let n = match self.conn.try_lock() {
             Ok(conn) => self.count_total_on(&conn),
             Err(std::sync::TryLockError::Poisoned(e)) => self.count_total_on(&e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => self
                 .total_count_snapshot
                 .load(std::sync::atomic::Ordering::Relaxed),
-        }
+        };
+        (n, false)
     }
 
     /// The number of non-terminal (Active) process instances currently in the
@@ -12162,6 +12687,24 @@ impl ReadStore {
         rows.map(|r| r.or_corrupt("decode row"))
             .map(|k| k as Key)
             .collect()
+    }
+
+    /// Holds the shared connection, as a long projection does.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_connection(&self) -> HeldGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the write lock, as a long projection does.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hold_write_lock(&self) -> HeldGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many callers wait for either of these locks right now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn lock_waiters(&self) -> usize {
+        self.conn.waiting() + self.write_lock.waiting()
     }
 
     /// Keys of the `Active` rows `suspect` accepts, read in keyset pages of
@@ -12258,15 +12801,52 @@ impl ReadStore {
         live: &std::collections::BTreeSet<Key>,
         scope: Option<&std::collections::BTreeSet<u64>>,
     ) -> usize {
+        self.reconcile_orphaned_active_if(candidates, live, scope, || Some(()))
+            .map_or(0, |(reconciled, ())| reconciled)
+    }
+
+    /// How often a whole engine state was projected over this shard's rows (a
+    /// seed, or the reconcile with an adopted snapshot). A live set collected
+    /// before such a projection says nothing about the rows after it.
+    pub fn engine_state_projections(&self) -> u64 {
+        self.engine_state_projections
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// [`Self::reconcile_orphaned_active_scoped`], unless `admit` refuses.
+    /// `admit` is asked once this shard's locks are held, so what it checks
+    /// cannot have changed during the wait for them, which may take minutes
+    /// (#4988 review). What it returns lives through the commit and is handed
+    /// back with the count; `None` means nothing was changed.
+    pub fn reconcile_orphaned_active_if<G>(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> Option<(usize, G)> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let admitted = admit()?;
+        let reconciled = self.retire_orphans_on(&mut conn, candidates, live, scope);
+        Some((reconciled, admitted))
+    }
+
+    /// The body of [`Self::reconcile_orphaned_active_if`], under its locks
+    /// (write lock, then `conn`, #2921 review: never write on the main
+    /// connection outside the shared write gate).
+    fn retire_orphans_on(
+        &self,
+        conn: &mut Connection,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+    ) -> usize {
         let orphans: Vec<i64> = candidates
             .iter()
             .filter(|k| !live.contains(k))
             .map(|k| *k as i64)
             .collect();
-        // Lock order write lock → `conn` (#2921 review): never write on the
-        // main connection outside the shared write gate.
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = match conn.transaction() {
             Ok(t) => t,
             Err(_) => return 0,
@@ -12305,7 +12885,7 @@ impl ReadStore {
             return 0;
         }
         // #2836: republish the scrape snapshot after retiring orphans.
-        self.count_active_on(&conn);
+        self.count_active_on(conn);
         reconciled
     }
 
@@ -12622,7 +13202,7 @@ impl ReadStore {
         }
         let mut live_and_newer = Vec::with_capacity(keys.len());
         {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.whole_conn();
             let mut live = conn.prepare_cached("SELECT 1 FROM process_instances WHERE key = ?1")?;
             // Same-partition keys share their high bits, so their signed (i64
             // bit-pattern) order equals their unsigned order and a range scan on
@@ -13509,7 +14089,7 @@ impl ReadStore {
     /// `(message_key, subscription_key, process_definition_key)`. Joined to
     /// [`Self::correlated_message_subscriptions`] (possibly from another shard).
     pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT message_key, subscription_key, process_definition_key \
@@ -13597,7 +14177,7 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let sql = format!(
             "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
              WHERE decision_evaluation_key = ?1 ORDER BY idx"
@@ -13676,7 +14256,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> Vec<Key> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
@@ -13703,7 +14283,7 @@ impl ReadStore {
         &self,
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.whole_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
              WHERE decision_requirements_key = ?1",
@@ -15756,6 +16336,109 @@ fn instance_def(tx: &rusqlite::Transaction, instance_key: Key) -> (String, Strin
     .unwrap_or_default()
 }
 
+/// The `type` and `elementName` of element `element_id` in definition
+/// `def_key`, `None` when that definition is not projected.
+fn element_type_and_name(
+    tx: &rusqlite::Transaction,
+    def_key: i64,
+    element_id: &str,
+) -> Option<(String, Option<String>)> {
+    // An ad-hoc sub-process's synthetic inner instance (`<container>#innerInstance`)
+    // has no entry in the deployed model, so it is resolved by its id postfix
+    // rather than a `definition_elements` lookup — matching Zeebe's
+    // `AD_HOC_SUB_PROCESS_INNER_INSTANCE` element type. The postfix is owned by
+    // engine-core (the single source of truth shared with the engine that mints
+    // these instances).
+    if element_id.ends_with(nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX) {
+        return Some(("AD_HOC_SUB_PROCESS_INNER_INSTANCE".to_string(), None));
+    }
+    tx.cquery_row(
+        "SELECT element_type, element_name FROM definition_elements \
+         WHERE process_definition_key = ?1 AND element_id = ?2",
+        params![def_key, element_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Projects the ended element instances the engine `state` still carries
+/// (#4957), as their events would have: a replica that adopts a snapshot never
+/// sees those events. Each record is final, so it overrides what the shard
+/// derived from the state's open elements. Only for instances the shard holds.
+fn project_ended_elements(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // A definition deleted since is only in the state's archive.
+    let mut archived: std::collections::HashMap<Key, Option<ElementMeta>> =
+        std::collections::HashMap::new();
+    for e in state.ended_elements.iter() {
+        let def_key = e.process_definition_key;
+        let resolved = element_type_and_name(tx, def_key as i64, &e.element_id).or_else(|| {
+            archived
+                .entry(def_key)
+                .or_insert_with(|| definition_meta(state, def_key))
+                .as_ref()?
+                .get(&e.element_id)
+                .cloned()
+        });
+        let known = resolved.is_some();
+        let (element_type, element_name) =
+            resolved.unwrap_or_else(|| ("UNKNOWN".to_string(), None));
+        let ended = element_date(e.ended_at, now_ms);
+        // An unknown start is no later than the end.
+        let started = match e.started_at {
+            0 => ended,
+            at => element_date(at, now_ms),
+        };
+        let end_state = if e.completed {
+            ElementInstanceState::Completed
+        } else {
+            ElementInstanceState::Terminated
+        };
+        // ?12: the type is known. ?13, ?14: the start, the end is.
+        tx.cexecute(
+            "INSERT INTO element_instances AS row (element_instance_key, instance_key, \
+             process_definition_id, process_definition_key, element_id, element_name, \
+             element_type, state, start_date_ms, end_date_ms, scope_key, incident_key, \
+             has_incident) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, MAX(?10, ?9), ?11, NULL, 0 \
+             WHERE EXISTS (SELECT 1 FROM process_instances WHERE key = ?2) \
+             ON CONFLICT(element_instance_key) DO UPDATE SET \
+             process_definition_id = excluded.process_definition_id, \
+             process_definition_key = excluded.process_definition_key, \
+             element_id = excluded.element_id, \
+             element_name = CASE WHEN ?12 THEN excluded.element_name ELSE row.element_name END, \
+             element_type = CASE WHEN ?12 THEN excluded.element_type ELSE row.element_type END, \
+             state = excluded.state, \
+             start_date_ms = CASE WHEN ?13 THEN excluded.start_date_ms ELSE row.start_date_ms END, \
+             end_date_ms = CASE WHEN ?14 OR row.end_date_ms IS NULL \
+                 THEN MAX(?10, CASE WHEN ?13 THEN ?9 ELSE row.start_date_ms END) \
+                 ELSE row.end_date_ms END",
+            params![
+                e.element_instance_key as i64,
+                e.instance_key as i64,
+                e.process_id,
+                def_key.to_string(),
+                e.element_id,
+                element_name,
+                element_type,
+                element_instance_state_code(end_state),
+                started,
+                ended,
+                e.scope as i64,
+                known,
+                e.started_at != 0,
+                e.ended_at != 0,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 /// Inserts (or refreshes) an ACTIVE element-instance row, resolving its owning
 /// process definition and its `type`/`elementName` from `definition_elements`.
 /// `scope` (from `ElementActivated`) is stamped when known; a re-delivery keeps
@@ -15769,28 +16452,9 @@ fn upsert_element_instance(
     scope: Option<Key>,
 ) -> rusqlite::Result<()> {
     let (def_id, def_key) = instance_def(tx, instance_key);
-    let def_key_int: i64 = def_key.parse().unwrap_or(-1);
-    // An ad-hoc sub-process's synthetic inner instance (`<container>#innerInstance`)
-    // has no entry in the deployed model, so it is resolved by its id postfix
-    // rather than a `definition_elements` lookup — matching Zeebe's
-    // `AD_HOC_SUB_PROCESS_INNER_INSTANCE` element type. The postfix is owned by
-    // engine-core (the single source of truth shared with the engine that mints
-    // these instances).
-    let (element_type, element_name): (String, Option<String>) =
-        if element_id.ends_with(nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX) {
-            ("AD_HOC_SUB_PROCESS_INNER_INSTANCE".to_string(), None)
-        } else {
-            tx.cquery_row(
-                "SELECT element_type, element_name FROM definition_elements \
-                 WHERE process_definition_key = ?1 AND element_id = ?2",
-                params![def_key_int, element_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| ("UNKNOWN".to_string(), None))
-        };
+    let (element_type, element_name) =
+        element_type_and_name(tx, def_key.parse().unwrap_or(-1), element_id)
+            .unwrap_or_else(|| ("UNKNOWN".to_string(), None));
     tx.cexecute(
         "INSERT INTO element_instances (element_instance_key, instance_key, process_definition_id, \
          process_definition_key, element_id, element_name, element_type, state, start_date_ms, \
@@ -17155,6 +17819,7 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
+    project_ended_elements(tx, state, now_ms)?;
     if history::hot::is_split(tx)? {
         history::hot::adopt_rows(tx)?;
     }
@@ -20690,19 +21355,13 @@ fn project_event(
 
         Event::SequenceFlowTaken {
             instance_key,
-            from,
-            to,
             flow_id,
+            ..
         } => {
             // `getProcessInstanceSequenceFlows` (#3206): the distinct flows taken.
-            project_taken_flow(
-                tx,
-                *instance_key,
-                from,
-                to,
-                flow_id.as_deref(),
-                FlowOrigin::Current,
-            )?;
+            if let Some(take) = FlowTake::of(event, position) {
+                project_taken_flow(tx, &take, FlowOrigin::Current)?;
+            }
             if let Some(flow_id) = flow_id {
                 remember_take(tx, *instance_key, flow_id, position)?;
             }
@@ -21161,6 +21820,7 @@ fn project_event(
                 &target_key_str,
                 element_mappings,
                 *join_scoped,
+                position,
             )?;
 
             // 1) Re-point the instance row itself.
@@ -22125,12 +22785,24 @@ pub enum AgentSearchGuard<'a> {
     Shared(HeldGuard<'a, Connection>),
     /// A file-backed shard's dedicated read-only search connection.
     Own(HeldGuard<'a, Option<Connection>>),
+    /// A reader of a split store and its history (ADR 0075), already inside
+    /// its read transaction.
+    Split(SplitReader<'a>),
 }
 
+/// See [`AgentSearchGuard::Split`].
+pub struct SplitReader<'a>(crate::query::conn::ReadConn<'a>);
+
 impl AgentSearchGuard<'_> {
+    /// Whether the guard opened the read transaction itself, and will end it.
+    fn is_begun(&self) -> bool {
+        matches!(self, Self::Split(_))
+    }
+
     fn conn(&self) -> rusqlite::Result<&Connection> {
         match self {
             Self::Shared(conn) => Ok(conn),
+            Self::Split(reader) => Ok(&reader.0),
             Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
         }
     }
@@ -22164,7 +22836,7 @@ impl AgentSearchSnapshot<'_, '_> {
         impl Drop for Rollback<'_, '_> {
             fn drop(&mut self) {
                 for guard in self.guards.iter().take(self.begun) {
-                    if let Ok(conn) = guard.conn() {
+                    if let (false, Ok(conn)) = (guard.is_begun(), guard.conn()) {
                         let _ = conn.execute_batch("ROLLBACK");
                     }
                 }
@@ -22172,10 +22844,12 @@ impl AgentSearchSnapshot<'_, '_> {
         }
         let mut tx = Rollback { guards, begun: 0 };
         for guard in guards {
-            guard
-                .conn()
-                .and_then(|c| c.execute_batch("BEGIN"))
-                .map_err(E::from)?;
+            if !guard.is_begun() {
+                guard
+                    .conn()
+                    .and_then(|c| c.execute_batch("BEGIN"))
+                    .map_err(E::from)?;
+            }
             tx.begun += 1;
         }
         // A deferred transaction takes its snapshot at its first read: pin
@@ -22470,6 +23144,9 @@ impl ReadStore {
     /// open a second, empty database. The dedicated connection opens the
     /// file SQLite resolved for `conn`, so it is always the same database.
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        if self.is_split() {
+            return Ok(AgentSearchGuard::Split(SplitReader(self.read_conn())));
+        }
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             let Some(file) = self.search_file.as_deref() else {
@@ -22581,6 +23258,43 @@ pub(crate) mod writability_tests {
         // Re-open (schema already matches) still validates writability.
         ReadStore::open(Some(&path)).expect("existing writable db re-opens");
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Commits recorded in the write-ahead log of the database at `path`: its
+    /// frames that carry a database size.
+    fn wal_commits(path: &std::path::Path) -> usize {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let bytes = std::fs::read(std::path::PathBuf::from(wal)).unwrap();
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let frame = 24 + word(8) as usize;
+        (32..bytes.len())
+            .step_by(frame)
+            .filter(|at| word(at + 4) != 0)
+            .count()
+    }
+
+    #[test]
+    fn a_fresh_schema_is_one_commit() {
+        // A node creates two databases per partition while its boot waits, and
+        // on a busy disk every commit can wait.
+        let path = scratch_db();
+        let conn = crate::backend::open_connection(Some(&path)).unwrap();
+        super::create_fresh_schema(&conn).unwrap();
+        assert_eq!(wal_commits(&path), 1);
+        drop(conn);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_fresh_schema_that_fails_leaves_nothing_behind() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // The schema's own `meta` is then skipped, and its first row fails.
+        conn.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY)")
+            .unwrap();
+        super::create_fresh_schema(&conn).unwrap_err();
+        assert_eq!(super::list_user_tables(&conn).unwrap(), ["meta"]);
+        assert!(conn.is_autocommit(), "no transaction is left open");
     }
 
     #[test]
@@ -23810,8 +24524,8 @@ mod definition_xml_tests {
         };
         let (a, b) = (flow(1), flow(2));
         store.reset_for_reseed().unwrap();
-        store.restore_surviving_sequence_flows([&a, &b]).unwrap();
-        store.restore_surviving_sequence_flows([&a]).unwrap();
+        store.restore_surviving_sequence_flows(0, [&a, &b]).unwrap();
+        store.restore_surviving_sequence_flows(0, [&a]).unwrap();
         assert_eq!(
             store.flow_pairs_plain(1),
             vec![("start".to_string(), "end".to_string())]
@@ -25309,6 +26023,127 @@ mod definition_xml_tests {
             0,
             "an already-reconciled shard reports no further delta"
         );
+    }
+
+    /// Every element-instance row as the read API returns it, by key.
+    fn element_rows(store: &ReadStore) -> Vec<String> {
+        let mut rows: Vec<_> = store.element_instances();
+        rows.sort_by_key(|r| r.element_instance_key);
+        rows.iter()
+            .map(|r| {
+                format!(
+                    "{} inst={} def={}/{} {} {:?} {} {:?} {}..{:?} scope={} incident={:?}/{}",
+                    r.element_instance_key,
+                    r.instance_key,
+                    r.process_definition_id,
+                    r.process_definition_key,
+                    r.element_id,
+                    r.element_name,
+                    r.element_type,
+                    r.state,
+                    r.start_date_ms,
+                    r.end_date_ms,
+                    r.scope_key,
+                    r.incident_key,
+                    r.has_incident,
+                )
+            })
+            .collect()
+    }
+
+    /// #4957: a lagging replica that installs a snapshot reports the elements
+    /// that ended in the gap exactly as the leader does: those it knew as open,
+    /// those that also started in the gap, in instances still running, ended,
+    /// cancelled, migrated, and created in the gap.
+    #[test]
+    fn a_snapshot_install_reports_elements_that_ended_in_the_gap_exactly() {
+        use nanobpmn_engine_core::{Command, Engine, Key};
+
+        let sub = ProcessBuilder::new("nested")
+            .start_event("s")
+            .service_task("t", "nested")
+            .service_task("u", "nested")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.set_raft_applied(1, String::new());
+        let mut events: Vec<Event> = Vec::new();
+        let run = |engine: &mut Engine, events: &mut Vec<Event>, c: Command, at: u64| {
+            let new = engine.apply_command_at(c, at).unwrap();
+            events.extend(new.iter().cloned());
+            new
+        };
+        let create = |engine: &mut Engine, events: &mut Vec<Event>, id: &str, at| -> Key {
+            run(engine, events, Command::create_instance(id), at)
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap()
+        };
+        // Completes the instance's open job.
+        let finish = |engine: &mut Engine, events: &mut Vec<Event>, instance: Key, at| {
+            for job_type in ["worker", "nested"] {
+                engine.activate_jobs(job_type, "w", 10, 600_000, at);
+            }
+            let job = engine
+                .state()
+                .jobs
+                .values()
+                .find(|j| j.instance_key == instance && j.terminal_end.is_none())
+                .unwrap()
+                .key;
+            run(engine, events, Command::complete_job(job), at);
+        };
+        for def in [same_ids_definition("pa"), same_ids_definition("pb"), sub] {
+            run(&mut engine, &mut events, Command::DeployProcess(def), 1_000);
+        }
+        let running = create(&mut engine, &mut events, "nested", 2_000);
+        let finished = create(&mut engine, &mut events, "pa", 2_100);
+        let cancelled = create(&mut engine, &mut events, "pa", 2_200);
+        let migrated = create(&mut engine, &mut events, "pa", 2_300);
+
+        let lagging = ReadStore::open(None).unwrap();
+        lagging.export(&events.iter().collect::<Vec<_>>()).unwrap();
+
+        // The gap.
+        for (instance, at) in [(running, 3_000), (finished, 3_100), (finished, 3_200)] {
+            finish(&mut engine, &mut events, instance, at);
+        }
+        run(
+            &mut engine,
+            &mut events,
+            Command::cancel_instance(cancelled),
+            3_300,
+        );
+        // Ends an element before the migration, and one after it.
+        finish(&mut engine, &mut events, migrated, 3_400);
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let ids = ["t", "u"].map(|id| (id.to_string(), id.to_string()));
+        run(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(migrated, target, ids.to_vec()),
+            3_500,
+        );
+        finish(&mut engine, &mut events, migrated, 3_600);
+        let created = create(&mut engine, &mut events, "nested", 3_700);
+        finish(&mut engine, &mut events, created, 3_800);
+
+        let leader = ReadStore::open(None).unwrap();
+        leader.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let expected = element_rows(&leader);
+        for attempt in 0..2 {
+            lagging.reconcile_from_engine_state(engine.state()).unwrap();
+            assert_eq!(element_rows(&lagging), expected, "install {attempt}");
+        }
+        // A replica that starts projecting from the snapshot alone knows the
+        // same elements: nothing was trimmed yet.
+        let fresh = ReadStore::open(None).unwrap();
+        fresh.seed_from_engine_state(engine.state()).unwrap();
+        assert_eq!(element_rows(&fresh), expected, "seed");
     }
 
     /// Two definitions with the same element ids (`t` then `u`), so a
@@ -32352,6 +33187,127 @@ mod decision_deletion_tests {
         dir
     }
 
+    /// #4554 review: retracting the archived copy of a running instance keeps
+    /// the evaluations the journal still has, not the lost ones, nor one whose
+    /// position is unknown.
+    #[test]
+    fn retracting_a_running_instance_keeps_its_surviving_evaluations() {
+        let dir = temp_dir("4554-kept");
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let [created, completed] = instance(5);
+        let (kept, lost) = (evaluated_event(5, 100, 2), evaluated_event(5, 200, 1));
+        store.export(&[&created, &kept, &lost, &completed]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let archive = rusqlite::Connection::open(store.archive_path.clone().unwrap()).unwrap();
+        let archived = || -> Vec<i64> {
+            let mut stmt = archive
+                .prepare("SELECT decision_evaluation_key FROM decision_instances ORDER BY 1")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(archived(), [100, 100, 200]);
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, [created, kept]);
+        store.retract_archived_running(engine.state(), 2).unwrap();
+        assert_eq!(archived(), [100, 100]);
+        archive
+            .execute("UPDATE decision_instances SET event_position = 0", [])
+            .unwrap();
+        store.retract_archived_running(engine.state(), 2).unwrap();
+        assert!(archived().is_empty());
+        drop(archive);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4554 review: the taken flows of a running instance, by id and by
+    /// endpoints, are kept like its evaluations: those of the surviving
+    /// journal, not a lost one, nor one of unknown position. A stale
+    /// first-capture mark, which the archived instance row outranks, must not
+    /// hide them once that row is gone; the mark of a capture without that
+    /// row stays.
+    #[test]
+    fn retracting_a_running_instance_keeps_its_surviving_flows() {
+        let dir = temp_dir("4554-flows");
+        let path = dir.join("read-model.sqlite");
+        let [created, completed] = instance(5);
+        let flow = |id: Option<&str>, to: &str| Event::SequenceFlowTaken {
+            flow_id: id.map(str::to_string),
+            instance_key: 5,
+            from: "a".to_string(),
+            to: to.to_string(),
+        };
+        let journal = [
+            created,
+            flow(Some("kept"), "b"),
+            flow(None, "kept"),
+            evaluated_event(5, 100, 1),
+            // Lost from here on; the second take of a kept flow included.
+            flow(Some("kept"), "b"),
+            flow(Some("lost"), "b"),
+            flow(None, "lost"),
+            completed,
+        ];
+        const END: u64 = 4;
+        let engine =
+            nanobpmn_engine_core::Engine::replay_partition(0, journal[..4].iter().cloned());
+        let archive_path = {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            // The live store drops what is lost by position, too.
+            store
+                .retract_lost_sequence_flows(engine.state(), END)
+                .unwrap();
+            assert_eq!(store.flow_ids_plain(5), ["kept"]);
+            let pair = ("a".to_string(), "kept".to_string());
+            assert_eq!(store.flow_pairs_plain(5), [pair]);
+            store.archive_path.clone().unwrap()
+        };
+        let archive = rusqlite::Connection::open(&archive_path).unwrap();
+        archive
+            .execute_batch("INSERT INTO capture_incomplete (key) VALUES (5), (6)")
+            .unwrap();
+        for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+            std::fs::remove_file(path.with_extension(ext)).ok();
+        }
+        // A wiped live store.
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        store.retract_archived_running(engine.state(), END).unwrap();
+        store.restore_kept_history().unwrap();
+        assert_eq!(store.flow_ids_plain(5), ["kept"]);
+        let pair = ("a".to_string(), "kept".to_string());
+        assert_eq!(store.flow_pairs_plain(5), [pair]);
+        assert_eq!(store.decision_instances_by_evaluation_key(100).len(), 1);
+        let marks = |key: i64| -> i64 {
+            let sql = "SELECT COUNT(*) FROM capture_incomplete WHERE key = ?1";
+            archive.query_row(sql, [key], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((marks(5), marks(6)), (0, 1));
+        // The mark of an unfinished capture stays.
+        archive
+            .execute("INSERT INTO capture_incomplete (key) VALUES (5)", [])
+            .unwrap();
+        store.retract_archived_running(engine.state(), END).unwrap();
+        assert_eq!(marks(5), 1);
+        // Unknown positions prove nothing.
+        archive
+            .execute_batch(
+                "UPDATE sequence_flows_taken SET event_position = 0; \
+                 UPDATE sequence_flow_ids_taken SET event_position = 0;",
+            )
+            .unwrap();
+        store.retract_archived_running(engine.state(), END).unwrap();
+        let left = "SELECT (SELECT COUNT(*) FROM sequence_flows_taken) \
+                    + (SELECT COUNT(*) FROM sequence_flow_ids_taken)";
+        let left: i64 = archive.query_row(left, [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        drop(archive);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2478 (2): an evaluation archived with its completed instance (and a
     /// standalone evaluation, whichever way it reached the archive) must not
     /// come back on archive recovery after its deletion; an unrelated
@@ -35931,6 +36887,21 @@ mod element_instance_tests {
             migrated,
             "only the flow parked at the open join moves to the target"
         );
+        // #4554: the take and the stamp each stand on their own event, so a
+        // stamp only a lost migration set can be dropped without the flow.
+        let positions = |flow: &str| -> (i64, i64) {
+            let sql = "SELECT event_position, origin_position FROM sequence_flow_ids_taken \
+                       WHERE flow_id = ?1";
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(sql, [flow], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+        };
+        let migration = store.exported_position() as i64;
+        let (taken, stamped) = positions("f_a");
+        assert!(taken < migration);
+        assert_eq!(stamped, migration);
+        let (taken, stamped) = positions("f_c");
+        assert_eq!(taken, stamped);
         // Retaking a flow (by id and by legacy pair) keeps its known stamp;
         // a new flow is stamped with the target.
         store
@@ -36027,6 +36998,340 @@ mod element_instance_tests {
             .query_row("SELECT COUNT(*) FROM join_waiting_flows", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// A store file with its terminal archive, removed on drop.
+    struct FlowStore {
+        dir: std::path::PathBuf,
+    }
+
+    impl FlowStore {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("nanobpm-4554-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn open(&self) -> ReadStore {
+            ReadStore::open(Some(&self.dir.join("read-model.sqlite"))).unwrap()
+        }
+
+        /// The live store is lost; the archive stays.
+        fn lose_live_store(&self) {
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                std::fs::remove_file(self.dir.join("read-model").with_extension(ext)).ok();
+            }
+        }
+    }
+
+    impl Drop for FlowStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// What a reseed from the journal `events`, whose first `floor` events are
+    /// compacted, does to the taken flows.
+    fn reseed_flows(store: &ReadStore, events: &[Event], floor: usize) {
+        let end = events.len() as u64;
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, events.iter().cloned());
+        store.reset_for_reseed().unwrap();
+        store
+            .retract_lost_sequence_flows(engine.state(), end)
+            .unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        store
+            .restore_surviving_sequence_flows(floor as u64, &events[floor..])
+            .unwrap();
+        store.retract_archived_running(engine.state(), end).unwrap();
+        store.replay_terminal_archive().unwrap();
+    }
+
+    /// `f_a` is taken under `p` at 4 and parked at a join, then the instance
+    /// migrates to `target` at 6 and ends at 7.
+    fn migrated_join_journal(target: &str) -> [Event; 7] {
+        [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "join", "f_a"),
+            join_arrival("a", "join", 0),
+            join_migrated(INST, target, &[]),
+            Event::ProcessInstanceCompleted { instance_key: INST },
+        ]
+    }
+
+    /// #4554 review: a journal that lost only the migration still has the
+    /// take. The flow stays, also below the floor, where nothing else records
+    /// it, and only the stamp of the lost migration goes.
+    #[test]
+    fn a_lost_migration_takes_its_stamp_but_not_the_flow() {
+        let stamp = |p: &str| BTreeMap::from([("f_a".to_string(), p.to_string())]);
+        let journal = migrated_join_journal("target");
+        // The surviving tail has the take, so it gives the stamp back; a
+        // compacted take leaves it unknown.
+        for (floor, expected) in [(3, "p"), (5, "")] {
+            let files = FlowStore::new(&format!("lost-migration-{floor}"));
+            let store = files.open();
+            store
+                .export(&journal[..6].iter().collect::<Vec<_>>())
+                .unwrap();
+            assert_eq!(flow_stamps(&store), stamp("target"));
+            // An earlier reseed of the whole journal projects the take again:
+            // that must not vouch for the migration's stamp. (From the creation
+            // on, so the take is replayed with its process id.)
+            reseed_flows(&store, &journal[..6], 2);
+            assert_eq!(flow_stamps(&store), stamp("target"));
+            reseed_flows(&store, &journal[..5], floor);
+            assert_eq!(flow_stamps(&store), stamp(expected), "floor {floor}");
+        }
+        // The same for the archived copy, once the live store is lost.
+        let files = FlowStore::new("lost-migration-archive");
+        let store = files.open();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        drop(store);
+        files.lose_live_store();
+        let store = files.open();
+        reseed_flows(&store, &journal[..5], 5);
+        assert_eq!(flow_stamps(&store), stamp(""));
+    }
+
+    /// #4554 review: a migration within one process (a new version) sets no
+    /// new stamp, so its loss must not take the one the take set.
+    #[test]
+    fn a_lost_migration_to_the_same_process_leaves_the_stamp() {
+        let files = FlowStore::new("same-process");
+        let store = files.open();
+        let journal = migrated_join_journal("p");
+        store
+            .export(&journal[..6].iter().collect::<Vec<_>>())
+            .unwrap();
+        reseed_flows(&store, &journal[..5], 5);
+        let kept = BTreeMap::from([("f_a".to_string(), "p".to_string())]);
+        assert_eq!(flow_stamps(&store), kept);
+    }
+
+    /// #4554 review: a rebuild restores the flows of an archive from before
+    /// the positions with an unknown one. If a truncation then loses the
+    /// instance's end, they may be lost too, and must not be carried over.
+    /// While the instance has ended, its flows stay.
+    #[test]
+    fn carried_flows_of_unknown_position_go_once_their_instance_runs_again() {
+        let files = FlowStore::new("unknown-position");
+        let store = files.open();
+        let journal = [
+            deploy(),
+            created(),
+            join_take(INST, "a", "b", "f_lost"),
+            Event::ProcessInstanceCompleted { instance_key: INST },
+        ];
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let archive = rusqlite::Connection::open(store.archive_path.clone().unwrap()).unwrap();
+        archive
+            .execute(
+                "UPDATE sequence_flow_ids_taken SET event_position = 0, origin_position = 0",
+                [],
+            )
+            .unwrap();
+        drop(archive);
+        drop(store);
+        files.lose_live_store();
+        let store = files.open();
+        let restored = BTreeMap::from([("f_lost".to_string(), "p".to_string())]);
+        // Twice: the second carries the restored row over.
+        for _ in 0..2 {
+            reseed_flows(&store, &journal, 4);
+            assert_eq!(flow_stamps(&store), restored);
+        }
+        reseed_flows(&store, &journal[..2], 2);
+        assert!(flow_stamps(&store).is_empty());
+    }
+
+    /// #4554 review: the first take of a flow, below the compaction floor, is
+    /// only in the archive, and the surviving tail repeats it. A rebuild must
+    /// keep the first one's position and stamp, or the next truncation loses
+    /// the flow. For both flow tables.
+    #[test]
+    fn a_surviving_repeat_does_not_hide_the_archived_first_take() {
+        let legacy = || Event::SequenceFlowTaken {
+            instance_key: INST,
+            from: "a".to_string(),
+            to: "b".to_string(),
+            flow_id: None,
+        };
+        let completed = Event::ProcessInstanceCompleted { instance_key: INST };
+        let journal = [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "b", "f_a"),
+            legacy(),
+            // The end of the last truncation, and the floor.
+            join_migrated(INST, "target", &[]),
+            join_take(INST, "a", "b", "f_a"),
+            legacy(),
+            completed.clone(),
+        ];
+        let rows = |store: &ReadStore| -> Vec<(i64, i64, String)> {
+            let conn = store.conn.lock().unwrap();
+            super::TAKEN_FLOW_TABLES
+                .iter()
+                .flat_map(|table| {
+                    let sql = format!(
+                        "SELECT event_position, origin_position, process_definition_id FROM {table}"
+                    );
+                    let mut stmt = conn.prepare(&sql).unwrap();
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .unwrap();
+                    rows.collect::<Result<Vec<_>, _>>().unwrap()
+                })
+                .collect()
+        };
+        let first = vec![(5, 5, "p".to_string()), (4, 4, "p".to_string())];
+        // Whether the rebuild merges the archive, or only the capture after it.
+        for restored in [true, false] {
+            let files = FlowStore::new(&format!("repeat-{restored}"));
+            let store = files.open();
+            store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            drop(store);
+            files.lose_live_store();
+            // The end of the instance is lost, and it ends again.
+            let store = files.open();
+            if restored {
+                reseed_flows(&store, &journal[..8], 6);
+                assert_eq!(rows(&store), first);
+            } else {
+                let engine =
+                    nanobpmn_engine_core::Engine::replay_partition(0, journal[..8].iter().cloned());
+                store.seed_from_engine_state(engine.state()).unwrap();
+                store
+                    .restore_surviving_sequence_flows(6, &journal[6..8])
+                    .unwrap();
+                store.retract_archived_running(engine.state(), 8).unwrap();
+            }
+            store.advance_exported(8).unwrap();
+            store.export(&[&completed]).unwrap();
+            while store.drain_terminal_captures(16).unwrap() {}
+            drop(store);
+            files.lose_live_store();
+            // Then the repeats are lost as well.
+            let store = files.open();
+            reseed_flows(&store, &journal[..6], 6);
+            assert_eq!(rows(&store), first, "restored: {restored}");
+        }
+    }
+
+    /// #4554 review: the merge names the position columns, so the archive of an
+    /// older release must have them by then, for a restore and a capture.
+    #[test]
+    fn taken_flows_merge_with_an_archive_from_before_their_positions() {
+        let files = FlowStore::new("old-archive");
+        let completed = Event::ProcessInstanceCompleted { instance_key: INST };
+        let journal = [
+            deploy(),
+            join_target(),
+            created(),
+            join_take(INST, "a", "b", "f_a"),
+            completed.clone(),
+        ];
+        let store = files.open();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let archive = store.archive_path.clone().unwrap();
+        drop(store);
+        files.lose_live_store();
+        {
+            let conn = rusqlite::Connection::open(&archive).unwrap();
+            for table in super::TAKEN_FLOW_TABLES {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} DROP COLUMN event_position; \
+                     ALTER TABLE {table} DROP COLUMN origin_position;"
+                ))
+                .unwrap();
+            }
+            conn.execute_batch("UPDATE meta SET v = 60 WHERE k = 'schema_version';")
+                .unwrap();
+        }
+        let store = files.open();
+        reseed_flows(&store, &journal[..4], 3);
+        store.advance_exported(4).unwrap();
+        store.export(&[&completed]).unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        let conn = rusqlite::Connection::open(&archive).unwrap();
+        let position: i64 = conn
+            .query_row(
+                "SELECT event_position FROM sequence_flow_ids_taken",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(position, 4);
+    }
+
+    /// #4554 review: which stamp a flow gets that both the live store and the
+    /// archive have, in either direction of the copy.
+    #[test]
+    fn merging_a_taken_flow_keeps_the_valid_stamp() {
+        type Row = (i64, i64, &'static str);
+        // (live, archived, merged)
+        let cases: [(Row, Row, Row); 8] = [
+            // A repeat after the first take.
+            ((7, 7, "q"), (3, 3, "p"), (3, 3, "p")),
+            // The archive has a migration that the tail's take lacks.
+            ((7, 7, "p"), (3, 10, "q"), (3, 10, "q")),
+            // The same, from a store that was upgraded at 20.
+            ((7, 7, "p"), (20, 20, "q"), (7, 20, "q")),
+            // The live store has a later migration.
+            ((3, 12, "r"), (3, 3, "p"), (3, 12, "r")),
+            ((7, 12, "r"), (3, 10, "q"), (3, 12, "r")),
+            // Unknown stamps and positions give way.
+            ((7, 0, ""), (3, 3, "p"), (3, 3, "p")),
+            ((7, 7, "q"), (3, 0, ""), (3, 7, "q")),
+            ((7, 7, "q"), (0, 0, "p"), (7, 7, "q")),
+        ];
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let shape = "(id INTEGER PRIMARY KEY, event_position, origin_position, \
+                     process_definition_id)";
+        conn.execute_batch(&format!(
+            "CREATE TABLE t {shape}; CREATE TABLE copied {shape};"
+        ))
+        .unwrap();
+        let cols = "id, event_position, origin_position, process_definition_id";
+        let select = format!("SELECT {cols} FROM copied WHERE 1");
+        for (live, archived, merged) in cases {
+            for (there, copied, l, a) in [
+                (live, archived, "", "excluded."),
+                (archived, live, "excluded.", ""),
+            ] {
+                for (table, row) in [("t", there), ("copied", copied)] {
+                    conn.execute(
+                        &format!("INSERT OR REPLACE INTO {table} VALUES (1, ?1, ?2, ?3)"),
+                        rusqlite::params![row.0, row.1, row.2],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    &super::taken_flow_copy_sql("main", "t", cols, &select, l, a),
+                    [],
+                )
+                .unwrap();
+                let got: (i64, i64, String) = conn
+                    .query_row(
+                        "SELECT event_position, origin_position, process_definition_id FROM t",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                let want = (merged.0, merged.1, merged.2.to_string());
+                assert_eq!(got, want, "live {live:?}, archived {archived:?}");
+            }
+        }
     }
 
     const JOIN_TARGET_KEY: u64 = 600;
@@ -36919,7 +38224,7 @@ mod element_instance_tests {
         let (unknown, after) = (flow("unknown"), flow("after"));
         let to_q = migrated("q");
         store
-            .restore_surviving_sequence_flows([&unknown, &to_q, &after])
+            .restore_surviving_sequence_flows(0, [&unknown, &to_q, &after])
             .unwrap();
         assert_eq!(
             stamps(&store),
@@ -36930,12 +38235,12 @@ mod element_instance_tests {
         let known = flow("known");
         let to_r = migrated("r");
         store
-            .restore_surviving_sequence_flows([&created(), &known, &to_r])
+            .restore_surviving_sequence_flows(0, [&created(), &known, &to_r])
             .unwrap();
         assert!(stamps(&store).contains(&pair("known", "p")));
         // A re-projection keeps the known stamps.
         store
-            .restore_surviving_sequence_flows([&after, &to_r, &known])
+            .restore_surviving_sequence_flows(0, [&after, &to_r, &known])
             .unwrap();
         assert_eq!(
             stamps(&store),
@@ -37019,6 +38324,50 @@ mod element_instance_tests {
         let before = store.message_correlation_definitions();
         assert_eq!(before.len(), 1);
         store.reset_for_reseed().unwrap();
+        assert_eq!(store.message_correlation_definitions(), before);
+    }
+
+    /// #4554 review: the live store is lost and the instance, which ended after
+    /// it migrated, runs again. A pending adoption supplies it only after the
+    /// archive was replayed, so the later restore must bring the snapshot back.
+    #[test]
+    fn a_running_instance_gets_its_correlation_definition_from_the_archive() {
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let files = FlowStore::new("correlation-definition");
+        let subscribed = Event::MessageSubscriptionCreated {
+            start_message_key: None,
+            subscription_key: 4001,
+            instance_key: INST,
+            element_instance_key: TASK_EI,
+            element_id: "await".to_string(),
+            message_name: "OrderPlaced".to_string(),
+            correlation_key: "A1".to_string(),
+            kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                boundary_element_id: "b".to_string(),
+            },
+            process_id: None,
+        };
+        let mut journal = vec![deploy(), created(), subscribed, consumed(4001, 9)];
+        journal.extend(migrate_to(700));
+        let store = files.open();
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        let before = store.message_correlation_definitions();
+        assert_eq!(before.len(), 1);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .unwrap();
+        while store.drain_terminal_captures(16).unwrap() {}
+        drop(store);
+        files.lose_live_store();
+
+        let end = journal.len() as u64;
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, journal);
+        let store = files.open();
+        store.retract_archived_running(engine.state(), end).unwrap();
+        store.replay_terminal_archive().unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        assert!(store.message_correlation_definitions().is_empty());
+        store.restore_kept_history().unwrap();
         assert_eq!(store.message_correlation_definitions(), before);
     }
 
@@ -37791,6 +39140,74 @@ mod element_instance_tests {
             shard.instances_provably_absent(&[INST]).unwrap(),
             vec![false]
         );
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #4554: the archived copy of an instance that runs again (the journal lost
+    /// its completion) goes with its rows; every other one stays.
+    #[test]
+    fn archived_copies_of_running_instances_are_retracted() {
+        assert_archived_copy_retracted("4554-active", None);
+    }
+
+    /// #4554 review: a suspended or terminating instance has not ended either.
+    #[test]
+    fn archived_copies_of_suspended_instances_are_retracted() {
+        let suspended = Event::ProcessInstanceSuspended {
+            instance_key: 2,
+            at: 6,
+        };
+        assert_archived_copy_retracted("4554-suspended", Some(suspended));
+    }
+
+    #[test]
+    fn archived_copies_of_terminating_instances_are_retracted() {
+        let terminating = Event::ProcessInstanceTerminating { instance_key: 2 };
+        assert_archived_copy_retracted("4554-terminating", Some(terminating));
+    }
+
+    /// Archives instances 1 and 2 as completed, then retracts for a journal
+    /// that ends before the completion of 2, after `last`.
+    fn assert_archived_copy_retracted(tag: &str, last: Option<Event>) {
+        let base = temp_base(tag);
+        let shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        let created = |key| Event::ProcessInstanceCreated {
+            instance_key: key,
+            process_id: "p".to_string(),
+            variables: BTreeMap::from([("x".to_string(), nanobpmn_engine_core::Value::Int(1))]),
+            created_at: 5,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let completed = |key| Event::ProcessInstanceCompleted { instance_key: key };
+        let events = [created(1), completed(1), created(2), completed(2)];
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        while shard.drain_terminal_captures(16).unwrap() {}
+        let archive = rusqlite::Connection::open(shard.archive_path.clone().unwrap()).unwrap();
+        let archived = |sql: &str| -> Vec<i64> {
+            let mut stmt = archive.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let instances = "SELECT key FROM process_instances ORDER BY key";
+        let variables = "SELECT instance_key FROM variables ORDER BY instance_key";
+        assert_eq!(archived(instances), [1, 2]);
+        assert_eq!(archived(variables), [1, 2]);
+
+        let [first, end, second, _] = events;
+        let kept = [first, end, second].into_iter().chain(last);
+        let engine = nanobpmn_engine_core::Engine::replay_partition(0, kept);
+        for _ in 0..2 {
+            shard.retract_archived_running(engine.state(), 3).unwrap();
+            assert_eq!(archived(instances), [1]);
+            assert_eq!(archived(variables), [1]);
+        }
+        drop(archive);
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -43888,6 +45305,10 @@ mod history_deletion_tests {
             conn.execute_batch(
                 "ALTER TABLE sequence_flows_taken DROP COLUMN process_definition_id;
                  ALTER TABLE sequence_flow_ids_taken DROP COLUMN process_definition_id;
+                 ALTER TABLE sequence_flows_taken DROP COLUMN event_position;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN event_position;
+                 ALTER TABLE sequence_flows_taken DROP COLUMN origin_position;
+                 ALTER TABLE sequence_flow_ids_taken DROP COLUMN origin_position;
                  DROP TABLE join_last_take;
                  DROP TABLE join_waiting_flows;
                  INSERT INTO sequence_flows_taken VALUES (1, 'a', 'b');
@@ -43914,6 +45335,12 @@ mod history_deletion_tests {
             }]
         );
         let conn = store.conn.lock().unwrap();
+        // #4554: a migrated row is at or before the warm cursor.
+        for table in super::TAKEN_FLOW_TABLES {
+            let sql = format!("SELECT event_position FROM {table}");
+            let position: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(position, 7, "{table}");
+        }
         for table in ["join_last_take", "join_waiting_flows"] {
             assert!(
                 super::table_exists(&conn, table).unwrap(),
@@ -44028,7 +45455,7 @@ mod history_deletion_tests {
             flow(6, Some("f1")),
             flow(9, Some("f1")),
         ];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         assert_eq!(
             store.flow_pairs_plain(5),
@@ -44036,7 +45463,7 @@ mod history_deletion_tests {
         );
         assert!(store.flow_ids_plain(6).is_empty());
         assert!(store.flow_ids_plain(9).is_empty());
-        assert!(!store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(!store.backfill_sequence_flows(0, journal.iter()).unwrap());
         drop(store);
         cleanup(&path);
     }
@@ -44082,7 +45509,7 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: Some("f1".to_string()),
         }];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         // Reprojection stand-in: wipe, then recover from the archive only.
         store.reset().unwrap();
         assert!(store.flow_ids_plain(5).is_empty());
@@ -44125,7 +45552,7 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: Some("f1".to_string()),
         }];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
         drop(store);
         cleanup(&path);
@@ -44184,7 +45611,7 @@ mod history_deletion_tests {
             flow_id: Some("f1".to_string()),
         };
         let journal = [flow(5), flow(6)];
-        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert!(store.backfill_sequence_flows(0, journal.iter()).unwrap());
         store.reset().unwrap();
         store.replay_terminal_archive().unwrap();
         assert_eq!(store.flow_ids_plain(5), vec!["f1".to_string()]);
@@ -44204,7 +45631,7 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: Some("f".to_string()),
         };
-        assert!(!store.backfill_sequence_flows([&e]).unwrap());
+        assert!(!store.backfill_sequence_flows(0, [&e]).unwrap());
         assert!(store.flow_ids_plain(1).is_empty());
     }
 
@@ -47111,6 +48538,7 @@ mod agent_instance_search_tests {
     #[test]
     fn element_key_lookup_reads_only_its_matches() {
         use crate::query::resources::agent_wait::agents_for_element_keys;
+        let left = &mut crate::query::Allowance::for_rows(10);
         let store = store(2_000, 0);
         store
             .with_read_conn(|c| {
@@ -47128,14 +48556,15 @@ mod agent_instance_search_tests {
                     "{plan}"
                 );
                 // A non-owning (re-entry) key finds its agent.
-                let (keys, read) = agents_for_element_keys(c, &[201_234], 10)?;
+                let (keys, read) = agents_for_element_keys(c, &[201_234], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![1_234]));
                 assert_eq!(read, 1);
-                let (keys, read) = agents_for_element_keys(c, &[101_234, 100_007, 5], 10)?;
+                let (keys, read) =
+                    agents_for_element_keys(c, &[101_234, 100_007, 5], 10, &[], left)?;
                 assert_eq!(keys, Some(vec![7, 1_234]));
                 assert_eq!(read, 2);
                 // More matches than allowed: the caller keeps its own path.
-                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1)?;
+                let (keys, _) = agents_for_element_keys(c, &[100_001, 100_002], 1, &[], left)?;
                 assert_eq!(keys, None);
                 Ok(())
             })
@@ -51304,7 +52733,7 @@ mod terminal_capture_tests {
     fn export_paced(store: &ReadStore, events: &[Event], behind: bool) {
         let refs: Vec<&Event> = events.iter().collect();
         store.export_at_deferring_capture(None, &refs).unwrap();
-        while store.pace_terminal_captures(behind).unwrap() && !behind {}
+        while store.pace_terminal_captures(behind).unwrap() == Some(true) && !behind {}
     }
 
     /// The commits other connections made to `conn`'s database, as seen by
@@ -51685,5 +53114,105 @@ mod terminal_capture_tests {
         });
         assert!(hooked > 0);
         assert_eq!(evicted.count, 1);
+    }
+}
+
+/// An in-memory store opens as a copy of one empty store (#5102): a node opens
+/// one per promoted partition while it boots.
+#[cfg(all(test, feature = "native"))]
+mod in_memory_open_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use std::cell::Cell;
+
+    use rusqlite::Connection;
+
+    use super::{ReadStore, list_user_tables};
+
+    thread_local! {
+        /// How often this thread built the schema statement by statement.
+        pub(super) static SCHEMA_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Everything a database holds: its schema, in creation order, and every
+    /// row of every table.
+    fn contents(conn: &Connection) -> Vec<String> {
+        let dump = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |r| {
+                (0..columns)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .map(|row| format!("{sql}: {:?}", row.unwrap()))
+            .collect()
+        };
+        let mut all = dump("SELECT type, name, tbl_name, sql FROM main.sqlite_master");
+        for table in list_user_tables(conn).unwrap() {
+            all.extend(dump(&format!("SELECT * FROM main.\"{table}\"")));
+        }
+        all
+    }
+
+    #[test]
+    fn opening_an_in_memory_store_does_not_build_the_schema_again() {
+        let _first = ReadStore::open(None).expect("open");
+        let before = SCHEMA_BUILDS.with(Cell::get);
+        for _ in 0..3 {
+            ReadStore::open(None).expect("open");
+        }
+        assert_eq!(
+            SCHEMA_BUILDS.with(Cell::get) - before,
+            0,
+            "each open built the whole schema and every search index again"
+        );
+    }
+
+    #[test]
+    fn an_in_memory_store_holds_what_a_new_file_store_holds() {
+        let dir = tempfile_dir();
+        let file = ReadStore::open_inner(Some(&dir.join("read-model.sqlite")), false, None)
+            .expect("file store");
+        let memory = ReadStore::open(None).expect("in-memory store");
+        let expected = contents(&file.conn.lock().unwrap());
+        let actual = contents(&memory.conn.lock().unwrap());
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(expected.len() > 100, "the dump reads the schema");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn in_memory_stores_do_not_share_their_contents() {
+        let count = |store: &ReadStore| -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM meta WHERE k = 'only-here'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let written = ReadStore::open(None).expect("open");
+        let earlier = ReadStore::open(None).expect("open");
+        written
+            .conn
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO meta (k, v) VALUES ('only-here', 1)", [])
+            .unwrap();
+        let later = ReadStore::open(None).expect("open");
+        assert_eq!((count(&written), count(&earlier), count(&later)), (1, 0, 0));
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nano-in-memory-open-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }

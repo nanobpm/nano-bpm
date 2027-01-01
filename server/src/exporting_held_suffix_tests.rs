@@ -266,6 +266,7 @@ fn boot_segmented(
         recovery.first_index,
         &surviving,
         route,
+        Some(journal.engine_state()),
     )
     .expect("restore pending reseeds");
     store.stage_boot_phases(pid, phases);

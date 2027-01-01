@@ -133,6 +133,11 @@ pub const MIGRATION_CHANGES: &[MigrationChange] = &[
     col(54, "process_definitions", "is_latest"),
     // Flags an engine-state backfill of the live jobs' priorities.
     col(60, "jobs", "priority"),
+    // Stamps every existing row with the warm cursor.
+    col(61, "sequence_flows_taken", "event_position"),
+    col(61, "sequence_flow_ids_taken", "event_position"),
+    col(61, "sequence_flows_taken", "origin_position"),
+    col(61, "sequence_flow_ids_taken", "origin_position"),
 ];
 
 /// Every change in what the *projection* stores, by the first schema version
@@ -271,8 +276,16 @@ pub struct SchemaInfo {
     /// The [`HISTORY_DIGEST_RULES`] of the release that digests this side. A
     /// peer's value must come from the peer, never from this build's constant.
     pub digest_rules: u32,
+    /// The newest schema version the release that digests this side knows,
+    /// which can be below `version`: a rolled-back release keeps the higher
+    /// version stored in the file (#5137). Like `digest_rules`, a peer's value
+    /// must come from the peer.
+    pub release_version: i64,
     pub tables: BTreeMap<String, BTreeSet<String>>,
 }
+
+/// The schema version this release knows ([`SchemaInfo::release_version`]).
+pub const RELEASE_SCHEMA_VERSION: i64 = crate::store::SCHEMA_VERSION;
 
 /// Reads the schema version and the history tables' columns, for a file this
 /// release digests.
@@ -298,6 +311,7 @@ pub fn schema_info(conn: &Connection) -> rusqlite::Result<SchemaInfo> {
     Ok(SchemaInfo {
         version,
         digest_rules: HISTORY_DIGEST_RULES,
+        release_version: RELEASE_SCHEMA_VERSION,
         tables,
     })
 }

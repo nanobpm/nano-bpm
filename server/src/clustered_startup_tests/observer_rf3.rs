@@ -27,6 +27,18 @@ fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
 /// starved host (#5077), so it is far above what the step needs.
 const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long the boot of a restarted node may take. Like [`SETUP_WAIT`] it only
+/// tells a hang from a starved host (#5102). It stays below the time after
+/// which nextest kills a test, so that a hang is reported as one.
+const BOOT_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// Boots a restarted `node`; panics when that hangs.
+async fn boot_restarted(node: &ServerImpl) {
+    tokio::time::timeout(BOOT_WAIT, node.raft_bootstrap())
+        .await
+        .expect("the restarted node boots");
+}
+
 /// Polls `cond` for up to ~10 s.
 async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..500 {
@@ -2833,12 +2845,7 @@ async fn a_restarting_observer_is_inconclusive_until_its_durable_lineage_recover
         assert!(!b.i_lead_raft(p), "B leads nothing");
     }
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     for p in 0..3u64 {
         assert!(
             eventually(|| leader_view(&restarted, p) == Some(u64::from(3u32))).await,
@@ -4077,12 +4084,7 @@ async fn promoted_observer_lineage_survives_a_restart() {
     for i in 0..3u32 {
         restarted.peers.fail_node(i).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     for p in 0..3u64 {
         assert!(
             eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
@@ -4237,12 +4239,7 @@ async fn resumed_promoted_lineage_latches_snapshot_only_requirements() {
     use nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION as LC;
     let root = tempfile::tempdir().expect("tempdir");
     let restarted = restart_with_snapshot_only_requirement(root.path(), 0, None).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     let part = restarted.raft_registry().get(0).expect("resumed group");
     assert!(
         restarted.peers.requires_feature(LC),
@@ -4540,10 +4537,14 @@ async fn fail_generation_5_at_p2(observer: &ServerImpl, root: &std::path::Path) 
         .fail_observer_promotion_at
         .lock()
         .expect("probe lock") = Some(2);
-    assert!(matches!(
-        observer.promote_observer(5).await.err(),
-        Some(crate::ObserverPromotionError::Failed { partition: 2, .. })
-    ));
+    let result = observer.promote_observer(5).await;
+    assert!(
+        matches!(
+            result,
+            Err(crate::ObserverPromotionError::Failed { partition: 2, .. })
+        ),
+        "generation 5 must fail at p2, where the failure is injected: {result:?}"
+    );
     *observer
         .rebuild_depth_probe
         .fail_observer_promotion_at
@@ -4599,12 +4600,7 @@ async fn assert_restart_resumes(
     for i in 0..3u32 {
         restarted.peers.fail_node(i).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     for p in 0..3u64 {
         assert!(
             eventually(|| leader_view(&restarted, p) == Some(u64::from(OBSERVER))).await,
@@ -4628,6 +4624,66 @@ async fn assert_restart_resumes(
             part.raft.shutdown().await.ok();
         }
     }
+}
+
+/// #5061: an observer promotion is one operator command that nothing retries,
+/// so a member whose election is slow (a starved host, a slow disk) must be
+/// waited for. It used to share the short wait of the leader-durable recovery
+/// tick, which does retry, and rolled the whole promotion back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_election_does_not_fail_an_observer_promotion() {
+    let (nodes, _root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS)
+        + std::time::Duration::from_secs(1);
+    *observer
+        .rebuild_depth_probe
+        .stall_election
+        .lock()
+        .expect("probe lock") = Some((0, stall));
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("a slow election only delays the promotion");
+    let waited = *observer
+        .rebuild_depth_probe
+        .stalled_election_wait
+        .lock()
+        .expect("probe lock");
+    assert!(
+        waited.is_some_and(|(p, waited)| p == 0 && waited >= stall),
+        "p0's leadership wait took the stall of {stall:?}: {waited:?}"
+    );
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
+}
+
+/// #5061: the same for the seed snapshot every partition needs before the
+/// promotion is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_seed_snapshot_does_not_fail_an_observer_promotion() {
+    let (nodes, _root) = observer_ready_to_promote().await;
+    let observer = &nodes[OBSERVER as usize];
+    let stall = std::time::Duration::from_millis(crate::LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+        + std::time::Duration::from_secs(1);
+    *observer
+        .rebuild_depth_probe
+        .stall_seed_snapshot
+        .lock()
+        .expect("probe lock") = Some((0, stall));
+    let report = observer
+        .promote_observer(1)
+        .await
+        .expect("a slow snapshot only delays the promotion");
+    let waited = *observer
+        .rebuild_depth_probe
+        .stalled_seed_snapshot_wait
+        .lock()
+        .expect("probe lock");
+    assert!(
+        waited.is_some_and(|(p, waited)| p == 0 && waited >= stall),
+        "p0's snapshot wait took the stall of {stall:?}: {waited:?}"
+    );
+    assert!(report.iter().all(|r| r.promoted && r.durable), "{report:?}");
 }
 
 /// #4231: a first promotion that fails part-way at a HIGH generation, then a
@@ -5048,12 +5104,7 @@ async fn returned_voters_restart_as_receivers_and_never_reform_the_old_quorum() 
             node.peers.fail_node(n).await;
         }
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        futures_util::future::join_all(restarted.iter().map(|n| n.raft_bootstrap())),
-    )
-    .await
-    .expect("the returned voters boot");
+    futures_util::future::join_all(restarted.iter().map(boot_restarted)).await;
     // Several election timeouts.
     tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
     for (i, node) in restarted.iter().enumerate() {
@@ -5951,9 +6002,7 @@ async fn a_durable_boot_starts_no_core_while_an_adoption_is_pending() {
         assert!(node.peer_adoption_pending(p));
     }
 
-    tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
-        .await
-        .expect("boots");
+    boot_restarted(&node).await;
     for (p, contents, dir) in &before {
         assert!(
             node.raft_registry().get(*p).is_none(),
@@ -6260,12 +6309,7 @@ async fn restored_receiver_refuses_the_unadopted_original_leader() {
     for n in 0..4u32 {
         restarted.peers.fail_node(n).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted receiver boots");
+    boot_restarted(&restarted).await;
     assert_eq!(voters_of(&restarted, p), Vec::<u64>::new());
     let term = 1_000;
     for req in [vote_from(original, term), append_from(original, term)] {
@@ -6423,12 +6467,7 @@ async fn a_takeover_supersedes_the_adoption_and_survives_a_restart() {
     for n in 0..4u32 {
         restarted.peers.fail_node(n).await;
     }
-    tokio::time::timeout(
-        std::time::Duration::from_secs(90),
-        restarted.raft_bootstrap(),
-    )
-    .await
-    .expect("the restarted node boots");
+    boot_restarted(&restarted).await;
     assert!(
         new_log.join("segment").exists(),
         "boot never deletes the log of the lineage the node led"
@@ -7762,18 +7801,23 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
     part.propose_result(Command::cancel_instance(ended), now_millis())
         .await
         .expect("the cancel commits");
-    let mut evicted = false;
-    for _ in 0..500 {
-        evicted = part
-            .sm_engine()
-            .with(move |j| matches!(j.instance_any(ended), Ok(None)))
-            .await;
-        if evicted {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(evicted, "the promoted engine evicts the ended instance");
+    assert!(
+        eventually(|| row(ended) == Some(ProcessInstanceState::Terminated)).await,
+        "the exporter projects the end"
+    );
+    // The promoted engine keeps its shell while it keeps its ended elements
+    // (#4957), so evict it as a member that rebuilds nothing would.
+    let evicted = part
+        .sm_engine()
+        .with(move |j| {
+            let wired = j.exporter_sender().expect("an exporter is wired");
+            j.clear_exporter();
+            j.evict_instances(&[ended]);
+            j.set_exporter(wired.0, wired.1);
+            matches!(j.instance_any(ended), Ok(None))
+        })
+        .await;
+    assert!(evicted, "the engine no longer holds the ended instance");
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
     assert!(
         observer
@@ -8735,3 +8779,234 @@ mod gated_legacy_log;
 
 #[path = "observer_rf3_hand_back_failure.rs"]
 mod hand_back_failure;
+
+/// #5100: an observer learns what the lineage it copies gave up, and says so
+/// when the operator made it lead that lineage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_observer_reports_what_its_lineage_gave_up() {
+    use crate::self_promotion::GaveUp;
+    let nodes = start_served_cluster_in_mode(&[OBSERVER], ReplicationMode::LeaderDurable)
+        .await
+        .nodes;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    seed_every_partition(&nodes).await;
+    let loss = |report: &serde_json::Value| report["partitions"]["0"]["gave_up"].clone();
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(loss(&report), "Unknown", "{report}");
+
+    let leader = observer.engine.topology().leader_of(0) as usize;
+    nodes[leader].follow_loss(0, GaveUp::Lost(7));
+    observer.track_observed_losses().await;
+    let lost = serde_json::json!({ "Lost": 7 });
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(loss(&report), lost, "{report}");
+
+    kill_every_voter(&nodes).await;
+    observer.promote_observer(5).await.expect("promoted");
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(loss(&report), lost, "{report}");
+    assert_eq!(report["partitions"]["0"]["leads"], true, "{report}");
+    shutdown_partitions(&[observer]).await;
+}
+
+/// #5100: a promoted observer adopts the lineage of another observer, which
+/// does not say what it gave up, and crashes right after it recorded that. Boot
+/// discards the directory then, so the copy is marked to be kept before the
+/// record: of partition 0 while its member runs, of partition 1 when the
+/// announcement comes before a restarted process hosts a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_observer_marks_its_copy_before_it_records_an_adoption() {
+    const OTHER: u32 = OBSERVER + 1;
+    let nodes = start_served_cluster_in_mode(&[OBSERVER, OTHER], ReplicationMode::LeaderDurable)
+        .await
+        .nodes;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    seed_every_partition(&nodes).await;
+    kill_every_voter(&nodes).await;
+    observer.peers.fail_node(OTHER).await;
+    observer.promote_observer(5).await.expect("promoted");
+    for p in [0, 1] {
+        let log = observer.raft_registry().get(p).expect("promoted");
+        create_obs_instance(&log, p).await;
+    }
+    let newer = observer
+        .current_app_epoch(0)
+        .max(observer.current_app_epoch(1))
+        + 1_000;
+    // Stops right after the record, like a crash there.
+    let adopt = async |node: &ServerImpl, p: u64| {
+        node.fail_receiver_rebuild_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!node.handle_promotion(p, newer, u64::from(OTHER)).await);
+        assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+        let dir = node.raft_member_dir(p).expect("dir");
+        assert!(dir.exists(), "p{p}: nothing is discarded yet");
+        assert!(dir.with_extension("keep.json").exists(), "p{p}: not marked");
+    };
+    let restarted = async |node: &ServerImpl| {
+        crash_members(node).await;
+        let mut node = restart_process(node);
+        node.replication_mode = ReplicationMode::LeaderDurable;
+        set_promotion_root(&node, root.path());
+        let topology = node.engine.topology().clone();
+        node.recover_promoted_lineage_at_boot(&topology);
+        node.recover_adopted_lineages_at_boot(&topology);
+        node
+    };
+    let kept = |p: u64| {
+        let prefix = format!("p{p}.diverged-");
+        std::fs::read_dir(root.path().join("raft"))
+            .expect("listing")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    };
+
+    adopt(observer, 0).await;
+    let second = restarted(observer).await;
+    assert_eq!(kept(0), 1);
+    assert!(second.raft_registry().get(1).is_none(), "not hosted yet");
+    adopt(&second, 1).await;
+    let third = restarted(&second).await;
+    assert_eq!(kept(1), 1);
+    shutdown_partitions(&[observer, &second, &third]).await;
+}
+
+/// #5100: an observer knows what the lineage of its leader gave up,
+/// but received only a part of it when every voter is lost. Promoted from that
+/// part, it leads a lineage with a loss of its own, also after a restart. The
+/// owner returns with the whole copy, which names the older loss: it is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_keeps_its_copy_when_an_observer_was_promoted_from_a_part() {
+    use crate::self_promotion::GaveUp;
+    let nodes = start_served_cluster_in_mode(&[OBSERVER], ReplicationMode::LeaderDurable)
+        .await
+        .nodes;
+    let observer = &nodes[OBSERVER as usize];
+    let owner_id = observer.engine.topology().leader_of(0);
+    let owner = &nodes[owner_id as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    let owner_root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    set_promotion_root(owner, owner_root.path());
+    // Everything is hosted already: only reads the empty disk.
+    owner.read_lineages_at_boot(|_| false).await;
+    seed_every_partition(&nodes).await;
+    // The members of this fixture are in memory; a promoted one is durable.
+    owner.promote_partition(0, 1).await;
+    let log = owner.raft_registry().get(0).expect("the owner's member");
+    assert!(log.has_durable_log());
+    let owner_dir = owner.raft_member_dir(0).expect("dir");
+    let (epoch, _) = crate::self_promotion::recorded(&owner_dir).expect("readable");
+    let epoch = epoch.expect("stamped");
+    crate::self_promotion::stamp(&owner_dir, epoch, GaveUp::Lost(7)).expect("stamped");
+    owner.follow_loss(0, GaveUp::Lost(7));
+    create_obs_on(owner, 0).await;
+    let part = log.raft.metrics().borrow().last_log_index.expect("entries") + 1;
+    for _ in 0..5 {
+        create_obs_on(owner, 0).await;
+    }
+    let entries = log.raft.metrics().borrow().last_log_index.expect("entries") + 1;
+
+    // The observer restarts and is sent a part of its first copy only.
+    *observer
+        .rebuild_depth_probe
+        .cut_first_copy
+        .lock()
+        .expect("probe lock") = Some((0, part));
+    let old = observer.raft_registry().get(0).expect("a member");
+    old.crash().await.expect("a crash");
+    drop(old);
+    observer.raft_registry().remove_for_test(0);
+    let engine = observer
+        .rebuild_engine_for_receiver(0)
+        .await
+        .expect("engine");
+    // Only a rebuild in a running process leaves this mark, not a restart.
+    observer
+        .unseeded_replicas
+        .lock()
+        .expect("unseeded lock")
+        .remove(&0);
+    let transport = observer.raft_transport_for_start().await;
+    let receiver = crate::raft::RaftPartition::bootstrap_fresh_receiver(
+        u64::from(OBSERVER),
+        0,
+        engine,
+        transport,
+    )
+    .await
+    .expect("a fresh receiver");
+    observer.install_member(Arc::new(receiver));
+    assert!(await_observer_learner(owner, 0).await, "observer learns p0");
+    let received = observer.raft_registry().get(0).expect("the receiver");
+    received
+        .raft
+        .wait(Some(SETUP_WAIT))
+        .applied_index_at_least(Some(part - 1), "the observer applies its part")
+        .await
+        .expect("a part");
+    let last = received.raft.metrics().borrow().last_log_index;
+    assert_eq!(last, Some(part - 1), "not all {entries} entries");
+    observer.follow_loss(0, GaveUp::Unknown);
+    observer.track_observed_losses().await;
+    let report = observer.replica_lineage_report(None).await;
+    let known = serde_json::json!({ "Lost": 7 });
+    assert_eq!(report["partitions"]["0"]["gave_up"], known, "{report}");
+    assert_eq!(report["partitions"]["0"]["caught_up"], false, "{report}");
+
+    kill_every_voter(&nodes).await;
+    let promoted = observer.promote_observer(5).await.expect("promoted");
+    let newer = promoted[0].epoch;
+
+    // The owner returns on its disk and follows the observer.
+    log.crash().await.expect("the owner stopped");
+    drop(log);
+    owner.raft_registry().remove_for_test(0);
+    owner.promotion_epoch.lock().expect("register").remove(&0);
+    owner.restart_lineage_gate();
+    set_link(&nodes, owner_id, OBSERVER, true).await;
+    owner.read_lineages_at_boot(|_| false).await;
+    let copy = owner.known_disk_copy(0).expect("a copy");
+    assert!(copy.0 < newer && copy.1 >= entries, "{copy:?}");
+    let adopted = owner.handle_promotion(0, newer, u64::from(OBSERVER)).await;
+    assert!(adopted, "adopted");
+    let kept: Vec<_> = std::fs::read_dir(owner_root.path().join("raft"))
+        .expect("listing")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            name.to_string_lossy().starts_with("p0.diverged-")
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let found = crate::self_promotion::inspect(&kept[0].path(), false).expect("a copy");
+    assert!(found.history.entries >= entries, "{found:?}");
+
+    let dir = observer.raft_member_dir(0).expect("dir");
+    let (_, loss) = crate::self_promotion::recorded(&dir).expect("readable");
+    assert!(
+        matches!(loss, GaveUp::Lost(id) if id != 7),
+        "a loss of its own is on disk: {loss:?}"
+    );
+    let loss = serde_json::to_value(loss).expect("json");
+    let report = observer.replica_lineage_report(None).await;
+    assert_eq!(report["partitions"]["0"]["gave_up"], loss, "{report}");
+
+    // The restarted observer resumes the lineage with the same loss.
+    crash_members(observer).await;
+    let mut restarted = restart_process(observer);
+    restarted.replication_mode = ReplicationMode::LeaderDurable;
+    set_promotion_root(&restarted, root.path());
+    for i in 0..3u32 {
+        restarted.peers.fail_node(i).await;
+    }
+    boot_restarted(&restarted).await;
+    let report = restarted.replica_lineage_report(None).await;
+    assert_eq!(report["partitions"]["0"]["gave_up"], loss, "{report}");
+    shutdown_partitions(&[&restarted, owner]).await;
+}

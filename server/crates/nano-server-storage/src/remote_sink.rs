@@ -216,6 +216,25 @@ pub struct InflightIndex {
     /// set to `retired` WITHOUT a gauge decrement, leaving the index equal to
     /// the gauge seed.
     boot_live: Mutex<Option<BTreeSet<Key>>>,
+    /// How many engine states [`adopt`](Self::adopt) took over (#5179). Read
+    /// and written under the `active` lock. An adoption can make a tracked key
+    /// live again, so a sweep that began before it must not retire.
+    adoptions: std::sync::atomic::AtomicU64,
+}
+
+/// What a reconcile sweep may retire, from [`InflightIndex::candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireCandidates {
+    keys: Vec<Key>,
+    /// The index's adoption count when `keys` was read.
+    adoptions: u64,
+}
+
+impl RetireCandidates {
+    /// The keys that were tracked as Active.
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
 }
 
 /// Boot state for a remote sink's in-flight index (#2634, #2775): the Active
@@ -300,6 +319,8 @@ impl InflightIndex {
     pub fn adopt(&self, state: &State) -> i64 {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        self.adoptions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut inflight_delta: i64 = 0;
         for inst in state.instances.values() {
             if crate::journal::live_instance_state(inst.state) {
@@ -329,6 +350,7 @@ impl InflightIndex {
             booting: std::sync::atomic::AtomicBool::new(true),
             unpublished: std::sync::atomic::AtomicBool::new(false),
             boot_live: Mutex::new(None),
+            adoptions: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -387,15 +409,19 @@ impl InflightIndex {
     /// this BEFORE collecting the engine's live set, then pass it to
     /// [`retire_absent`](Self::retire_absent).
     /// Empty while the boot tail is still being redelivered.
-    pub fn candidates(&self) -> Vec<Key> {
-        if self.booting.load(std::sync::atomic::Ordering::Acquire) {
-            return Vec::new();
-        }
+    pub fn candidates(&self) -> RetireCandidates {
+        // Read before the lock: `finish_boot` clears it after its own trim.
+        let booting = self.booting.load(std::sync::atomic::Ordering::Acquire);
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if self.unpublished.load(std::sync::atomic::Ordering::Acquire) {
-            return Vec::new();
+        let hidden = booting || self.unpublished.load(std::sync::atomic::Ordering::Acquire);
+        RetireCandidates {
+            keys: if hidden {
+                Vec::new()
+            } else {
+                active.iter().copied().collect()
+            },
+            adoptions: self.adoptions.load(std::sync::atomic::Ordering::Relaxed),
         }
-        active.iter().copied().collect()
     }
 
     /// Retires every `candidate` absent from the engine's `live` set and still
@@ -405,8 +431,12 @@ impl InflightIndex {
     ///
     /// Race-safe when `candidates` was taken before `live` was collected: an
     /// instance tracked before the live snapshot and absent from it has
-    /// terminated (instance keys never become live again), and an instance
-    /// created after the candidate snapshot is never a candidate. A later
+    /// terminated, and an instance created after the candidate snapshot is
+    /// never a candidate. Only an adopted snapshot can make an absent key live
+    /// again (#5179), so nothing is retired or dropped when the index adopted
+    /// one since `candidates` was taken: `live` and `resident` may be older
+    /// than it, and the next sweep does the work. An adoption the index has yet
+    /// to apply needs no such check: it counts the key again itself. A later
     /// exported terminal for a retired key finds it gone and contributes zero,
     /// so nothing is counted twice.
     ///
@@ -424,10 +454,11 @@ impl InflightIndex {
     ///
     /// `in_scope` names the keys whose partition the sweep actually collected
     /// (#3723): `resident` says nothing about any other partition, so a retired
-    /// key out of scope is always kept, never dropped as non-resident.
+    /// key out of scope is always kept, never dropped as non-resident, and a
+    /// candidate out of scope is never retired.
     pub fn retire_absent(
         &self,
-        candidates: &[Key],
+        candidates: &RetireCandidates,
         live: &BTreeSet<Key>,
         resident: &BTreeSet<Key>,
         exporter_drained: bool,
@@ -435,12 +466,15 @@ impl InflightIndex {
     ) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if self.adoptions.load(std::sync::atomic::Ordering::Relaxed) != candidates.adoptions {
+            return 0;
+        }
         if exporter_drained {
             retired.retain(|key| resident.contains(key) || !in_scope(*key));
         }
         let mut removed = 0usize;
-        for key in candidates {
-            if !live.contains(key) && active.remove(key) {
+        for key in &candidates.keys {
+            if in_scope(*key) && !live.contains(key) && active.remove(key) {
                 if !exporter_drained || resident.contains(key) {
                     retired.insert(*key);
                 }
@@ -479,6 +513,25 @@ struct AckState {
     early: std::collections::BTreeMap<u64, (u64, usize)>,
     /// Events acknowledged contiguously but not yet committed (a commit failed).
     uncommitted: usize,
+    /// Callbacks to run once every batch below their sequence number is
+    /// committed, in issue order: at most [`WAITING_CAP`].
+    waiting: std::collections::VecDeque<(u64, Box<dyn FnOnce() + Send>)>,
+}
+
+/// Most callbacks waiting behind an unacknowledged batch. Past it the newest
+/// replaces the one before it, which it covers; the older ones stay, so a batch
+/// stream that never drains still runs some.
+const WAITING_CAP: usize = 64;
+
+impl AckState {
+    /// Takes the callbacks whose batches are all committed.
+    fn take_due(&mut self) -> Vec<Box<dyn FnOnce() + Send>> {
+        if self.uncommitted > 0 {
+            return Vec::new();
+        }
+        let due = self.waiting.partition_point(|(seq, _)| *seq <= self.floor);
+        self.waiting.drain(..due).map(|(_, then)| then).collect()
+    }
 }
 
 impl AckTracker {
@@ -507,8 +560,34 @@ impl AckTracker {
         st.next.saturating_sub(st.floor)
     }
 
+    /// Runs `then` once every batch issued so far is acknowledged and
+    /// committed, on the thread that commits the last one. Behind a stalled
+    /// batch, a later callback may replace `then` (see
+    /// [`ProjectionSink::once_acknowledged`]).
+    fn once_committed(&self, then: Box<dyn FnOnce() + Send>) {
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let next = st.next;
+            if st.waiting.len() >= WAITING_CAP {
+                st.waiting.pop_back();
+            }
+            st.waiting.push_back((next, then));
+            st.take_due()
+        };
+        due.into_iter().for_each(|then| then());
+    }
+
     fn acknowledge(&self, seq: u64, events: usize) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let due = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.commit_acknowledged(&mut st, seq, events);
+            st.take_due()
+        };
+        // Outside the lock: a callback may use the tracker.
+        due.into_iter().for_each(|then| then());
+    }
+
+    fn commit_acknowledged(&self, st: &mut AckState, seq: u64, events: usize) {
         if seq >= st.floor {
             let mut start = seq;
             let mut end = seq.saturating_add(1);
@@ -962,6 +1041,10 @@ impl ProjectionSink for RemoteSink {
         Some(self.watermark.exported_position() as u64)
     }
 
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.acks.once_committed(then);
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
@@ -1055,12 +1138,16 @@ impl ProjectionSink for TeeSink {
         Ok(outcome)
     }
 
-    fn pace_capture(&self, behind: bool) -> bool {
-        self.local.pace_capture(behind)
+    fn set_projection_behind(&self, behind: bool) {
+        self.local.set_projection_behind(behind);
     }
 
-    fn capture_when_idle(&self) -> bool {
-        self.local.capture_when_idle()
+    fn captures_pending(&self) -> bool {
+        self.local.captures_pending()
+    }
+
+    fn captures_finished(&self) -> u64 {
+        self.local.captures_finished()
     }
 
     fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
@@ -1074,6 +1161,10 @@ impl ProjectionSink for TeeSink {
     fn acknowledged_watermark(&self) -> Option<u64> {
         // The local sink owns the watermark; the mirror never moves it.
         self.local.acknowledged_watermark()
+    }
+
+    fn once_acknowledged(&self, then: Box<dyn FnOnce() + Send>) {
+        self.local.once_acknowledged(then)
     }
 
     fn outcome_published(&self) {
@@ -1355,9 +1446,23 @@ mod tests {
         );
         assert_eq!(index.retired_count(), 1);
         let empty = BTreeSet::new();
-        index.retire_absent(&[], &empty, &empty, true, &|k| k != 2);
+        index.retire_absent(&index.candidates(), &empty, &empty, true, &|k| k != 2);
         assert_eq!(index.retired_count(), 1);
         assert_eq!(index.apply(&[&completed(2)]).terminal_keys, vec![2]);
+    }
+
+    /// #3723: a candidate of a partition the sweep did not collect is absent
+    /// from `live` only because nothing was gathered for it.
+    #[test]
+    fn candidate_of_uncollected_partition_is_not_retired() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        index.finish_boot();
+        let empty = BTreeSet::new();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &empty, &empty, true, &|k| k != 2),
+            1
+        );
+        assert_eq!(index.candidates().keys(), [2]);
     }
 
     /// #2634 review: a terminal queued behind a saturated transport keeps its
@@ -1425,7 +1530,7 @@ mod tests {
         let index = InflightIndex::new();
         let c = created(9);
         assert_eq!(index.apply(&[&c]).inflight_delta, 1);
-        assert!(index.candidates().is_empty());
+        assert!(index.candidates().keys().is_empty());
         let empty = BTreeSet::new();
         assert_eq!(
             index.retire_absent(&index.candidates(), &empty, &empty, true, &|_| true),
@@ -1433,7 +1538,7 @@ mod tests {
         );
         assert_eq!(index.active_count(), 1);
         index.outcome_published();
-        assert_eq!(index.candidates(), vec![9]);
+        assert_eq!(index.candidates().keys(), [9]);
     }
 
     /// The remote sink forwards `outcome_published` to its index.
@@ -1443,9 +1548,9 @@ mod tests {
         let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
         let c = created(4);
         sink.export_at(None, &[&c]).expect("export");
-        assert!(sink.index_handle().candidates().is_empty());
+        assert!(sink.index_handle().candidates().keys().is_empty());
         sink.outcome_published();
-        assert_eq!(sink.index_handle().candidates(), vec![4]);
+        assert_eq!(sink.index_handle().candidates().keys(), [4]);
     }
 
     /// #2634 review: reconciliation overtaking a queued completion (already
@@ -1475,7 +1580,7 @@ mod tests {
     fn boot_in_progress_index_exposes_no_candidates() {
         let index = InflightIndex::seeded([1, 2].into_iter().collect());
         let live: BTreeSet<Key> = [2].into_iter().collect();
-        assert!(index.candidates().is_empty());
+        assert!(index.candidates().keys().is_empty());
         assert_eq!(
             index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             0
@@ -1483,7 +1588,7 @@ mod tests {
         let done = completed(1);
         assert_eq!(index.apply(&[&done]).inflight_delta, -1);
         index.finish_boot();
-        assert_eq!(index.candidates(), vec![2]);
+        assert_eq!(index.candidates().keys(), [2]);
         assert_eq!(
             index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             0
@@ -1500,9 +1605,9 @@ mod tests {
                 live: [1].into_iter().collect(),
             },
         );
-        assert!(sink.index_handle().candidates().is_empty());
+        assert!(sink.index_handle().candidates().keys().is_empty());
         sink.boot_redelivered();
-        assert_eq!(sink.index_handle().candidates(), vec![1]);
+        assert_eq!(sink.index_handle().candidates().keys(), [1]);
     }
 
     /// A key created after the candidate snapshot is never retired, even if it
@@ -1836,6 +1941,58 @@ mod tests {
         assert_eq!(tracker.outstanding(), 2);
     }
 
+    /// #5018 review: with one batch stuck and later ones delivered, a callback
+    /// per batch does not pile up. The oldest and the newest still run.
+    #[test]
+    fn callbacks_behind_a_stalled_batch_are_bounded() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let tracker = AckTracker::new(|_| Ok(()));
+        let stalled = tracker.issue(1);
+        for n in 0..10_000 {
+            let ran = ran.clone();
+            tracker.issue(1).ack();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(n)));
+        }
+        assert_eq!(tracker.state.lock().unwrap().waiting.len(), WAITING_CAP);
+        assert!(ran.lock().unwrap().is_empty());
+        stalled.ack();
+        let ran = ran.lock().unwrap();
+        assert_eq!((ran.first(), ran.last()), (Some(&0), Some(&9_999)));
+        assert_eq!(ran.len(), WAITING_CAP);
+    }
+
+    /// #5018 review: what waits for durable delivery runs once every batch
+    /// issued before it is acknowledged and committed, and not earlier.
+    #[test]
+    fn callbacks_wait_for_every_earlier_batch() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let fail = Arc::new(AtomicBool::new(false));
+        let f = fail.clone();
+        let tracker = AckTracker::new(move |_| {
+            anyhow::ensure!(!f.load(SeqCst), "injected");
+            Ok(())
+        });
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let wait = |name: &'static str| {
+            let ran = ran.clone();
+            tracker.once_committed(Box::new(move || ran.lock().unwrap().push(name)));
+        };
+        wait("idle");
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        let (first, second) = (tracker.issue(1), tracker.issue(1));
+        wait("both");
+        let third = tracker.issue(1);
+        wait("all");
+        second.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"]);
+        fail.store(true, SeqCst);
+        first.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle"], "not committed");
+        fail.store(false, SeqCst);
+        third.ack();
+        assert_eq!(*ran.lock().unwrap(), ["idle", "both", "all"]);
+    }
+
     #[test]
     fn failed_commit_is_retried_on_the_next_ack() {
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1907,11 +2064,11 @@ mod tests {
         assert_ne!(name.as_deref(), Some("nanobpmn-exporter-http"));
     }
 
-    /// #4534: exporting through a sink over a local store only queues the
-    /// archive capture. The pacing step leaves a lone one queued while the
-    /// exporter is busy, and the idle step archives it, also through a tee.
+    /// #4495: exporting through a sink over a local store only queues the
+    /// archive capture, whatever its size. The store's capture worker archives
+    /// it once the sink says that no more batches wait, also through a tee.
     #[test]
-    fn local_sinks_archive_when_paced_not_with_each_export() {
+    fn local_sinks_leave_archiving_to_the_capture_worker() {
         for teed in [false, true] {
             let dir = std::env::temp_dir().join(format!(
                 "nano-4534-paced-sink-{}-{teed}",
@@ -1935,23 +2092,31 @@ mod tests {
             } else {
                 local
             };
-            let evs = [created(5), completed(5)];
-            sink.export_at(None, &evs.iter().collect::<Vec<_>>())
-                .expect("export");
-            assert!(!sink.pace_capture(false));
-            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
-            while sink.capture_when_idle() {}
-            assert_eq!(archived(), 1, "teed={teed}: not archived when idle");
-            // A full hold is worth its cost: the pacing step runs it.
             let evs: Vec<Event> = (100..200)
                 .flat_map(|k| [created(k), completed(k)])
                 .collect();
             sink.export_at(None, &evs.iter().collect::<Vec<_>>())
                 .expect("export");
-            assert!(!sink.pace_capture(true), "teed={teed}: ran while behind");
-            assert_eq!(archived(), 1);
-            assert!(sink.pace_capture(false), "teed={teed}: no hold ran");
-            assert!(archived() > 1);
+            assert_eq!(archived(), 0, "teed={teed}: archived with the export");
+            assert!(!sink.captures_pending(), "teed={teed}: no worker runs");
+
+            // The worker leaves so few to it while more batches wait.
+            sink.set_projection_behind(true);
+            let worker = store
+                .start_capture_worker(Box::new(|_| {}))
+                .unwrap()
+                .expect("the store has an archive");
+            assert!(sink.captures_pending(), "teed={teed}");
+            assert_eq!(sink.captures_finished(), 0, "teed={teed}");
+            sink.set_projection_behind(false);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while sink.captures_pending() {
+                assert!(std::time::Instant::now() < deadline, "teed={teed}: stuck");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(archived(), 100, "teed={teed}");
+            assert!(sink.captures_finished() > 0, "teed={teed}");
+            drop(worker);
             drop(sink);
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
@@ -2544,11 +2709,49 @@ mod tests {
         let live: BTreeSet<Key> = [1].into_iter().collect();
         assert_eq!(
             index.retire_absent(&before, &live, &live, true, &|_| true),
+            0,
+            "a sweep that began before the adoption skips"
+        );
+        sink.outcome_published();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             1,
             "only key 3: key 2 was uncounted by the adoption"
         );
         let late = sink.export_at(None, &[&completed(2)]).unwrap();
         assert_eq!(late.inflight_delta, 0);
+    }
+
+    /// #5179: a sweep whose live set is older than an adoption neither retires
+    /// a key the adoption made live again, nor forgets a retired key whose
+    /// terminal shell the adoption brought. The next sweep judges normally.
+    #[test]
+    fn a_sweep_older_than_an_adoption_changes_nothing() {
+        use ProcessInstanceState::{Active, Completed};
+        let sink = sink_with(&[created(1), created(2), created(3)]);
+        let index = sink.index_handle();
+        let before = index.candidates();
+        // The live set of the sweep: the engine holds none of the instances.
+        let none = BTreeSet::new();
+        let state = adopted(&[(1, Active), (2, Completed)]);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), -1);
+        sink.outcome_published();
+        assert_eq!(
+            index.retire_absent(&before, &none, &none, true, &|_| true),
+            0
+        );
+        assert_eq!(index.candidates().keys(), [1, 3]);
+        assert_eq!(index.retired_count(), 1);
+
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        let resident: BTreeSet<Key> = [1, 2].into_iter().collect();
+        let next = index.candidates();
+        assert_eq!(
+            index.retire_absent(&next, &live, &resident, true, &|_| true),
+            1
+        );
+        assert_eq!(index.candidates().keys(), [1]);
+        assert_eq!(index.retired_count(), 1);
     }
 
     /// #4499: the sweep must not decrement an adopted key before the exporter
@@ -2559,9 +2762,9 @@ mod tests {
         let index = sink.index_handle();
         let state = adopted(&[(1, ProcessInstanceState::Active)]);
         assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
-        assert!(index.candidates().is_empty());
+        assert!(index.candidates().keys().is_empty());
         sink.outcome_published();
-        assert_eq!(index.candidates(), vec![1]);
+        assert_eq!(index.candidates().keys(), [1]);
     }
 
     /// #4499: an adopted live state overrides an earlier retirement, so the

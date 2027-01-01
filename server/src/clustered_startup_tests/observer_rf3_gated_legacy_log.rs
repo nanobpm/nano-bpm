@@ -25,6 +25,29 @@ async fn restarted_owner_with_a_legacy_log(node: &ServerImpl, root: &std::path::
     p
 }
 
+/// Waits until `part` leads once every election requested so far has run.
+///
+/// A leader whose replication is released campaigns again, and refuses writes
+/// until it has won (#5127). Its metrics may still show the leadership it gives
+/// up, so `wait_for_self_leadership` alone could return too early. The core
+/// handles its requests in order, so the term it answers with is that of the
+/// requested election or a later one.
+async fn leads_after_requested_elections(part: &crate::raft::RaftPartition) {
+    let term = part
+        .raft
+        .with_raft_state(|s| s.vote_ref().leader_id().term)
+        .await
+        .expect("the raft core runs");
+    part.raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .metrics(
+            |m| m.current_term >= term && m.state == openraft::ServerState::Leader,
+            "leads once the requested election has run",
+        )
+        .await
+        .expect("leads");
+}
+
 /// The restored sole voter leads again, and what it acknowledges reaches its
 /// learner. Red before the fix: the gate published the core still held, so the
 /// write committed and no RPC ever left the node.
@@ -59,6 +82,7 @@ async fn a_gated_legacy_log_replicates_to_its_learner_after_a_restart() {
     node.resolve_lineage(p, &view).await;
     assert!(!node.lineage_held(p), "the gate let node 1 lead");
     let leader = node.raft_registry().get(p).expect("resumed");
+    leads_after_requested_elections(&leader).await;
     leader
         .propose(deploy_cmd("after-the-restart"), 1_000)
         .await
@@ -75,6 +99,49 @@ async fn a_gated_legacy_log_replicates_to_its_learner_after_a_restart() {
         .await
         .expect("replicated");
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// #5127: while a requested election waits in the core, the metrics still show
+/// the old leadership, and a write sent then is refused. The wait above must
+/// not take those metrics for an answer. Red with `wait_for_self_leadership`
+/// in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_for_a_released_leader_outlasts_its_queued_election() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let part = crate::raft::RaftPartition::bootstrap_single(1, 0, "local".into(), engine)
+        .await
+        .expect("a sole voter");
+    let led = part.raft.metrics().borrow().current_term;
+
+    // Park the core, so the election stays queued.
+    let (unpark, parked) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    part.raft.external_request(move |_| {
+        // `block_in_place` hands this worker's queued tasks to another one.
+        tokio::task::block_in_place(|| {
+            let _ = entered_tx.send(());
+            let _ = parked.recv();
+        });
+    });
+    entered.await.expect("the core is parked");
+    part.raft.trigger().elect().await.expect("queued");
+    assert_eq!(
+        part.raft.metrics().borrow().current_leader,
+        Some(1),
+        "precondition: the metrics still show the old leadership"
+    );
+
+    let mut leads = std::pin::pin!(leads_after_requested_elections(&part));
+    // Polls the wait once.
+    let early = tokio::time::timeout(std::time::Duration::ZERO, &mut leads).await;
+    assert!(early.is_err(), "the election has not run yet");
+    unpark.send(()).expect("the core is parked");
+    leads.await;
+    assert!(part.raft.metrics().borrow().current_term > led);
+    part.propose(deploy_cmd("after-the-election"), 1_000)
+        .await
+        .expect("the re-elected sole voter commits");
+    drop(part.retire().await.expect("retires"));
 }
 
 /// A promotion announced after the gate's own check, while it builds the core,

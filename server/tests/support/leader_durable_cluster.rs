@@ -2,6 +2,7 @@
 //! directories, OS kills and disk loss, shared by the crash e2e suites.
 #![allow(dead_code, reason = "each suite uses its own subset")]
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[path = "member_report.rs"]
 mod member_report;
+
+use nano_server_raft::raft::DEBUG_CUT_COPY_ENV;
 
 use crate::common::server_command;
 use crate::ports::reserve_node_ports;
@@ -21,9 +24,19 @@ pub const P: usize = 1;
 pub const OWNER: usize = 1;
 /// Acknowledged creates on [`P`] per phase.
 pub const CREATES_PER_PHASE: usize = 3;
+/// `RAFT_SNAPSHOT_DIR_PREFIX` of `nano-server-raft`, which a test of the server
+/// binary cannot import.
+const STAGING_DIR_PREFIX: &str = "nanobpmn-raftsnap-";
+/// The first pid of a dead process in a staging directory's name. Above Linux's
+/// largest pid (2^22), so no live process has it.
+const FIRST_DEAD_PID: u32 = 4_000_000_000;
+
 pub struct Member {
     port: u16,
     data: PathBuf,
+    /// Its own temp directory (#5134): what other processes left in the shared
+    /// one must not reach its log, nor what a killed member leaves reach them.
+    tmp: PathBuf,
     guard: Option<ServerGuard>,
 }
 
@@ -76,9 +89,12 @@ impl Cluster {
             .map(|(id, &port)| {
                 let data = dir.path().join(format!("node{id}")).join("data");
                 std::fs::create_dir_all(&data).unwrap();
+                let tmp = data.with_file_name("tmp");
+                std::fs::create_dir_all(&tmp).unwrap();
                 Member {
                     port,
                     data,
+                    tmp,
                     guard: None,
                 }
             })
@@ -97,7 +113,10 @@ impl Cluster {
         assert!(m.guard.is_none(), "node {id} already running");
         let mut cmd = server_command();
         member_report::keep_output(&mut cmd, &m.data);
-        cmd.env("NANOBPMN_DATA_DIR", &m.data)
+        // Windows reads `TMP` and `TEMP`, not `TMPDIR`.
+        cmd.envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &m.tmp)))
+            .env("NANOBPMN_DATA_DIR", &m.data)
+            .env(DEBUG_CUT_COPY_ENV, copy_limits(&m.data))
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", NODES.to_string())
@@ -129,6 +148,16 @@ impl Cluster {
         m.guard = Some(ServerGuard::new(cmd.spawn().expect("spawn server")));
     }
 
+    /// Lets member `id` receive only the first `entries` log entries of [`P`],
+    /// or all again. Set a limit before the member starts.
+    pub fn limit_copy(&self, id: usize, entries: Option<u64>) {
+        let file = copy_limits(&self.members[id].data);
+        match entries {
+            Some(entries) => std::fs::write(file, format!("{P}:{entries}")).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+    }
+
     /// Replaces the extra environment of the members started from now on.
     pub fn set_env(&mut self, env: &[(&'static str, &'static str)]) {
         self.env = env.to_vec();
@@ -146,6 +175,21 @@ impl Cluster {
         assert!(m.guard.is_none(), "node {id} still running");
         std::fs::remove_dir_all(&m.data).unwrap();
         std::fs::create_dir_all(&m.data).unwrap();
+    }
+
+    /// Leaves `count` Raft snapshot staging directories of dead processes in
+    /// member `id`'s temp directory, as killed servers do.
+    pub fn leave_orphaned_staging_dirs(&self, id: usize, count: u32) {
+        for n in 0..count {
+            let pid = FIRST_DEAD_PID + n;
+            let name = format!("{STAGING_DIR_PREFIX}{pid}-p0-0-0");
+            std::fs::create_dir(self.members[id].tmp.join(name)).unwrap();
+        }
+    }
+
+    /// Everything member `id` has logged so far.
+    pub fn log(&self, id: usize) -> String {
+        member_report::log_text(&self.members[id].data)
     }
 
     /// Whether member `id` kept a diverged copy of [`P`] in its data directory.
@@ -184,6 +228,11 @@ impl Cluster {
             }
         }
     }
+}
+
+/// The file [`DEBUG_CUT_COPY_ENV`] names for the member with this data directory.
+fn copy_limits(data: &std::path::Path) -> PathBuf {
+    data.with_file_name("copy-limits")
 }
 
 pub fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
@@ -226,6 +275,8 @@ pub struct RaftView {
     pub leader: i64,
     pub last_log: i64,
     pub applied: i64,
+    /// -1: it does not know yet whose lineage it holds.
+    pub lineage_epoch: i64,
 }
 
 /// The member's whole `/debug/raft` answer.
@@ -257,8 +308,98 @@ pub fn raft_view_of(port: u16, p: u64) -> Option<RaftView> {
             leader: num("leader")?,
             last_log: num("last_log")?,
             applied: num("applied")?,
+            lineage_epoch: num("lineage_epoch")?,
         })
     })
+}
+
+/// Whether member `id` leads partition `p`, as it says itself. A member that
+/// may not host `p` yet has no row for it, but says that it holds it back.
+/// `None`: it does not answer, or says nothing about `p`.
+pub fn says_it_leads(c: &Cluster, id: usize, p: u64) -> Option<bool> {
+    let body = debug_raft(c, id)?;
+    let row = format!("partition={p} ");
+    let held = format!("lineage_gate=held {row}");
+    match body.lines().find(|l| l.starts_with(&row)) {
+        Some(l) => Some(l.split_whitespace().any(|kv| kv == "state=Leader")),
+        None => body.lines().any(|l| l.starts_with(&held)).then_some(false),
+    }
+}
+
+/// Every member of `ids` says that it does not lead partition `p`. No answer is
+/// a failure too: it could hide a leader.
+pub fn assert_none_leads(c: &Cluster, ids: &[usize], p: u64, why: &str) {
+    for &id in ids {
+        assert_eq!(
+            says_it_leads(c, id, p),
+            Some(false),
+            "node {id} must say that it does not lead partition {p}: {why}"
+        );
+    }
+}
+
+/// [`assert_none_leads`], again and again for `limit`, and at least once.
+pub fn assert_none_leads_for(c: &Cluster, ids: &[usize], p: u64, limit: Duration, why: &str) {
+    let until = Instant::now() + limit;
+    loop {
+        assert_none_leads(c, ids, p, why);
+        if Instant::now() >= until {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// What member `id`'s own engine of partition `p` holds of the instances `keys`:
+/// the state of the instance, then those of its jobs, or `None` when it is not
+/// there (`/debug/instances/{keys}`, which changes nothing). No answer, or one that
+/// does not account for every key (one is spilled to disk), is `None` as a whole.
+pub fn held_work(c: &Cluster, id: usize, p: u64, keys: &[u64]) -> Option<HeldWork> {
+    let mut held = HeldWork::new();
+    // The route takes at most 20 keys.
+    for some in keys.chunks(20) {
+        let named: Vec<String> = some.iter().map(u64::to_string).collect();
+        let path = format!("/debug/instances/{}", named.join(","));
+        let (200, body) = request(c.port(id), "GET", &path, None)? else {
+            return None;
+        };
+        held.extend(held_in(&body, p, some)?);
+    }
+    Some(held)
+}
+
+pub type HeldWork = BTreeMap<u64, Option<Vec<String>>>;
+
+/// [`held_work`] in the answer `body`.
+pub fn held_in(body: &str, p: u64, keys: &[u64]) -> Option<HeldWork> {
+    let row = format!("partition={p} ");
+    let part: Vec<&str> = body
+        .lines()
+        .skip_while(|l| !l.starts_with(&row))
+        .skip(1)
+        .take_while(|l| !l.starts_with("partition="))
+        .map(str::trim)
+        .collect();
+    let of = |key: &u64| {
+        if part.contains(&format!("absent={key}").as_str()) {
+            return Some((*key, None));
+        }
+        let line = format!("inst={key} state=");
+        let (state, rest) = part
+            .iter()
+            .find_map(|l| l.strip_prefix(&line))?
+            .split_once(' ')?;
+        let (_, jobs) = rest.split_once(" jobs=[")?;
+        // Each job is printed as `"State(act=.. ..)"`.
+        let mut jobs: Vec<&str> = jobs
+            .split("(act=")
+            .filter_map(|j| j.rsplit('"').next())
+            .collect();
+        jobs.pop();
+        let states = std::iter::once(state).chain(jobs);
+        Some((*key, Some(states.map(str::to_string).collect())))
+    };
+    keys.iter().map(of).collect()
 }
 
 /// Waits until every running member names `leader` as the leader of [`P`] and

@@ -78,10 +78,10 @@ export function normalizeVersion(v: string | null | undefined): string | null {
 
 /**
  * A short, friendly label for the running gateway version, for the sidebar
- * chrome. The gateway is stamped with `git describe --tags --always --dirty`
- * (server/build.rs), so a value can carry build metadata past its tag. This
- * strips only the git-describe suffix (the `-<n>-g<sha>` distance and a `-dirty`
- * marker) off a semver-shaped tag — keeping the FULL tag, including any
+ * chrome. The gateway is stamped with `git describe` over the server's `v*`
+ * tags (server/crates/nano-version-stamp), so a value can carry build metadata
+ * past its tag. This strips only the git-describe suffix (the `-<n>-g<sha>`
+ * distance and a `-dirty` marker) off a semver-shaped tag — keeping the FULL tag, including any
  * prerelease — and appends a build-state hint so a non-release binary is
  * distinguishable at a glance:
  *   - `0.0.11`                       -> `0.0.11`         (clean tagged release)

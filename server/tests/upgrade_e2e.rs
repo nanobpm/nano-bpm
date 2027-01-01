@@ -70,6 +70,11 @@
 //! leader's snapshot from before the hand-off, never leads beside it, and
 //! rejoins once that leader takes a new snapshot or is upgraded.
 //!
+//! `a_follower_completes_its_first_copy_from_an_older_leader_before_it_leads` and
+//! `an_older_peer_does_not_vouch_for_its_copy` (#4995) stop a restarted
+//! follower's first copy in `leader-durable` mode: beside a release that does not
+//! track first copies, an upgraded follower does not lead from part of one.
+//!
 //! `a_cluster_adopts_its_layout_across_a_real_rolling_upgrade` (#4715) covers the
 //! stored cluster layout. Three more scenarios interrupt the adoption (#4848): an
 //! upgraded member is killed while others run the old release, one goes back to
@@ -96,6 +101,8 @@ helper fns in tests/*.rs"
 mod common;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/server_env.rs"]
+mod server_env;
 mod server_guard;
 #[path = "support/standby_attach.rs"]
 mod standby_attach;
@@ -110,9 +117,9 @@ use nano_server_raft::layout_group::{
     DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_MILESTONES,
 };
 use nano_server_raft::raft::{
-    DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_INSTALL_PARKED_LINE,
-    DEBUG_PARK_INSTALL_ENV, DEBUG_STALL_CORE_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
-    HOLD_REGISTRATION_ENV,
+    DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_CUT_COPY_ENV,
+    DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, DEBUG_STALL_CORE_ENV,
+    FIRST_REGISTRATION_LOG, FIRST_TICK_LOG, HOLD_REGISTRATION_ENV,
 };
 
 /// The voting members of every cluster (also its RF). Observers, when a
@@ -121,6 +128,19 @@ const NODES: usize = 3;
 const PARTITIONS: u64 = 3;
 /// The observer's member id in a [`Cluster::with_observer`] cluster.
 const OBSERVER: usize = NODES;
+
+const ELECTION_MAX_ENV: &str = "NANOBPMN_RAFT_ELECTION_MAX_MS";
+/// Election timers for a scenario that holds back Raft answers: no follower
+/// may start an election meanwhile. They also slow down every election the
+/// scenario needs, so its waits go through [`Cluster::through_elections`].
+const SLOW_ELECTIONS: [(&str, &str); 2] = [
+    ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
+    (ELECTION_MAX_ENV, "20000"),
+];
+/// How many election rounds a wait for a leader allows for. A split vote costs
+/// one round, and so does a peer with a shorter log that campaigns first and
+/// loses, so a single lost round must not use up the wait (#5126).
+const ELECTION_ROUNDS: u32 = 5;
 
 /// Log line a new member writes when it refuses an old peer because the
 /// replicated state already depends on the latched capability
@@ -144,13 +164,14 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 13] = [
+const NOT_A_LATCH: [&str; 14] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
     STANDBY_ATTACH_FEATURE,
     LAYOUT_ADOPTION_FEATURE,
     HAND_OFF_REJOIN_FEATURE,
+    FIRST_COPY_FEATURE,
     FENCED_READ_FEATURE,
     SLOW_BROADCAST_FEATURE,
     // Capabilities that gate a deployment ([`GatedModel`]), not latches: their
@@ -347,7 +368,13 @@ impl Cluster {
             },
             Bin::Old => Command::new(bin.path()),
         };
+        // A knob set in the runner's shell must not change what is tested.
+        server_env::scrub_inherited_server_env(&mut cmd);
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
+            .env(
+                DEBUG_CUT_COPY_ENV,
+                self.root.join(format!("node{id}-copy-limits")),
+            )
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_OBSERVERS", &self.observers)
             // #2302: a multi-node topology refuses to start without a secret.
@@ -406,6 +433,20 @@ impl Cluster {
         );
         m.child = Some((server_guard::ServerGuard::new(child), bin));
         m.boots.push((bin, log));
+    }
+
+    /// `limit` for a wait that can include an election (#5126): extended by
+    /// [`ELECTION_ROUNDS`] rounds of the election timeout this scenario set.
+    /// Before the first round, the lease of the lost leader also has to expire;
+    /// openraft makes it as long as the longest timeout. Unchanged with the
+    /// default timers: their rounds take a second and fit in every limit.
+    fn through_elections(&self, limit: Duration) -> Duration {
+        // As in a member's environment, the last entry wins.
+        let timeout = self.env.iter().rev().find(|(k, _)| *k == ELECTION_MAX_ENV);
+        let timeout = timeout.map_or(Duration::ZERO, |(_, ms)| {
+            Duration::from_millis(ms.parse().expect("an election timeout in ms"))
+        });
+        limit + timeout * (1 + ELECTION_ROUNDS)
     }
 
     /// SIGKILL (crash) — recovery must come from snapshot + journal.
@@ -637,7 +678,7 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
         let mut key = None;
         wait_for(
             "a committed create",
-            Duration::from_secs(60),
+            c.through_elections(Duration::from_secs(60)),
             || match request(
                 c.port(via),
                 "POST",
@@ -684,7 +725,7 @@ fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
 fn wait_all_partitions_led(c: &Cluster) {
     wait_for(
         "every member to see a leader on every partition",
-        Duration::from_secs(90),
+        c.through_elections(Duration::from_secs(90)),
         || (0..NODES).all(|j| knows_every_leader(c, j)),
         c,
     );
@@ -702,9 +743,9 @@ fn knows_every_leader(c: &Cluster, id: usize) -> bool {
 /// partition's creates to its static owner, which may lead other partitions
 /// only, so a fixed number of creates can all miss a partition. Only `via` is
 /// asked: a caller may run with another member down. Panics with the placement
-/// diagnostics once `limit` passes.
+/// diagnostics once `limit`, extended by [`Cluster::through_elections`], passes.
 fn wait_ingress_knows_every_leader(limit: Duration, c: &Cluster, via: usize) {
-    if !holds_within(limit, || knows_every_leader(c, via)) {
+    if !holds_within(c.through_elections(limit), || knows_every_leader(c, via)) {
         panic!(
             "timed out waiting for node {via} to report a leader for every partition\n{}\n{}",
             placement_diagnostics(c),
@@ -830,6 +871,52 @@ fn all_purged_past(purged: &[Vec<i128>], held: &[i128]) -> bool {
     purged
         .iter()
         .all(|member| member.iter().zip(held).all(|(purged, held)| purged > held))
+}
+
+/// Closes `gate` at a moment when no entry of partition 0 is on its way, and
+/// returns what member `id` has applied by then. An entry that a follower
+/// acknowledged just before still commits, and a leader writes entries of its
+/// own: its clock tick records the capability latches some time after a start.
+/// So this looks only once the gate is closed, and opens it again to let such an
+/// entry commit. An entry written later cannot commit while the gate is closed.
+fn hold_with_nothing_in_flight(c: &Cluster, gate: &RaftAnswerGate, id: usize) -> Vec<i128> {
+    let mut baseline = None;
+    wait_for(
+        "the answers to be held with no entry of partition 0 on its way",
+        Duration::from_secs(60),
+        || {
+            gate.set_held(true);
+            let ends: Vec<i128> = c
+                .members
+                .iter()
+                .map(|m| held_log_ends(&m.data)[0])
+                .collect();
+            baseline =
+                raft_field(c, id, "applied").filter(|applied| all_applied(&ends, applied[0]));
+            if baseline.is_none() {
+                gate.set_held(false);
+            }
+            baseline.is_some()
+        },
+        c,
+    );
+    baseline.expect("set when the wait ends")
+}
+
+/// Whether the logs that end at `ends` hold no entry past `applied`. A follower
+/// writes an entry before it acknowledges it, so then none is acknowledged.
+fn all_applied(ends: &[i128], applied: i128) -> bool {
+    ends.iter().all(|&end| end == applied)
+}
+
+/// The failed run: node 2 had applied through 4 when the answers were held, and
+/// entry 5, already on its way, committed all the same.
+#[test]
+fn an_entry_on_any_member_past_the_applied_index_is_in_flight() {
+    assert!(!all_applied(&[5, 4, 4], 4));
+    assert!(!all_applied(&[5, 5, 4], 4));
+    assert!(!all_applied(&[5, 5, 5], 4));
+    assert!(all_applied(&[5, 5, 5], 5));
 }
 
 /// #5091, with the indices of the failed run: the stopped member applied
@@ -1010,9 +1097,16 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
     let survivors: Vec<usize> = (0..NODES)
         .filter(|&j| j != id && c.members[j].child.is_some())
         .collect();
+    await_reelection(Duration::from_secs(60), c, id, &survivors);
+}
+
+/// Waits until each of `survivors` reports, on every partition, a leader other
+/// than the stopped member `id`. `limit` is extended by
+/// [`Cluster::through_elections`].
+fn await_reelection(limit: Duration, c: &Cluster, id: usize, survivors: &[usize]) {
     wait_for(
         &format!("the peers of node {id} to elect a leader without it"),
-        Duration::from_secs(60),
+        c.through_elections(limit),
         || {
             survivors.iter().all(|&j| {
                 raft_status(c, j).is_some_and(|s| {
@@ -1022,6 +1116,49 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
             })
         },
         c,
+    );
+}
+
+/// #5126: with raised election timers, one split vote used up the fixed wait
+/// for a leader. The waits must last several rounds of the timers the scenario
+/// set, and still fail when nobody is elected.
+#[test]
+fn waits_for_a_leader_outlast_split_votes_with_the_scenarios_election_timers() {
+    let limit = Duration::from_secs(60);
+    let mut c = Cluster::new("slow-election");
+    assert_eq!(c.through_elections(limit), limit, "default timers");
+    c.env.extend(SLOW_ELECTIONS);
+    // The failed run: a lease and a timeout of up to 20 s each, then a split
+    // vote and another round, 60 s in all without any slack.
+    assert_eq!(c.through_elections(limit), Duration::from_secs(180));
+
+    // On stubs with short timers: node 2 is down, and its peers report the next
+    // leader a second later, past `short` but within the rounds allowed for.
+    let short = Duration::from_millis(1);
+    c.env.push((ELECTION_MAX_ENV, "1000"));
+    let killed = Instant::now();
+    for peer in [0, 1] {
+        stub_ingress(&c, peer, move |_| {
+            let elected = killed.elapsed() >= Duration::from_secs(1);
+            let leader = if elected { 0 } else { 2 };
+            (0..PARTITIONS)
+                .map(|p| format!("partition={p} node={peer} leader={leader} applied=1\n"))
+                .collect()
+        });
+    }
+    await_reelection(short, &c, 2, &[0, 1]);
+    assert!(killed.elapsed() >= Duration::from_secs(1));
+
+    // Nobody but the stopped member ever leads: the wait still fails.
+    c.env.push((ELECTION_MAX_ENV, "100"));
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        await_reelection(short, &c, 0, &[1]);
+    }))
+    .expect_err("node 0 stays the leader");
+    let failure = failure.downcast_ref::<String>().unwrap();
+    assert!(
+        failure.contains("the peers of node 0 to elect a leader without it"),
+        "{failure}"
     );
 }
 
@@ -2007,10 +2144,8 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
         // Purge through every applied entry.
         ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "1"),
         ("NANOBPMN_RAFT_KEEP_LOGS", "0"),
-        // No follower may start an election while the answers are held.
-        ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
-        ("NANOBPMN_RAFT_ELECTION_MAX_MS", "20000"),
     ]);
+    c.env.extend(SLOW_ELECTIONS);
     for id in 0..NODES {
         c.start(id, Bin::New);
     }
@@ -2021,16 +2156,32 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
     deploy_demo(&c, 0);
     let mut keys = create_on_every_partition(&c, 0, "demo");
     assert_visible_everywhere(&mut c, &keys);
+    // An entry already on its way when the answers are held can still commit, and
+    // would pass for the one that must stay unapplied.
+    await_idle_partition_0(&c, || true);
     await_caught_up(&c, "before the answers are held");
 
     let lagging = 2;
     let up = [0, 1];
-    let applied = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
-    gate.set_held(true);
+    let port = c.port(0);
+    let create = move || {
+        std::thread::spawn(move || {
+            let body = r#"{"processDefinitionId":"demo"}"#;
+            request_within(
+                Duration::from_secs(60),
+                port,
+                "POST",
+                "/v2/process-instances",
+                Some(body),
+            )
+        })
+    };
+    // On their way when the answers are held, like an entry of a leader's clock
+    // tick: they may still commit, so they must not count as held back.
+    let mut creates: Vec<_> = (0..PARTITIONS).map(|_| create()).collect();
+    let applied = hold_with_nothing_in_flight(&c, &gate, lagging);
     // One create at a time until every partition has a new entry. Those on
     // partition 0 get their answer once the gate opens.
-    let port = c.port(0);
-    let mut creates = Vec::new();
     wait_for(
         &format!("node {lagging} to store a new entry of every partition"),
         Duration::from_secs(10),
@@ -2041,16 +2192,7 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
                 .zip(&applied)
                 .all(|(held, applied)| held > applied);
             if !stored {
-                creates.push(std::thread::spawn(move || {
-                    let body = r#"{"processDefinitionId":"demo"}"#;
-                    request_within(
-                        Duration::from_secs(60),
-                        port,
-                        "POST",
-                        "/v2/process-instances",
-                        Some(body),
-                    )
-                }));
+                creates.push(create());
                 std::thread::sleep(Duration::from_millis(300));
             }
             stored
@@ -2574,7 +2716,7 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
         let mut key = None;
         wait_for(
             &format!("a committed create of {process} through node {via}"),
-            Duration::from_secs(90),
+            c.through_elections(Duration::from_secs(90)),
             || match request(c.port(via), "POST", "/v2/process-instances", Some(&body)) {
                 Some((200, resp)) => {
                     let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
@@ -8165,6 +8307,325 @@ fn oversized_scope_teardown_is_staged_after_a_real_rolling_upgrade() {
 }
 
 // ---------------------------------------------------------------------------
+// #4988: the oversized create on three members that share one CPU.
+
+/// How long after the create the members are watched, as in #4789.
+#[cfg(target_os = "linux")]
+const ONE_CPU_WATCH: Duration = Duration::from_secs(240);
+/// How long the watch goes on after the create is projected: longer than the
+/// 1 s deadline of an AppendEntries request.
+#[cfg(target_os = "linux")]
+const ONE_CPU_SETTLE: Duration = Duration::from_secs(5);
+/// How long no member may apply an entry before the oversized create starts.
+#[cfg(target_os = "linux")]
+const ONE_CPU_QUIET: Duration = Duration::from_secs(10);
+
+/// AppendEntries requests, `[all, heartbeats]`, that all members together sent
+/// and that were not answered by their deadline. The members count them: their
+/// logs may drop a line. A busy member may need a while to answer.
+#[cfg(target_os = "linux")]
+fn append_timeouts(c: &Cluster) -> [u64; 2] {
+    let of_member = |id: usize| {
+        let mut counts = None;
+        holds_within(Duration::from_secs(120), || {
+            counts = request(c.port(id), "GET", "/metrics", None)
+                .filter(|(code, _)| *code == 200)
+                .map(|(_, body)| append_timeouts_in(&body));
+            counts.is_some()
+        });
+        counts.unwrap_or_else(|| panic!("node {id} answers no /metrics"))
+    };
+    (0..NODES).map(of_member).fold([0; 2], |sum, member| {
+        [sum[0] + member[0], sum[1] + member[1]]
+    })
+}
+
+/// `[all, heartbeats]` in one member's `/metrics` answer.
+fn append_timeouts_in(metrics: &str) -> [u64; 2] {
+    let [heartbeats, entries] = ["heartbeat", "entries"].map(|kind| {
+        let series = format!("nanobpm_raft_append_timeouts_total{{kind=\"{kind}\"}} ");
+        let value = metrics.lines().find_map(|l| l.strip_prefix(&series));
+        value
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("the server does not count its {kind} timeouts"))
+    });
+    [heartbeats + entries, heartbeats]
+}
+
+/// The counters are read from the text the server renders.
+#[test]
+fn append_timeouts_are_read_from_the_metrics() {
+    let text = nano_server_raft::raft::append_timeouts_prometheus_text();
+    assert_eq!(append_timeouts_in(&text), [0, 0]);
+    let text = text.replace("\"} 0\n", "\"} 3\n");
+    assert_eq!(append_timeouts_in(&text), [6, 3]);
+}
+
+/// The CPUs thread `tid` may use (0: the calling thread), if it exists.
+#[cfg(target_os = "linux")]
+fn allowed_cpus(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
+    // SAFETY: the call fills the zeroed set, of the size given.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        (libc::sched_getaffinity(tid, size_of::<libc::cpu_set_t>(), &mut set) == 0).then_some(set)
+    }
+}
+
+/// Whether every thread of process `pid` may use only the CPU in `one`. A
+/// process whose threads cannot be read is not known to be limited.
+#[cfg(target_os = "linux")]
+fn limited_to(pid: u32, one: &libc::cpu_set_t) -> bool {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+    let mut sets = threads
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|tid| allowed_cpus(tid.file_name().to_str()?.parse().ok()?))
+        .peekable();
+    // SAFETY: both sets are initialized.
+    sets.peek().is_some() && sets.all(|set| unsafe { libc::CPU_EQUAL(&set, one) })
+}
+
+/// Checks every 50 ms whether processes are still limited to one CPU. It only
+/// reads: setting the CPUs of a thread could hit an unrelated one, if the
+/// thread has just ended and its id was reused.
+#[cfg(target_os = "linux")]
+struct CpuWatch {
+    /// Dropping it ends the watch after one last check.
+    stop: std::sync::mpsc::Sender<()>,
+    watcher: std::thread::JoinHandle<[usize; 2]>,
+}
+
+#[cfg(target_os = "linux")]
+impl CpuWatch {
+    fn start(pids: Vec<u32>, one: libc::cpu_set_t) -> Self {
+        use std::sync::mpsc::RecvTimeoutError::Timeout;
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            let [mut checks, mut widened] = [0, 0];
+            loop {
+                let last = stopped.recv_timeout(Duration::from_millis(50)) != Err(Timeout);
+                checks += 1;
+                widened += usize::from(!pids.iter().all(|&pid| limited_to(pid, &one)));
+                if last {
+                    return [checks, widened];
+                }
+            }
+        });
+        CpuWatch { stop, watcher }
+    }
+
+    /// Ends the watch: `[checks, checks that found a process on more CPUs]`.
+    fn finish(self) -> [usize; 2] {
+        drop(self.stop);
+        self.watcher.join().expect("the CPU watch")
+    }
+}
+
+/// A process that may use more than its one CPU is reported, and left alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_widened_process_is_reported_and_left_alone() {
+    let wide = allowed_cpus(0).expect("own CPU set");
+    // SAFETY: the set is initialized.
+    if unsafe { libc::CPU_COUNT(&wide) } < 2 {
+        eprintln!("[one-cpu] skipped: only one CPU is allowed here");
+        return;
+    }
+    // SAFETY: the sets are initialized and `cpu` is below `CPU_SETSIZE`.
+    let one = unsafe {
+        let mut one: libc::cpu_set_t = std::mem::zeroed();
+        let cpu = (0..libc::CPU_SETSIZE as usize).find(|&cpu| libc::CPU_ISSET(cpu, &wide));
+        libc::CPU_SET(cpu.expect("an allowed CPU"), &mut one);
+        one
+    };
+    let mut sleep = Command::new("sleep");
+    common::own_process_group(sleep.arg("60"));
+    let child = sleep.spawn().expect("sleep");
+    let pid = child.id();
+    let _guard = server_guard::ServerGuard::new(child);
+    // The child inherits the CPUs of this thread, so it has more than `one`.
+    // Nothing sets them here: a host may forbid that, or undo it.
+    let [checks, widened] = CpuWatch::start(vec![pid], one).finish();
+    assert!(checks > 0 && widened == checks, "{widened} of {checks}");
+    assert!(!limited_to(pid, &one), "the watch changed the process");
+    let own = allowed_cpus(pid as libc::pid_t).expect("the child's CPU set");
+    assert!(limited_to(pid, &own), "its own CPU set does limit it");
+    // A process that cannot be read does not count as limited.
+    assert!(!limited_to(u32::MAX, &one));
+}
+
+/// CPU seconds member `id` has used so far.
+#[cfg(target_os = "linux")]
+fn cpu_seconds(c: &Cluster, id: usize) -> f64 {
+    let pid = c.members[id].child.as_ref().unwrap().0.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    // utime and stime are fields 14 and 15; the name before `)` may hold spaces.
+    let ticks: u64 = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().skip(11).take(2))
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.parse::<u64>().ok())
+        .sum();
+    // SAFETY: `sysconf` only reads a constant.
+    ticks as f64 / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64
+}
+
+/// One oversized create makes no member miss a heartbeat and no partition lose
+/// its leader, although all three members share one CPU (#4789). A leader that
+/// is replaced and comes back counts as lost: its term has moved on.
+///
+/// The members compete with everything else on that CPU, so the report names
+/// the share of it that they got.
+///
+/// Run it in a cpuset of one CPU (`systemd-run --scope -p AllowedCPUs=<cpu>`),
+/// which the members inherit. A plain `taskset` also starts it, but the host may
+/// undo that, and the run counts only if no check found a member on more CPUs.
+/// `scripts/upgrade-harness.sh` skips it by name: it has no such cpuset.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs an optimized server in NANO_ONE_CPU_BIN; runs for over 4 minutes"]
+fn every_partition_keeps_its_leader_through_an_oversized_create_on_one_cpu() {
+    let bin = std::env::var_os("NANO_ONE_CPU_BIN")
+        .expect("NANO_ONE_CPU_BIN must name an optimized build of this server");
+    let one = allowed_cpus(0).expect("own CPU set");
+    // SAFETY: the set is initialized.
+    let cpus = unsafe { libc::CPU_COUNT(&one) };
+    assert_eq!(cpus, 1, "run this test in a cpuset of one CPU");
+    let mut c = Cluster::new("one-cpu");
+    c.new_bin = Some(bin.into());
+    // The orphan sweep reads the read model, which projecting the create holds
+    // for most of a minute (#4988). At its default of once a minute most runs
+    // miss that window; this often, none does.
+    // The filter and the worker count are what the server chooses by itself on
+    // one CPU. They are set because this test's own environment, which the
+    // members inherit, could hide a divergence or add a worker. The server's
+    // own knobs, the Raft timings among them, are not inherited.
+    c.env = vec![
+        ("NANOBPMN_ORPHAN_SWEEP_INTERVAL_MS", "5000"),
+        ("RUST_LOG", "info,openraft=warn"),
+        ("TOKIO_WORKER_THREADS", "1"),
+    ];
+    for id in 0..NODES {
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_resource(&c, 0, "one-cpu.bpmn", &oversized_teardown_bpmn());
+    // The deployment is itself large, and the other partitions still install it
+    // after it was answered: start once every member has applied the same
+    // entries and no more came for a while. Only the create is measured.
+    let mut quiet: Option<(Vec<Vec<LeaderView>>, Instant)> = None;
+    wait_for(
+        "every member to agree on every leader and applied entry",
+        Duration::from_secs(120),
+        || {
+            let views = leader_views(&c).filter(|v| v.iter().all(|member| *member == v[0]));
+            quiet = match (quiet.take(), views) {
+                (Some((last, since)), Some(now)) if last == now => Some((last, since)),
+                (_, now) => now.map(|v| (v, Instant::now())),
+            };
+            quiet
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() >= ONE_CPU_QUIET)
+        },
+        &c,
+    );
+    let before = quiet.and_then(|(v, _)| leaderships(&v)).unwrap();
+    let used = |c: &Cluster| (0..NODES).map(|id| cpu_seconds(c, id)).sum::<f64>();
+    let (at_start, used_before) = (append_timeouts(&c), used(&c));
+    let pids = c.members.iter().filter_map(|m| m.child.as_ref());
+    let watch = CpuWatch::start(pids.map(|child| child.0.id()).collect(), one);
+
+    let started = Instant::now();
+    let answer = request_within(
+        OVERSIZED_LIMIT,
+        c.port(0),
+        "POST",
+        "/v2/process-instances",
+        Some(&format!(
+            r#"{{"processDefinitionId":"{OVERSIZED_PROCESS}"}}"#
+        )),
+    );
+    let (created, at_answer) = (started.elapsed(), append_timeouts(&c));
+    std::thread::sleep(ONE_CPU_WATCH);
+    // The answer does not show that the workload ran: a forwarded create is
+    // answered with an error after 30 s, and may still commit. The watch ends
+    // only once the create is projected and a request sent before that has
+    // passed its deadline.
+    let active = holds_within(Duration::from_secs(120), || oversized_is_active(&c));
+    std::thread::sleep(ONE_CPU_SETTLE);
+    let watched = started.elapsed() - created;
+    let at_end = append_timeouts(&c);
+    let share = 100.0 * (used(&c) - used_before) / started.elapsed().as_secs_f64();
+    let checks = watch.finish();
+    let mut after = None;
+    holds_within(Duration::from_secs(120), || {
+        after = leader_views(&c).and_then(|v| leaderships(&v));
+        after.is_some()
+    });
+    let since = |to: [u64; 2], from: [u64; 2]| [to[0] - from[0], to[1] - from[1]];
+    let status = answer.as_ref().map(|(code, _)| *code);
+    eprintln!(
+        "[one-cpu] create answered {status:?} after {created:.1?}, instance active: {active}; \
+         AppendEntries timeouts [all, heartbeats]: {:?} until then, {:?} in the {watched:.0?} after; (leader, \
+         term) per partition {before:?} -> {after:?}; the members used {share:.0}% of the CPU; \
+         CPU checks [all, found on more CPUs]: {checks:?}",
+        since(at_answer, at_start),
+        since(at_end, at_answer),
+    );
+    // Not a finding about the server: without the limit the run says nothing.
+    assert!(
+        checks[1] == 0 && share < 105.0,
+        "the members were not limited to one CPU: run this in a cpuset of one CPU"
+    );
+    assert!(active, "the oversized instance never became active");
+    assert_eq!(
+        after.as_ref(),
+        Some(&before),
+        "a partition lost its leader\n{}",
+        tail(&c.all_logs())
+    );
+    assert_eq!(
+        at_end,
+        at_start,
+        "AppendEntries timed out\n{}",
+        tail(&c.all_logs())
+    );
+    c.assert_no_divergence("after the oversized create");
+}
+
+/// Whether exactly one oversized instance exists and is active. A search
+/// answers with the rows its own member projects, so every member is asked.
+#[cfg(target_os = "linux")]
+fn oversized_is_active(c: &Cluster) -> bool {
+    let filter =
+        format!(r#"{{"filter":{{"processDefinitionId":"{OVERSIZED_PROCESS}","state":"ACTIVE"}}}}"#);
+    let search = "/v2/process-instances/search";
+    let found = (0..NODES).map(|id| {
+        let (_, body) = request(c.port(id), "POST", search, Some(&filter))?;
+        let page: serde_json::Value = serde_json::from_str(&body).ok()?;
+        page["page"]["totalItems"].as_u64()
+    });
+    found.sum::<Option<u64>>() == Some(1)
+}
+
+/// Per partition its `(leader, term)`, if all members name the same one.
+#[cfg(target_os = "linux")]
+fn leaderships(views: &[Vec<LeaderView>]) -> Option<Vec<(i128, i128)>> {
+    (0..PARTITIONS as usize)
+        .map(|p| {
+            let [leader, term, _] = views[0][p];
+            let agreed = views.iter().all(|v| v[p][..2] == [leader, term]);
+            (agreed && leader >= 0).then_some((leader, term))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // #4670: the kill-and-resume sweep of `standby attach` across a real version
 // upgrade (the same-build sweep is `standby_attach_e2e.rs`, #4424).
 // ---------------------------------------------------------------------------
@@ -8876,6 +9337,12 @@ fn leads_handed_off(c: &Cluster, id: usize) -> bool {
     handed_off_row(c, id, "state").as_deref() == Some("Leader")
 }
 
+/// Whether member `id` answers that it does not lead [`HANDED_OFF`]. No answer
+/// is not enough: it could hide a leader.
+fn says_it_does_not_lead_handed_off(c: &Cluster, id: usize) -> bool {
+    handed_off_row(c, id, "state").is_some_and(|state| state != "Leader")
+}
+
 /// Waits until all members agree on every partition's leader and applied index.
 ///
 /// In `leader-durable` mode a member that lags can take a partition over when
@@ -8993,7 +9460,7 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
     wait_for(
         "the owner to get the partition back",
         Duration::from_secs(90),
-        || leads_handed_off(&c, HANDED_OFF) && !leads_handed_off(&c, former),
+        || leads_handed_off(&c, HANDED_OFF) && says_it_does_not_lead_handed_off(&c, former),
         &c,
     );
     let logged = c.log_of_boot(HANDED_OFF, c.last_boot(HANDED_OFF));
@@ -9022,8 +9489,8 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         assert!(
-            !leads_handed_off(&c, former),
-            "the former leader leads beside node {HANDED_OFF}\n{}",
+            says_it_does_not_lead_handed_off(&c, former),
+            "the former leader does not answer, or leads beside node {HANDED_OFF}\n{}",
             tail(&c.all_logs())
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -9101,6 +9568,253 @@ fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
         assert_same_engine_states(&c, &format!("after upgrading node {id}"));
         assert_all_active(&c, &keys);
     }
+    c.assert_no_divergence("at the end");
+}
+
+// ---------------------------------------------------------------------------
+// #4995: a follower's first copy after a restart (#4878), beside members of a
+// release that does not track it, in `leader-durable` mode.
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` of the #4995 scenarios. Not a capability: the CI
+/// matrix pins the last release that does not track first copies.
+const FIRST_COPY_FEATURE: &str = "leader-durable-first-copy";
+/// Part of the reason only a build that tracks first copies gives.
+const FIRST_COPY_MARK: &str = "first copy of it is not complete";
+/// How a build names the lineage reports the gate decides on. Both must.
+const LINEAGE_REPORTS: &str = "replica-lineage-v1";
+/// The partition whose first copy is stopped, and the node that owns it.
+const COPIED: usize = HANDED_OFF;
+/// The follower that runs this build, and the one on the old release.
+const COPYING: usize = 2;
+const OLD_PEER: usize = 0;
+
+/// Log entries member `id` holds of [`COPIED`].
+fn copied_entries(c: &Cluster, id: usize) -> Option<u64> {
+    let last: i64 = handed_off_row(c, id, "last_log")?.parse().ok()?;
+    u64::try_from(last + 1).ok()
+}
+
+/// Entries of [`COPIED`] that member `id` has applied: all of them are committed.
+fn applied_entries(c: &Cluster, id: usize) -> Option<u64> {
+    let applied: i64 = handed_off_row(c, id, "applied")?.parse().ok()?;
+    u64::try_from(applied + 1).ok()
+}
+
+/// The file with the limits of member `id`'s debug hook.
+fn copy_limits(c: &Cluster, id: usize) -> PathBuf {
+    c.root.join(format!("node{id}-copy-limits"))
+}
+
+/// A `leader-durable` cluster with the owner of [`COPIED`] on `owner` and the
+/// others on the old release. `None` when another scenario is selected.
+fn first_copy_cluster(name: &str, owner: Bin) -> Option<(Cluster, Vec<String>)> {
+    if feature() != FIRST_COPY_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={FIRST_COPY_FEATURE})",
+            feature()
+        );
+        return None;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    let new = std::fs::read(Bin::New.path()).expect("read the new binary");
+    assert!(
+        !binary_carries_feature(&old, FIRST_COPY_MARK)
+            && binary_carries_feature(&new, FIRST_COPY_MARK)
+            && binary_carries_feature(&old, LINEAGE_REPORTS),
+        "harness precondition: both report what they hold, only the new one tracks first copies"
+    );
+    let mut c = Cluster::new(name);
+    c.env.extend([
+        ("NANOBPMN_REPLICATION", "leader-durable"),
+        // Keeps the whole log, so a first copy is made of entries.
+        ("NANOBPMN_RAFT_COMPACT_TICK_MS", "0"),
+    ]);
+    for id in 0..NODES {
+        c.start(id, if id == COPIED { owner } else { Bin::Old });
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, COPIED);
+    let keys = create_on_every_partition(&c, COPIED, "demo");
+    await_caught_up(&c, "after the first creates");
+    assert!(leads_handed_off(&c, COPIED));
+    Some((c, keys))
+}
+
+/// Restarts [`COPYING`] on this build with its copy of [`COPIED`] stopped after
+/// `part` entries.
+fn restart_with_part(c: &mut Cluster, part: u64) {
+    c.kill(COPYING);
+    std::fs::write(copy_limits(c, COPYING), format!("{COPIED}:{part}")).unwrap();
+    c.start(COPYING, Bin::New);
+    wait_for(
+        &format!("node {COPYING} to follow the leader's lineage with {part} entries"),
+        Duration::from_secs(90),
+        // Until it knows whose lineage it copies, it ranks its copy below every
+        // other, and the old release then leads from less. Its log may not
+        // say so: the leader announces itself only to a member it finds unmatched.
+        || {
+            handed_off_row(c, COPYING, "lineage_epoch").is_some_and(|epoch| epoch != "-1")
+                && copied_entries(c, COPYING) == Some(part)
+        },
+        c,
+    );
+}
+
+/// Kills `also` and the owner. Waits until [`COPYING`] says that it does not lead
+/// [`COPIED`] because it holds `part` entries of at least `all` and the owner is
+/// silent, and that [`OLD_PEER`] told it `old_peer_said`, and checks that nobody
+/// leads it, then and well past the takeover grace.
+fn assert_waits_for_the_owner(
+    c: &mut Cluster,
+    also: Option<usize>,
+    part: u64,
+    all: u64,
+    old_peer_said: &str,
+) {
+    // What it announced to the restarted node is its commit position, which lies
+    // between `all`, applied before the restart, and the end of its log now.
+    let at_most = copied_entries(c, COPIED).expect("the leader's log");
+    for id in also.into_iter().chain([COPIED]) {
+        c.kill(id);
+    }
+    let c = &*c;
+    let no_leader = || {
+        for id in (0..NODES).filter(|&id| c.members[id].child.is_some()) {
+            assert!(
+                says_it_does_not_lead_handed_off(c, id),
+                "node {id} does not answer, or leads partition {COPIED}\n{}",
+                tail(&c.all_logs())
+            );
+        }
+    };
+    let row = format!("partition={COPIED} node={COPYING} ");
+    let held = format!("{FIRST_COPY_MARK} ({part} of ");
+    let missing = format!(" log entries) and node {COPIED}, ");
+    let told = format!("node {OLD_PEER} {old_peer_said}");
+    let gives_reason = |l: &str| {
+        let others = l.split_once("; the other replicas: ").map(|(_, said)| said);
+        l.starts_with("lineage_gate=")
+            && l.contains(&row)
+            && others.is_some_and(|said| said.contains(&told))
+            && l.split_once(&held)
+                .and_then(|(_, rest)| rest.split_once(&missing))
+                .and_then(|(of, _)| of.parse().ok())
+                .is_some_and(|of: u64| (all..=at_most).contains(&of))
+    };
+    let says_why = || {
+        request(c.port(COPYING), "GET", "/debug/raft", None)
+            .is_some_and(|(_, body)| body.lines().any(gives_reason))
+    };
+    wait_for(
+        "the reason why the partial copy does not lead",
+        Duration::from_secs(90),
+        || {
+            no_leader();
+            says_why()
+        },
+        c,
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        no_leader();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(says_why());
+    assert_eq!(copied_entries(c, COPYING), Some(part));
+}
+
+/// The leader and the other follower run the old release. The upgraded
+/// follower does not lead from part of its first copy; the old leader's
+/// messages are enough for it to complete the copy, and then it may lead.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_follower_completes_its_first_copy_from_an_older_leader_before_it_leads() {
+    let Some((mut c, mut keys)) = first_copy_cluster("first-copy-old-leader", Bin::Old) else {
+        return;
+    };
+    let part = copied_entries(&c, COPIED).unwrap();
+    keys.extend(create_on_every_partition(&c, COPIED, "demo"));
+    await_caught_up(&c, "before the restart");
+    let all = applied_entries(&c, COPIED).unwrap();
+    assert!(part < all);
+
+    restart_with_part(&mut c, part);
+    // The old release takes over from any copy, so its follower is stopped too.
+    assert_waits_for_the_owner(&mut c, Some(OLD_PEER), part, all, "does not answer");
+
+    std::fs::remove_file(copy_limits(&c, COPYING)).unwrap();
+    for id in [COPIED, OLD_PEER] {
+        c.start(id, Bin::Old);
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    await_caught_up(&c, "after the older leader returned");
+    assert!(leads_handed_off(&c, COPIED));
+    assert_same_engine_states(&c, "after the first copy");
+
+    c.kill(OLD_PEER);
+    c.kill(COPIED);
+    wait_for(
+        "the follower with the complete copy to lead",
+        Duration::from_secs(90),
+        || leads_handed_off(&c, COPYING),
+        &c,
+    );
+    for id in [COPIED, OLD_PEER] {
+        c.start(id, Bin::Old);
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    await_caught_up(&c, "at the end");
+    assert_same_engine_states(&c, "at the end");
+    assert_all_active(&c, &keys);
+    c.assert_no_divergence("at the end");
+}
+
+/// The old follower holds less than the upgraded one and does not say whether
+/// it was ever complete. That is no reason to lead past the silent leader.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn an_older_peer_does_not_vouch_for_its_copy() {
+    let Some((mut c, mut keys)) = first_copy_cluster("first-copy-old-peer", Bin::New) else {
+        return;
+    };
+    // The old release has no hook, so the leader holds the entries back.
+    let shorter = copied_entries(&c, COPIED).unwrap();
+    std::fs::write(
+        copy_limits(&c, COPIED),
+        format!("{COPIED}/{OLD_PEER}:{shorter}"),
+    )
+    .unwrap();
+    keys.extend(create_on_every_partition(&c, COPIED, "demo"));
+    let part = copied_entries(&c, COPIED).unwrap();
+    keys.extend(create_on_every_partition(&c, COPIED, "demo"));
+    let all = applied_entries(&c, COPIED).unwrap();
+    assert!(shorter < part && part < all);
+
+    restart_with_part(&mut c, part);
+    assert_eq!(copied_entries(&c, OLD_PEER), Some(shorter));
+    // It decoded the old peer's report, so it is not only the silent owner that
+    // makes it wait.
+    let said = format!("holds {shorter} log entries of the same lineage, maybe only a part");
+    assert_waits_for_the_owner(&mut c, None, part, all, &said);
+    assert_eq!(copied_entries(&c, OLD_PEER), Some(shorter));
+
+    for id in [COPIED, COPYING] {
+        std::fs::remove_file(copy_limits(&c, id)).unwrap();
+    }
+    c.start(COPIED, Bin::New);
+    wait_ready(&c, COPIED);
+    wait_all_partitions_led(&c);
+    await_caught_up(&c, "after the leader returned");
+    assert!(leads_handed_off(&c, COPIED));
+    assert_same_engine_states(&c, "at the end");
+    assert_all_active(&c, &keys);
     c.assert_no_divergence("at the end");
 }
 
@@ -9621,7 +10335,7 @@ impl RaftAnswerGate {
 fn await_owners_lead(c: &Cluster) {
     wait_for(
         "every partition to be led by its owner",
-        Duration::from_secs(120),
+        c.through_elections(Duration::from_secs(120)),
         || {
             (0..c.members.len()).all(|id| {
                 raft_status(c, id)
@@ -9630,6 +10344,76 @@ fn await_owners_lead(c: &Cluster) {
         },
         c,
     );
+}
+
+/// What partition 0's leader logs once its boot registered the observer, the
+/// last entry a boot writes. The boot waits for its peers first, so this can
+/// follow the first commits by seconds.
+fn observer_added_log() -> String {
+    format!("raft: node {FIRST_LEADER} added node {OBSERVER} as a learner for partition 0")
+}
+
+/// How long a leader's log must not grow to count as idle: several of its
+/// 500 ms clock ticks, each of which proposes what is still due.
+const QUIET_LOG: Duration = Duration::from_secs(3);
+
+/// Tells when a leader's log stopped growing with every entry applied.
+#[derive(Default)]
+struct QuietLog(Option<(i128, Instant)>);
+
+impl QuietLog {
+    /// Whether the log has ended at `end`, fully applied, for [`QUIET_LOG`].
+    fn observe(&mut self, now: Instant, end: i128, applied: Option<i128>) -> bool {
+        if applied != Some(end) {
+            self.0 = None;
+            return false;
+        }
+        match self.0 {
+            Some((seen, since)) if seen == end => now.duration_since(since) >= QUIET_LOG,
+            _ => {
+                self.0 = Some((end, now));
+                false
+            }
+        }
+    }
+}
+
+/// Waits until partition 0's leader has written what it proposes by itself after
+/// a start, and `booted` holds. Members that merely agree on what they applied do
+/// not show that: the leader may just have proposed the next entry.
+fn await_idle_partition_0(c: &Cluster, booted: impl Fn() -> bool) {
+    let mut quiet = QuietLog::default();
+    wait_for(
+        "partition 0's leader to finish its start-up writes",
+        Duration::from_secs(90),
+        || {
+            let end = held_log_ends(&c.members[FIRST_LEADER].data)[0];
+            let applied = raft_status(c, FIRST_LEADER).map(|s| s[0].1);
+            quiet.observe(Instant::now(), end, applied) && booted()
+        },
+        c,
+    );
+}
+
+/// The failed run: entry 7 was still uncommitted when the answers were held,
+/// and the boot wrote entry 8 a second later.
+#[test]
+fn a_leader_is_idle_only_after_its_log_stopped_growing() {
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let mut quiet = QuietLog::default();
+    assert!(!quiet.observe(at(0), 6, Some(6)));
+    // An uncommitted entry, however long it stays.
+    assert!(!quiet.observe(at(1), 7, Some(6)));
+    assert!(!quiet.observe(at(9), 7, Some(6)));
+    // Applied: the wait starts anew, and again for the next entry.
+    assert!(!quiet.observe(at(10), 7, Some(7)));
+    assert!(!quiet.observe(at(12), 8, Some(8)));
+    assert!(!quiet.observe(at(14), 8, Some(8)));
+    // No answer from the member proves nothing.
+    assert!(!quiet.observe(at(15), 8, None));
+    assert!(!quiet.observe(at(16), 8, Some(8)));
+    assert!(quiet.observe(at(19), 8, Some(8)));
 }
 
 /// Three voters and an observer, one of which runs this build. The observer
@@ -9675,10 +10459,7 @@ impl SlowBroadcast {
             .join(",");
         // The leader repeats an unanswered append only after its deadline. No
         // follower may start an election meanwhile.
-        c.env.extend([
-            ("NANOBPMN_RAFT_ELECTION_MIN_MS", "15000"),
-            ("NANOBPMN_RAFT_ELECTION_MAX_MS", "20000"),
-        ]);
+        c.env.extend(SLOW_ELECTIONS);
         for id in 0..c.members.len() {
             c.start(id, Bin::Old);
         }
@@ -9701,7 +10482,18 @@ impl SlowBroadcast {
         let s = Self { c, gate, waiters };
         await_owners_lead(&s.c);
         s.await_deliveries("before the broadcast", |d| d == [0, 0, 0]);
+        s.await_idle_leader();
         Some(s)
+    }
+
+    /// A broadcast that finds a start-up write uncommitted when the answers are
+    /// held stays queued behind it and is never logged.
+    fn await_idle_leader(&self) {
+        let c = &self.c;
+        await_idle_partition_0(c, || {
+            c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER))
+                .contains(&observer_added_log())
+        });
     }
 
     fn broadcast(&self) -> (u16, String) {

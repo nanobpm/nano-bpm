@@ -51,15 +51,45 @@ const TRIGGER_PREFIX: &str = "nano_history_";
 /// `(sum, sign, instance, values...)`: the sum with one row added or taken out.
 const ADD_FN: &str = "nano_history_add";
 
-/// Columns that count how often the serving node's orphan sweep looked at a
-/// row. A standby runs no sweep, and the count is no history.
-const SWEEP_COLUMNS: &[(&str, &str)] = &[("process_instances", "sweep_retired")];
+/// Columns whose value depends on what the node itself did, not only on the
+/// events, each with the schema version whose release first left it out. They
+/// are no history, so two nodes may differ in them. (A base copy has the very
+/// same rows, so its check does compare them.)
+///
+/// Each node derives the plan with its own release, and a table's digest
+/// covers its column names. So a new entry needs a new schema version: a peer
+/// from before it still compares the column, and this release must as well.
+const NODE_LOCAL_COLUMNS: &[(i64, &str, &str)] = &[
+    // How often the serving node's orphan sweep looked at the row. A standby
+    // runs no sweep. Every release with a live plan leaves it out.
+    (0, "process_instances", "sweep_retired"),
+    // Journal positions for the recovery of this store. An upgrade stamps the
+    // existing rows with the cursor the node had by then, and a row restored
+    // from an old archive has none (#4554).
+    (61, "decision_instances", "event_position"),
+    (61, "sequence_flows_taken", "event_position"),
+    (61, "sequence_flows_taken", "origin_position"),
+    (61, "sequence_flow_ids_taken", "event_position"),
+    (61, "sequence_flow_ids_taken", "origin_position"),
+    // A tie-breaker each store assigns in the order it got its rows.
+    (61, "decision_instances", "decision_instance_key"),
+];
 
 /// The plan two live nodes compare: [`DigestPlan::between`] without the
-/// sweep's own bookkeeping. `None` when their schemas are incomparable.
+/// bookkeeping both releases leave out ([`NODE_LOCAL_COLUMNS`]). `None` when
+/// their schemas are incomparable.
+///
+/// The exclusions follow what each node's *release* knows
+/// ([`SchemaInfo::release_version`]), not the version stored in its file: a
+/// release rolled back after an upgrade keeps the newer stored version but
+/// still compares the columns its own list lacks (#5137).
 pub fn live_plan(a: &SchemaInfo, b: &SchemaInfo) -> Option<DigestPlan> {
     let mut plan = DigestPlan::between(a, b)?;
-    for (table, column) in SWEEP_COLUMNS {
+    let older = a.release_version.min(b.release_version);
+    for (since, table, column) in NODE_LOCAL_COLUMNS {
+        if older < *since {
+            continue;
+        }
         if let Some(columns) = plan.tables.get_mut(*table) {
             columns.remove(*column);
             plan.not_compared

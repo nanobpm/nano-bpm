@@ -1017,6 +1017,7 @@ impl PeerLink {
         partition: u64,
         leases: Vec<(u64, u64)>,
         workers: Vec<(u64, String)>,
+        activated_at: Vec<(u64, u64)>,
         sent_at: u64,
     ) -> Result<(), PeerError> {
         self.try_send_oneway(ClientFrame::LeaseDigest {
@@ -1024,6 +1025,7 @@ impl PeerLink {
             leases,
             sent_at,
             workers,
+            activated_at,
         })
     }
 
@@ -1120,6 +1122,13 @@ impl PeerLink {
     pub async fn send_pressure(&self, node: u32, load: i64) -> Result<(), PeerError> {
         self.send_oneway(ClientFrame::PressureReport { node, load })
             .await
+    }
+
+    /// Asks this peer to answer the awaited creates forwarded to it now, because
+    /// this node shuts down (#5138). The caller checks that the link supports
+    /// [`FEATURE_END_COMPLETION_WAITS`](nano_falcon_protocol::cluster_join::FEATURE_END_COMPLETION_WAITS).
+    pub async fn end_completion_waits(&self) -> Result<(), PeerError> {
+        self.send_oneway(ClientFrame::EndCompletionWaits).await
     }
 
     /// Fire-and-forget a promotion-epoch solicitation to this peer (leader-durable
@@ -2165,6 +2174,28 @@ impl PeerLink {
             operation_reference,
             lease_token,
             job_lease_token: None,
+        })
+        .await
+    }
+
+    /// Gives up an undelivered activation on the leader of the job's partition
+    /// (#4902). The caller checks that the link supports
+    /// [`FEATURE_JOB_ACTIVATION_RELEASE`](nano_falcon_protocol::cluster_join::FEATURE_JOB_ACTIVATION_RELEASE).
+    pub async fn release_job_activation(
+        &self,
+        job_key: String,
+        activation: nanobpmn_engine_core::ActivationIdentity,
+        deadline: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ReleaseJobActivation {
+                corr,
+                job_key,
+                worker: activation.worker,
+                activated_at: activation.activated_at,
+                deadline,
+                lease_token: activation.lease_token,
+            }
         })
         .await
     }
@@ -4501,12 +4532,14 @@ mod tests {
         link.out_app = out_app;
         // Fill the queue: the first frame fits, the lane is now stalled.
         assert!(
-            link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0)
+            link.send_lease_digest(0, vec![(1, 2)], Vec::new(), Vec::new(), 0)
                 .await
                 .is_ok()
         );
         let sends = async {
-            let a = link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await;
+            let a = link
+                .send_lease_digest(0, vec![(1, 2)], Vec::new(), Vec::new(), 0)
+                .await;
             let b = link.send_retirement_digest(0, vec![1]).await;
             let c = link.send_retirement_watermark(0, 1, None).await;
             (a, b, c)

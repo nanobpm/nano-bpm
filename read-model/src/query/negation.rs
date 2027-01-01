@@ -19,6 +19,7 @@ use super::ReadModelError;
 use super::compiler::{Predicate, ROWID, operand};
 use super::field::{ColumnType, Op, ResourceDecl, Value};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
+use crate::store::history::sources;
 
 /// The most matches a range-driven read may sort.
 pub const SPARSE_ROWS: u64 = 1_000;
@@ -135,6 +136,10 @@ pub(crate) fn choose(
     let rows = SPARSE_ROWS.min(steps / BUDGET_STEPS_PER_ROW);
     let mut left = (steps / 4).min(steps_for_rows(SPARSE_ROWS));
     for driver in predicates.iter().filter_map(|p| ranges(resource, p)) {
+        // A view over a history segment (ADR 0075) is read whole for each key.
+        if !sources::is_indexed(conn, resource.table) {
+            break;
+        }
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
         stmt.reset_status(rusqlite::StatementStatus::VmStep);
         let mut params = driver.params.clone();
@@ -175,6 +180,14 @@ pub(crate) struct Probe {
     pub(crate) budget_steps: u64,
 }
 
+impl Probe {
+    /// What a budget that counts every instruction pays, also those of a probe
+    /// too short for the progress handler.
+    pub(crate) fn cost(&self) -> u64 {
+        self.vm_steps.max(self.budget_steps)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +218,7 @@ mod tests {
         let opts = ReadOptions {
             budget: RowBudget(1_000_000),
             explain: false,
+            split: None,
         };
         let (p, stats) = select_page(
             c,
@@ -283,6 +297,7 @@ mod tests {
                                 ReadOptions {
                                     budget: RowBudget(10_000),
                                     explain: false,
+                                    split: None,
                                 },
                                 |_, _, _| Ok(true),
                                 |_, k| Ok(k.to_vec()),

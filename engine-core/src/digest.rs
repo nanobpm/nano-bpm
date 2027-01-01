@@ -5,7 +5,8 @@
 //!
 //! * [`full_engine_digest`] hashes the canonical snapshot encoding (ordered
 //!   collections, see `tests/canonical_snapshot_encoding.rs`) **without** the
-//!   wall-clock `now` and the node-local Raft applied record. Both sides must
+//!   wall-clock `now`, the node-local Raft applied record and the ended elements
+//!   that await projection. Both sides must
 //!   run the same release: a release that adds a field changes the encoding.
 //! * [`neutral_engine_digest`] hashes a release-neutral projection: the keys of
 //!   every instance, job, timer, incident and message subscription with their
@@ -113,10 +114,14 @@ struct DigestView<'a> {
 pub fn full_engine_digest(snapshot: &EngineSnapshot) -> Result<u128, serde_json::Error> {
     let mut hasher = ConsistencyHasher::new();
     hasher.update_u64(u64::from(DIGEST_FORMAT));
+    // Each replica drops these on its own schedule (#4957). The clone shares
+    // the collections.
+    let mut state = snapshot.state.clone();
+    state.ended_elements = Default::default();
     serde_json::to_writer(
         &mut hasher,
         &DigestView {
-            state: &snapshot.state,
+            state: &state,
             partition_id: snapshot.partition_id,
             next_local: snapshot.next_local,
             num_partitions: snapshot.num_partitions,

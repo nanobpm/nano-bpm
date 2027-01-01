@@ -1193,10 +1193,50 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
 /// a soak node, tripping the deploy disk preflight). Swept once at raft bootstrap:
 /// a dir is removed only when its embedded pid is neither this process nor a live
 /// one, so a co-located nano instance is never disturbed.
+///
+/// Logs one line for the whole sweep, whatever the number of dirs: a line for
+/// each pushed everything else out of a log's tail (#5134).
 pub fn sweep_orphaned_snapshot_dirs() {
+    let swept = sweep_orphaned_snapshot_dirs_in(&std::env::temp_dir(), |path| {
+        std::fs::remove_dir_all(path)
+    });
+    if swept.removed > 0 {
+        tracing::info!(
+            target: super::LOG_TARGET,
+            removed = swept.removed,
+            "reclaimed orphaned raft snapshot staging dirs"
+        );
+    }
+    if let Some((path, error)) = &swept.first_failure {
+        tracing::warn!(
+            target: super::LOG_TARGET,
+            failed = swept.failed,
+            ?path,
+            %error,
+            "could not reclaim every orphaned raft snapshot staging dir; \
+             path and error are those of the first"
+        );
+    }
+}
+
+/// What one [`sweep_orphaned_snapshot_dirs_in`] did.
+#[derive(Debug, Default)]
+pub(super) struct SnapshotDirSweep {
+    pub(super) removed: usize,
+    pub(super) failed: usize,
+    pub(super) first_failure: Option<(PathBuf, std::io::Error)>,
+}
+
+/// [`sweep_orphaned_snapshot_dirs`] over the directory `temp`, without logging.
+/// `remove` deletes one dir; a test injects its failures.
+pub(super) fn sweep_orphaned_snapshot_dirs_in(
+    temp: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> SnapshotDirSweep {
+    let mut swept = SnapshotDirSweep::default();
     let me = std::process::id();
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return swept;
     };
     for entry in entries.flatten() {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -1215,14 +1255,17 @@ pub fn sweep_orphaned_snapshot_dirs() {
             continue;
         }
         let path = entry.path();
-        tracing::info!(
-            target: super::LOG_TARGET,
-            ?path,
-            orphaned_pid = pid,
-            "reclaiming orphaned raft snapshot staging dir"
-        );
-        let _ = std::fs::remove_dir_all(&path);
+        match remove(&path) {
+            Ok(()) => swept.removed += 1,
+            // Another process on this host swept it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                swept.failed += 1;
+                swept.first_failure.get_or_insert((path, e));
+            }
+        }
     }
+    swept
 }
 
 /// A point-in-time snapshot builder: holds an [`EngineSnapshot`] and metadata
@@ -1278,7 +1321,7 @@ pub struct PartitionSnapshotBuilder {
     /// cache publish, before the reap — so a test can prove a competing
     /// publisher cannot publish until this one releases the lock.
     #[cfg(test)]
-    test_publish_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
+    test_publish_barrier: Option<super::halt::BuildPublishBarrier>,
 }
 
 #[cfg(test)]
@@ -1730,6 +1773,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                         (
                             Arc<Vec<Event>>,
                             Option<crate::deploy_resolution::DeploymentResolution>,
+                            Option<crate::job_error::JobErrorMeta>,
                         ),
                         nanobpmn_engine_core::EngineError,
                     >;
@@ -1944,6 +1988,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     crate::deploy_resolution::DeploymentRequestIds::of_command(
                                         &command,
                                     );
+                                // #4136: the job a thrown error settles, as
+                                // of this apply (which may drop it).
+                                let job_error = crate::job_error::JobErrorMeta::before(
+                                    journal.state(),
+                                    &command,
+                                );
                                 let outcome = journal.apply_command_attributed_at(
                                     command,
                                     now,
@@ -1970,8 +2020,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                             }
                                             _ => None,
                                         };
-                                        outcomes
-                                            .push((kind, outcome.map(|(ev, _)| (ev, resolution))))
+                                        outcomes.push((
+                                            kind,
+                                            outcome.map(|(ev, _)| (ev, resolution, job_error)),
+                                        ))
                                     }
                                 }
                             }
@@ -2018,12 +2070,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     // broadcast reaps it once it is projected.
                     for outcome in outcomes {
                         match outcome {
-                            (_, Ok((events, deployment))) => {
+                            (_, Ok((events, deployment, job_error))) => {
                                 items.push(ReplicatedItem {
                                     events,
                                     error: None,
                                     error_title: None,
                                     deployment,
+                                    job_error,
                                 });
                             }
                             // A rejected command produced no events; the log entry is
@@ -2131,7 +2184,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             #[cfg(test)]
             test_writer_barrier: None,
             #[cfg(test)]
-            test_publish_barrier: None,
+            test_publish_barrier: self.halt.take_build_publish_barrier(),
         }
     }
 

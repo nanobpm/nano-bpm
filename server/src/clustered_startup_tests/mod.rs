@@ -1,6 +1,9 @@
 use super::*;
 use crate::mark_origin::MarkOrigin;
 use crate::rest::{
+    DEPLOY_RECEIVE_TASK_UNAVAILABLE, check_replication_event_sizes, deploy_error_status,
+};
+use crate::rest::{
     EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
     parse_host_port, parse_stale_exporting_revision, unix_millis_now,
 };
@@ -23,7 +26,7 @@ mod mixed_version_active_read_rf3;
 mod observer_rf3;
 mod received_progress_rf3;
 mod resource_deletion_fence_rf3;
-mod rf3_harness;
+pub(super) mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
@@ -43,7 +46,7 @@ const LEADER_SHIP_POLL_ITERS: usize = 1500;
 
 /// Deploys the demo process and creates one parked instance on `journal`,
 /// returning the new instance's key. Mirrors the storage crate's helper.
-fn deploy_and_create(journal: &mut Journal) -> Key {
+pub(crate) fn deploy_and_create(journal: &mut Journal) -> Key {
     let demo = ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -4273,7 +4276,10 @@ async fn fence_all_journals(node: &ServerImpl) {
 async fn engine_fingerprint(node: &ServerImpl) -> Vec<String> {
     let mut out = Vec::new();
     for h in node.engine.all() {
-        out.push(h.with(|j| format!("{:?}", j.engine_snapshot())).await);
+        out.push(
+            h.with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+                .await,
+        );
     }
     out
 }
@@ -4351,13 +4357,17 @@ async fn fenced_sibling_refuses_replicated_deployment_install() {
             j.abort_raft_entry();
         })
         .await;
-    let before = sibling.with(|j| format!("{:?}", j.engine_snapshot())).await;
+    let before = sibling
+        .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+        .await;
     let outcome = node1
         .install_replicated_deployment(demo_deployment_events().await, None)
         .await;
     assert!(matches!(outcome, Err((503, _))), "{outcome:?}");
     assert_eq!(
-        sibling.with(|j| format!("{:?}", j.engine_snapshot())).await,
+        sibling
+            .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+            .await,
         before
     );
 }
@@ -4435,7 +4445,7 @@ async fn raft_tick_with_empty_registry_journals_nothing() {
                         assert!(activated_jobs(j) > 0, "seed leased a job");
                         assert!(!j.engine().message_correlation_ack_required());
                         assert!(!j.engine().message_correlation_ack_v2_required());
-                        format!("{:?}", j.engine_snapshot())
+                        format!("{:?}", replicated_part(j.engine_snapshot()))
                     })
                     .await,
                 );
@@ -5245,7 +5255,10 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
 /// serves both the public client `/falcon` channel and the intra-cluster
 /// `/cluster` channel (secret disabled) on one listener, so peer uplinks —
 /// which now dial `/cluster` — reach it exactly as in a real cluster.
-fn peer_facing_app(server: ServerImpl, registry: std::sync::Arc<falcon::Registry>) -> axum::Router {
+pub(crate) fn peer_facing_app(
+    server: ServerImpl,
+    registry: std::sync::Arc<falcon::Registry>,
+) -> axum::Router {
     falcon::router(server.clone(), registry.clone())
         .merge(falcon::cluster_router(server, registry, None))
 }
@@ -10428,6 +10441,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("START_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a start-only search skips the over-budget process-event reads"
@@ -10438,6 +10452,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("PROCESS_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_err(),
         "a process-event search reads the over-budget source"
@@ -10453,6 +10468,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&correlated_only),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a correlated-only search skips the over-budget open read"
@@ -10533,7 +10549,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         ..models::MessageSubscriptionFilter::new()
     };
     let matched = server
-        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude)
+        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude, false)
         .unwrap_or_else(|_| panic!("the statistics read must not reject a 999-value filter"));
     assert_eq!(
         matched.iter().filter(|e| !e.is_start_event).count(),
@@ -10541,7 +10557,12 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         "the in-memory matcher still applies the whole filter"
     );
     assert!(matches!(
-        server.matched_message_subscriptions_within(Some(&wide), SubscriptionHistory::Exclude, 100),
+        server.matched_message_subscriptions_within(
+            Some(&wide),
+            SubscriptionHistory::Exclude,
+            100,
+            false
+        ),
         Err(crate::search::message_subscriptions::NarrowFilter::TooManyValues(_))
     ));
 
@@ -16104,7 +16125,7 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         .activate_from_peer(0, "demo-work", "w", 10, 60_000, None, false)
         .await;
     assert_eq!(pulled.len(), 1, "node 1 pulls the peer's parked job");
-    let job_key: u64 = pulled[0].job_key.0.parse().expect("numeric job key");
+    let job_key: u64 = pulled[0].job.job_key.0.parse().expect("numeric job key");
     let p = nanobpmn_engine_core::partition_of(job_key);
     assert!(
         p == 0 || p == 2,
@@ -18681,6 +18702,15 @@ async fn raft_job_completion_converges(
     }
 }
 
+/// The part of a snapshot every replica agrees on: each drops the ended
+/// elements (#4957) once it hears they are projected, on its own schedule.
+fn replicated_part(
+    mut snapshot: nanobpmn_engine_core::EngineSnapshot,
+) -> nanobpmn_engine_core::EngineSnapshot {
+    snapshot.state.ended_elements = Default::default();
+    snapshot
+}
+
 /// #1954 review: a resource deletion reaches every other partition only
 /// through that partition's own Raft log. A follower of partition 1 that
 /// is DOWN while partition 1 commits a `CreateInstance` of the definition
@@ -18876,6 +18906,7 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
 
     // Replicas keep the ended instance until its owner (node 1) reports it
     // projected (#4517); the retirement round then reaps it on all of them.
+    // So it does with the ended elements they kept for a snapshot (#4957).
     let mut resident = usize::MAX;
     for _ in 0..500 {
         nodes[1].run_retirement_digest().await;
@@ -18884,7 +18915,10 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
             resident += node
                 .engine_handle_for(1)
                 .expect("RF3 hosts p1 everywhere")
-                .with(|j| j.engine().state().instances.len())
+                .with(|j| {
+                    let state = j.engine().state();
+                    state.instances.len() + state.ended_elements.len()
+                })
                 .await;
         }
         if resident == 0 {
@@ -18914,7 +18948,8 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
                 (
                     state.deleted_resources.contains_key(&definition)
                         && state.process_by_key(definition).is_none(),
-                    serde_json::to_vec(&j.engine().snapshot()).expect("snapshot encodes"),
+                    serde_json::to_vec(&replicated_part(j.engine().snapshot()))
+                        .expect("snapshot encodes"),
                 )
             })
             .await;
@@ -19203,7 +19238,7 @@ async fn boot_rf3_intake_cluster_cfg2(
 /// `activation` pins the activation-replication policy on every node (the
 /// env reader can't be used under parallel tests), and `extra` deploys
 /// additional processes alongside `intake`/`auto`.
-async fn boot_rf3_intake_cluster_with(
+pub(super) async fn boot_rf3_intake_cluster_with(
     digest: bool,
     leader_durable: bool,
     activation: Option<ActivationPolicy>,
@@ -19406,11 +19441,15 @@ async fn boot_rf3_intake_cluster_inner(
             axum::serve(listener, app).await.ok();
         }));
     }
-    tokio::join!(
-        node0.raft_bootstrap(),
-        node1.raft_bootstrap(),
-        node2.raft_bootstrap()
-    );
+    // In tasks of their own: the first dial of a peer is deep, and on top of a
+    // test's own frames it overflows the stack in a debug build.
+    let boots = [&node0, &node1, &node2].map(|node| {
+        let node = node.clone();
+        tokio::spawn(async move { node.raft_bootstrap().await })
+    });
+    for boot in boots {
+        boot.await.expect("a node boots");
+    }
 
     // Every partition must have an elected leader before creates fan out
     // round-robin across all three; otherwise a create routed to a partition
@@ -20550,14 +20589,24 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
 /// until the next transfer of `p` or a `rf3_harness::cut` (#4549). A test that
 /// fails the leader any other way must turn their elections back on first.
 pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
-    rf3_transfer_leadership_polling(nodes, p, to, std::time::Duration::from_millis(20)).await;
+    transfer_leadership_among(&nodes, p, to).await;
 }
+
+/// [`rf3_transfer_leadership`] for a group of any size: `members` are all the
+/// members of partition `p`, and `to` is the node id of one of them.
+pub(super) async fn transfer_leadership_among(members: &[&ServerImpl], p: u64, to: usize) {
+    transfer_leadership_polling(members, p, to, std::time::Duration::from_millis(20)).await;
+}
+
+/// The id of a member's last log entry. Voters compare these ids whole, the
+/// term first, so the longest log is not always the most up to date one.
+type Rf3LastLog = Option<openraft::LogId<u64>>;
 
 /// Whether the transfer target should call an election now (#3055).
 ///
 /// Only a FOLLOWER whose log is at least every replica's may campaign:
 /// - re-electing a CANDIDATE bumps its term and abandons the vote in flight;
-/// - a LAGGING target can never win a vote (every peer holds a longer log),
+/// - a LAGGING target can never win a vote (every peer holds a newer log),
 ///   yet each election still raises its term, deposing whichever peer leads
 ///   — the only node that could replicate the missing entries to it. A poll
 ///   faster than an election timeout then runs the target's term away from
@@ -20566,10 +20615,45 @@ pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to:
 ///   runner).
 fn rf3_should_campaign(
     state: openraft::ServerState,
-    last_log: Option<u64>,
-    max_peer_last_log: Option<u64>,
+    last_log: Rf3LastLog,
+    max_peer_last_log: Rf3LastLog,
 ) -> bool {
     state == openraft::ServerState::Follower && last_log >= max_peer_last_log
+}
+
+/// The one member whose election timer runs during a transfer: the target, or
+/// the member with the most up-to-date log while the target lags behind it.
+///
+/// A lagging target can win no vote. If the group has no leader either, only
+/// another member's election gives it one that sends the target what it misses.
+fn rf3_campaigner(target_at: usize, last_logs: &[Rf3LastLog]) -> usize {
+    let mut campaigner = target_at;
+    for (i, last_log) in last_logs.iter().enumerate() {
+        if *last_log > last_logs[campaigner] {
+            campaigner = i;
+        }
+    }
+    campaigner
+}
+
+fn rf3_last_log(term: u64, index: u64) -> Rf3LastLog {
+    Some(openraft::LogId::new(
+        openraft::CommittedLeaderId::new(term, 0),
+        index,
+    ))
+}
+
+#[test]
+fn rf3_campaigner_is_the_target_unless_it_lags() {
+    let at = |index| rf3_last_log(1, index);
+    assert_eq!(rf3_campaigner(1, &[at(6), at(6), at(5)]), 1);
+    assert_eq!(rf3_campaigner(1, &[None, None, None]), 1);
+    assert_eq!(rf3_campaigner(1, &[at(6), at(5), at(7)]), 2);
+    assert_eq!(rf3_campaigner(1, &[at(6), None, at(6)]), 0);
+    // A longer suffix from an older term is not more up to date.
+    let (newer, longer) = (rf3_last_log(2, 9), rf3_last_log(1, 10));
+    assert_eq!(rf3_campaigner(1, &[newer, newer, longer]), 1);
+    assert_eq!(rf3_campaigner(2, &[newer, newer, longer]), 0);
 }
 
 /// Whether an earlier election trigger is still unacknowledged (#3055).
@@ -20601,28 +20685,38 @@ fn rf3_trigger_outstanding_until_the_core_acknowledges_it() {
 #[test]
 fn rf3_should_campaign_only_as_an_up_to_date_follower() {
     use openraft::ServerState as S;
-    assert!(rf3_should_campaign(S::Follower, Some(7), Some(7)));
+    let at = |index| rf3_last_log(1, index);
+    assert!(rf3_should_campaign(S::Follower, at(7), at(7)));
     assert!(rf3_should_campaign(S::Follower, None, None));
-    assert!(!rf3_should_campaign(S::Follower, Some(6), Some(7)));
-    assert!(!rf3_should_campaign(S::Follower, None, Some(1)));
-    assert!(!rf3_should_campaign(S::Candidate, Some(7), Some(7)));
-    assert!(!rf3_should_campaign(S::Leader, Some(7), Some(7)));
-    assert!(!rf3_should_campaign(S::Learner, Some(7), Some(7)));
+    assert!(!rf3_should_campaign(S::Follower, at(6), at(7)));
+    assert!(!rf3_should_campaign(S::Follower, None, at(1)));
+    assert!(!rf3_should_campaign(S::Candidate, at(7), at(7)));
+    assert!(!rf3_should_campaign(S::Leader, at(7), at(7)));
+    assert!(!rf3_should_campaign(S::Learner, at(7), at(7)));
+    // A longer suffix from an older term is not more up to date.
+    let (newer, longer) = (rf3_last_log(2, 9), rf3_last_log(1, 10));
+    assert!(rf3_should_campaign(S::Follower, newer, newer.max(longer)));
+    assert!(!rf3_should_campaign(S::Follower, longer, newer.max(longer)));
 }
 
-/// [`rf3_transfer_leadership`] with an explicit poll interval.
-async fn rf3_transfer_leadership_polling(
-    nodes: [&ServerImpl; 3],
+/// [`transfer_leadership_among`] with an explicit poll interval.
+async fn transfer_leadership_polling(
+    members: &[&ServerImpl],
     p: u64,
     to: usize,
     poll: std::time::Duration,
 ) {
+    let target_at = members
+        .iter()
+        .position(|n| rf3_harness::node_id(n) as usize == to)
+        .expect("the target is a member");
     let metrics_of = |n: &ServerImpl| {
         n.raft_registry()
             .get(p)
             .map(|part| part.raft.metrics().borrow().clone())
     };
-    // Only the target may campaign while leadership moves. A follower's
+    // Only the target may campaign while leadership moves, or, while it lags,
+    // the member that can bring it up to date (`rf3_campaigner`). A follower's
     // triggered election is always refused while its peers hold the
     // incumbent's leader lease; it still deposes the incumbent, and the
     // deposed incumbent's own election timer then races the target's. Left
@@ -20631,20 +20725,24 @@ async fn rf3_transfer_leadership_polling(
     // misses heartbeats, and a peer's timer would then depose it between two
     // of the caller's assertions. The target itself may have been held back
     // by an earlier transfer. `rf3_harness::cut` lifts the hold.
-    for (i, n) in nodes.iter().enumerate() {
-        if let Some(part) = n.raft_registry().get(p) {
-            part.raft.runtime_config().elect(i == to);
+    let only_elect = |campaigner: usize| {
+        for (i, n) in members.iter().enumerate() {
+            if let Some(part) = n.raft_registry().get(p) {
+                part.raft.runtime_config().elect(i == campaigner);
+            }
         }
-    }
+    };
+    only_elect(target_at);
     // The term and time of the last unacknowledged election trigger.
     let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        let views: Vec<_> = nodes.iter().map(|n| metrics_of(n)).collect();
+        let views: Vec<_> = members.iter().map(|n| metrics_of(n)).collect();
         if views
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
+            only_elect(target_at);
             // The views alone do not prove a settled leader (#4766): an
             // election triggered from a stale view may still be queued in the
             // target's core, and running it deposes the target. The core
@@ -20653,7 +20751,7 @@ async fn rf3_transfer_leadership_polling(
             // may also have started an election just before it was held back
             // (#5077), so each peer's core must still vote for the target too.
             let mut led_term = None;
-            for (i, n) in nodes.iter().enumerate() {
+            for (i, n) in members.iter().enumerate() {
                 let part = n.raft_registry().get(p).expect("every member hosts it");
                 let vote = part
                     .raft
@@ -20665,7 +20763,7 @@ async fn rf3_transfer_leadership_polling(
                 let term = vote.leader_id().term;
                 let for_target = vote.is_committed() && vote.leader_id().node_id == to as u64;
                 let holds = for_target
-                    && if i == to {
+                    && if i == target_at {
                         state == openraft::ServerState::Leader
                     } else {
                         led_term.is_none_or(|led| led == term)
@@ -20686,19 +20784,26 @@ async fn rf3_transfer_leadership_polling(
             tokio::time::sleep(poll).await;
             continue;
         }
-        let max_peer_last_log = views
+        // The core publishes these before the metrics, so they are at least as
+        // recent as `views`.
+        let last_logs: Vec<Rf3LastLog> = members
             .iter()
-            .filter_map(|m| m.as_ref().and_then(|m| m.last_log_index))
-            .max();
-        if let Some(Some(target)) = views.get(to)
+            .map(|n| {
+                let part = n.raft_registry().get(p)?;
+                part.raft.data_metrics().borrow().last_log
+            })
+            .collect();
+        let max_peer_last_log = last_logs.iter().copied().max().flatten();
+        only_elect(rf3_campaigner(target_at, &last_logs));
+        if let Some(Some(target)) = views.get(target_at)
             && target.current_leader != Some(to as u64)
             && !rf3_trigger_outstanding(
                 pending.map(|(t, _)| t),
                 target.current_term,
                 pending.is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(2)),
             )
-            && rf3_should_campaign(target.state, target.last_log_index, max_peer_last_log)
-            && let Some(part) = nodes[to].raft_registry().get(p)
+            && rf3_should_campaign(target.state, last_logs[target_at], max_peer_last_log)
+            && let Some(part) = members[target_at].raft_registry().get(p)
         {
             pending = Some((target.current_term, std::time::Instant::now()));
             part.raft.trigger().elect().await.ok();
@@ -20706,7 +20811,7 @@ async fn rf3_transfer_leadership_polling(
         tokio::time::sleep(poll).await;
         tokio::task::yield_now().await;
     }
-    let views: Vec<String> = nodes
+    let views: Vec<String> = members
         .iter()
         .map(|n| match metrics_of(n) {
             Some(m) => format!(
@@ -20727,8 +20832,8 @@ async fn rf3_transfer_leadership_polling(
 async fn rf3_transfer_leadership_converges_under_a_tight_poll() {
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
     let nodes = [&node0, &node1, &node2];
-    rf3_transfer_leadership_polling(nodes, 0, 1, std::time::Duration::ZERO).await;
-    rf3_transfer_leadership_polling(nodes, 0, 2, std::time::Duration::ZERO).await;
+    transfer_leadership_polling(&nodes, 0, 1, std::time::Duration::ZERO).await;
+    transfer_leadership_polling(&nodes, 0, 2, std::time::Duration::ZERO).await;
     for node in nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -23134,17 +23239,24 @@ async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
     }
     assert_eq!(node0.voter_stores_current().await, Ok(()));
     // A replica that changed while the read waited: the applied position came
-    // from another engine or another log than the one the store follows.
-    let retired: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
-        node.raft.remove_for_test(0);
+    // from another engine or another log than the one the store follows. Only
+    // partition 0's own proof changes its replica: another partition's can end
+    // while partition 0 is still in its fence, which then refuses instead.
+    type Replace = Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
+    let retired: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.raft.remove_for_test(p);
+        }
     });
-    let promoted: Arc<dyn Fn(&ServerImpl) + Send + Sync> = Arc::new(|node: &ServerImpl| {
-        node.promotion_epoch
-            .lock()
-            .expect("not poisoned")
-            .entry(0)
-            .or_insert((0, 0))
-            .0 += 1;
+    let promoted: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.promotion_epoch
+                .lock()
+                .expect("not poisoned")
+                .entry(p)
+                .or_insert((0, 0))
+                .0 += 1;
+        }
     });
     for replace in [promoted, retired] {
         let refused = voter_read::VOTER_READ_BEFORE_RECHECK
@@ -26986,9 +27098,14 @@ async fn rest_job_statistics_is_incomplete_across_restart_boundary() {
 #[test]
 fn job_error_log_eviction_marks_incomplete() {
     let s = JobStatisticsState::with_limits(0, 1);
-    s.record_error("t".into(), None, "E".into(), "m".into(), 5);
+    let meta = || JobErrorMeta {
+        job_type: "t".into(),
+        worker: None,
+        process_id: None,
+    };
+    s.record_error(meta(), "E".into(), "m".into(), 5);
     assert!(!s.errors_incomplete(0));
-    s.record_error("t".into(), None, "E".into(), "m".into(), 9);
+    s.record_error(meta(), "E".into(), "m".into(), 9);
     assert!(s.errors_incomplete(5));
     assert!(!s.errors_incomplete(6));
     assert!(!s.metrics_incomplete(0), "metrics log is independent");

@@ -1,4 +1,9 @@
+use nano_falcon_protocol::{DefinitionSelection, DefinitionSuspensionOutcome};
+
 use super::*;
+use crate::rest::{
+    DEPLOY_OWNERS_SATURATED, deploy_error_status, deploy_problem, forward_deploy_response,
+};
 
 /// A single node owning ALL 4 partitions (num_nodes = 1), so every partition
 /// is local and the host pump can route subscription open/correlate across

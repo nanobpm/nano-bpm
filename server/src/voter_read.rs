@@ -40,8 +40,10 @@ const OWNED_POLL: Duration = Duration::from_millis(5);
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Runs in [`ServerImpl::voter_read_is_current`] after the wait.
-    pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl) + Send + Sync>;
+    /// Runs in [`ServerImpl::voter_read_is_current`] after the wait, with the
+    /// partition being proven. The proofs of one read run concurrently, so a
+    /// hook that changes another partition races that partition's fence.
+    pub(crate) static VOTER_READ_BEFORE_RECHECK: Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
 }
 
 #[cfg(test)]
@@ -90,9 +92,8 @@ impl Requirements {
         } else if !self.on_disk {
             "a data directory (NANOBPMN_DATA_DIR): a store in memory cannot be copied between nodes"
         } else if !self.split_off {
-            // Searches do not read the history files yet (#4594), and each
-            // node moves instances at its own pace: voters would answer the
-            // same search differently.
+            // Each node moves instances at its own pace, and a store copied
+            // between voters does not bring its history files along.
             "separate history files to be off (NANOBPMN_HISTORY_SPLIT)"
         } else {
             return Ok(());
@@ -979,7 +980,7 @@ impl ServerImpl {
             tokio::task::spawn_blocking(move || shard.wait_covers(applied, timeout)).await;
         #[cfg(test)]
         if let Ok(replace) = VOTER_READ_BEFORE_RECHECK.try_with(Clone::clone) {
-            replace(self);
+            replace(self, p);
         }
         match covered {
             Ok(true) if !self.is_fenced_member(&member, p, lineage) => Err(format!(

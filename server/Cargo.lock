@@ -1751,6 +1751,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -1818,6 +1819,9 @@ dependencies = [
 [[package]]
 name = "nano-version-stamp"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "nanobpm-console-api"
@@ -1993,6 +1997,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-wasm-rs",
+ "tokio",
  "tracing",
  "windows-sys 0.61.2",
 ]

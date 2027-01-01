@@ -97,7 +97,7 @@ fn wait_seen(c: &Cluster, what: &str, keys: &[u64], processes: &[&str]) {
             &format!("{what}: node {id} to hold {keys:?}"),
             Duration::from_secs(60),
             || {
-                c.held_instances(id)
+                c.held_instances(id, keys)
                     .is_some_and(|held| keys.iter().all(|k| held.contains(k)))
             },
         );
@@ -655,7 +655,7 @@ fn every_node_answers_an_await_as_the_preferred_leader_does() {
             c.stop(2);
             c.start(2);
             wait_for("node 2 to listen", Duration::from_secs(60), || {
-                c.held_instances(2).is_some()
+                c.raft_field(2, "applied").is_some()
             });
         }),
     ];

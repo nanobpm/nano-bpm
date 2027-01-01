@@ -6,10 +6,14 @@
 
 mod batch_operations;
 mod cluster_admin;
+mod decisions;
 mod elements;
 mod incidents;
 mod jobs;
 mod messaging;
+mod process_definitions;
+mod resources;
+mod user_tasks;
 
 #[cfg(test)]
 pub(crate) use cluster_admin::{
@@ -23,7 +27,17 @@ pub(crate) use cluster_admin::{
 pub(crate) use incidents::java_string_hash;
 pub(crate) use jobs::JobChanges;
 #[cfg(test)]
+pub(crate) use jobs::{BEFORE_LOCK_END, BEFORE_PROJECTION, JobPark};
+#[cfg(test)]
 pub(crate) use messaging::conditional_start_instances;
+#[cfg(test)]
+pub(crate) use process_definitions::select_definition_versions;
+#[cfg(test)]
+pub(crate) use resources::{
+    DEPLOY_MODEL_CAPABILITY_UNAVAILABLE, DEPLOY_OWNERS_SATURATED, DEPLOY_RECEIVE_TASK_UNAVAILABLE,
+    check_replication_event_sizes, deploy_error_status, deploy_error_title, deploy_problem,
+    forward_deploy_response, tests::eventually,
+};
 
 #[cfg(test)]
 mod tests;
@@ -35,8 +49,15 @@ mod tests;
 pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
     ("batch_operations.rs", include_str!("batch_operations.rs")),
     ("cluster_admin.rs", include_str!("cluster_admin.rs")),
+    ("decisions.rs", include_str!("decisions.rs")),
     ("elements.rs", include_str!("elements.rs")),
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
     ("messaging.rs", include_str!("messaging.rs")),
+    (
+        "process_definitions.rs",
+        include_str!("process_definitions.rs"),
+    ),
+    ("resources.rs", include_str!("resources.rs")),
+    ("user_tasks.rs", include_str!("user_tasks.rs")),
 ];

@@ -29,7 +29,10 @@ mod mover;
 pub(super) mod projection;
 pub(super) mod recovery;
 pub use recovery::ReplayEnd;
+pub mod ranges;
 mod retention;
+pub(crate) mod shadow;
+pub(crate) mod sources;
 pub mod split;
 pub mod sqlite;
 #[cfg(test)]
@@ -368,6 +371,11 @@ pub trait HistoryStore: Send + Sync {
     /// released them, and they must be gone before a later number is committed.
     fn discard_unreleased(&self, id: u64, committed_seq: u64) -> Result<(), HistoryError>;
 
+    /// A connection to segment `id` with every history table in it, for the
+    /// queries that run on each store (see [`sources`]). They are SQL, so a
+    /// history that is not SQLite offers them its rows in one.
+    fn open_source(&self, id: u64) -> Result<rusqlite::Connection, HistoryError>;
+
     /// Creates segment `id`. The caller lists it before it hands off to it.
     fn create_segment(&self, id: u64, now_ms: i64) -> Result<(), HistoryError>;
 
@@ -444,6 +452,8 @@ pub enum HistoryError {
     Blocked(String),
     /// There is no disk space for it (L4).
     NoRoom,
+    /// The step budget of the read is spent.
+    Interrupted,
     /// The database failed.
     Database(String),
 }
@@ -467,6 +477,7 @@ impl fmt::Display for HistoryError {
             ),
             Self::Blocked(why) => write!(f, "{why}"),
             Self::NoRoom => write!(f, "not enough disk space to move history"),
+            Self::Interrupted => write!(f, "the read of the history was cut short"),
             Self::Database(e) => write!(f, "history database error: {e}"),
         }
     }
@@ -476,13 +487,19 @@ impl std::error::Error for HistoryError {}
 
 impl From<rusqlite::Error> for HistoryError {
     fn from(e: rusqlite::Error) -> Self {
-        Self::Database(e.to_string())
+        match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::OperationInterrupted) => Self::Interrupted,
+            _ => Self::Database(e.to_string()),
+        }
     }
 }
 
 impl From<HistoryError> for rusqlite::Error {
     /// For the projection's `rusqlite::Result` signatures.
     fn from(e: HistoryError) -> Self {
-        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+        match e {
+            HistoryError::Interrupted => crate::query::step_budget::interrupt(),
+            e => rusqlite::Error::ToSqlConversionFailure(Box::new(e)),
+        }
     }
 }

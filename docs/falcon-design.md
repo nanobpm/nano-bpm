@@ -86,7 +86,15 @@ SSE is one-directional, so credits and acks need a back-channel. Two options:
 - **Replenish:** option B → `credits += n` on control POST; option A → `credits += 1` on
   completion of a pushed job.
 - **Disconnect / death:** `tx` closed or heartbeat stale → remove from registry, drop credits.
-  Jobs already pushed-but-not-completed are **not** specially handled — their engine lease
+  A job activated for the stream but never written to its socket (the push was refused, or the
+  writer stopped with the job still queued) is given up at once: the gateway ends its lock on the
+  partition's leader and the next expiry tick offers it to another worker (#4902). The leader does
+  so only while that same activation (worker, activation time, lease token) still holds the job; a new
+  leader first applies its predecessor's committed entries. It ends a leader-local lock in memory only, never through the log.
+  While the partition has no reachable leader, the gateway keeps the release and tries it again (at most 1 s apart) until a
+  leader confirms it or the lock has timed out (#4970). That is safe with and without a lease token, since the whole activation
+  is compared. A kept release is lost if the gateway stops; the job then waits for its lock timeout.
+  Jobs already written-but-not-completed, and the one whose write was cut off, are **not** specially handled — their engine lease
   `deadline` expires via `expire_jobs`, returning them to the activatable pool (state.rs:472).
   The existing lease *is* the at-least-once guarantee; no distributed ack protocol needed.
 

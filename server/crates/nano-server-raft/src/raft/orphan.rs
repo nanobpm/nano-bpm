@@ -127,7 +127,7 @@ pub(super) async fn propose_orphan(
     };
     // No caller operationReference for an internal quarantine proposal (#1556).
     let failure = match batcher
-        .submit(command, orphan_now_millis(), None, None)
+        .submit(command, orphan_now_millis(), None, None, None)
         .await
     {
         Ok(item) => item

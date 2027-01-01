@@ -154,6 +154,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/InstancePage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
 
   /process-definitions:
     get:

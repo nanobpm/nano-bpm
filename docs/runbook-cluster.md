@@ -251,7 +251,8 @@ retention and `NANOBPMN_HISTORY_SPLIT` are off, history is in the local SQLite r
 disk on every node: see [the measurement](perf/voter-read-model-cost.md).
 
 **What changes.** Any node answers a `/v2` search, statistic or read by key for
-all partitions, from its own stores or through another node whose stores are
+all partitions, and so do the console's lists of instances and processes, its
+instance view and the MCP read tools, from its own stores or through another node whose stores are
 complete. Before each read the node checks with the leaders that its stores
 have caught up. Every such read needs the stores of all partitions on one node:
 parent instances can be on any partition, and a definition is in every store. If no reachable node can
@@ -259,8 +260,9 @@ answer completely, the read gets HTTP 503, never a shorter result. Audit log
 reads work as without the setting, because a refused command is recorded only
 on the node that refused it. Job statistics (`/v2/jobs/statistics/...`) also work
 as without the setting: each node counts only the completed and failed jobs and the
-errors it handled itself, in memory. The console and the MCP tools still read the owner
-only (https://github.com/nanobpm/nano-bpm/issues/4808).
+errors it handled itself, in memory. The console's metrics and traces are about the
+node that was asked in the same way. An MCP tool that cannot be answered completely
+returns an error result with status 503.
 
 **Turn it on** one node at a time, as in a [rolling upgrade](#rolling-upgrade).
 The stores fill in the background, each from a node that is already switched and
@@ -730,6 +732,8 @@ say how far the copy got and which node to start:
 lineage_gate=declined partition=1 node=0 reason="this node's first copy of it is not complete (120 of 4500 log entries) and node 1, which may hold the rest, does not answer; ..."
 ```
 
+The end of that reason lists what each other replica said it holds.
+
 If two nodes wait, one can name the other because that one holds more: follow the one
 that says `first copy`. If the leader never returns, the most that is left is the part
 that node holds, **in memory: restarting it drops that part**. So do not restart it.
@@ -752,7 +756,13 @@ upgrade, a node still on an older release can take over with an incomplete copy,
 the nodes catch up before you stop the next one.
 
 **These options give up whatever only the missing node held.** If that node returns
-with its disk after an override, it follows, and its own copy is kept as described below.
+with its disk after either one, it follows, and its own copy is kept as described below,
+so you do not have to copy its directory first. This needs a release with that fix on
+every replica of the partition: an older one may delete the copy.
+
+A returning node also keeps its copy when the current leader cannot say whether data
+was given up, for example because it does not answer at that moment or runs an older
+release. Such a copy may hold nothing that is missing: compare it, then delete it.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.

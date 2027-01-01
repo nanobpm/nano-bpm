@@ -99,10 +99,7 @@ impl Engine {
         self.state
             .jobs
             .values()
-            .filter(|j| {
-                j.state == state::JobState::Activated
-                    && !self.job_requires_durable_activation(j.key)
-            })
+            .filter(|j| j.state == state::JobState::Activated && !j.has_replicated_lock())
             .filter_map(|j| j.deadline.map(|d| (j.key, d)))
             .collect()
     }
@@ -609,10 +606,21 @@ impl Engine {
             .collect()
     }
 
+    /// When each soft lease this engine holds was activated, broadcast in the
+    /// lease digest so a promoted leader can still tell that activation from a
+    /// later one (#4902, [`Self::activation_hold`]).
+    pub fn activated_lease_instants(&self) -> Vec<(Key, u64)> {
+        self.activated_leases()
+            .into_iter()
+            .filter_map(|(key, _)| Some((key, self.state.jobs.get(&key)?.activated_at?)))
+            .collect()
+    }
+
     /// Recovers a soft activation lease from a digest: if `job_key` is currently
     /// [`state::JobState::Created`], requires no durable activation, and `deadline` is still in the future, marks
     /// it [`state::JobState::Activated`] until `deadline` under the digest's
-    /// `worker` (or a non-attributable sentinel when the digest has none).
+    /// `worker` (or a non-attributable sentinel when the digest has none), with
+    /// the original `activated_at` when the digest has it.
     /// Returns `true` if a lease was set.
     ///
     /// This is a pure leader-local soft-state mutation — it emits and journals
@@ -628,6 +636,7 @@ impl Engine {
         job_key: Key,
         deadline: u64,
         worker: Option<&str>,
+        activated_at: Option<u64>,
         now: u64,
     ) -> bool {
         if self.job_requires_durable_activation(job_key) {
@@ -647,12 +656,58 @@ impl Engine {
                         .to_string(),
                 );
                 job.deadline = Some(deadline);
+                job.activated_at = activated_at;
                 job.activated = true;
                 self.state.activated_jobs.insert(job_key);
                 return true;
             }
         }
         false
+    }
+
+    /// Whether `job_key` is still locked by exactly `activation`, and if so how
+    /// that lock has to be ended (#4902). A lock that expired, was settled or
+    /// was taken by a later activation is [`ActivationHold::Gone`].
+    pub fn activation_hold(&self, job_key: Key, activation: &ActivationIdentity) -> ActivationHold {
+        let held = self.state.jobs.get(&job_key).filter(|job| {
+            job.state == state::JobState::Activated
+                && job.activated_at == Some(activation.activated_at)
+                && job.lease_token.as_deref().filter(|t| !t.is_empty())
+                    == activation.lease_token.as_deref().filter(|t| !t.is_empty())
+                // A lock restored from a digest without a worker has none to compare.
+                && job
+                    .attribution_worker()
+                    .is_none_or(|worker| worker == activation.worker)
+        });
+        // The lock itself decides, not the model: a soft lock stays soft when its
+        // job is migrated onto an element that requires durable activation.
+        match held {
+            None => ActivationHold::Gone,
+            Some(job) if job.has_replicated_lock() => ActivationHold::Durable,
+            Some(_) => ActivationHold::Soft,
+        }
+    }
+
+    /// Ends the leader-local lock `activation` holds on `job_key` at `now`; the
+    /// next expiry tick makes the job available. Returns whether it did.
+    ///
+    /// Like [`Self::recover_lease`] this only touches soft state and emits
+    /// nothing: no replica but this one knows the lock. A durable lock is left
+    /// alone, because it must be ended through the log.
+    pub fn end_soft_activation(
+        &mut self,
+        job_key: Key,
+        activation: &ActivationIdentity,
+        now: u64,
+    ) -> bool {
+        if self.activation_hold(job_key, activation) != ActivationHold::Soft {
+            return false;
+        }
+        let Some(job) = self.state.jobs.get_mut(&job_key) else {
+            return false;
+        };
+        job.deadline = Some(job.deadline.map_or(now, |deadline| deadline.min(now)));
+        true
     }
 
     /// Whether this job's element supports agent registration, using the same
@@ -903,6 +958,7 @@ impl Engine {
             process_definition_version,
             worker,
             deadline,
+            activated_at: job.activated_at,
             lease_token: job.lease_token.clone(),
             retries: job.retries,
             priority: job.priority,
@@ -1026,7 +1082,9 @@ impl Engine {
                 let deadline = job.deadline.filter(|deadline| *deadline <= now)?;
                 (job.state == state::JobState::Activated
                     && durable.is_none_or(|durable| {
-                        durable == self.job_requires_durable_activation(*key)
+                        // The lock, not the model: a replicated expiry of a
+                        // soft lock would diverge the replicas.
+                        durable == job.has_replicated_lock()
                     }))
                 .then_some((deadline, job.key))
             })
@@ -1296,6 +1354,30 @@ impl ColdTopology for NoColdTopology {
     }
 }
 
+/// What tells one activation of a job from another, with or without a lease
+/// token: when it was granted. Unlike the lock's deadline, which `UpdateJob` can
+/// move, that never changes while the lock lasts.
+/// Two locks of one worker granted within the same millisecond look alike; ending
+/// the later one instead costs a redelivery, never a lost job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationIdentity {
+    pub worker: String,
+    /// The leader's clock when it granted the lock (epoch ms).
+    pub activated_at: u64,
+    pub lease_token: Option<String>,
+}
+
+/// How an activation still holds its job (see [`Engine::activation_hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationHold {
+    /// It does not: the lock ended, or a later activation has the job.
+    Gone,
+    /// By a lock only this engine knows; it must never be ended through the log.
+    Soft,
+    /// By a lock every replica applied; it must be ended through the log.
+    Durable,
+}
+
 /// A job handed to a worker by [`Engine::activate_jobs`]: everything the worker
 /// needs to do the work and complete it by key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1318,6 +1400,10 @@ pub struct ActivatedJob {
     pub worker: String,
     /// Logical instant at which the activation lock expires.
     pub deadline: u64,
+    /// When the lock was granted. Unlike `deadline` it never moves while the lock
+    /// lasts, so it tells this activation from any other ([`ActivationIdentity`]).
+    /// `None` when the lock had already ended at projection time.
+    pub activated_at: Option<u64>,
     /// Opaque token for an explicitly leased activation, distinct from `deadline`.
     /// Every job kind supports leasing. `None` when the worker did not opt in.
     pub lease_token: Option<String>,

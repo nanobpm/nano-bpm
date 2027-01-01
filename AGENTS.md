@@ -251,6 +251,17 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
 - **Scope first, widen last.** Run the crate/test you touched
   (`cargo nextest run -p <crate> <filter>`, `cargo check -p <crate>`) while
   iterating; run the full suite once, at the end.
+- **Run the server suite with `cargo nextest run`, never as one `cargo test`
+  process** (#5177). nextest runs each test in its own process, as CI does, so
+  whatever a test leaves behind ends with it. `cargo test` runs the
+  ~2,400 unit tests of `nanobpm-gateway-rest-server` in one process, where
+  leftover threads and engines add up: a leak once took that process past
+  12 GB and 7,000 threads, and a 52-minute run was killed at its memory limit
+  without a result. `cargo test -p <crate> <filter>` is fine for a few tests, and
+  `cargo test --doc` for doctests, which nextest does not run. A dropped
+  server must release its threads and stores
+  (`server/src/server_release_tests.rs`): a thread that an engine or the read
+  model feeds holds a weak handle to it, never a strong one.
 - **Keep the full log.** Write long output to a file and read the end
   (`cargo nextest run > /tmp/test.log 2>&1; echo "exit $?"; tail -40 /tmp/test.log`)
   rather than `| tail`, so a failure can be inspected without re-running.
@@ -267,9 +278,9 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   name fails with `package ID specification … did not match any packages`.
 - **Anything that may outlast the bash timeout (e.g. nano-coder's 1800 s) goes
   through the harness `process` tool, not one blocking bash call.** That covers
-  any full-workspace build or test (`cargo test --workspace`, a cold `server`
+  any full-workspace build or test (`cargo nextest run --workspace`, a cold `server`
   build, a full `cargo nextest run`). Start it with `process` `start`
-  (`cd server && cargo test --workspace > /tmp/test.log 2>&1`), then poll with
+  (`cd server && cargo nextest run --workspace > /tmp/test.log 2>&1`), then poll with
   `wait_for` (a short `interval`, e.g. `until` on the exit) or `process` `tail`
   — each poll produces output, so the idle watchdog stays fed, unlike a bare
   `sleep`. Read the log file at the end.
@@ -811,7 +822,7 @@ merges it:
     { "workflow": "publish-c8ctl-binaries.yml", "name": "security-gate", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Release build legs all succeeded", "reason": "Tag-only release job (if: always() && ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
-    { "workflow": "raft-windows.yml", "name": "nano-server-raft snapshot durability (native Windows)", "reason": "Path-gated native NTFS evidence for the snapshot install path (#4059), the promotion directory swap (#4828), the crash-point exit status (#4891) and the layout group's store (#4840), and for the command admission races (#4781); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
+    { "workflow": "raft-windows.yml", "name": "nano-server-raft snapshot durability (native Windows)", "reason": "Path-gated native NTFS evidence for the snapshot install path (#4059), the promotion directory swap (#4828), the crash-point exit status (#4891), the harness's report of a reaped child's crash (#4973) and the layout group's store (#4840), and for the command admission races (#4781); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
     { "workflow": "raft-windows.yml", "name": "REST codegen for the native Windows history tests", "reason": "Plumbing of 'split history files (native Windows)', which needs it." },
     { "workflow": "raft-windows.yml", "name": "split history files (native Windows)", "reason": "Path-gated native NTFS evidence for the read model's history files (#4593, #4873); skipped on drafts, so it could never satisfy a required check on a Mergify batch." },
     { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
