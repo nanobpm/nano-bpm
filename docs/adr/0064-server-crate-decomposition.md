@@ -55,7 +55,7 @@ sets — they extract cleanly. The hard knots:
 
 Build-system constraints that shape the answer:
 
-- `[patch.crates-io]` (the vendored openraft correctness fix) and `[profile.*]` (release with
+- `[patch.crates-io]` (at the time, the vendored openraft correctness fix; removed with openraft 0.10) and `[profile.*]` (release with
   `panic = "unwind"`, `release-test`, `deploy-fast`) apply **only at the workspace root**.
 - `server/target` paths are hardcoded in `scripts/cross-build.sh`, `scripts/build-tagged.sh`,
   `load-testing/scripts/build-server.sh`, and `publish-c8ctl-binaries.yml`.

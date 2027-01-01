@@ -254,9 +254,7 @@
       "why": "load-testing/rust-worker is its own Cargo workspace; linted in the rust-worker job, which runs only when it changes (#4460)."
     }
   ],
-  "excludedCrates": {
-    "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
-  },
+  "excludedCrates": {},
   "exemptFeatures": {},
   "unlintedCfg": [
     {

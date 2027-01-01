@@ -208,7 +208,7 @@ debug = "line-tables-only"
 #
 # `panic = "unwind"` (NOT abort): this is a *clustered* server — each node hosts
 # many partitions, each an independent openraft group running on its own task.
-# A panic in one partition's Raft task (e.g. openraft 0.9.24's degenerate
+# A panic in one partition's Raft task (openraft 0.9.24 had a degenerate
 # apply-range edge case during a rejoin) must unwind *that task* only, never
 # abort the process and take the other partitions — and the cluster's quorum —
 # down with it. Genuine unrecoverable corruption still fails fast via the
@@ -249,13 +249,6 @@ lto = "thin"
 codegen-units = 16
 incremental = true
 strip = false
-
-
-# openraft 0.10.2 comes from crates.io (#3399). The vendored 0.9.24 tree
-# (third_party/openraft-0.9.24, its patch verified by
-# scripts/check-vendored-openraft.sh) is no longer wired in on the
-# openraft-0.10 integration branch. Its P3 lagging-retention fix is replaced
-# by a config-only interim (`log_retention` in nano-server-raft, #3404).
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc

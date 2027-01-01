@@ -790,7 +790,6 @@ merges it:
     { "workflow": "dependabot-push.yml", "name": "record Dependabot push", "reason": "Dependabot bookkeeping on synchronize; records state for the auto-queue, validates nothing." },
     { "workflow": "dependency-audit.yml", "name": "cargo deny (${{ matrix.workspace }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },
     { "workflow": "dependency-audit.yml", "name": "npm audit (${{ matrix.package }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },
-    { "workflow": "dependency-audit.yml", "name": "vendored openraft == crates.io + patch", "reason": "Runs with the advisory audit lane; the vendored tree only changes in deliberate openraft bumps reviewed by hand." },
     { "workflow": "kani-nightly.yml", "name": "kani (list harnesses)", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
     { "workflow": "kani-nightly.yml", "name": "kani (${{ matrix.harness }})", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
     { "workflow": "kani-nightly.yml", "name": "kani (report failures)", "reason": "Path-gated PR smoke of a nightly/daily lane; aggregate of the non-gating Kani legs." },
