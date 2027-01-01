@@ -3471,8 +3471,9 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
 }
 
 /// [`drain_archive_retractions`] deleting at most `max_rows` rows of the
-/// queued whole histories (#4534 review) and of what a re-capture staged of the
-/// queued parent rows' instances (#4494), and handling at most `max_entries`
+/// queued whole histories (#4534 review) and copying or deleting as many that a
+/// re-capture staged of the queued parent rows' instances (#4494, plus one
+/// instance row each), and handling at most `max_entries`
 /// entries of each queue (#4551), for a caller that must not hold its locks
 /// for a time proportional to either. The entries need their own limit: one
 /// with nothing archived uses no rows. Returns whether all the queues are now
@@ -3502,7 +3503,7 @@ fn drain_archive_retractions_up_to(
         );
     }
     let mut finished = keys.len();
-    // #4494: parent rows deleted, but with staged rows left to delete.
+    // #4494: parents with staged rows left to copy or to delete.
     let mut unfinished_parents = std::collections::BTreeSet::new();
     let present = match archive {
         Some(a) => archive_present(a)?,
@@ -3517,7 +3518,13 @@ fn drain_archive_retractions_up_to(
                 (rows, finished) = delete_archived_history(conn, &keys, max_rows)?;
                 let staging = recapture::tables_exist(conn)?;
                 for &(_, k) in &parents {
-                    retract_archived_parent(conn, k)?;
+                    let (copied, retracted) =
+                        retract_archived_parent(conn, k, max_rows.saturating_sub(rows))?;
+                    rows = rows.saturating_add(copied);
+                    if !retracted {
+                        unfinished_parents.insert(k);
+                        continue;
+                    }
                     // #4494: a reopened instance has no capture queued that
                     // would discard what is staged of it. The archived
                     // dependent rows stay.
@@ -6058,6 +6065,11 @@ fn capture_attached_hold(
                     break;
                 }
                 let mut retracted_now = false;
+                if staging_tables && !of_staged {
+                    // #4494 review: an older build may have made that
+                    // progress, and written over what was copied.
+                    recapture::restart_copy(conn, Some(key))?;
+                }
                 if !conn.prepare_cached(&terminal_sql)?.exists(params![key])? {
                     // Gone, no longer terminal or only provisionally terminal
                     // (an unsettled orphan-sweep retirement): nothing to
@@ -6076,12 +6088,19 @@ fn capture_attached_hold(
                     // the recapture, so it becomes a first capture (marked
                     // incomplete below) and the queued retraction, consumed
                     // in the progress commit, cannot delete the new parent.
-                    retract_archived_parent(conn, key)?;
+                    let budget = max_rows.saturating_sub(rows);
+                    let (n, done) = retract_archived_parent(conn, key, budget)?;
+                    rows = rows.saturating_add(n);
+                    if !done {
+                        // The next hold goes on with the published version.
+                        progress.push((key, Some(0), None, true));
+                        continue;
+                    }
                     retracted.push(key);
                     retracted_now = true;
                 }
-                // #4494: after the retraction above, which makes a published
-                // version obsolete.
+                // #4494: after the retraction above, which makes what is staged
+                // obsolete.
                 let mut staged = if staging_tables {
                     recapture::state(conn, key)?
                 } else {
@@ -6098,11 +6117,6 @@ fn capture_attached_hold(
                 ) {
                     // All of it is in the archive: finish it, also when the
                     // instance has changed since and is captured again next.
-                    if !of_staged {
-                        // #4494 review: an older build may have made that
-                        // progress, and written over what was copied.
-                        recapture::restart_copy(conn, key)?;
-                    }
                     let budget = max_rows.saturating_sub(rows);
                     let (n, finished) = recapture::finish(conn, key, budget)?;
                     rows = rows.saturating_add(n);
@@ -6464,10 +6478,28 @@ fn clear_capture_mark(conn: &Connection, key: i64) -> rusqlite::Result<()> {
 /// Deletes the archived instance row of `key` but keeps its dependent rows, in
 /// the caller's transaction. Every path that keeps them must use this.
 ///
+/// Deleting that row makes a published re-capture obsolete, so one is first
+/// copied whole, or the kept rows would be of two versions (#4494). That takes
+/// at most `limit` rows plus the instance row. Returns the rows copied and
+/// whether the instance row is gone. If not, call this again in a later
+/// transaction to go on.
+///
 /// A mark hides the dependent rows once the instance row is gone. A capture
 /// that has the instance row is complete, so its mark is stale and goes first,
 /// or it would hide the kept rows. Without that row the mark stays.
-fn retract_archived_parent(conn: &Connection, key: i64) -> rusqlite::Result<()> {
+fn retract_archived_parent(
+    conn: &Connection,
+    key: i64,
+    limit: usize,
+) -> rusqlite::Result<(usize, bool)> {
+    let mut rows = 0usize;
+    if recapture::tables_exist(conn)? {
+        let (copied, whole) = recapture::copy_published(conn, key, limit)?;
+        rows = copied;
+        if !whole {
+            return Ok((rows, false));
+        }
+    }
     let archived = conn
         .prepare_cached("DELETE FROM terminal_archive.process_instances WHERE key = ?1")?
         .execute(params![key])?
@@ -6475,7 +6507,7 @@ fn retract_archived_parent(conn: &Connection, key: i64) -> rusqlite::Result<()> 
     if archived && !capture_incomplete_filter(conn, "terminal_archive", "key")?.is_empty() {
         clear_capture_mark(conn, key)?;
     }
-    Ok(())
+    Ok((rows, true))
 }
 
 /// Whether `table`'s archived rows are written independently of the
@@ -10904,7 +10936,7 @@ impl ReadStore {
             });
             let end = i64::try_from(end).unwrap_or(i64::MAX);
             let body = running_instances(state).try_for_each(|key| {
-                retract_archived_parent(&conn, key)?;
+                retract_archived_parent(&conn, key, usize::MAX)?;
                 // Also without that row: a first capture may be half done.
                 delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
                 conn.prepare_cached(
@@ -52000,6 +52032,18 @@ mod terminal_capture_tests {
     /// the archive of `store`, as after losing the live store at this point.
     /// Also asserts that the instance row is of the same version.
     fn rebuilt_values(store: &ReadStore, dir: &Dir, tag: &str) -> BTreeMap<String, i64> {
+        rebuilt_values_after(store, dir, tag, &[])
+    }
+
+    /// [`rebuilt_values`], but the rebuilt store holds `events` before the
+    /// archive is restored, such as the ones of a running instance 10. With
+    /// any, the instance row is not checked.
+    fn rebuilt_values_after(
+        store: &ReadStore,
+        dir: &Dir,
+        tag: &str,
+        events: &[&Event],
+    ) -> BTreeMap<String, i64> {
         use rusqlite::OptionalExtension;
         let path = dir.0.join(format!("rebuilt-{tag}.sqlite"));
         let copy = ReadStore::terminal_archive_path(&path);
@@ -52008,6 +52052,9 @@ mod terminal_capture_tests {
             .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
             .unwrap();
         let rebuilt = ReadStore::open(Some(&path)).unwrap();
+        if !events.is_empty() {
+            rebuilt.export(events).unwrap();
+        }
         rebuilt.replay_terminal_archive().unwrap();
         let conn = rebuilt.conn.lock().unwrap();
         let values: BTreeMap<String, i64> = conn
@@ -52029,7 +52076,9 @@ mod terminal_capture_tests {
         drop(conn);
         drop(rebuilt);
         ReadStore::delete_files(&path);
-        if let [value] = values.keys().collect::<Vec<_>>()[..] {
+        if events.is_empty()
+            && let [value] = values.keys().collect::<Vec<_>>()[..]
+        {
             assert_eq!(end.unwrap().to_string(), *value, "{tag}: instance row");
         }
         values
@@ -52464,25 +52513,47 @@ mod terminal_capture_tests {
         }
     }
 
-    /// #4494 review: an instance reopened mid re-capture has no capture queued
-    /// any more. Its parent retraction stays queued until the staged rows are
-    /// gone, within each drain's row budget, and keeps the archived dependents.
-    #[test]
-    fn a_reopen_mid_recapture_discards_the_staged_rows() {
+    /// Runs holds until a part of the published version is copied.
+    fn hold_until_half_copied(store: &ReadStore) {
         use super::recapture::Staged;
-        for state in [Staged::Partial, Staged::Published] {
+        hold_until(store, Staged::Published);
+        hold(store);
+        assert_eq!(recapture_state(store), Staged::Published);
+        let versions = "SELECT COUNT(DISTINCT value) FROM variables";
+        assert_eq!(archived(store, versions), 2, "nothing is half copied");
+    }
+
+    /// #4494 review: an instance reopened mid re-capture has no capture queued
+    /// any more. Its parent retraction stays queued until a published version
+    /// is copied whole and the staged rows are gone, within each drain's row
+    /// budget. It keeps the archived dependents, of one version after every
+    /// drain.
+    #[test]
+    fn a_reopen_mid_recapture_keeps_one_version() {
+        use super::recapture::Staged;
+        for (state, kept) in [(Staged::Partial, 1), (Staged::Published, 2)] {
             let d = dir("reopen-recapture");
             let _no_auto = NoAutoHolds::new();
             let store = archived_large(&d.0.join("read-model.sqlite"));
             change_to(&store, VARS, 2);
-            hold_until(&store, state);
+            if state == Staged::Published {
+                hold_until_half_copied(&store);
+            } else {
+                hold_until(&store, state);
+            }
             {
                 let conn = store.conn.lock().unwrap();
                 conn.execute("UPDATE process_instances SET state = 0 WHERE key = 10", [])
                     .unwrap();
             }
             assert_eq!(stage(&store, 10), None, "still queued");
-            let mut left = staged_rows(&store);
+            let copied = || {
+                archived(
+                    &store,
+                    "SELECT COUNT(*) FROM variables WHERE CAST(value AS INTEGER) = 2",
+                )
+            };
+            let (mut left, mut moved) = (staged_rows(&store), copied());
             assert!(left > 0);
             loop {
                 let done = {
@@ -52495,20 +52566,74 @@ mod terminal_capture_tests {
                     )
                     .unwrap()
                 };
-                assert_eq!(archived_parent(&store), 0);
-                let now = staged_rows(&store);
-                // The budget, plus the staged instance row.
-                assert!(left - now <= HOLD_ROWS as i64 + 1, "{left} -> {now}");
+                let (now, moved_now) = (staged_rows(&store), copied());
+                let tag = format!("{state:?}-{left}-{moved}");
+                assert_eq!(
+                    rebuilt_values_after(&store, &d, &tag, &[&created(10)]),
+                    version(kept, VARS),
+                    "{tag}"
+                );
+                // The archived instance row goes once the version is whole.
+                let whole = recapture_state(&store) != Staged::Published;
+                assert_eq!(archived_parent(&store), i64::from(!whole), "{tag}");
+                // The budget, plus the instance row, copied and deleted.
+                let rows = (left - now) + (moved_now - moved);
+                assert!(rows <= HOLD_ROWS as i64 + 2, "{tag}: {rows} rows");
                 assert!(!done || now == 0, "{state:?}: {now} staged rows left");
                 assert_eq!(queued_retractions(&store), [0, usize::from(!done), 0]);
                 if done {
                     break;
                 }
-                assert!(now < left, "{state:?}: no progress");
-                left = now;
+                assert!(rows > 0, "{tag}: no progress");
+                (left, moved) = (now, moved_now);
             }
             assert_eq!(recapture_state(&store), Staged::Nothing);
             assert_eq!(archived_vars(&store), VARS, "archived dependents deleted");
+        }
+    }
+
+    /// #4494 review: a capture hold also retracts the archived instance row,
+    /// of an instance that was reopened and ended again or whose end was
+    /// corrected. It too finishes a published version before.
+    #[test]
+    fn a_hold_that_retracts_mid_recapture_keeps_one_version() {
+        for reopened in [true, false] {
+            let d = dir("retracting-hold-recapture");
+            let _no_auto = NoAutoHolds::new();
+            let store = archived_large(&d.0.join("read-model.sqlite"));
+            change_to(&store, VARS, 2);
+            hold_until_half_copied(&store);
+            {
+                let conn = store.conn.lock().unwrap();
+                let states: &[i64] = if reopened { &[0, 1] } else { &[2] };
+                for state in states {
+                    conn.execute(
+                        "UPDATE process_instances SET state = ?1 WHERE key = 10",
+                        [state],
+                    )
+                    .unwrap();
+                }
+            }
+            assert_eq!(queued_retractions(&store), [0, 1, 0]);
+            let mut holds = 0;
+            loop {
+                let h = hold(&store);
+                holds += 1;
+                assert!(h.rows <= HOLD_ROWS + 1, "hold wrote {} rows", h.rows);
+                let values = rebuilt_values_after(&store, &d, &holds.to_string(), &[&created(10)]);
+                // A first capture follows, which hides its rows until it ends.
+                assert!(
+                    values == version(2, VARS) || values.is_empty(),
+                    "reopened: {reopened}, {holds} holds later: {values:?}"
+                );
+                if !h.pending {
+                    break;
+                }
+                assert!(holds < 100, "the capture does not converge");
+            }
+            assert_eq!(queued_retractions(&store), [0, 0, 0]);
+            assert_eq!(rebuilt_values(&store, &d, "done"), version(2, VARS));
+            assert_eq!(staged_rows(&store), 0);
         }
     }
 

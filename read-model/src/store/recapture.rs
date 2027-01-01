@@ -51,6 +51,8 @@ const STAGED_PREFIX: &str = "recapture_";
 /// transaction, so no half copied history is left behind. For an older build,
 /// [`progress_epoch`] ensures it. An older build that stops before that row
 /// leaves the version published, and it is copied again from the start.
+/// Whoever deletes that row deletes the dependent rows too, or else finishes
+/// the copying first ([`super::retract_archived_parent`]).
 const SUPERSEDED_TRIGGERS: [(&str, &str, &str); 2] = [
     ("recapture_superseded_ins", "INSERT", "NEW"),
     ("recapture_superseded_del", "DELETE", "OLD"),
@@ -166,30 +168,36 @@ pub(super) fn publish(conn: &Connection, key: i64, cols: &str) -> rusqlite::Resu
     Ok(())
 }
 
-/// Makes [`finish`] copy the published versions that meet `filter` (` AND …`,
-/// or empty) from the start again. Needed whenever another build may have
-/// written to the archived rows since.
-fn copy_again(conn: &Connection, filter: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        &format!(
-            "UPDATE terminal_archive.{RECAPTURE} SET copied_table = 0, copied_rowid = 0 \
-             WHERE published = 1{filter}"
-        ),
-        [],
-    )?;
+/// Makes the published version of `key`, if any, or of every instance
+/// (`None`) be copied from the start again. Needed whenever another build may
+/// have written to the archived rows since.
+pub(super) fn restart_copy(conn: &Connection, key: Option<i64>) -> rusqlite::Result<()> {
+    let all = format!(
+        "UPDATE terminal_archive.{RECAPTURE} SET copied_table = 0, copied_rowid = 0 \
+         WHERE published = 1"
+    );
+    match key {
+        Some(key) => conn
+            .prepare_cached(&format!("{all} AND key = ?1"))?
+            .execute(params![key])?,
+        None => conn.execute(&all, [])?,
+    };
     Ok(())
 }
 
-/// [`copy_again`] for the one instance `key`.
-pub(super) fn restart_copy(conn: &Connection, key: i64) -> rusqlite::Result<()> {
-    copy_again(conn, &format!(" AND key = {key}"))
-}
-
-/// Copies at most `limit` rows of the published version of `key` over the
-/// archived ones, from where the last call stopped, plus the instance row,
-/// which goes last. Returns the rows copied and whether that was all. Runs in
-/// the caller's transaction.
-fn copy_published(conn: &Connection, key: i64, limit: usize) -> rusqlite::Result<(usize, bool)> {
+/// Copies at most `limit` rows of the published version of `key`, if any, over
+/// the archived ones, from where the last call stopped, plus the instance row,
+/// which goes last. Returns the rows copied and whether none are left to copy:
+/// the archive then holds one whole version. Runs in the caller's transaction.
+/// Requires the staging tables.
+pub(super) fn copy_published(
+    conn: &Connection,
+    key: i64,
+    limit: usize,
+) -> rusqlite::Result<(usize, bool)> {
+    if state(conn, key)? != Staged::Published {
+        return Ok((0, true));
+    }
     let (first, mut after): (i64, i64) = conn
         .prepare_cached(&format!(
             "SELECT copied_table, copied_rowid FROM terminal_archive.{RECAPTURE} WHERE key = ?1"
@@ -274,13 +282,9 @@ fn copy_published(conn: &Connection, key: i64, limit: usize) -> rusqlite::Result
 /// row, and whether nothing is staged any more. Runs in the caller's
 /// transaction.
 pub(super) fn finish(conn: &Connection, key: i64, limit: usize) -> rusqlite::Result<(usize, bool)> {
-    let mut rows = 0usize;
-    if state(conn, key)? == Staged::Published {
-        let (copied, whole) = copy_published(conn, key, limit)?;
-        rows = copied;
-        if !whole {
-            return Ok((rows, false));
-        }
+    let (rows, whole) = copy_published(conn, key, limit)?;
+    if !whole {
+        return Ok((rows, false));
     }
     let left = limit.saturating_sub(rows);
     let deleted = discard(conn, key, left)?;
@@ -335,7 +339,7 @@ pub(super) fn settle_published(conn: &Connection) -> rusqlite::Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
-    copy_again(conn, "")?;
+    restart_copy(conn, None)?;
     for key in keys {
         loop {
             conn.execute_batch("BEGIN IMMEDIATE")?;
