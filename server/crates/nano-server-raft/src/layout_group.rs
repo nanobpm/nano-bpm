@@ -956,7 +956,7 @@ impl LayoutGroup {
     /// commits when the quorum is back, so repeating it would only grow the log.
     async fn lead(&self, raft: &LayoutRaft, record: &Genesis) -> Result<(), String> {
         let me = NodeId::from(self.member());
-        if raft.metrics().borrow_watched().current_leader != Some(me) {
+        if crate::raft::named_leader(&raft.metrics().borrow_watched()) != Some(me) {
             return Ok(());
         }
         let late = |_| "the layout group has no quorum".to_string();
@@ -1049,7 +1049,7 @@ impl LayoutGroup {
             let metrics = raft.metrics();
             let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
-            status["leader"] = json!(m.current_leader);
+            status["leader"] = json!(crate::raft::named_leader(&m));
             status["term"] = json!(m.current_term);
             // Only a leader has one. A leader without a quorum has an old one.
             status["millisSinceQuorumAck"] = json!(

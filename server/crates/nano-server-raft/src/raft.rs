@@ -149,7 +149,7 @@ pub use halt::InstallBarrier;
 pub use halt::{DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV};
 pub use inbound::MAX_OUTSTANDING_INBOUND_RPCS;
 pub use install::*;
-pub use live_leader::running_leader;
+pub use live_leader::{named_leader, running_leader};
 pub use mem_log::*;
 use orphan::*;
 pub use partition::*;

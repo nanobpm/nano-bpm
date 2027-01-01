@@ -1125,7 +1125,8 @@ impl Batcher {
                 // change applied since the last committed cutover (an idle
                 // join, or one replicated by another leader while this batcher
                 // saw no submissions — #1715 review).
-                let is_leader = metrics.borrow_and_update().current_leader == Some(my_id);
+                let is_leader =
+                    super::live_leader::named_leader(&metrics.borrow_and_update()) == Some(my_id);
                 if is_leader && !was_leader {
                     cutover_done = None;
                 }

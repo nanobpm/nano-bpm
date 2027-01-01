@@ -1462,7 +1462,7 @@ impl RaftPartition {
                         self.partition_id
                     );
                 }
-                if m.current_leader == Some(self.node_id) {
+                if super::live_leader::named_leader(&m) == Some(self.node_id) {
                     return Ok(true);
                 }
             }
@@ -1479,7 +1479,8 @@ impl RaftPartition {
                     self.partition_id
                 ),
                 Err(_elapsed) => {
-                    return Ok(metrics.borrow_watched().current_leader == Some(self.node_id));
+                    return Ok(super::live_leader::named_leader(&metrics.borrow_watched())
+                        == Some(self.node_id));
                 }
             }
         }
@@ -1777,7 +1778,7 @@ impl RaftPartition {
         self.raft.vote(request).await?;
         self.raft
             .wait(Some(std::time::Duration::from_secs(10)))
-            .metrics(|m| m.current_leader.is_none(), "deposed")
+            .metrics(|m| super::live_leader::named_leader(m).is_none(), "deposed")
             .await?;
         Ok(())
     }

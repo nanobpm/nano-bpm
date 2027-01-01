@@ -6334,7 +6334,7 @@ fn raft_leads(registry: &crate::raft::RaftRegistry, me: u64, p: u64) -> bool {
         .get(p)
         .map(|part| {
             let m = part.raft.metrics().borrow_watched().clone();
-            m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
+            m.state == openraft::ServerState::Leader && crate::raft::named_leader(&m) == Some(me)
         })
         .unwrap_or(false)
 }
@@ -24110,7 +24110,7 @@ impl ServerImpl {
         let peer_leads = self
             .raft
             .get(p)
-            .and_then(|old| old.raft.metrics().borrow_watched().current_leader)
+            .and_then(|old| crate::raft::named_leader(&old.raft.metrics().borrow_watched()))
             .map(|l| l != me)
             .unwrap_or(false);
         // #4303 review: a resumed log keeps the hand-off registration of the
@@ -26048,7 +26048,7 @@ impl ServerImpl {
         self.raft.get(0).and_then(|part| {
             let metrics = part.raft.metrics();
             let m = metrics.borrow_watched();
-            (m.current_leader == Some(me)).then_some(m.current_term)
+            (crate::raft::named_leader(&m) == Some(me)).then_some(m.current_term)
         })
     }
 
@@ -33595,7 +33595,7 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             (
                 m.last_applied.map(|l| l.index).unwrap_or(0),
                 m.last_log_index.unwrap_or(0),
-                m.current_leader == Some(m.id),
+                crate::raft::named_leader(&m) == Some(m.id),
             )
         };
         let committed = if is_leader && tokio::time::Instant::now() < deadline {

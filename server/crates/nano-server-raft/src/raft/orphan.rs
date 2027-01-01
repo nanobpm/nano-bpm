@@ -244,7 +244,8 @@ pub(super) fn wire_orphan_propose(
                 return; // retired before wiring
             }
             loop {
-                let is_leader = metrics.borrow_watched().current_leader == Some(node_id);
+                let is_leader =
+                    super::live_leader::named_leader(&metrics.borrow_watched()) == Some(node_id);
                 let published = with_member_engine(&engine_for_watch, epoch, move |journal| {
                     journal.set_orphan_leadership(is_leader)
                 })
