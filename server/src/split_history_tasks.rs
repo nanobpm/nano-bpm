@@ -21,7 +21,7 @@ use nanobpmn_read_model::history::{ArchiveTo, HistoryError, RetentionSummary};
 use crate::{
     ArchiveTarget, ReadExporterCfg, ServerImpl, archive_epoch_path,
     exporter_deletion_coverage_sink, falcon, history_archive_max_body, history_archive_timeout,
-    unix_now_ms,
+    raft_enabled, raft_leads, unix_now_ms,
 };
 
 /// How often each task looks for work.
@@ -145,6 +145,18 @@ pub(crate) fn open_or_log(
             );
         })
         .ok()
+}
+
+/// Whether this node may write the archive of partition `p`: it leads it, or
+/// there is no Raft. The threads that ask end with their shard, which the
+/// members keep through their engines: so this does not keep the members.
+pub(crate) fn leadership_check(
+    server: &ServerImpl,
+    p: u64,
+) -> impl Fn() -> bool + Send + Sync + use<> {
+    let raft = Arc::downgrade(&server.raft);
+    let me = server.engine.topology().node_id as u64;
+    move || !raft_enabled() || raft.upgrade().is_some_and(|r| raft_leads(&r, me, p))
 }
 
 /// Opens the archive of a shard; called again when it failed.

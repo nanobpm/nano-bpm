@@ -174,7 +174,7 @@ fn a_raft_server_releases_its_stores_while_its_archive_cannot_open() {
             &shard,
             pid,
             ArchiveTarget::Dir(target),
-            Arc::new(leadership_check(&server, pid)),
+            Arc::new(split_history_tasks::leadership_check(&server, pid)),
         );
         split_history_tasks::spawn_worker(shard, pid, Some(open)).expect("the history thread");
         started
