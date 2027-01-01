@@ -53746,13 +53746,14 @@ mod terminal_capture_tests {
                 let before = store.write_lock.blocked();
                 s.spawn(move || {
                     let _held = store.write_lock.lock().unwrap();
-                    let blocked = store.write_lock.blocked();
                     assert_eq!(
                         stage(store, 30),
                         Some(0),
                         "the hold reopened the connection under the write lock"
                     );
-                    while store.write_lock.blocked() == blocked {
+                    // `before + 1` is this thread's own wait. Not sampled here:
+                    // the hold may already wait again.
+                    while store.write_lock.blocked() == before + 1 {
                         std::thread::yield_now();
                     }
                     assert!(index.exists(), "reopened only under the write lock");
