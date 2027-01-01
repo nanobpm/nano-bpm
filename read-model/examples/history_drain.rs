@@ -31,6 +31,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::num::{NonZeroUsize, ParseIntError};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -89,10 +90,24 @@ fn locked(store: &ReadStore) -> String {
     "locked-ms/moved=-".to_string()
 }
 
-/// The argument of `rate=<n>`.
-fn steady_rate() -> Option<usize> {
-    let arg = std::env::args().nth(3)?;
-    Some(arg.strip_prefix("rate=")?.parse().unwrap())
+/// What the third argument asks for.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    UpFront,
+    /// Events per batch; `0` is all that is queued.
+    Backlog(usize),
+    /// Instances per second. None would never end.
+    Steady(NonZeroUsize),
+}
+
+fn mode(arg: Option<&str>) -> Result<Mode, ParseIntError> {
+    let Some(arg) = arg else {
+        return Ok(Mode::UpFront);
+    };
+    match arg.strip_prefix("rate=") {
+        Some(rate) => rate.parse().map(Mode::Steady),
+        None => arg.parse().map(Mode::Backlog),
+    }
 }
 
 /// Moves what is completed until nothing is left and `done` is set. When the
@@ -123,12 +138,16 @@ fn mover(store: &ReadStore, done: &AtomicBool, total: &AtomicUsize) {
 }
 
 fn main() {
-    let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+    // Every result is per instance, so there must be one.
+    let n = std::env::args().nth(1).expect("the number of instances");
+    let n: NonZeroUsize = n.parse().expect("at least one instance");
+    let n = n.get();
     let split = match std::env::args().nth(2).as_deref() {
         Some("split") => true,
         Some("off") => false,
         other => panic!("expected `off` or `split`, got {other:?}"),
     };
+    let mode = mode(std::env::args().nth(3).as_deref()).expect("a batch, or a rate of at least 1");
     let dir = std::env::temp_dir().join(format!("nano-history-drain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(open(&dir.join("read-model.sqlite"), split));
@@ -151,7 +170,10 @@ fn main() {
         let command = Command::create_instance_with("bench", variables.clone());
         engine.apply_command_at(command, 1_000).unwrap()
     };
-    let behind = std::env::args().nth(3).filter(|_| steady_rate().is_none());
+    let behind = match mode {
+        Mode::Backlog(batch) => Some(batch),
+        _ => None,
+    };
     let behind = behind.map(|batch| {
         let mut queued = Vec::new();
         for i in 1..=n {
@@ -160,12 +182,11 @@ fn main() {
                 queued.extend(complete_all(&mut engine));
             }
         }
-        (queued, batch.parse().unwrap())
+        (queued, batch)
     });
     let mut events = Vec::new();
     let began = Instant::now();
-    let up_front = behind.is_none() && steady_rate().is_none();
-    for i in 1..=if up_front { n } else { 0 } {
+    for i in 1..=if mode == Mode::UpFront { n } else { 0 } {
         events.extend(create(&mut engine));
         if i % BATCH == 0 || i == n {
             export(&store, &events);
@@ -192,8 +213,8 @@ fn main() {
         std::fs::remove_dir_all(&dir).unwrap();
         return;
     }
-    if let Some(rate) = steady_rate() {
-        steady(&store, &total_moved, &mut engine, &create, n, rate);
+    if let Mode::Steady(rate) = mode {
+        steady(&store, &total_moved, &mut engine, &create, n, rate.get());
         done.store(true, Ordering::Release);
         if let Some(t) = thread {
             t.join().unwrap();
@@ -412,4 +433,18 @@ fn activate(engine: &mut Engine) -> (Vec<Event>, Vec<u64>) {
         })
         .collect();
     (events, jobs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_of_zero_is_rejected() {
+        assert!(mode(Some("rate=0")).is_err());
+        let rate = NonZeroUsize::new(150).unwrap();
+        assert_eq!(mode(Some("rate=150")), Ok(Mode::Steady(rate)));
+        assert_eq!(mode(Some("0")), Ok(Mode::Backlog(0)));
+        assert_eq!(mode(None), Ok(Mode::UpFront));
+    }
 }
