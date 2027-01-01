@@ -11167,6 +11167,9 @@ impl ReadStore {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let lock_wait = started.elapsed();
+        if let Some(split) = &self.split {
+            split.projection_waited(lock_wait);
+        }
         let locked = crate::hold::Timer::start();
         let mut commit = std::time::Duration::ZERO;
         // #1948: a deletion removes the live rows at its own LOG POSITION (so a

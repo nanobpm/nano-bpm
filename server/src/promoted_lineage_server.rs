@@ -199,6 +199,7 @@ impl ServerImpl {
             );
             return Ok(());
         }
+        self.follow_recorded_loss(p);
         tracing::warn!(
             "observer promotion: node {me} resumed its promoted lineage of partition {p} \
              (epoch {epoch}) as sole voter (#3703)"
@@ -274,6 +275,7 @@ impl ServerImpl {
         self.retire_superseded_adoption_record();
         for &(p, epoch, _) in promoted_parts {
             self.clear_superseded_adoption_pin(p, epoch);
+            self.follow_recorded_loss(p);
         }
         // #3732: project every promoted partition locally before it accepts
         // a write, so recovered and new instances are readable here.

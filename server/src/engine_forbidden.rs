@@ -414,8 +414,8 @@ mod tests {
             crate::TransitionInstanceOutcome::Forbidden(_)
         ));
         assert!(matches!(
-            crate::ModifyInstanceOutcome::from_status(403, "no".into()),
-            crate::ModifyInstanceOutcome::Forbidden(_)
+            crate::rest::ModifyInstanceOutcome::from_status(403, "no".into()),
+            crate::rest::ModifyInstanceOutcome::Forbidden(_)
         ));
     }
 }
