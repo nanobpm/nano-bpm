@@ -237,7 +237,9 @@ proven to hold for that model. A `violates:` model runs with TLC's `-continue
 violations in (a stuck state still shows up, as `NoStuckInstance` and
 `Termination`). It runs with one worker, because the pinned TLC can crash when
 it reads a trace back, depending on how several workers wrote it. Several such
-models run at once instead. A `violates:` entry records one of two things:
+models run at once instead. A run counts only when TLC empties its queue and exits
+with a verdict status (`TLC_VERDICT_EXITS` in `check.sh`), so a crash always
+fails. A `violates:` entry records one of two things:
 
 - **A known engine defect** the model reproduces, linked to its issue. The spec
   models the engine **as it is**, defects included. A PR that fixes the defect

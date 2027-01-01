@@ -101,3 +101,20 @@ test('a TLC crash after the expected violations fails, and says that TLC did not
   assert.match(output, /FAIL {2}LayoutGrow\/LGEmptied .*TLC did not finish \(exit 255\)/);
   assert.match(output, /ok {4}LayoutGrow\/LGTwoVoters/);
 });
+
+// With -continue the pinned TLC exits 0 after invariant violations and 13 after
+// a temporal one. Any status outside the verdict statuses is a failure of TLC.
+test('a fatal TLC exit fails even when the queue is empty and the violations are the expected ones', () => {
+  const done = '9 distinct states found, 0 states left on queue.';
+  for (const code of [1, 14, 75, 76, 77, 137, 150, 153, 255]) {
+    const { status, output } = check({
+      LGEmptied: { out: `${EMPTIED}${done}\nError: TLC threw an unexpected exception.`, code },
+    });
+    assert.equal(status, 1, output);
+    assert.match(output, new RegExp(`FAIL {2}LayoutGrow/LGEmptied .*TLC did not finish \\(exit ${code}\\)`));
+  }
+  for (const code of [0, 11, 12, 13]) {
+    const { status, output } = check({ LGEmptied: { out: `${EMPTIED}${done}`, code } });
+    assert.equal(status, 0, output);
+  }
+});

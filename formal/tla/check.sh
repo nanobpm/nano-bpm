@@ -39,6 +39,11 @@ set -euo pipefail
 
 TLA_VERSION="1.7.4"
 TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+# The exit statuses with which TLC ends a run that gives a verdict: success (also
+# used after invariant violations with -continue), and a deadlock, safety or
+# liveness violation. Any other status is a failure of TLC, whatever the log
+# lists. corpus/exhaustive.mjs reads this line.
+TLC_VERDICT_EXITS="0 11 12 13"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
@@ -306,7 +311,7 @@ run_spec() { # spec_file [model...]
     matches=false
     if [[ "$want" == pass ]]; then
       if [[ "$got" == pass ]]; then matches=true; fi
-    elif ! grep -q ' 0 states left on queue' "$log"; then
+    elif [[ " $TLC_VERDICT_EXITS " != *" $code "* ]] || ! grep -q ' 0 states left on queue' "$log"; then
       got="$got, but TLC did not finish (exit $code)"
     elif [[ "$got" == "violates:$want_set" ]]; then
       matches=true

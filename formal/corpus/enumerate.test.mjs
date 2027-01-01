@@ -455,6 +455,7 @@ test('TLC verdicts parse like check.sh and compare in the Zeebe vocabulary', () 
   const bad = 'Error: Invariant NoStuckInstance is violated.\nError: Temporal properties were violated.\n10 states generated, 5 distinct states found, 0 states left on queue.\n'
   assert.equal(verdictFromLog(bad, props, 12), 'violates:NoStuckInstance,Termination')
   assert.equal(verdictFromLog(bad.replace(' 0 states left', ' 3 states left'), props, 12), 'error', 'an incomplete exploration is no verdict')
+  for (const code of [1, 77, 255, null]) assert.equal(verdictFromLog(bad, props, code), 'error', `fatal exit ${code} is no verdict`)
   assert.equal(verdictFromLog('Warning: x\n' + ok, props, 0), 'error')
 
   assert.deepEqual(compareVerdicts('pass', 'pass'), [])
