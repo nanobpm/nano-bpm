@@ -14,6 +14,16 @@ use crate::store::{ReadStore, archive_line, page_stats};
 /// Takes archive records. What it returned `Ok` for is archived durably.
 pub type ArchiveSink<'a> = &'a mut dyn FnMut(&[String]) -> std::io::Result<()>;
 
+/// An archive target: what identifies it, and where its batches go. What one
+/// target acknowledged never lets a file go to another: when the identity
+/// differs from the one that acknowledged, every batch is sent again.
+pub struct ArchiveTo<'a> {
+    /// Names the target; stable across restarts for the same target, and
+    /// different for another one. Holds no secret: it is stored.
+    pub identity: &'a str,
+    pub sink: ArchiveSink<'a>,
+}
+
 /// Units per call of the [`ArchiveSink`].
 const ARCHIVE_BATCH: usize = 100;
 
@@ -166,12 +176,15 @@ impl ReadStore {
     /// acknowledged; without a `sink` nothing is archived, and so nothing is
     /// dropped. One call drops a bounded number of files, so call it again for
     /// the rest.
+    /// The archive is one target throughout (`""`); production names it with
+    /// [`Self::enforce_retention_into`].
     pub fn enforce_retention(
         &self,
         sink: Option<ArchiveSink<'_>>,
     ) -> Result<RetentionSummary, HistoryError> {
         let mut out = RetentionSummary::default();
-        self.enforce_retention_into(sink, &mut out)?;
+        let archive = sink.map(|sink| ArchiveTo { identity: "", sink });
+        self.enforce_retention_into(archive, &mut out)?;
         Ok(out)
     }
 
@@ -179,11 +192,20 @@ impl ReadStore {
     /// it: what is gone before an error is counted, as no later pass can.
     pub fn enforce_retention_into(
         &self,
-        mut sink: Option<ArchiveSink<'_>>,
+        archive: Option<ArchiveTo<'_>>,
         out: &mut RetentionSummary,
     ) -> Result<(), HistoryError> {
         let (split, path) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sink = match archive {
+            None => None,
+            Some(ArchiveTo { identity, sink }) => {
+                let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                hot::durably(&mut conn, |tx| Ok(hot::claim_archive_target(tx, identity)?))?;
+                Some(sink)
+            }
+        };
         let config = split.limits();
         // What an earlier pass could not delete still takes space. While that
         // stays so, dropping more would lose history and free nothing.

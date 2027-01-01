@@ -95,6 +95,11 @@ CREATE INDEX IF NOT EXISTS idx_split_correlation_pins ON split_correlation_pins(
 CREATE TABLE IF NOT EXISTS split_segment_archived (
     segment INTEGER PRIMARY KEY, seq INTEGER NOT NULL
 );
+-- The archive target that acknowledged what `split_segment_archived` and
+-- `archived_seq` record. Another or an unknown target has none of it.
+CREATE TABLE IF NOT EXISTS split_archive_target (
+    k INTEGER PRIMARY KEY CHECK (k = 0), identity TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 ";
 
@@ -175,6 +180,27 @@ pub(super) fn set_archived(conn: &Connection, segment: u64, seq: u64) -> rusqlit
     conn.prepare_cached("INSERT OR REPLACE INTO split_segment_archived VALUES (?1, ?2)")?
         .execute([segment as i64, seq as i64])?;
     Ok(())
+}
+
+/// Makes the acknowledgements recorded so far belong to `identity`. When they
+/// belong to another target, or to one not known (a record from before this
+/// table), they are forgotten: that target's acknowledgements say nothing of
+/// what `identity` holds, so every batch is sent to it again.
+pub(super) fn claim_archive_target(conn: &Connection, identity: &str) -> rusqlite::Result<bool> {
+    let known: Option<String> = conn
+        .prepare_cached("SELECT identity FROM split_archive_target WHERE k = 0")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    if known.as_deref() == Some(identity) {
+        return Ok(false);
+    }
+    conn.execute("DELETE FROM split_segment_archived", [])?;
+    set(conn, "archived_seq", 0)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO split_archive_target (k, identity) VALUES (0, ?1)",
+        [identity],
+    )?;
+    Ok(true)
 }
 
 pub(super) fn forget_archived(conn: &Connection, segment: u64) -> rusqlite::Result<()> {

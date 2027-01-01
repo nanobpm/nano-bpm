@@ -10,7 +10,9 @@ use std::time::Duration;
 use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_key};
 
 use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
-use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
+use super::{
+    ArchiveTo, HistoryError, RetentionSummary, Scope, TableRows, UnitId, codec, hot, sqlite,
+};
 use crate::store::ReadStore;
 
 mod age_limit;
@@ -947,6 +949,64 @@ fn every_step_of_retention_survives_a_crash_and_a_loss() {
             }
         }
     }
+}
+
+/// What archive A acknowledged is not what archive B holds: after a switch of
+/// target, every batch goes to B before the file is dropped.
+#[test]
+fn archive_switch_sends_again_what_another_target_acknowledged() {
+    let n = 150;
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: n,
+        batch_units: 2,
+        retention: RetentionMode::Archive,
+        max_bytes: 0,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=n + 1);
+    rig.drain();
+    // A takes the first batch, then fails.
+    let mut calls = 0;
+    let mut a = |_: &[String]| {
+        calls += 1;
+        if calls == 1 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("down"))
+        }
+    };
+    let mut out = RetentionSummary::default();
+    let to_a = ArchiveTo {
+        identity: "a",
+        sink: &mut a,
+    };
+    assert!(
+        rig.store()
+            .enforce_retention_into(Some(to_a), &mut out)
+            .is_err()
+    );
+    assert!(out.archived > 0 && out.segments == 0, "{out:?}");
+    // B is the target now: it must get every instance of the file.
+    let mut lines = Vec::new();
+    let mut b = |l: &[String]| {
+        lines.extend_from_slice(l);
+        Ok(())
+    };
+    let mut out = RetentionSummary::default();
+    let to_b = ArchiveTo {
+        identity: "b",
+        sink: &mut b,
+    };
+    rig.store()
+        .enforce_retention_into(Some(to_b), &mut out)
+        .unwrap();
+    assert!(out.segments > 0, "{out:?}");
+    assert!(
+        lines[0].contains("\"instanceKey\":1,") || lines[0].contains("\"instanceKey\":1}"),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(lines.len() as u64, out.instances, "{out:?}");
 }
 
 #[test]

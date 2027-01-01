@@ -16,7 +16,7 @@ use nano_server_storage::readstore::{ReadModel, ReadStore};
 use nano_server_storage::split_history::{ENV_MAX_AGE, LogRange};
 use nanobpmn_read_model::history::exchange::PeerUpdate;
 use nanobpmn_read_model::history::split::{RetentionLimits, RetentionMode};
-use nanobpmn_read_model::history::{HistoryError, RetentionSummary};
+use nanobpmn_read_model::history::{ArchiveTo, HistoryError, RetentionSummary};
 
 use crate::{
     ArchiveTarget, ReadExporterCfg, ServerImpl, archive_epoch_path,
@@ -91,7 +91,8 @@ pub(crate) fn open_history_archive(
     target: &ArchiveTarget,
     owner_check: OwnerCheck,
 ) -> std::io::Result<BoundedArchive> {
-    match target {
+    let identity = target.identity();
+    let opened = match target {
         ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
             .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
         ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
@@ -124,7 +125,8 @@ pub(crate) fn open_history_archive(
                     .with_boundary_sink(exporter_deletion_coverage_sink(store.clone(), partition))
             })
             .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
-    }
+    };
+    opened.map(|a| a.named(identity))
 }
 
 /// Opens the archive for the caller that does not try again. `None`, logged,
@@ -308,7 +310,12 @@ fn pass(
             match a.begin_capture() {
                 Err(_) => return moved,
                 Ok(_capture) => {
-                    store.enforce_retention_into(Some(&mut |lines| a.append(lines)), &mut summary)
+                    let identity = a.identity().to_owned();
+                    let archive = ArchiveTo {
+                        identity: &identity,
+                        sink: &mut |lines| a.append(lines),
+                    };
+                    store.enforce_retention_into(Some(archive), &mut summary)
                 }
             }
         }

@@ -1815,6 +1815,9 @@ pub struct BoundedArchive {
     /// The archive directory whose in-flight appends this archive registers
     /// (#2716), so the tombstone sweep can wait them out.
     tracked: Option<PathBuf>,
+    /// Names the target, so what one target acknowledged is never taken for
+    /// what another holds ([`Self::identity`]).
+    identity: String,
 }
 
 /// Per archive directory: how many [`BoundedArchive`] appends are captured but
@@ -1937,6 +1940,19 @@ impl Drop for CaptureGuard {
 }
 
 impl BoundedArchive {
+    /// Names the target this archive writes to. Stable for one target across
+    /// restarts, different for another; holds no secret, as it is stored.
+    #[must_use]
+    pub fn named(mut self, identity: String) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// The name given by [`Self::named`] (empty when none was).
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
     /// Registers a capture window (see [`CaptureGuard`]) for a tracked
     /// archive; `Ok(None)` for untracked targets. Take it **before** capturing
     /// records and hold it until the pass's appends have returned. Never
@@ -2089,6 +2105,7 @@ impl BoundedArchive {
             timeout,
             stalled: false,
             tracked,
+            identity: String::new(),
         })
     }
 
