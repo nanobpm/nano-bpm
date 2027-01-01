@@ -5848,7 +5848,8 @@ fn raft_fields<const N: usize>(c: &Cluster, id: usize, keys: [&str; N]) -> Optio
 }
 
 /// The last-log indices of the snapshots a boot log reports installed
-/// ([`SNAPSHOT_INSTALLED`], `meta: {snapshot_id: …, last_log:T1-N0-42, …}`).
+/// ([`SNAPSHOT_INSTALLED`], `meta: {last_log:T1-N0.42, …}`; openraft 0.9 writes
+/// `T1-N0-42`).
 fn installed_snapshot_indices(log: &str) -> Vec<u64> {
     strip_ansi(log)
         .lines()
@@ -5858,19 +5859,21 @@ fn installed_snapshot_indices(log: &str) -> Vec<u64> {
             let id = after
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .next()?;
-            id.rsplit('-').next()?.parse().ok()
+            id.rsplit(['-', '.']).next()?.parse().ok()
         })
         .collect()
 }
 
 #[test]
 fn installed_snapshot_indices_parse_openraft_install_lines() {
+    // openraft 0.9 writes `T3-N1-42`, openraft 0.10 `T10-N0.95` and no snapshot id.
     let log = "2026-12-23T01:00:00Z  INFO openraft::core::sm::worker: Done install complete \
                snapshot, meta: {snapshot_id: 3-17-1, last_log:T3-N1-42, last_membership: x}\n\
                INFO other line last_log:T1-N1-7\n\
-               INFO Done install complete snapshot, meta: {snapshot_id: a, last_log:T4-N2-108, \
-               last_membership: y}\n";
-    assert_eq!(installed_snapshot_indices(log), vec![42, 108]);
+               INFO other line last_log:T1-N1.8\n\
+               INFO Done install complete snapshot, meta: {last_log:T10-N0.95, \
+               last_membership: {log_id:T0-N0.0, {voters:[], learners:[]}}}\n";
+    assert_eq!(installed_snapshot_indices(log), vec![42, 95]);
     assert!(installed_snapshot_indices("Done install complete snapshot, meta: {}").is_empty());
 }
 
@@ -10425,6 +10428,10 @@ impl SlowBroadcast {
         c.kill(upgraded);
         c.start(upgraded, Bin::New);
         wait_ready(&c, upgraded);
+        // A restarted openraft 0.10 leader stands for election, which members on
+        // openraft 0.9 refuse until its old lease ends (an election timeout).
+        // Until then the observer still names it as the leader, so ask everyone.
+        await_owners_lead(&c);
         // Creating through the observer also proves that it reaches every leader
         // again. While its circuit breaker for a restarted one is open, a
         // broadcast skips partition 0 and gets its key from another partition.
