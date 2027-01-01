@@ -561,7 +561,7 @@ pub fn count_matched_capped(
         &|_| false,
         &mut |c, named, left| {
             let room = left.rows().min(cap);
-            // On its own steps, not those the count runs in.
+            // On the planning steps first, not those the count runs in.
             let (driver, planned) = left.choose(
                 c,
                 &mut negation::candidates(named, &spec.predicates, Purpose::Count),

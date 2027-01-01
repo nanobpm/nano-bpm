@@ -776,10 +776,15 @@ fn left(steps: u64, planning: u64) -> Allowance {
 /// 4,000 jobs in the hot store and as many in a segment, with the times `set`
 /// gives them by key: `key % 30000` counts them in their store.
 fn dated(set: &str) -> Rig {
+    jobs_in_two_files(4_000, set)
+}
+
+/// `n` jobs in the hot store and as many in a segment, like [`dated`].
+fn jobs_in_two_files(n: u64, set: &str) -> Rig {
     let mut rig = narrow();
     for k in [30_000_u64, 60_000] {
         rig.log.push(created(k, None));
-        rig.log.extend((1..=4_000).map(|i| job(k, k + i)));
+        rig.log.extend((1..=n).map(|i| job(k, k + i)));
     }
     rig.log.push(completed(30_000));
     rig.catch_up();
@@ -949,6 +954,72 @@ fn a_sparse_negation_is_sought_first_in_every_file() {
     let mut split = left(10_000, 0);
     let (n, capped, _) = count_matching_capped_within(&conn, &JOBS, &not, 100, &mut split).unwrap();
     assert_eq!((n, capped), (10, false));
+}
+
+/// Hundreds of matches behind a long excluded history are still sought when the
+/// planning steps are spent: the probe of a negation is then paid from the steps
+/// of the read, as it was before those steps existed (#4180).
+#[test]
+fn a_negation_is_probed_from_the_read_once_planning_is_spent() {
+    let rig = jobs_in_two_files(
+        20_000,
+        "job_type = iif(key % 30000 > 19400, 'rare', 'common')",
+    );
+    let not = vec![Predicate::new(
+        "type",
+        Op::Neq,
+        vec![Sql::Text("common".into())],
+    )];
+    let steps = 128_000;
+    for planning in [3_000, 0] {
+        let spec = QuerySpec {
+            predicates: not.clone(),
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let opts = ReadOptions {
+            split: Some(left(steps, planning)),
+            ..opts(LARGE)
+        };
+        let store = rig.store();
+        let (got, stats) = store
+            .select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+            .unwrap_or_else(|e| panic!("{planning} planning steps: {e}"));
+        let keys: Vec<i64> = got.rows.iter().map(|c| c.key).collect();
+        assert_eq!(keys, (49_401..=49_450).collect::<Vec<i64>>());
+        assert!(stats.planning_steps <= planning, "{stats:?}");
+
+        let conn = rig.store().read_conn();
+        let mut split = left(steps, planning);
+        let (n, capped, stats) =
+            count_matching_capped_within(&conn, &JOBS, &not, 10_000, &mut split).unwrap();
+        assert_eq!((n, capped), (1_200, false));
+        assert!(stats.planning_steps <= planning, "{stats:?}");
+        // Every step is charged once, to one of the two.
+        assert_eq!(split.steps(), steps - stats.executed_steps());
+    }
+
+    // A negation most rows pass is probed in vain: that is paid for as well.
+    let conn = rig.store().read_conn();
+    let dense = vec![Predicate::new(
+        "type",
+        Op::Neq,
+        vec![Sql::Text("rare".into())],
+    )];
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let count = |mut split| {
+        count_matching_capped_within(&conn, &JOBS, &dense, 100_000, &mut split).unwrap()
+    };
+    let (n, capped, planned) = count(left(all, all));
+    assert_eq!((n, capped), (38_800, false));
+    let (n, capped, paid) = count(left(all, 0));
+    assert_eq!((n, capped, paid.planning_steps), (38_800, false, 0));
+    let granule = crate::query::step_budget::STEP_GRANULARITY;
+    assert!(planned.planning_steps > granule, "{planned:?}");
+    assert!(
+        paid.executed_steps() > planned.executed_steps() + granule,
+        "{paid:?}"
+    );
 }
 
 /// A count that cannot pay for a probe does without one: with 100 steps left,

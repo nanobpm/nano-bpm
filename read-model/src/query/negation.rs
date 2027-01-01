@@ -320,9 +320,9 @@ pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
         .min(steps / 8)
 }
 
-/// The most the probes of one store may spend of `planning` steps.
-fn probe_steps(planning: u64) -> u64 {
-    (planning / 4).min(steps_for_rows(SPARSE_ROWS))
+/// The most the probes of one store may spend when `steps` are left for them.
+fn probe_steps(steps: u64) -> u64 {
+    (steps / 4).min(steps_for_rows(SPARSE_ROWS))
 }
 
 /// Whether `planning` steps pay for the probe of a floor: one that runs until
@@ -343,9 +343,10 @@ pub(crate) enum Floors {
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
 /// for the ordinary plan. Leaves in `candidates` what is still undecided. Also
-/// returns the steps the probes took, about a quarter of `planning` at most, or
-/// two granules where that is less. They are no part of `steps`: the chosen
-/// plan runs with all of it, so choosing takes nothing from it.
+/// returns the steps the probes took: about a quarter of `planning` at most, but
+/// up to a quarter of `steps` to find a first negation that can drive, however
+/// little planning is left. [`Allowance::choose`](super::read::Allowance::choose)
+/// takes what `planning` cannot pay from `steps`.
 pub(crate) fn choose(
     conn: &Connection,
     candidates: &mut Vec<Driver>,
@@ -360,15 +361,20 @@ pub(crate) fn choose(
         .min(steps / BUDGET_STEPS_PER_ROW)
         .saturating_add(1);
     let mut best = None;
-    let mut left = probe_steps(planning);
-    // However little is left, a negation is worth one short probe: the ordinary
-    // plan can need far more to pass the rows it excludes.
+    let share = probe_steps(planning);
+    let mut left = share;
+    // However little is left, a negation is worth a probe: the ordinary plan can
+    // need far more to pass the rows it excludes.
     if candidates.first().is_some_and(|d| d.negation) {
-        left = left.max(STEP_GRANULARITY);
+        left = left.max(probe_steps(steps)).max(STEP_GRANULARITY);
     }
     let mut rest = std::mem::take(candidates).into_iter().peekable();
     while let Some(driver) = rest.next_if(|d| d.negation || floors == Floors::All || best.is_some())
     {
+        // Only the first negation found is worth steps of the read.
+        if !driver.negation || best.is_some() {
+            left = left.min(share.saturating_sub(worked));
+        }
         let least = if driver.negation { 1 } else { STEP_GRANULARITY };
         // A view over a history segment (ADR 0075) is read whole for each key.
         if left < least || !sources::is_indexed(conn, driver.table) {

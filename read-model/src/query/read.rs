@@ -60,7 +60,8 @@ impl ReadOptions {
 /// may read from the files of split stores, over every shard, table and page.
 /// All of its work is charged, so no part gets a fresh allowance. Choosing how
 /// to read has steps of its own: a read that ends up with the ordinary plan
-/// runs it with every step it would have had without the choice (#5072).
+/// runs it with every step it would have had without the choice (#5072). Only
+/// once those are spent does the probe of a negation take steps of the read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allowance {
     /// What the request had at first, as the error names it.
@@ -118,7 +119,8 @@ impl Allowance {
     }
 
     /// [`negation::choose`] for a read on what is left, and what it cost, which
-    /// is charged here.
+    /// is charged here: to the planning steps, and past those to the read, so
+    /// that many stores cannot probe for free.
     pub(crate) fn choose(
         &mut self,
         conn: &Connection,
@@ -127,7 +129,11 @@ impl Allowance {
     ) -> Result<(Option<Driver>, QueryStats), ReadModelError> {
         let (driver, steps) =
             negation::choose(conn, candidates, floors, self.steps, self.planning)?;
-        let cost = QueryStats::planning(steps);
+        let cost = QueryStats {
+            vm_steps: steps,
+            planning_steps: steps.min(self.planning),
+            ..QueryStats::default()
+        };
         self.charge(&cost);
         Ok((driver, cost))
     }
@@ -211,15 +217,6 @@ pub struct QueryStats {
 }
 
 impl QueryStats {
-    /// The cost of choosing a plan with `steps` instructions.
-    fn planning(steps: u64) -> Self {
-        Self {
-            vm_steps: steps,
-            planning_steps: steps,
-            ..Self::default()
-        }
-    }
-
     /// The instructions that count against the budget of the read: all but
     /// those spent on choosing its plan.
     pub fn executed_steps(&self) -> u64 {
@@ -956,9 +953,9 @@ pub fn count_matching_capped_within(
     Ok((n, capped, stats))
 }
 
-/// The one capped count: `(count, capped, budget steps spent, stats)`. The
-/// count may itself spend all steps of `left`; what choosing its plans took of
-/// the planning steps comes on top, and is part of the spend.
+/// The one capped count: `(count, capped, budget steps spent, stats)`. What
+/// choosing its plans took of the planning steps comes on top of the steps of
+/// `left`, and is part of the spend.
 fn capped_count(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -967,8 +964,12 @@ fn capped_count(
     mut left: Allowance,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
     let Some(request) = sources::placed(conn, resource) else {
+        let steps = left.steps;
         let (n, capped, used, stats) = capped_count_in(conn, resource, predicates, cap, &mut left)?;
-        let spent = used.saturating_add(stats.planning_steps);
+        let spent = steps
+            .saturating_sub(left.steps)
+            .saturating_add(used)
+            .saturating_add(stats.planning_steps);
         return Ok((n, capped, spent, stats));
     };
     let (mut n, mut capped) = (0_u64, false);
@@ -981,14 +982,19 @@ fn capped_count(
         &mut left,
         &|_| false,
         &mut |c, named, left| {
+            let before = left.steps;
             let (more, over, used, cost) =
                 capped_count_in(c, named, predicates, cap.saturating_sub(n), left)?;
             n = n.saturating_add(more);
-            // Also what a statement too short for the progress handler did.
-            let used = used.max(cost.executed_steps());
+            // With what the probes took of these steps, and also what a
+            // statement too short for the progress handler did.
+            let used = before
+                .saturating_sub(left.steps)
+                .saturating_add(used)
+                .max(cost.executed_steps());
             stats.add(&cost);
-            capped = over || used > left.steps;
-            left.steps = left.steps.saturating_sub(used);
+            capped = over || used > before;
+            left.steps = before.saturating_sub(used);
             Ok(if capped {
                 ControlFlow::Break(())
             } else {
@@ -1011,7 +1017,7 @@ fn capped_count(
 
 /// [`capped_count`] in one store, on all the steps of `allowed`: the count, and
 /// the steps it spent itself, which are not charged yet. Those of choosing its
-/// plan are, and are in the stats alone.
+/// plan are, and are in the stats too.
 fn capped_count_in(
     conn: &Connection,
     resource: &ResourceDecl,
