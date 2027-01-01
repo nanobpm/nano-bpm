@@ -5702,11 +5702,13 @@ pub fn catch_up_shard_legacy(
     state: &nanobpmn_engine_core::State,
     route: TailRoute,
 ) -> rusqlite::Result<LegacyCatchUp> {
+    let journal: Vec<&Event> = events.iter().collect();
+    shard.settle_interrupted_rewind(0, &journal)?;
     let mut pos = shard.exported_position();
     if pos > events.len() {
         // #4534 review: with `Redeliver` nothing is replayed into this shard.
         match route {
-            TailRoute::Local => shard.reset_for_replay(events)?,
+            TailRoute::Local => shard.rewind_to_journal(0, &journal)?,
             TailRoute::Redeliver => shard.reset()?,
         }
         pos = 0;
@@ -5849,7 +5851,8 @@ pub fn catch_up_shard(
     reseed_state: Option<&nanobpmn_engine_core::State>,
     route: TailRoute,
 ) -> rusqlite::Result<Vec<Event>> {
-    prepare_split_catch_up(shard, floor, floor.saturating_add(surviving.len() as u64))?;
+    shard.settle_interrupted_rewind(floor, surviving)?;
+    prepare_split_catch_up(shard, floor, surviving)?;
     if shard.split_rebuilding()? {
         return rebuild_split_shard(shard, floor, surviving, reseed_state, route);
     }
@@ -6355,7 +6358,10 @@ pub fn restore_pending_reseeds_before_tail(
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
-    prepare_split_catch_up(shard, floor, end).map_err(io::Error::other)?;
+    shard
+        .settle_interrupted_rewind(floor, surviving)
+        .and_then(|()| prepare_split_catch_up(shard, floor, surviving))
+        .map_err(io::Error::other)?;
     let pending = pending_reseed_entries(dir, partition)?;
     // #4534 review: a shard that was reset replays the events after the first
     // fence at or above the floor (all of them when it needs no such fence),
@@ -6733,11 +6739,12 @@ fn mark_undated_replay(
 fn prepare_split_catch_up(
     shard: &crate::readstore::ReadStore,
     floor: u64,
-    end: u64,
+    surviving: &[&Event],
 ) -> rusqlite::Result<()> {
     if !shard.is_split() {
         return Ok(());
     }
+    let end = floor.saturating_add(surviving.len() as u64);
     shard.set_split_log_range(crate::split_history::LogRange { floor, end });
     let exported = shard.exported_position() as u64;
     let rebuilding = shard.split_rebuilding()?;
@@ -6751,7 +6758,7 @@ fn prepare_split_catch_up(
         "rebuilding the read model from the journal; its history files are kept"
     );
     if exported > 0 || !rebuilding {
-        shard.reset()?;
+        shard.rewind_to_journal(floor, surviving)?;
     }
     shard.begin_split_rebuild()?;
     if floor > 0 {
@@ -6833,12 +6840,10 @@ fn rebuild_from_surviving_tail(
     surviving: &[&Event],
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
-    shard.settle_rewound_definitions(floor, surviving)?;
     // #2147: reset keeps archived correlations (an evicted instance's only copy).
     // #4534 review: the archived history of the instances the tail creates is
     // retracted, whatever the floor: the tail rebuilds them in full.
-    shard.reset_for_replay(surviving.iter().copied())?;
-    shard.record_correlation_replay_end(floor.saturating_add(surviving.len() as u64))?;
+    shard.rewind_to_journal(floor, surviving)?;
     mark_undated_replay(shard, surviving)?;
     if floor > 0 {
         // #2291 review: the compacted prefix is not replayed, so instances
@@ -13362,6 +13367,207 @@ pub(crate) mod tests {
             attribution.pass(&[&model], 10, 4);
             assert_eq!(definition(2), Some(22), "{case}");
             drop((model, message, owner));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: the owner of an instance loses the end of its journal, once
+    /// or twice. A definition the journal still has must survive every rebuild as
+    /// it was at the consumption: after a migration of the instance, and when the
+    /// consumption is compacted, so that no replay brings it back.
+    #[test]
+    fn a_surviving_definition_outlives_every_rewind() {
+        use std::sync::Arc;
+
+        use nanobpmn_engine_core::{Engine, MessageSubscriptionKind, compose_key};
+
+        use crate::readstore::{CorrelationAttribution, ReadModel, ReadStore};
+        use crate::split_history::{LogRange, SplitConfig};
+
+        let key = compose_key(1, 100);
+        let created = |instance_key: u64| Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p21".to_string(),
+            variables: Default::default(),
+            created_at: 1,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 21,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let deployed = |id: &str, definition: u64| Event::ProcessDeployed {
+            deployment_key: definition,
+            process_definition_key: definition,
+            version: 1,
+            process: nanobpmn_engine_core::ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let kind = MessageSubscriptionKind::IntermediateCatch;
+        let consumed = Event::MessageCorrelated {
+            subscription_key: 5,
+            message_key: 1,
+            instance_key: key,
+            element_instance_key: key + 1,
+            element_id: "e".to_string(),
+            variables: Default::default(),
+            boundary_element_id: None,
+        };
+        let migrated = Event::ProcessInstanceMigrated {
+            instance_key: key,
+            target_process_id: "p22".to_string(),
+            target_process_definition_key: 22,
+            element_mappings: Vec::new(),
+            migrated_flow_scopes: Vec::new(),
+            subscriptions: Vec::new(),
+            child_instances: Vec::new(),
+            join_scoped: true,
+            compensation_subscriptions: Vec::new(),
+            compensation_migrated: true,
+        };
+        let correlated = [
+            Event::MessageSubscriptionCreated {
+                start_message_key: None,
+                subscription_key: 5,
+                instance_key: key,
+                element_instance_key: key + 1,
+                element_id: "e".to_string(),
+                message_name: "m".to_string(),
+                correlation_key: "k".to_string(),
+                kind: kind.clone(),
+                process_id: None,
+            },
+            Event::RemoteMessageCorrelation {
+                subscription_key: 5,
+                message_key: 1,
+                instance_key: key,
+                element_instance_key: key + 1,
+                element_id: "e".to_string(),
+                kind,
+                variables: Default::default(),
+                delivery_key: 0,
+                ack_partition: None,
+            },
+        ];
+        // (split, with the engine state, completed, compacted events)
+        for (split, engine, completed, floor) in [
+            (false, false, true, 1),
+            (false, false, true, 2),
+            (false, false, false, 2),
+            (false, true, true, 1),
+            (false, true, false, 2),
+            (true, true, false, 1),
+            (true, true, false, 2),
+        ] {
+            for interrupted in [false, true].into_iter().take(1 + usize::from(split)) {
+                let case = format!(
+                    "split {split}, engine {engine}, completed {completed}, floor {floor}, \
+                     interrupted {interrupted}"
+                );
+                let dir = temp_dir("4692-outlives");
+                fs::create_dir_all(&dir).unwrap();
+                // The definitions are deployed here late, above every floor.
+                let mut journal = vec![created(key), consumed.clone()];
+                journal.extend([deployed("p21", 21), deployed("p22", 22)]);
+                journal.push(migrated.clone());
+                if completed {
+                    journal.push(Event::ProcessInstanceCompleted { instance_key: key });
+                }
+                let kept = journal.len();
+                journal.extend((201..=203).map(|k| created(compose_key(1, k))));
+                let path = dir.join("o.sqlite");
+                let owner = if split {
+                    let config = SplitConfig {
+                        partition: 1,
+                        ..Default::default()
+                    };
+                    let log = LogRange { floor: 0, end: 0 };
+                    ReadStore::open_split(&path, config, log, 0, Box::new(|| None)).unwrap()
+                } else {
+                    ReadStore::open(Some(&path)).unwrap()
+                };
+                let owner = Arc::new(owner);
+                let catch_up = |floor: usize, end: usize| {
+                    let state = Engine::replay(journal[..end].iter().cloned());
+                    let tail: Vec<&Event> = journal[floor..end].iter().collect();
+                    let state = engine.then(|| state.state());
+                    catch_up_shard(&owner, floor as u64, &tail, state, TailRoute::Local).unwrap();
+                };
+                catch_up(0, kept + 3);
+                while owner.drain_terminal_captures(16).unwrap() {}
+                catch_up(floor, kept + 1);
+                if interrupted {
+                    // A rebuild stopped right after the wipe, then a second loss.
+                    let tail: Vec<&Event> = journal[floor..=kept].iter().collect();
+                    owner.rewind_to_journal(floor as u64, &tail).unwrap();
+                }
+                catch_up(floor, kept);
+
+                let message = Arc::new(ReadStore::open(None).unwrap());
+                message
+                    .export(&correlated.iter().collect::<Vec<_>>())
+                    .unwrap();
+                let model = ReadModel::from_shards(vec![(0, message.clone()), (1, owner.clone())]);
+                CorrelationAttribution::default().pass(&[&model], 10, 4);
+                let rows = message.correlated_message_subscriptions();
+                let got = rows[0].definition.as_ref().map(|d| d.key);
+                assert_eq!(got, Some(21), "{case}");
+                drop((model, message, owner));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        // The second loss takes the consumption, after a rebuild that kept its
+        // definition stopped. The next one with its keys has its own.
+        for (split, legacy) in [(false, false), (false, true), (true, false)] {
+            let dir = temp_dir("4692-lost-again");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("o.sqlite");
+            let store = if split {
+                let log = LogRange { floor: 0, end: 0 };
+                let config = SplitConfig {
+                    partition: 1,
+                    ..Default::default()
+                };
+                ReadStore::open_split(&path, config, log, 0, Box::new(|| None)).unwrap()
+            } else {
+                ReadStore::open(Some(&path)).unwrap()
+            };
+            let catch_up = |journal: &[Event]| {
+                let state = Engine::replay(journal.iter().cloned());
+                if legacy {
+                    catch_up_shard_legacy(&store, journal, state.state(), TailRoute::Local)
+                        .unwrap();
+                } else {
+                    let tail: Vec<&Event> = journal.iter().collect();
+                    catch_up_shard(&store, 0, &tail, Some(state.state()), TailRoute::Local)
+                        .unwrap();
+                }
+            };
+            let start = [deployed("p21", 21), deployed("p22", 22), created(key)];
+            let first = [&start[..], &[consumed.clone(), created(key + 50)]].concat();
+            catch_up(&first);
+            store
+                .rewind_to_journal(0, &first[..4].iter().collect::<Vec<_>>())
+                .unwrap();
+            catch_up(&start);
+            catch_up(&[&start[..], &[migrated.clone(), consumed.clone()]].concat());
+            drop(store);
+            let definition: i64 = rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT CAST(process_definition_key AS INTEGER) \
+                     FROM message_correlation_definitions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(definition, 22, "split {split}, legacy {legacy}");
             let _ = fs::remove_dir_all(&dir);
         }
     }

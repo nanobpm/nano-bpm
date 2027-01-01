@@ -3619,6 +3619,10 @@ fn drain_archive_retractions_up_to(
 enum RebuildKeep {
     /// Replay-from-journal `reset`: the journal re-derives everything.
     RetractionsOnly,
+    /// Replay of a journal that ends at `end` and may no longer have its start
+    /// ([`ReadStore::rewind_to_journal`]): keeps the correlation definition
+    /// snapshots, which are settled against it, and records `end`.
+    SettledDefinitions { end: i64 },
     /// Incompatible-schema fallback: keeps the immutable correlation
     /// definition snapshots (#2045) but NOT final-state deletion tombstones,
     /// because catch-up replays the journal from cursor 0 (#2278 review).
@@ -3726,10 +3730,9 @@ fn rebuild_schema_queueing_retractions(
         // correlation to the instance's current, post-migration definition.
         // Unreadable (legacy/corrupt) tables have nothing to keep.
         //
-        // Only a rebuild that is NOT followed by a full journal replay keeps
-        // them: when the journal is replayed (store ahead of a truncated log),
-        // the replay is the source of truth and may reissue the same keys for a
-        // different consumption, which a stale first-write-wins row would shadow.
+        // A plain reset drops them: nothing says which of them the journal it
+        // replays still has, and a stale first-write-wins row would shadow a
+        // different consumption that got the same keys.
         let snapshots = if keep != RebuildKeep::RetractionsOnly {
             correlation_definition_snapshots(conn).unwrap_or_default()
         } else {
@@ -3847,6 +3850,12 @@ fn rebuild_schema_queueing_retractions(
             persist_opening_business_ids(conn)?;
         }
         restore_correlation_definition_snapshots(conn, &snapshots)?;
+        if let RebuildKeep::SettledDefinitions { end } = keep {
+            conn.execute(
+                "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
+                params![CORRELATION_REPLAY_END_KEY, end],
+            )?;
+        }
         for (key, at) in &instance_tombstones {
             conn.execute(
                 "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) \
@@ -11121,6 +11130,30 @@ impl ReadStore {
         &self,
         replayed: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        self.reset_keeping(RebuildKeep::RetractionsOnly, replayed)
+    }
+
+    /// Resets a store that is then rebuilt from `surviving`, the events the
+    /// journal still has after position `floor`, as [`Self::reset_for_replay`]
+    /// does. The consumption-time definitions stay, with their positions, as far
+    /// as the journal has them ([`Self::settle_rewound_definitions`]): a replay
+    /// cannot bring back one from below `floor`, and would take one of an
+    /// instance that migrated since from its new definition (#4692 review).
+    pub fn rewind_to_journal(&self, floor: u64, surviving: &[&Event]) -> rusqlite::Result<()> {
+        self.settle_rewound_definitions(floor, surviving)?;
+        let end = floor.saturating_add(surviving.len() as u64);
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        self.reset_keeping(
+            RebuildKeep::SettledDefinitions { end },
+            surviving.iter().copied(),
+        )
+    }
+
+    fn reset_keeping<'a>(
+        &self,
+        keep: RebuildKeep,
+        replayed: impl IntoIterator<Item = &'a Event>,
+    ) -> rusqlite::Result<()> {
         self.drain_before_wipe()?;
         let retract = match &self.archive_path {
             Some(_) => created_instances(replayed),
@@ -11145,14 +11178,19 @@ impl ReadStore {
         // journal), so archived row positions no longer order against
         // the positions replayed next: mark them unknown, which falls back to
         // the in-batch look-ahead instead of protecting a row from a deletion
-        // that really followed it.
+        // that really followed it. Settled definitions have positions of the
+        // journal that is replayed, and keep them.
         if let Some(archive) = self.archive_path.as_deref()
             && archive_present(archive)?
         {
             attach_archive(&conn, archive)?;
             let settled = recapture::settle_published(&conn);
             let cleared = settled.and_then(|()| {
-                POSITIONED_HISTORY_TABLES.iter().try_for_each(|table| {
+                let settled = matches!(keep, RebuildKeep::SettledDefinitions { .. });
+                let mut tables = POSITIONED_HISTORY_TABLES
+                    .iter()
+                    .filter(|table| !settled || **table != "message_correlation_definitions");
+                tables.try_for_each(|table| {
                     conn.execute(
                         &format!(
                             "UPDATE terminal_archive.{table} SET event_position = 0 \
@@ -11180,9 +11218,7 @@ impl ReadStore {
         }
         // #1948: a queued archive retraction survives the reset, so the archive
         // replay that typically follows still honours the deletion.
-        // #2045: a replay-from-journal rebuild re-derives every correlation
-        // snapshot, so stale ones must not survive to shadow the replayed rows.
-        rebuild_schema_queueing_retractions(&conn, RebuildKeep::RetractionsOnly, &retract)
+        rebuild_schema_queueing_retractions(&conn, keep, &retract)
     }
 
     /// Queues the archived history of the instances `replayed` creates for
@@ -11300,30 +11336,65 @@ impl ReadStore {
         self.set_voter_meta(&[(CORRELATION_REPLAY_END_KEY, end)])
     }
 
-    /// Settles the consumption-time definitions of a store that is ahead of its
-    /// journal, which lost its end (#4692 review): `surviving` are its events
-    /// after position `floor`. A recorded position can be a bound (a store
-    /// upgraded to [`CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION`]) or unknown
-    /// (an archive from before it), so a consumption the journal still has gives
-    /// its definition the exact one. Then every definition goes that is not
-    /// known to be from before the loss: its keys are given out again, and the
-    /// message's partition would take it for the new consumption.
+    /// [`Self::settle_rewound_definitions`] for a journal that lost (more of) its
+    /// end before a wiped store replayed it. The cursor does not show that loss,
+    /// but the definitions kept for the replay, or the end it had, lie beyond the
+    /// new end. A no-op otherwise.
+    pub fn settle_interrupted_rewind(
+        &self,
+        floor: u64,
+        surviving: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let end = floor.saturating_add(surviving.len() as u64);
+        let beyond: bool = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE k = ?1 AND v > ?2) \
+                 OR EXISTS (SELECT 1 FROM message_correlation_definitions \
+                            WHERE event_position > ?2)",
+                params![
+                    CORRELATION_REPLAY_END_KEY,
+                    i64::try_from(end).unwrap_or(i64::MAX)
+                ],
+                |r| r.get(0),
+            )?
+        };
+        if !beyond {
+            return Ok(());
+        }
+        self.settle_rewound_definitions(floor, surviving)?;
+        self.record_correlation_replay_end(end)
+    }
+
+    /// Settles the consumption-time definitions of a store before it is rebuilt
+    /// (#4692 review): `surviving` are the events its journal has after position
+    /// `floor`. A recorded position can be a bound (a store upgraded to
+    /// [`CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION`]) or unknown (an archive
+    /// from before it), so a consumption the journal still has gives its
+    /// definition the exact one. Then the definitions of lost consumptions go. If
+    /// the store is ahead of the journal, which then lost its end, so do those of
+    /// unknown position: their keys may be given out again, and the message's
+    /// partition would take them for the new consumption.
     ///
-    /// Call it before the reset, which clears the cursor that shows the loss. A
-    /// no-op on a store that is not ahead. Idempotent.
+    /// Call it before the reset, which clears the cursor that shows the loss. An
+    /// interrupted rebuild left the end it replays to instead
+    /// ([`CORRELATION_REPLAY_END_KEY`]). Idempotent.
     pub fn settle_rewound_definitions(
         &self,
         floor: u64,
         surviving: &[&Event],
     ) -> rusqlite::Result<()> {
         let end = floor.saturating_add(surviving.len() as u64);
-        if self.exported_position() as u64 <= end {
-            return Ok(());
-        }
         self.drain_before_wipe()?;
         let end = i64::try_from(end).unwrap_or(i64::MAX);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let ahead: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta \
+             WHERE k IN ('exported_position', ?1) AND v > ?2)",
+            params![CORRELATION_REPLAY_END_KEY, end],
+            |r| r.get(0),
+        )?;
         let settle = |schema: &str| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let body = (|| -> rusqlite::Result<()> {
@@ -11345,9 +11416,9 @@ impl ReadStore {
                 conn.execute(
                     &format!(
                         "DELETE FROM {schema}.message_correlation_definitions \
-                         WHERE event_position = 0 OR event_position > ?1"
+                         WHERE event_position > ?1 OR (?2 AND event_position = 0)"
                     ),
-                    params![end],
+                    params![end, ahead],
                 )?;
                 Ok(())
             })();
@@ -26068,6 +26139,7 @@ mod definition_xml_tests {
         );
         for keep in [
             super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::SettledDefinitions { end: 0 },
             super::RebuildKeep::CorrelationSnapshots,
             super::RebuildKeep::ReseedState,
         ] {
@@ -26321,6 +26393,7 @@ mod definition_xml_tests {
         // An already-current store keeps the floor; so does every rebuild.
         for keep in [
             super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::SettledDefinitions { end: 0 },
             super::RebuildKeep::CorrelationSnapshots,
             super::RebuildKeep::ReseedState,
         ] {
