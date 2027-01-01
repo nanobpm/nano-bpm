@@ -4332,6 +4332,31 @@ fn retract_lost_definitions(
     Ok(())
 }
 
+/// The `(message, subscription, instance)` keys under which the consumption
+/// `event` records is kept in `message_correlation_definitions` (#4692).
+fn consumption_keys(event: &Event) -> Option<(Key, Key, Key)> {
+    match event {
+        Event::MessageCorrelated {
+            subscription_key,
+            message_key,
+            instance_key,
+            ..
+        } => Some((*message_key, *subscription_key, *instance_key)),
+        Event::MessageStartEventCorrelated {
+            message_key,
+            process_definition_key,
+            instance_key,
+            message_name,
+            ..
+        } => Some((
+            *message_key,
+            message_start_subscription_key(*process_definition_key, message_name),
+            *instance_key,
+        )),
+        _ => None,
+    }
+}
+
 /// Every statement that reads or writes the parked tokens of one join in one
 /// scope (#4207). An instance may hold tokens in many scopes (one per
 /// multi-instance child), and a join many tokens queued on one flow while it
@@ -11265,6 +11290,80 @@ impl ReadStore {
         let body = retract(None)
             .and_then(|()| running_instances(state).try_for_each(|key| retract(Some(key))));
         commit_or_rollback(&conn, body)
+    }
+
+    /// Records, after the reset of a rebuild, that the journal it rebuilds from
+    /// ends at position `end`. A correlation projected from a later position is
+    /// not the one a restored row with its keys stands for (#4692 review).
+    pub fn record_correlation_replay_end(&self, end: u64) -> rusqlite::Result<()> {
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        self.set_voter_meta(&[(CORRELATION_REPLAY_END_KEY, end)])
+    }
+
+    /// Settles the consumption-time definitions of a store that is ahead of its
+    /// journal, which lost its end (#4692 review): `surviving` are its events
+    /// after position `floor`. A recorded position can be a bound (a store
+    /// upgraded to [`CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION`]) or unknown
+    /// (an archive from before it), so a consumption the journal still has gives
+    /// its definition the exact one. Then every definition goes that is not
+    /// known to be from before the loss: its keys are given out again, and the
+    /// message's partition would take it for the new consumption.
+    ///
+    /// Call it before the reset, which clears the cursor that shows the loss. A
+    /// no-op on a store that is not ahead. Idempotent.
+    pub fn settle_rewound_definitions(
+        &self,
+        floor: u64,
+        surviving: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let end = floor.saturating_add(surviving.len() as u64);
+        if self.exported_position() as u64 <= end {
+            return Ok(());
+        }
+        self.drain_before_wipe()?;
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let settle = |schema: &str| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let body = (|| -> rusqlite::Result<()> {
+                let mut place = conn.prepare(&format!(
+                    "UPDATE {schema}.message_correlation_definitions SET event_position = ?4 \
+                     WHERE message_key = ?1 AND subscription_key = ?2 AND instance_key = ?3 \
+                     AND (event_position = 0 OR event_position > ?4)"
+                ))?;
+                for (event, position) in surviving.iter().zip(floor + 1..) {
+                    if let Some((message, subscription, instance)) = consumption_keys(event) {
+                        place.execute(params![
+                            message as i64,
+                            subscription as i64,
+                            instance as i64,
+                            position as i64
+                        ])?;
+                    }
+                }
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {schema}.message_correlation_definitions \
+                         WHERE event_position = 0 OR event_position > ?1"
+                    ),
+                    params![end],
+                )?;
+                Ok(())
+            })();
+            commit_or_rollback(&conn, body)
+        };
+        settle("main")?;
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        if !archive_present(archive)? {
+            return Ok(());
+        }
+        attach_archive(&conn, archive)?;
+        let body = recapture::settle_published(&conn).and_then(|()| settle("terminal_archive"));
+        detach_archive(&conn);
+        body
     }
 
     /// Restores the archived history that [`Self::retract_archived_running`]
@@ -19928,23 +20027,36 @@ fn snapshot_correlation_definition(
     Ok(())
 }
 
+/// `meta` key: the journal position up to which the last rebuild replays, see
+/// [`ReadStore::record_correlation_replay_end`].
+const CORRELATION_REPLAY_END_KEY: &str = "correlation_replay_end";
+
 /// How a projected correlation meets a row of the same keys, which a reseed
 /// restored from the archive (#4692 review): it replaces the whole row and
 /// leaves it without a definition, as in the archive
-/// ([`archive_correlation_upsert`]). The row keeps its `rowid`, so its order,
-/// and for the same instance its time, as it may be the same event replayed.
-const REPLACE_CORRELATION: &str = "ON CONFLICT(message_key, subscription_key) DO UPDATE SET \
-     instance_key = excluded.instance_key, \
-     element_instance_key = excluded.element_instance_key, \
-     element_id = excluded.element_id, message_name = excluded.message_name, \
-     correlation_key = excluded.correlation_key, \
-     correlation_time_ms = CASE WHEN instance_key = excluded.instance_key \
-         THEN correlation_time_ms ELSE excluded.correlation_time_ms END, \
-     partition_id = excluded.partition_id, business_id = excluded.business_id, \
-     subscription_business_id = excluded.subscription_business_id, \
-     subscription_business_id_captured = excluded.subscription_business_id_captured, \
-     process_definition_id = NULL, process_definition_key = NULL, \
-     process_definition_version = NULL";
+/// ([`archive_correlation_upsert`]). The row keeps its `rowid`, so its order.
+/// For the same instance it also keeps its time if the event, at the position in
+/// parameter `position`, is one the rebuild replays
+/// ([`ReadStore::record_correlation_replay_end`]): a replay can carry no instant
+/// of its own. A later event is another correlation and brings its own time.
+fn replace_correlation(position: &str) -> String {
+    format!(
+        "ON CONFLICT(message_key, subscription_key) DO UPDATE SET \
+         instance_key = excluded.instance_key, \
+         element_instance_key = excluded.element_instance_key, \
+         element_id = excluded.element_id, message_name = excluded.message_name, \
+         correlation_key = excluded.correlation_key, \
+         correlation_time_ms = CASE WHEN instance_key = excluded.instance_key \
+             AND {position} <= COALESCE((SELECT v FROM meta \
+                 WHERE k = '{CORRELATION_REPLAY_END_KEY}'), {position}) \
+             THEN correlation_time_ms ELSE excluded.correlation_time_ms END, \
+         partition_id = excluded.partition_id, business_id = excluded.business_id, \
+         subscription_business_id = excluded.subscription_business_id, \
+         subscription_business_id_captured = excluded.subscription_business_id_captured, \
+         process_definition_id = NULL, process_definition_key = NULL, \
+         process_definition_version = NULL"
+    )
+}
 
 /// The single canonical insert of an instance-scoped correlation history row.
 fn insert_correlation_history(
@@ -19960,7 +20072,8 @@ fn insert_correlation_history(
              subscription_business_id_captured) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
              (SELECT business_id FROM process_instances WHERE key = ?3), ?10, ?11) \
-             {REPLACE_CORRELATION}"
+             {}",
+            replace_correlation("?12")
         ),
         params![
             h.message_key as i64,
@@ -19976,6 +20089,7 @@ fn insert_correlation_history(
             (partition_of(h.subscription_key) + 1) as i64,
             h.subscription_business_id.flatten(),
             h.subscription_business_id.is_some() as i64,
+            h.position as i64,
         ],
     )?;
     // #2147: queue the row for the post-commit write-through to the archive.
@@ -21422,7 +21536,8 @@ fn project_event(
                      business_id) \
                      VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, \
                      (SELECT business_id FROM process_instances WHERE key = ?3)) \
-                     {REPLACE_CORRELATION}"
+                     {}",
+                    replace_correlation("?9")
                 ),
                 params![
                     *message_key as i64,
@@ -21435,6 +21550,7 @@ fn project_event(
                     // The partition that minted (and correlated into) the
                     // instance, 1-based like the instance-scoped rows.
                     (partition_of(*instance_key) + 1) as i64,
+                    position as i64,
                 ],
             )?;
             // The instance was just created from this definition (#2045).
@@ -40744,9 +40860,16 @@ mod element_instance_tests {
                 .attribute_correlations(&[(rows[0], definition("p"))])
                 .unwrap();
             store.reset_for_reseed().unwrap();
+            store.record_correlation_replay_end(0).unwrap();
             store.replay_terminal_archive().unwrap();
             let restored = store.correlated_message_subscriptions();
             assert_eq!(restored[0].definition, Some(definition("p")));
+            let entry = Event::RaftEntryApplied {
+                index: 1,
+                raft_state: String::new(),
+                start_dispatch_rr: 0,
+                at_ms: 2_000,
+            };
 
             let instance = INST + Key::from(other_instance);
             for e in &mut events {
@@ -40756,6 +40879,7 @@ mod element_instance_tests {
                     *instance_key = instance;
                 }
             }
+            events.push(entry);
             store.export(&events.iter().collect::<Vec<_>>()).unwrap();
             for rows in [
                 store.correlated_message_subscriptions(),
@@ -40763,6 +40887,7 @@ mod element_instance_tests {
             ] {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].instance_key, instance);
+                assert_eq!(rows[0].correlation_time_ms, 2_000, "{other_instance}");
                 assert_eq!(rows[0].definition, None, "{other_instance}");
             }
             drop(store);

@@ -332,7 +332,9 @@ process-instance search still loads every instance before filtering
   row and it is not counted. It stays that way while the answering node does
   not host the instance's partition, and for a correlation whose process was
   never recorded there (consumed before read models recorded it) or whose
-  process definition was deleted before the row was filled. A filled row keeps
+  process definition was deleted before the row was filled, or if the instance's
+  partition lost the end of its journal and nothing shows that the recorded
+  process is from before the loss. A filled row keeps
   its process when the definition is deleted later, also in the archive.
 - **Message wait states across partitions (accepted limit).** The wait-state
   search and statistics take the process and element of a message wait from the

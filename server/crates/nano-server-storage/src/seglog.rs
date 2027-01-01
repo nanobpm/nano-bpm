@@ -6669,7 +6669,9 @@ fn reseed_from_engine_state(
     surviving: &[&Event],
 ) -> rusqlite::Result<()> {
     let floor = total.saturating_sub(surviving.len() as u64);
+    shard.settle_rewound_definitions(floor, surviving)?;
     shard.reset_for_reseed()?;
+    shard.record_correlation_replay_end(total)?;
     // #4603: before the cursor is planted, so no crash can lose it.
     shard.set_history_incomplete(true)?;
     // #4554: the reset carried the taken flows over, lost ones included. Drop
@@ -6831,10 +6833,12 @@ fn rebuild_from_surviving_tail(
     surviving: &[&Event],
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
+    shard.settle_rewound_definitions(floor, surviving)?;
     // #2147: reset keeps archived correlations (an evicted instance's only copy).
     // #4534 review: the archived history of the instances the tail creates is
     // retracted, whatever the floor: the tail rebuilds them in full.
     shard.reset_for_replay(surviving.iter().copied())?;
+    shard.record_correlation_replay_end(floor.saturating_add(surviving.len() as u64))?;
     mark_undated_replay(shard, surviving)?;
     if floor > 0 {
         // #2291 review: the compacted prefix is not replayed, so instances
@@ -13230,6 +13234,212 @@ pub(crate) mod tests {
             "the restored instance's definition XML survives the reseed"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4692 review: the owner of an instance loses the end of its journal
+    /// while the definitions it recorded have no exact position: a bound (an
+    /// upgraded store) or none (an older archive). One whose consumption the
+    /// journal still has must still fill its correlation. One it lost must not
+    /// fill that of a new instance with the same keys, neither before nor after
+    /// the owner projects it.
+    #[test]
+    fn a_rewound_owner_attributes_only_surviving_consumptions() {
+        use std::sync::Arc;
+
+        use nanobpmn_engine_core::{MessageSubscriptionKind, State, compose_key};
+
+        use crate::readstore::{CorrelationAttribution, ReadModel, ReadStore};
+
+        let (kept, lost) = (compose_key(1, 100), compose_key(1, 200));
+        let created =
+            |instance_key: u64, process_definition_key: u64| Event::ProcessInstanceCreated {
+                instance_key,
+                process_id: format!("p{process_definition_key}"),
+                variables: Default::default(),
+                created_at: 1,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            };
+        let kind = MessageSubscriptionKind::IntermediateCatch;
+        let consumed = |instance_key: u64, message_key: u64| Event::MessageCorrelated {
+            subscription_key: 5,
+            message_key,
+            instance_key,
+            element_instance_key: instance_key + 1,
+            element_id: "e".to_string(),
+            variables: Default::default(),
+            boundary_element_id: None,
+        };
+        let correlated = |instance_key: u64, message_key: u64| {
+            [
+                Event::MessageSubscriptionCreated {
+                    start_message_key: None,
+                    subscription_key: 5,
+                    instance_key,
+                    element_instance_key: instance_key + 1,
+                    element_id: "e".to_string(),
+                    message_name: "m".to_string(),
+                    correlation_key: "k".to_string(),
+                    kind: kind.clone(),
+                    process_id: None,
+                },
+                Event::RemoteMessageCorrelation {
+                    subscription_key: 5,
+                    message_key,
+                    instance_key,
+                    element_instance_key: instance_key + 1,
+                    element_id: "e".to_string(),
+                    kind: kind.clone(),
+                    variables: Default::default(),
+                    delivery_key: 0,
+                    ack_partition: None,
+                },
+            ]
+        };
+        for (recorded, engine) in [(5, true), (0, true), (5, false), (0, false)] {
+            let case = format!("recorded position {recorded}, engine state {engine}");
+            let dir = temp_dir(&format!("4692-rewound-{recorded}-{engine}"));
+            fs::create_dir_all(&dir).unwrap();
+            let owner = Arc::new(ReadStore::open(Some(&dir.join("o.sqlite"))).unwrap());
+            let message = Arc::new(ReadStore::open(None).unwrap());
+            let write = |file: &str, sql: &str| {
+                let path = dir.join(file);
+                assert!(path.exists(), "{file}");
+                rusqlite::Connection::open(path)
+                    .unwrap()
+                    .execute(sql, [])
+                    .unwrap()
+            };
+            let define = "INSERT OR IGNORE INTO process_definitions \
+                            (process_id, key, version, xml) \
+                          VALUES ('p21', 21, 1, ''), ('p22', 22, 1, '')";
+            write("o.sqlite", define);
+            let journal = [
+                created(kept, 21),
+                consumed(kept, 1),
+                Event::ProcessInstanceCompleted { instance_key: kept },
+                created(lost, 21),
+                consumed(lost, 2),
+            ];
+            owner.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+            while owner.drain_terminal_captures(16).unwrap() {}
+            let sql =
+                format!("UPDATE message_correlation_definitions SET event_position = {recorded}");
+            assert_eq!(write("o.sqlite", &sql), 2, "{case}");
+            assert_eq!(write("o.terminal-archive.sqlite", &sql), 1, "{case}");
+
+            // The last two are lost, and the first is compacted.
+            let surviving: Vec<&Event> = journal[1..3].iter().collect();
+            if engine {
+                reseed_from_engine_state(&owner, 3, &State::default(), &surviving).unwrap();
+            } else {
+                rebuild_from_surviving_tail(&owner, 1, &surviving, "rewound").unwrap();
+            }
+            write("o.sqlite", define);
+            let model = ReadModel::from_shards(vec![(0, message.clone()), (1, owner.clone())]);
+            let definition = |message_key: u64| {
+                message
+                    .correlated_message_subscriptions()
+                    .into_iter()
+                    .find(|r| r.message_key == message_key)
+                    .and_then(|r| r.definition)
+                    .map(|d| d.key)
+            };
+            let mut attribution = CorrelationAttribution::default();
+            for events in [correlated(kept, 1), correlated(lost, 2)] {
+                message.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            }
+            attribution.pass(&[&model], 10, 4);
+            assert_eq!(definition(1), Some(21), "{case}");
+            assert_eq!(definition(2), None, "{case}");
+            owner
+                .export(&[&created(lost, 22), &consumed(lost, 2)])
+                .unwrap();
+            attribution.pass(&[&model], 10, 4);
+            assert_eq!(definition(2), Some(22), "{case}");
+            drop((model, message, owner));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: a rebuild keeps the time of a correlation the journal still
+    /// has, which a single node cannot date again. A correlation that gets the
+    /// keys of a lost one next, for an instance with the same key, has its own
+    /// time: a search by time would miss it under the old one.
+    #[test]
+    fn a_rebuild_keeps_the_time_of_surviving_correlations_only() {
+        use nanobpmn_engine_core::{MessageSubscriptionKind, State};
+
+        use crate::readstore::ReadStore;
+
+        let correlated = |message_key: u64| {
+            [
+                Event::MessageSubscriptionCreated {
+                    start_message_key: None,
+                    subscription_key: 5,
+                    instance_key: 100,
+                    element_instance_key: 101,
+                    element_id: "e".to_string(),
+                    message_name: "m".to_string(),
+                    correlation_key: "k".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    process_id: None,
+                },
+                Event::RemoteMessageCorrelation {
+                    subscription_key: 5,
+                    message_key,
+                    instance_key: 100,
+                    element_instance_key: 101,
+                    element_id: "e".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    variables: Default::default(),
+                    delivery_key: 0,
+                    ack_partition: None,
+                },
+            ]
+        };
+        // The first is compacted and the last is lost.
+        let journal: Vec<Event> = [3, 1, 2].into_iter().flat_map(correlated).collect();
+        let surviving: Vec<&Event> = journal[2..4].iter().collect();
+        for engine in [false, true] {
+            let dir = temp_dir(&format!("4692-times-{engine}"));
+            fs::create_dir_all(&dir).unwrap();
+            let store = ReadStore::open(Some(&dir.join("m.sqlite"))).unwrap();
+            store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+            for file in ["m.sqlite", "m.terminal-archive.sqlite"] {
+                let conn = rusqlite::Connection::open(dir.join(file)).unwrap();
+                let dated = conn
+                    .execute(
+                        "UPDATE correlated_message_subscriptions SET correlation_time_ms = 1000",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(dated, 3, "{engine} {file}");
+            }
+            if engine {
+                reseed_from_engine_state(&store, 4, &State::default(), &surviving).unwrap();
+            } else {
+                rebuild_from_surviving_tail(&store, 2, &surviving, "times").unwrap();
+            }
+            store
+                .export(&journal[4..].iter().collect::<Vec<_>>())
+                .unwrap();
+            let time = |message_key: u64| {
+                store
+                    .correlated_message_subscriptions()
+                    .into_iter()
+                    .find(|r| r.message_key == message_key)
+                    .map(|r| r.correlation_time_ms)
+            };
+            assert_eq!(time(1), Some(1000), "{engine}: the surviving one");
+            assert!(time(2) > Some(1000), "{engine}: the new one");
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #4603: a rebuild without the compacted events restores only what the
