@@ -16,13 +16,16 @@
 //! equalities ([`index_seeks`]).
 //!
 //! Neither plan is right for both cases and nothing in the query tells them
-//! apart. A page therefore first tries the ordinary plan within
-//! [`trial_steps`], which is enough whenever that plan seeks its rows or
-//! finds them densely. Only when that runs out, and always for a count,
-//! [`choose`] looks at the [`candidates`]: it reads at most [`SPARSE_ROWS`]
-//! entries of the ranges. If they end there, the read is *driven* by the
-//! ranges and sorts at most that many rows; of several such filters the one
-//! with the fewest matches drives. Otherwise the ordinary plan runs. Both
+//! apart, so [`choose`] looks at the [`candidates`]: it reads at most
+//! [`SPARSE_ROWS`] entries of the ranges. Negations are always probed, before
+//! the read spends anything. A floor usually matches nearly every row, so a
+//! page first tries the ordinary plan within [`trial_steps`], which is enough
+//! whenever that plan seeks its rows or finds them densely, and probes its
+//! floors only when that runs out.
+//!
+//! If the entries end within that bound, the read is *driven* by the ranges
+//! and sorts at most that many rows; of several such filters the one with the
+//! fewest matches drives. Otherwise the ordinary plan runs. Both
 //! plans keep the original predicate, so the choice can only change what a
 //! read costs, never what it returns.
 
@@ -56,6 +59,8 @@ const DRIVER_KEY: &str = "nano_drv_k";
 pub(crate) struct Driver {
     /// The table it reads, as the resource names it.
     table: &'static str,
+    /// Of a negation, not of a presence floor.
+    pub(crate) negation: bool,
     sql: String,
     pub(crate) params: Vec<Value>,
 }
@@ -100,6 +105,7 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
         let term = format!("{} {op} {cutoff}", operand(f.column));
         return Some(Driver {
             table: resource.table,
+            negation: false,
             sql: arm(resource, &term),
             params: Vec::new(),
         });
@@ -146,6 +152,7 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
         .join(" UNION ALL ");
     Some(Driver {
         table: resource.table,
+        negation: true,
         sql,
         params,
     })
@@ -318,24 +325,35 @@ fn probe_steps(planning: u64) -> u64 {
     (planning / 4).min(steps_for_rows(SPARSE_ROWS))
 }
 
-/// Whether `planning` steps pay for a probe that runs until the progress
-/// handler is called once: no shorter one can be bounded.
+/// Whether `planning` steps pay for the probe of a floor: one that runs until
+/// the progress handler is called once, as no shorter one can be bounded.
 pub(crate) fn can_probe(planning: u64) -> bool {
     probe_steps(planning) >= STEP_GRANULARITY
 }
 
+/// Which presence floors [`choose`] probes. Negations are always probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Floors {
+    All,
+    /// Only to beat a negation that can drive. Otherwise they stay candidates,
+    /// for after a trial of the ordinary plan.
+    BesideDriver,
+}
+
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
-/// for the ordinary plan. Also returns the steps the probes spent, about a
-/// quarter of `planning` at most. They are no part of `steps`: the chosen plan
-/// runs with all of it, so choosing takes nothing from it.
+/// for the ordinary plan. Leaves in `candidates` what is still undecided. Also
+/// returns the steps the probes took, about a quarter of `planning` at most, or
+/// two granules where that is less. They are no part of `steps`: the chosen
+/// plan runs with all of it, so choosing takes nothing from it.
 pub(crate) fn choose(
     conn: &Connection,
-    candidates: Vec<Driver>,
+    candidates: &mut Vec<Driver>,
+    floors: Floors,
     steps: u64,
     planning: u64,
-) -> Result<(Option<Driver>, Probe), ReadModelError> {
-    let mut probe = Probe::default();
+) -> Result<(Option<Driver>, u64), ReadModelError> {
+    let mut worked = 0u64;
     // A probe reads up to `limit` keys, and its filter drives the read if it
     // ends sooner. The next one then only has to beat it.
     let mut limit = SPARSE_ROWS
@@ -343,9 +361,17 @@ pub(crate) fn choose(
         .saturating_add(1);
     let mut best = None;
     let mut left = probe_steps(planning);
-    for driver in candidates {
+    // However little is left, a negation is worth one short probe: the ordinary
+    // plan can need far more to pass the rows it excludes.
+    if candidates.first().is_some_and(|d| d.negation) {
+        left = left.max(STEP_GRANULARITY);
+    }
+    let mut rest = std::mem::take(candidates).into_iter().peekable();
+    while let Some(driver) = rest.next_if(|d| d.negation || floors == Floors::All || best.is_some())
+    {
+        let least = if driver.negation { 1 } else { STEP_GRANULARITY };
         // A view over a history segment (ADR 0075) is read whole for each key.
-        if left < STEP_GRANULARITY || !sources::is_indexed(conn, driver.table) {
+        if left < least || !sources::is_indexed(conn, driver.table) {
             break;
         }
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
@@ -360,16 +386,13 @@ pub(crate) fn choose(
             }
             Ok(())
         });
-        let vm = u64::try_from(stmt.reset_status(rusqlite::StatementStatus::VmStep)).unwrap_or(0);
-        probe.vm_steps = probe.vm_steps.saturating_add(vm);
-        // The progress handler never sees a probe shorter than a granule, so
-        // charge what ran: many short probes must not add up unnoticed.
-        let charged = vm
-            .div_ceil(STEP_GRANULARITY)
-            .saturating_mul(STEP_GRANULARITY)
+        // What ran, also unseen by the progress handler: many short probes must
+        // not add up unnoticed, and one must not use up the share of the next.
+        let vm = u64::try_from(stmt.reset_status(rusqlite::StatementStatus::VmStep))
+            .unwrap_or(0)
             .max(spent.steps);
-        probe.budget_steps = probe.budget_steps.saturating_add(charged);
-        left = left.saturating_sub(charged);
+        worked = worked.saturating_add(vm);
+        left = left.saturating_sub(vm);
         match r {
             Ok(()) if seen < limit => {
                 limit = seen;
@@ -384,16 +407,10 @@ pub(crate) fn choose(
             Err(e) => return Err(e),
         }
     }
-    Ok((best, probe))
-}
-
-/// What [`choose`] spent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Probe {
-    /// VM instructions executed, for the read's stats.
-    pub(crate) vm_steps: u64,
-    /// Instructions charged, in budget granules.
-    pub(crate) budget_steps: u64,
+    if best.is_none() && floors == Floors::BesideDriver {
+        candidates.extend(rest.filter(|d| !d.negation));
+    }
+    Ok((best, worked))
 }
 
 #[cfg(test)]
@@ -451,7 +468,8 @@ mod tests {
     }
 
     fn driver(c: &Connection, p: &[Predicate]) -> Option<Driver> {
-        choose(c, candidates(&JOBS, p, Purpose::Page), u64::MAX, u64::MAX)
+        let mut of = candidates(&JOBS, p, Purpose::Page);
+        choose(c, &mut of, Floors::All, u64::MAX, u64::MAX)
             .unwrap()
             .0
     }
@@ -618,7 +636,8 @@ mod tests {
                     let choice = |op| {
                         choose(
                             c,
-                            candidates(&DECISION_INSTANCES, &[floor(op)], Purpose::Page),
+                            &mut candidates(&DECISION_INSTANCES, &[floor(op)], Purpose::Page),
+                            Floors::All,
                             u64::MAX,
                             u64::MAX,
                         )
@@ -1171,13 +1190,41 @@ mod tests {
                     .map(|_| Predicate::new("lastUpdateTime", Op::Neq, vec![Value::Int(7)]))
                     .collect();
                 let steps = steps_for_rows(100);
-                let (best, probe) = choose(c, candidates(&JOBS, &p, Purpose::Page), steps, steps)?;
+                let mut of = candidates(&JOBS, &p, Purpose::Page);
+                let (best, probe) = choose(c, &mut of, Floors::All, steps, steps)?;
                 assert!(best.is_some());
-                assert!(probe.vm_steps <= probe.budget_steps, "{probe:?}");
-                assert!(probe.budget_steps <= steps / 4, "{probe:?}");
+                assert!(probe <= steps / 4 + STEP_GRANULARITY, "{probe}");
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A negation is probed however few steps a count has (#4180), and a short
+    /// probe leaves the rest of its share to the next negation.
+    #[test]
+    fn a_count_with_few_steps_is_driven_by_a_sparse_negation() {
+        let common = Predicate::new("type", Op::Neq, vec![Value::Text("common".into())]);
+        let never = Predicate::new("type", Op::Neq, vec![Value::Text("never".into())]);
+        let updated = Predicate::new("lastUpdateTime", Op::Neq, vec![Value::Int(7)]);
+        for (n, rare, steps, p) in [
+            (1_501, 1, 900, vec![common]),
+            (10_000, 5, 4_000, vec![never, updated]),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("common".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET last_update_ms = iif(key > ?1, 8, 7), \
+                         job_type = iif(key > ?1, 'rare', 'common')",
+                        [n - rare],
+                    )?;
+                    let (count, capped, _) = count_matching_capped_steps(c, &JOBS, &p, 100, steps)?;
+                    assert_eq!((count, capped), (rare.unsigned_abs(), false), "{p:?}");
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     /// Of several sparse filters the one with the fewest matches drives the
@@ -1250,13 +1297,14 @@ mod tests {
                 assert!(driver(c, &p).is_some());
                 let (small, probe) = choose(
                     c,
-                    candidates(&JOBS, &p, Purpose::Page),
+                    &mut candidates(&JOBS, &p, Purpose::Page),
+                    Floors::All,
                     steps_for_rows(100),
                     steps_for_rows(100),
                 )
                 .unwrap();
                 assert!(small.is_none());
-                assert!(probe.budget_steps < steps_for_rows(100));
+                assert!(probe < steps_for_rows(100));
                 Ok(())
             })
             .unwrap();
@@ -1348,8 +1396,8 @@ mod tests {
                     };
                     let (filter, params) = exact_where(&JOBS, &p)?;
                     let steps = cost(&format!("SELECT 1 FROM jobs{filter}"), &params);
-                    let of = candidates(&JOBS, &p, Purpose::Count);
-                    let (chosen, _) = choose(c, of, steps, steps)?;
+                    let mut of = candidates(&JOBS, &p, Purpose::Count);
+                    let (chosen, _) = choose(c, &mut of, Floors::All, steps, steps)?;
                     assert_eq!(chosen.is_some(), drives);
                     let (count, capped, _) =
                         count_matching_capped_steps(c, &JOBS, &p, 10_000, steps)?;
@@ -1402,8 +1450,9 @@ mod tests {
                         Predicate::new(field, op, vec![Value::Int(cutoff)]),
                         Predicate::new("tenantId", Op::In, tenants.collect()),
                     ];
-                    let of = candidates(&DECISION_INSTANCES, &p, Purpose::Count);
-                    assert!(choose(c, of, u64::MAX, u64::MAX)?.0.is_some());
+                    let mut of = candidates(&DECISION_INSTANCES, &p, Purpose::Count);
+                    let (best, _) = choose(c, &mut of, Floors::All, u64::MAX, u64::MAX)?;
+                    assert!(best.is_some());
                     assert_eq!(count_matching(c, &DECISION_INSTANCES, &p)?, 0);
                     Ok(())
                 })

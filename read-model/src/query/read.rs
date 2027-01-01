@@ -19,7 +19,7 @@ use super::compiler::{
     row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
-use super::negation::{self, Driver, Purpose};
+use super::negation::{self, Driver, Floors, Purpose};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 use crate::store::history::sources;
 
@@ -122,10 +122,12 @@ impl Allowance {
     pub(crate) fn choose(
         &mut self,
         conn: &Connection,
-        candidates: Vec<Driver>,
+        candidates: &mut Vec<Driver>,
+        floors: Floors,
     ) -> Result<(Option<Driver>, QueryStats), ReadModelError> {
-        let (driver, probe) = negation::choose(conn, candidates, self.steps, self.planning)?;
-        let cost = QueryStats::planning(probe.vm_steps);
+        let (driver, steps) =
+            negation::choose(conn, candidates, floors, self.steps, self.planning)?;
+        let cost = QueryStats::planning(steps);
         self.charge(&cost);
         Ok((driver, cost))
     }
@@ -343,11 +345,11 @@ type Candidate = (i64, Vec<Value>);
 /// The rows of one chunk, and whether the step budget ran out.
 type ChunkRows = (Result<Vec<Candidate>, ReadModelError>, bool);
 
-/// How the chunks of one store are read. A negated filter or presence floor
-/// with few matches is read through them (#4180, #5072), once the ordinary
-/// plan has shown on some chunk that it does not find its rows cheaply.
+/// How the chunks of one store are read. A negated filter with few matches is
+/// read through them from the start (#4180), a presence floor once the ordinary
+/// plan has shown on some chunk that it does not find its rows cheaply (#5072).
 struct Plan {
-    /// What may drive the read; empty once that is decided.
+    /// What may still drive the read; empty once that is decided.
     candidates: Vec<Driver>,
     /// `None`: the ordinary plan.
     driver: Option<Driver>,
@@ -372,10 +374,11 @@ struct Chunk {
     explain: bool,
 }
 
-/// Reads one keyset chunk from one store by `plan`, which is settled here when
-/// its trial runs out. The trial and the probes run at most once per store, on
-/// the planning steps of `allowed`: the chosen plan starts with the steps left
-/// before them. Once too few are left, the ordinary plan runs without a trial.
+/// Reads one keyset chunk from one store by `plan`, which is settled here: for
+/// negations before the first chunk, for presence floors when a trial of the
+/// ordinary plan runs out. Each happens at most once per store, on the planning
+/// steps of `allowed`: the chosen plan starts with the steps left before them.
+/// Once too few are left, the ordinary plan runs without a trial.
 #[allow(
     clippy::too_many_arguments,
     reason = "one store's part of a read, with the budget and stats of the whole"
@@ -394,6 +397,11 @@ fn read_chunk(
     // Opened again, a segment can have become a view, which nothing drives.
     let open = !plan.candidates.is_empty() || plan.driver.is_some();
     let drivable = open && sources::is_indexed(conn, resource.table);
+    if drivable && plan.candidates.first().is_some_and(|d| d.negation) {
+        let (driver, cost) = allowed.choose(conn, &mut plan.candidates, Floors::BesideDriver)?;
+        plan.driver = driver;
+        stats.add(&cost);
+    }
     loop {
         let driver = plan.driver.as_ref().filter(|_| drivable);
         let q = compile_driven(resource, spec, cursor, fetch_n, driver)?;
@@ -423,11 +431,10 @@ fn read_chunk(
         let tried = before.saturating_sub(allowed.steps).max(worked);
         allowed.steps = before;
         stats.planning_steps = stats.planning_steps.saturating_add(worked);
-        let (driver, cost) = allowed.choose(conn, std::mem::take(&mut plan.candidates))?;
+        let (driver, cost) = allowed.choose(conn, &mut plan.candidates, Floors::All)?;
         plan.driver = driver;
         stats.add(&cost);
-        // After the probes, whose share is one of all that was left. The two
-        // shares together are less than the whole.
+        // After the probes, whose share is one of all that was left.
         allowed.planning = allowed.planning.saturating_sub(tried);
         // Report the plan that serves the read, not the abandoned one.
         if how.explain {
@@ -802,6 +809,10 @@ pub fn candidate_keys(
     let mut candidates = negation::candidates(resource, &spec.predicates, Purpose::Page);
     let mut driver = None;
     let mut stats = QueryStats::default();
+    let mut planning = Allowance::for_steps(u64::MAX);
+    if candidates.first().is_some_and(|d| d.negation) {
+        (driver, stats) = planning.choose(conn, &mut candidates, Floors::BesideDriver)?;
+    }
     loop {
         let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
         let mut stmt = conn.prepare(&q.sql)?;
@@ -822,8 +833,7 @@ pub fn candidate_keys(
                 stats.add_statement(&stmt, 0);
                 stats.planning_steps = stats.vm_steps;
                 let cost;
-                (driver, cost) =
-                    Allowance::for_steps(u64::MAX).choose(conn, std::mem::take(&mut candidates))?;
+                (driver, cost) = planning.choose(conn, &mut candidates, Floors::All)?;
                 stats.add(&cost);
             }
             keys => {
@@ -848,7 +858,8 @@ fn count_source(
     let mut w = exact_clauses(resource, predicates)?;
     let (driver, cost) = allowed.choose(
         conn,
-        negation::candidates(resource, predicates, Purpose::Count),
+        &mut negation::candidates(resource, predicates, Purpose::Count),
+        Floors::All,
     )?;
     if driver.is_none()
         && let Some(rows) = matching_rows_sql(resource, predicates, &w)

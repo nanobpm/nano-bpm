@@ -616,8 +616,8 @@ fn walks_on_other_threads_return_each_unchanged_row_once() {
 }
 
 /// A negated filter is read through its few matches in every store of a
-/// request (#4180), and through the ordinary order where that finds them at
-/// once or the segment is a view for an older reader.
+/// request (#4180), and through the ordinary order where they are many or the
+/// segment is a view for an older reader.
 #[test]
 fn a_negated_filter_answers_like_one_store() {
     let mut rig = narrow();
@@ -660,6 +660,24 @@ fn a_negated_filter_answers_like_one_store() {
     rig.push([deleted(30)]);
     check(&rig, "one deleted");
 
+    let spec = QuerySpec {
+        predicates: filters[0].clone(),
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let explained = ReadOptions {
+        explain: true,
+        ..opts(LARGE)
+    };
+    let (_, stats) = rig
+        .store()
+        .select_keys(&JOBS, &spec, explained, &mut |_, _, _| Ok(true))
+        .unwrap();
+    let plan = stats.plan.join("\n");
+    assert!(
+        plan.contains("UNION ALL"),
+        "not through its matches: {plan}"
+    );
     // The probes are paid for too.
     let (_, _, spent) = rig
         .store()
@@ -670,9 +688,10 @@ fn a_negated_filter_answers_like_one_store() {
     assert!(spent > 0);
 }
 
-/// Where the ordinary order finds too few rows, a negated filter (#4180) and a
-/// presence floor (#5072) are read through their matches in the hot store and
-/// in a segment, each by its own choice, all paid from the one allowance (Q4).
+/// A sparse negated filter (#4180), and a presence floor whose trial in the
+/// ordinary order finds too few rows (#5072), are read through their matches in
+/// the hot store and in a segment, each by its own choice, all paid from the
+/// one allowance (Q4).
 #[test]
 fn a_sparse_filter_drives_every_store_from_one_allowance() {
     let mut rig = narrow();
@@ -701,7 +720,8 @@ fn a_sparse_filter_drives_every_store_from_one_allowance() {
     let one = plain(&rig.log);
     let not = Predicate::new("type", Op::Neq, vec![Sql::Text("t1".into())]);
     let floor = Predicate::new("decisionDefinitionVersion", Op::Gt, vec![Sql::Int(0)]);
-    for (resource, p) in [(&JOBS, not), (&DECISION_INSTANCES, floor)] {
+    // One driven read per store, after a trial for the floor.
+    for (resource, p, statements) in [(&JOBS, not, 2), (&DECISION_INSTANCES, floor, 4)] {
         let spec = QuerySpec {
             predicates: vec![p],
             limit: 10,
@@ -731,7 +751,7 @@ fn a_sparse_filter_drives_every_store_from_one_allowance() {
         // The key order of the ordinary plan is not walked.
         let by_key = ["(rowid=?)", "(decision_instance_key=?)"];
         assert!(by_key.iter().any(|k| plan.contains(k)), "{plan}");
-        assert_eq!(stats.statements, 4, "a trial and a driven read per store");
+        assert_eq!(stats.statements, statements);
         assert_eq!(stats.rows_scanned, 4);
         // The reads are paid for: with less there is no page.
         assert!(matches!(
@@ -829,8 +849,6 @@ fn choosing_a_plan_leaves_the_budget_of_a_split_read_whole() {
 /// though its ordinary plan does not fit (#5072).
 #[test]
 fn a_trial_that_ends_over_the_budget_is_no_part_of_the_read() {
-    let not = Predicate::new("type", Op::Neq, vec![Sql::Text("common".into())]);
-    let [floor] = <[Predicate; 1]>::try_from(floors(&["creationTime"])).unwrap();
     let granule = crate::query::step_budget::STEP_GRANULARITY;
     let all = crate::query::step_budget::steps_for_rows(1_000_000);
     // A walk the progress handler never sees, and one it sees the start of.
@@ -841,37 +859,32 @@ fn a_trial_that_ends_over_the_budget_is_no_part_of_the_read() {
         rig.catch_up();
         let conn = rig.store().conn.lock().unwrap();
         let sparse = format!("key = {}", 30_000 + jobs);
-        conn.execute(
-            &format!("UPDATE jobs SET created_at_ms = {sparse}, job_type = iif({sparse}, 'rare', 'common')"),
-            [],
-        )
-        .unwrap();
+        conn.execute(&format!("UPDATE jobs SET created_at_ms = {sparse}"), [])
+            .unwrap();
         drop(conn);
-        for p in [&not, &floor] {
-            let spec = QuerySpec {
-                predicates: vec![p.clone()],
-                limit: 50,
-                ..QuerySpec::default()
+        let spec = QuerySpec {
+            predicates: floors(&["creationTime"]),
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let page = |split| {
+            let opts = ReadOptions {
+                split: Some(split),
+                ..opts(LARGE)
             };
-            let page = |split| {
-                let opts = ReadOptions {
-                    split: Some(split),
-                    ..opts(LARGE)
-                };
-                let store = rig.store();
-                store.select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
-            };
-            let (expected, ordinary) = page(left(all, 0)).unwrap();
-            assert_eq!(expected.items.len(), 1);
-            assert_eq!(ordinary.vm_steps / granule, granules, "{ordinary:?}");
-            let short = ordinary.vm_steps - 1;
-            assert!(page(left(short, 0)).is_err(), "the ordinary plan fits");
-            let (got, stats) = page(left(short, all)).unwrap();
-            assert_eq!(got.items, expected.items);
-            // All of the trial is paid from the planning steps.
-            assert!(stats.planning_steps >= ordinary.vm_steps, "{stats:?}");
-            assert!(stats.executed_steps() <= short, "{stats:?}");
-        }
+            let store = rig.store();
+            store.select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+        };
+        let (expected, ordinary) = page(left(all, 0)).unwrap();
+        assert_eq!(expected.items.len(), 1);
+        assert_eq!(ordinary.vm_steps / granule, granules, "{ordinary:?}");
+        let short = ordinary.vm_steps - 1;
+        assert!(page(left(short, 0)).is_err(), "the ordinary plan fits");
+        let (got, stats) = page(left(short, all)).unwrap();
+        assert_eq!(got.items, expected.items);
+        // All of the trial is paid from the planning steps.
+        assert!(stats.planning_steps >= ordinary.vm_steps, "{stats:?}");
+        assert!(stats.executed_steps() <= short, "{stats:?}");
     }
 }
 
@@ -892,6 +905,50 @@ fn the_stores_of_a_request_share_the_planning_steps() {
     assert!((1..=least).contains(&stats.planning_steps), "{stats:?}");
     let (n, capped, stats) = count();
     assert_eq!((n, capped, stats.planning_steps), (8_000, false, 0));
+}
+
+/// A negation with few matches is sought in every file before anything else is
+/// tried (#4180): no walk over the excluded rows of one file takes the steps of
+/// the next, and it does not depend on the planning steps that are left.
+#[test]
+fn a_sparse_negation_is_sought_first_in_every_file() {
+    let rig = dated("job_type = iif(key % 30000 > 3995, 'rare', 'common')");
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let not = vec![Predicate::new(
+        "type",
+        Op::Neq,
+        vec![Sql::Text("common".into())],
+    )];
+    let want: Vec<i64> = [30_000, 60_000]
+        .iter()
+        .flat_map(|k| k + 3_996..=k + 4_000)
+        .collect();
+    // The ordinary plan reads the 1,000-row page within its trial.
+    for limit in [50, 1_000] {
+        let spec = QuerySpec {
+            predicates: not.clone(),
+            limit,
+            ..QuerySpec::default()
+        };
+        for planning in [all, 3_000, 0] {
+            let opts = ReadOptions {
+                split: Some(left(10_000, planning)),
+                ..opts(LARGE)
+            };
+            let store = rig.store();
+            let (got, stats) = store
+                .select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+                .unwrap_or_else(|e| panic!("{limit} rows, {planning} planning steps: {e}"));
+            let keys: Vec<i64> = got.rows.iter().map(|c| c.key).collect();
+            assert_eq!(keys, want);
+            assert_eq!(stats.statements, 2, "one driven read per file");
+            assert!(stats.vm_steps < 4_000, "{stats:?}");
+        }
+    }
+    let conn = rig.store().read_conn();
+    let mut split = left(10_000, 0);
+    let (n, capped, _) = count_matching_capped_within(&conn, &JOBS, &not, 100, &mut split).unwrap();
+    assert_eq!((n, capped), (10, false));
 }
 
 /// A count that cannot pay for a probe does without one: with 100 steps left,
