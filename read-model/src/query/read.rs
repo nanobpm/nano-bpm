@@ -434,7 +434,7 @@ fn read_chunk(
         allowed.steps = before;
         stats.planning_steps = stats.planning_steps.saturating_add(worked);
         let (driver, cost) =
-            allowed.choose(conn, &mut plan.candidates, Floors::UpTo(plan.bound))?;
+            allowed.choose(conn, &mut plan.candidates, Floors::AfterTrial(plan.bound))?;
         plan.driver = driver;
         // What is left has more matches, and can only drive a read of one chunk.
         plan.bound = negation::widened(plan.bound);
@@ -842,7 +842,8 @@ pub fn candidate_keys(
                 stats.add_statement(&stmt, 0);
                 stats.planning_steps = stats.vm_steps;
                 let cost;
-                (driver, cost) = planning.choose(conn, &mut candidates, Floors::UpTo(bound))?;
+                (driver, cost) =
+                    planning.choose(conn, &mut candidates, Floors::AfterTrial(bound))?;
                 bound = negation::widened(bound);
                 stats.add(&cost);
             }

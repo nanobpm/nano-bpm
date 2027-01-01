@@ -362,8 +362,12 @@ pub(crate) fn can_probe(planning: u64) -> bool {
 /// Which presence floors [`choose`] probes. Negations are always probed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Floors {
-    /// All, and one with at most this many matches can drive.
+    /// All, and one with at most this many matches can drive. Admitted as
+    /// conservatively as a negation: no trial of the ordinary plan ran first.
     UpTo(u64),
+    /// Like [`Floors::UpTo`], after a trial of the ordinary plan ran out. As
+    /// that plan already failed, a floor alone is admitted on fewer steps.
+    AfterTrial(u64),
     /// Only to beat a negation that can drive. Otherwise they stay candidates,
     /// for after a trial of the ordinary plan.
     BesideDriver,
@@ -388,13 +392,18 @@ pub(crate) fn choose(
     // A probe reads up to `limit` keys, and its filter drives the read if it
     // ends sooner. The next one then only has to beat it.
     let (bound, per_row) = match floors {
-        Floors::UpTo(rows) if candidates.iter().all(|d| !d.negation) => (rows, FLOOR_STEPS_PER_ROW),
-        Floors::UpTo(rows) => (rows, BUDGET_STEPS_PER_ROW),
+        Floors::AfterTrial(rows) if candidates.iter().all(|d| !d.negation) => {
+            (rows, FLOOR_STEPS_PER_ROW)
+        }
+        Floors::UpTo(rows) | Floors::AfterTrial(rows) => (rows, BUDGET_STEPS_PER_ROW),
         Floors::BesideDriver => (SPARSE_ROWS, BUDGET_STEPS_PER_ROW),
     };
     let payable = steps / per_row;
     let mut limit = bound.min(payable).saturating_add(1);
     let mut passed = Vec::new();
+    // Floors a probe could not finish, or never started, for lack of steps:
+    // a later, wider round can still find them narrow (#5108).
+    let mut unfinished = Vec::new();
     let mut best = None;
     let share = probe_steps(planning, bound);
     let mut left = share;
@@ -413,7 +422,11 @@ pub(crate) fn choose(
         }
         let least = if driver.negation { 1 } else { STEP_GRANULARITY };
         // A view over a history segment (ADR 0075) is read whole for each key.
-        if left < least || !sources::is_indexed(conn, driver.table) {
+        if !sources::is_indexed(conn, driver.table) {
+            break;
+        }
+        if left < least {
+            unfinished.push(driver);
             break;
         }
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
@@ -446,15 +459,24 @@ pub(crate) fn choose(
             Ok(()) if !driver.negation && bound < payable => passed.push(driver),
             Ok(()) => {}
             // No index seeks these ranges: the order walk is no worse.
-            Err(e) if spent.exhausted && is_interrupt(&e) => break,
+            Err(e) if spent.exhausted && is_interrupt(&e) => {
+                unfinished.push(driver);
+                break;
+            }
             Err(e) => return Err(e),
         }
     }
     if best.is_none() {
-        candidates.extend(passed);
-        if floors == Floors::BesideDriver {
+        // Unprobed floors first, so a later round reaches a narrow one before
+        // the floor that used up this round's steps. Retained only while a
+        // wider round can still be paid, so the rounds end.
+        if floors == Floors::BesideDriver || bound < payable {
             candidates.extend(rest.filter(|d| !d.negation));
         }
+        if bound < payable {
+            candidates.extend(unfinished.into_iter().filter(|d| !d.negation));
+        }
+        candidates.extend(passed);
     }
     Ok((best, worked))
 }
@@ -1439,6 +1461,65 @@ mod tests {
                     assert_eq!(keys, Vec::<i64>::new());
                     assert!(stats.vm_steps < 100, "{field}: {stats:?}");
                 }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Only a floor probed after a trial of the ordinary plan ran out is
+    /// admitted on the relaxed per-row steps: a count, which trials nothing,
+    /// keeps the conservative admission, so it does not trade a selective
+    /// equality seek for a broad floor driver.
+    #[test]
+    fn only_a_floor_after_a_trial_is_admitted_on_relaxed_steps() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 750, |_| ("a".into(), 4));
+                c.execute("UPDATE jobs SET created_at_ms = 1", [])?;
+                let floor = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
+                // Pays 750 rows at FLOOR_STEPS_PER_ROW, not at BUDGET_STEPS_PER_ROW.
+                let steps = 750 * (FLOOR_STEPS_PER_ROW + BUDGET_STEPS_PER_ROW) / 2;
+                let pick = |floors| -> Result<bool, ReadModelError> {
+                    let mut of = candidates(&JOBS, std::slice::from_ref(&floor), Purpose::Page);
+                    Ok(choose(c, &mut of, floors, steps, u64::MAX)?.0.is_some())
+                };
+                assert!(!pick(Floors::UpTo(SPARSE_ROWS))?);
+                assert!(pick(Floors::AfterTrial(SPARSE_ROWS))?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A round whose steps run out on a wide floor keeps the floors it did not
+    /// finish, so a later, wider round still reaches the narrow one.
+    #[test]
+    fn floors_a_round_cannot_finish_stay_candidates() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 3_003, |_| ("a".into(), 4));
+                c.execute("UPDATE jobs SET last_update_ms = 1", [])?;
+                c.execute("UPDATE jobs SET created_at_ms = 1 WHERE key <= 900", [])?;
+                let wide = Predicate::new("lastUpdateTime", Op::Gt, vec![Value::Int(0)]);
+                let narrow = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
+                let mut of = candidates(&JOBS, &[wide, narrow], Purpose::Page);
+                assert_eq!(of.len(), 2);
+                // One probe's worth of planning: the wide floor uses it up.
+                let planning = 4 * STEP_GRANULARITY;
+                let (best, _) = choose(
+                    c,
+                    &mut of,
+                    Floors::AfterTrial(SPARSE_ROWS),
+                    64_000,
+                    planning,
+                )?;
+                assert!(best.is_none());
+                assert!(
+                    of.iter().any(|d| d.sql.contains("created_at_ms")),
+                    "the narrow floor was dropped: {:?}",
+                    of.iter().map(|d| &d.sql).collect::<Vec<_>>()
+                );
                 Ok(())
             })
             .unwrap();
