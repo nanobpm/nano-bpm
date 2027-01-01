@@ -873,6 +873,52 @@ fn all_purged_past(purged: &[Vec<i128>], held: &[i128]) -> bool {
         .all(|member| member.iter().zip(held).all(|(purged, held)| purged > held))
 }
 
+/// Closes `gate` at a moment when no entry of partition 0 is on its way, and
+/// returns what member `id` has applied by then. An entry that a follower
+/// acknowledged just before still commits, and a leader writes entries of its
+/// own: its clock tick records the capability latches some time after a start.
+/// So this looks only once the gate is closed, and opens it again to let such an
+/// entry commit. An entry written later cannot commit while the gate is closed.
+fn hold_with_nothing_in_flight(c: &Cluster, gate: &RaftAnswerGate, id: usize) -> Vec<i128> {
+    let mut baseline = None;
+    wait_for(
+        "the answers to be held with no entry of partition 0 on its way",
+        Duration::from_secs(60),
+        || {
+            gate.set_held(true);
+            let ends: Vec<i128> = c
+                .members
+                .iter()
+                .map(|m| held_log_ends(&m.data)[0])
+                .collect();
+            baseline =
+                raft_field(c, id, "applied").filter(|applied| all_applied(&ends, applied[0]));
+            if baseline.is_none() {
+                gate.set_held(false);
+            }
+            baseline.is_some()
+        },
+        c,
+    );
+    baseline.expect("set when the wait ends")
+}
+
+/// Whether the logs that end at `ends` hold no entry past `applied`. A follower
+/// writes an entry before it acknowledges it, so then none is acknowledged.
+fn all_applied(ends: &[i128], applied: i128) -> bool {
+    ends.iter().all(|&end| end == applied)
+}
+
+/// The failed run: node 2 had applied through 4 when the answers were held, and
+/// entry 5, already on its way, committed all the same.
+#[test]
+fn an_entry_on_any_member_past_the_applied_index_is_in_flight() {
+    assert!(!all_applied(&[5, 4, 4], 4));
+    assert!(!all_applied(&[5, 5, 4], 4));
+    assert!(!all_applied(&[5, 5, 5], 4));
+    assert!(all_applied(&[5, 5, 5], 5));
+}
+
 /// #5091, with the indices of the failed run: the stopped member applied
 /// through 4 on partition 0 but held entry 5. A peer purged through 5 still has
 /// entry 6, the next one the member needs, so no snapshot is due yet.
@@ -2117,12 +2163,25 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
 
     let lagging = 2;
     let up = [0, 1];
-    let applied = raft_field(&c, lagging, "applied").expect("node answers /debug/raft");
-    gate.set_held(true);
+    let port = c.port(0);
+    let create = move || {
+        std::thread::spawn(move || {
+            let body = r#"{"processDefinitionId":"demo"}"#;
+            request_within(
+                Duration::from_secs(60),
+                port,
+                "POST",
+                "/v2/process-instances",
+                Some(body),
+            )
+        })
+    };
+    // On their way when the answers are held, like an entry of a leader's clock
+    // tick: they may still commit, so they must not count as held back.
+    let mut creates: Vec<_> = (0..PARTITIONS).map(|_| create()).collect();
+    let applied = hold_with_nothing_in_flight(&c, &gate, lagging);
     // One create at a time until every partition has a new entry. Those on
     // partition 0 get their answer once the gate opens.
-    let port = c.port(0);
-    let mut creates = Vec::new();
     wait_for(
         &format!("node {lagging} to store a new entry of every partition"),
         Duration::from_secs(10),
@@ -2133,16 +2192,7 @@ fn member_killed_with_unapplied_entries_catches_up_by_snapshot_install() {
                 .zip(&applied)
                 .all(|(held, applied)| held > applied);
             if !stored {
-                creates.push(std::thread::spawn(move || {
-                    let body = r#"{"processDefinitionId":"demo"}"#;
-                    request_within(
-                        Duration::from_secs(60),
-                        port,
-                        "POST",
-                        "/v2/process-instances",
-                        Some(body),
-                    )
-                }));
+                creates.push(create());
                 std::thread::sleep(Duration::from_millis(300));
             }
             stored
