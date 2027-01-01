@@ -32,6 +32,8 @@ mod reelect_three_voters;
 mod repeated_elect;
 #[path = "tests/replayed_sole_voter.rs"]
 mod replayed_sole_voter;
+/// #4156: a former leader restarts while another member leads.
+mod restarted_leader;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
 
