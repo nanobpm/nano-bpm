@@ -9176,6 +9176,11 @@ async fn orphan_detected_in_apply_is_leader_proposed_with_replicated_timestamp()
     // the orphan-leadership flag, and the promotion drain hands the parked
     // key to its own batcher — which proposes the quarantine through the
     // log.
+    //
+    // Node 2 refuses the triggered vote while node 0's leader lease still runs,
+    // and then either survivor could stand first. Only node 1 may: the parked
+    // key is in its backlog.
+    parts[2].raft.runtime_config().elect(false);
     parts[0].raft.shutdown().await.expect("node 0 steps down");
     parts[1]
         .raft
