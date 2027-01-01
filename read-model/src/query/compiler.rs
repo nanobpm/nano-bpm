@@ -6,6 +6,8 @@
 //! operator the field does not push down are returned as the *residual*: the
 //! read API evaluates them in memory over the pushed-down candidate set.
 
+use std::collections::BTreeMap;
+
 use super::ReadModelError;
 use super::field::{ColumnType, FieldDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value};
 use super::negation::Driver;
@@ -568,8 +570,11 @@ pub(crate) fn is_presence_floor(f: &FieldDecl, p: &Predicate) -> bool {
 }
 
 /// The `FROM` source of a read of `resource`, through `driver` when there is
-/// one: its join term leads `clauses` and its values lead `params`, as the
-/// source precedes the `WHERE` in the statement.
+/// one: its join term leads `clauses`. The driver repeats values the predicates
+/// bind, so the placeholders of both are then numbered and share one binding per
+/// distinct value, which leaves `params` no longer than it was: a filter at
+/// SQLite's variable limit can be driven too. An anonymous `?` after them takes
+/// the next number.
 pub(crate) fn drive(
     resource: &ResourceDecl,
     driver: Option<&Driver>,
@@ -579,9 +584,22 @@ pub(crate) fn drive(
     match driver {
         None => resource.table.to_owned(),
         Some(d) => {
+            let values: Vec<Value> = d.params.iter().chain(params.iter()).cloned().collect();
+            let mut numbers: BTreeMap<&Value, usize> = BTreeMap::new();
+            params.clear();
+            // In the order of the placeholders, as the source precedes the `WHERE`.
+            let mut shared = values.iter().map(|v| {
+                *numbers.entry(v).or_insert_with(|| {
+                    params.push(v.clone());
+                    params.len()
+                })
+            });
+            let source = renumber(&d.source_sql(resource), &mut shared);
+            for c in clauses.iter_mut() {
+                *c = renumber(c, &mut shared);
+            }
             clauses.insert(0, d.join_sql(resource));
-            params.splice(0..0, d.params.iter().cloned());
-            d.source_sql(resource)
+            source
         }
     }
 }
@@ -957,6 +975,8 @@ pub(crate) fn compile_driven(
         // when paginated (#3987 review). Arm values and the shared limit take
         // the following numbers.
         let pred_count = params.len();
+        // Those of a driven read are numbered already ([`drive`]).
+        let unnumbered = if driver.is_some() { 0 } else { pred_count };
         let mut next = pred_count + 1;
         let limit_no = next;
         next += 1;
@@ -964,7 +984,7 @@ pub(crate) fn compile_driven(
         let mut parts = Vec::with_capacity(arms.len());
         for (arm, arm_params, arm_order) in &arms {
             let raw = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
-            let mut sql = number_placeholders(&raw, pred_count, &mut next);
+            let mut sql = number_placeholders(&raw, unnumbered, &mut next);
             match arm_order {
                 Some(o) => sql.push_str(o),
                 None => sql.push_str(&order_by(KEY_ALIAS)),
@@ -990,30 +1010,33 @@ pub(crate) fn compile_driven(
 /// to numbered ones: the first `pred_count` map to `?1`..`?pred_count` (the
 /// shared predicate bindings), the rest take fresh numbers from `next`.
 fn number_placeholders(sql: &str, pred_count: usize, next: &mut usize) -> String {
+    let fresh = std::iter::repeat_with(|| {
+        let n = *next;
+        *next += 1;
+        n
+    });
+    renumber(sql, &mut (1..=pred_count).chain(fresh))
+}
+
+/// `sql` with each anonymous `?` outside quoted spans given the next of
+/// `numbers`. A placeholder that has a number keeps it.
+fn renumber(sql: &str, numbers: &mut impl Iterator<Item = usize>) -> String {
     let mut out = String::with_capacity(sql.len() + 16);
-    let mut seen = 0usize;
     let mut quote: Option<char> = None;
-    for ch in sql.chars() {
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
         match (quote, ch) {
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(ch),
-            (None, '?') => {
-                seen += 1;
-                let n = if seen <= pred_count {
-                    seen
-                } else {
-                    let n = *next;
-                    *next += 1;
-                    n
-                };
-                out.push('?');
-                out.push_str(&n.to_string());
-                continue;
+            (None, '?') if !chars.peek().is_some_and(char::is_ascii_digit) => {
+                if let Some(n) = numbers.next() {
+                    out.push_str(&n.to_string());
+                }
             }
             (None, _) => {}
         }
-        out.push(ch);
     }
     out
 }

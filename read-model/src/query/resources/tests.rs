@@ -865,6 +865,12 @@ fn a_floor_behind_an_equality_is_flat_when_dense_and_when_sparse() {
     const WANT: &[(&str, &str)] = &[
         ("jobs", "filter type Eq + creationTime Gt 0"),
         ("jobs", "filter processInstanceKey Eq + creationTime Gt 0"),
+        // Served by partial indexes, for some values only.
+        ("jobs", "filter state Eq + creationTime Gt 0"),
+        (
+            "jobs",
+            "filter hasFailedWithRetriesLeft Eq + creationTime Gt 0",
+        ),
         ("agent_instances", "filter status Eq + creationDate Gt 0"),
         // No index leads with the instance and continues in key order.
         (

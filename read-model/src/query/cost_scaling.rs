@@ -170,12 +170,7 @@ pub fn eq_floor_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
         let CostShape::EqRange { eq, range, op } = shape else {
             continue;
         };
-        let equal = Predicate::new(eq, Op::Eq, vec![Value::Int(0)]);
-        if has_dense_floor(resource, range, op)
-            && resource
-                .field(range)
-                .is_some_and(|f| sought_behind_equality(resource, &[equal], f))
-        {
+        if has_dense_floor(resource, range, op) && !eq_floor_sides(resource, eq, range).is_empty() {
             out.push(CostShape::EqFloor {
                 eq,
                 floor: range,
@@ -184,6 +179,27 @@ pub fn eq_floor_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
         }
     }
     out
+}
+
+/// The `(matching, other)` values of `eq` an [`CostShape::EqFloor`] is measured
+/// with: those whose group an index seeks `floor` in. A partial index serves
+/// only the values of its guard, so this asks for each orientation, not once per
+/// field. The one definition of which pairs and values the guards cover.
+fn eq_floor_sides(resource: &ResourceDecl, eq: &str, floor: &str) -> Vec<(Cell, Cell)> {
+    let (Some(e), Some(f)) = (resource.field(eq), resource.field(floor)) else {
+        return Vec::new();
+    };
+    let mut sides: Vec<(Cell, Cell)> = guard_sides(resource, eq)
+        .into_iter()
+        .map(|(m, x)| (Cell::Int(m), Cell::Int(x)))
+        .collect();
+    if sides.is_empty() {
+        sides.push((band(e.ty, false, 0), band(e.ty, true, 0)));
+    }
+    sides.retain(|(m, _)| {
+        sought_behind_equality(resource, &[Predicate::new(eq, Op::Eq, vec![m.value()])], f)
+    });
+    sides
 }
 
 /// The outcome of measuring one shape.
@@ -493,7 +509,7 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
             n.saturating_mul(sides)
         }
         CostShape::EqFloor { eq, floor, op } => {
-            let n = guard_sides(resource, eq).len().max(1);
+            let n = eq_floor_sides(resource, eq, floor).len();
             let sparse = presence_floor(resource, floor, op).is_some();
             n.saturating_mul(1 + usize::from(sparse))
         }
@@ -704,7 +720,7 @@ fn eq_range_fixture(
 }
 
 /// The fixture of a [`CostShape::EqFloor`]. Even variants are dense, odd ones
-/// sparse, for each orientation of a guarded `$eq` side. Half of the history
+/// sparse, for each of [`eq_floor_sides`]. Half of the history
 /// has lower keys than the matches and half has higher ones, so neither page
 /// direction starts at a match.
 #[allow(clippy::too_many_arguments, reason = "one fixture's inputs")]
@@ -728,10 +744,10 @@ fn eq_floor_fixture(
         Some(_) => (variant / 2, variant % 2 == 1),
         None => (variant, false),
     };
-    let (group, other) = match guard_sides(resource, eq.name).get(side) {
-        Some(&(m, x)) => (Cell::Int(m), Cell::Int(x)),
-        None => (band(eq.ty, false, 0), band(eq.ty, true, 0)),
-    };
+    let (group, other) = eq_floor_sides(resource, eq.name, ff.name)
+        .into_iter()
+        .nth(side)
+        .ok_or_else(|| failed("no index seeks this side of the floor"))?;
     let matches = if sparse {
         MATCHING
     } else {
@@ -1783,6 +1799,29 @@ mod tests {
         assert!(sorted.is_empty(), "{}", sorted.join("\n"));
     }
 
+    /// #5229 review: a pair that only a partial index serves is found, with
+    /// exactly the values of its guard.
+    #[test]
+    fn eq_floor_shapes_include_partial_indexes() {
+        use crate::query::resources::jobs::{CLOSED_STATES, JOBS};
+        let shapes: Vec<String> = eq_floor_shapes(&JOBS).iter().map(CostShape::id).collect();
+        for (eq, values) in [
+            ("state", CLOSED_STATES),
+            ("hasFailedWithRetriesLeft", &[1][..]),
+        ] {
+            let id = format!("filter {eq} Eq + creationTime Gt 0");
+            assert!(shapes.contains(&id), "{id} in {shapes:?}");
+            let sides = eq_floor_sides(&JOBS, eq, "creationTime");
+            assert!(!sides.is_empty());
+            for (m, _) in sides {
+                assert!(
+                    matches!(m.value(), Value::Int(v) if values.contains(&v)),
+                    "{eq} {m:?}"
+                );
+            }
+        }
+    }
+
     /// #5229: on trial, no page size makes SQLite sort the group of an equality
     /// beside a floor, in either direction.
     #[test]
@@ -1801,29 +1840,35 @@ mod tests {
                 let CostShape::EqFloor { eq, floor: f, op } = shape else {
                     continue;
                 };
-                let ty = r.field(eq).unwrap().ty;
-                let value = match guard_sides(r, eq).first() {
-                    Some((m, _)) => Value::Int(*m),
-                    None => band(ty, false, 0).value(),
-                };
-                checked += 1;
-                for direction in [PageDirection::After, PageDirection::Before] {
-                    for rows in (1..=51).chain([101, 1_001]) {
-                        let spec = QuerySpec {
-                            predicates: vec![
-                                Predicate::new(eq, Op::Eq, vec![value.clone()]),
-                                floor(f, op),
-                            ],
-                            direction,
-                            ..QuerySpec::default()
-                        };
-                        let q =
-                            compile_driven(r, &spec, None, rows, None, FloorPlan::Walk).unwrap();
-                        let plan = store
-                            .with_read_conn(|c| explain(c, &q.sql, &q.params))
-                            .unwrap();
-                        if plan.iter().any(|l| l.contains("TEMP B-TREE")) {
-                            sorted.push(format!("{} {} {direction:?} {rows}", r.name, shape.id()));
+                let mut values: Vec<Value> = eq_floor_sides(r, eq, f)
+                    .iter()
+                    .map(|(m, _)| m.value())
+                    .collect();
+                values.dedup();
+                for value in values {
+                    checked += 1;
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        for rows in (1..=51).chain([101, 1_001]) {
+                            let spec = QuerySpec {
+                                predicates: vec![
+                                    Predicate::new(eq, Op::Eq, vec![value.clone()]),
+                                    floor(f, op),
+                                ],
+                                direction,
+                                ..QuerySpec::default()
+                            };
+                            let q = compile_driven(r, &spec, None, rows, None, FloorPlan::Walk)
+                                .unwrap();
+                            let plan = store
+                                .with_read_conn(|c| explain(c, &q.sql, &q.params))
+                                .unwrap();
+                            if plan.iter().any(|l| l.contains("TEMP B-TREE")) {
+                                sorted.push(format!(
+                                    "{} {} {value:?} {direction:?} {rows}",
+                                    r.name,
+                                    shape.id()
+                                ));
+                            }
                         }
                     }
                 }

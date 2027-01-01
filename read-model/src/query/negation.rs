@@ -83,6 +83,8 @@ pub(crate) struct Driver {
     /// Of a presence floor within the group of an equality ([`scoped`]).
     pub(crate) scoped: bool,
     sql: String,
+    /// Each is a value its predicates bind too, so that
+    /// [`drive`](super::compiler::drive) can share their bindings.
     pub(crate) params: Vec<Value>,
 }
 
@@ -156,10 +158,10 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     // The guard's own values are seeked one by one: beside its `IN`, a range
     // could be planned as a filter over every guarded row.
     let beside = split.map_or_else(String::new, |g| {
-        for v in g.values.iter().map(|v| Value::Int(*v)) {
-            if !excluded.contains(&v) {
-                terms.push(format!("{} AND {c} = ?", g.sql(&c)));
-                params.push(v);
+        for v in g.values {
+            // A literal: the predicate binds only the excluded values.
+            if !excluded.contains(&Value::Int(*v)) {
+                terms.push(format!("{c} = {v} AND {}", g.sql(&c)));
             }
         }
         format!("{} AND ", g.complement_sql(&c))
@@ -583,7 +585,7 @@ pub(crate) fn choose(
 mod tests {
     use super::*;
     use crate::ReadStore;
-    use crate::query::compiler::{Sort, compile, compile_driven, sought_behind_equality};
+    use crate::query::compiler::{Cursor, Sort, compile, compile_driven, sought_behind_equality};
     use crate::query::field::FieldDecl;
     use crate::query::read::{exact_where, explain};
     use crate::query::resources::FAMILIES;
@@ -2061,5 +2063,96 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    /// Every driver repeats values the filter already binds, and shares those
+    /// bindings: a filter at SQLite's variable limit stays readable whatever
+    /// drives it, over pages and counts (#5229).
+    #[test]
+    fn no_driver_adds_a_binding() {
+        let max = 32_766;
+        let int = |field: &str, op, v: &[i64]| {
+            Predicate::new(field, op, v.iter().map(|v| Value::Int(*v)).collect())
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 4_000, |k| ("a".into(), if k > 3_995 { 2 } else { 4 }));
+                c.execute(
+                    "UPDATE jobs SET instance_key = 1, \
+                     created_at_ms = CASE WHEN key > 3995 THEN key ELSE 0 END",
+                    [],
+                )?;
+                for filter in [
+                    vec![
+                        int("processInstanceKey", Op::Eq, &[1]),
+                        int("creationTime", Op::Gt, &[0]),
+                    ],
+                    // Split into arms, which each repeat the group's values.
+                    vec![
+                        int("state", Op::In, &[0, 2, 3]),
+                        int("creationTime", Op::Gt, &[0]),
+                    ],
+                    vec![int("state", Op::Neq, &[4])],
+                    // The guard's other values are sought too.
+                    vec![int("state", Op::NotIn, &[4, 0])],
+                    vec![Predicate::new(
+                        "type",
+                        Op::Neq,
+                        vec![Value::Text("b".into())],
+                    )],
+                ] {
+                    let bound: usize = filter.iter().map(|p| p.values.len()).sum();
+                    let ids = (0..max - 2 - bound).map(|i| Value::Text(format!("e{i}")));
+                    let ids = ids.chain([Value::Text("e".into())]).collect();
+                    let mut p = filter;
+                    p.push(Predicate::new("elementId", Op::In, ids));
+                    let want: Vec<i64> = if p.iter().any(|p| p.field == "type") {
+                        (1..=10).collect()
+                    } else {
+                        (3_996..=4_000).collect()
+                    };
+                    let what = &p[..p.len() - 1];
+                    let drivers = candidates(&JOBS, &p, Purpose::Page);
+                    assert!(!drivers.is_empty(), "{what:?}");
+                    let mut s = QuerySpec {
+                        predicates: p.clone(),
+                        limit: 10,
+                        ..QuerySpec::default()
+                    };
+                    // SQLite parses this many numbered bindings slowly when several
+                    // arms repeat them, so one filter covers the arms of a cursor,
+                    // and the mixed `IN` is not read undriven.
+                    let scoped = p[0].field == "processInstanceKey";
+                    let split = p[0].op == Op::In;
+                    if !split {
+                        assert_eq!(page(c, &s).0, want, "{what:?}");
+                    }
+                    for d in &drivers {
+                        for cursor in [None, Some(0)].into_iter().take(1 + usize::from(scoped)) {
+                            s.cursor = cursor.map(|key| Cursor {
+                                sort_values: Vec::new(),
+                                key,
+                            });
+                            let q = compile_driven(&JOBS, &s, None, 10, Some(d), FloorPlan::Page)?;
+                            assert!(q.params.len() <= max, "{what:?} {}", q.params.len());
+                            let got = c
+                                .prepare(&q.sql)?
+                                .query_map(rusqlite::params_from_iter(&q.params), |r| r.get(0))?
+                                .collect::<rusqlite::Result<Vec<i64>>>()?;
+                            assert_eq!(got, want, "{what:?} {cursor:?}");
+                        }
+                    }
+                    if split {
+                        continue;
+                    }
+                    let n = if want.len() == 5 { 5 } else { 4_000 };
+                    assert_eq!(count_matching(c, &JOBS, &p)?, n, "{what:?}");
+                    let counted = count_matching_capped_steps(c, &JOBS, &p, 10_000, u64::MAX)?;
+                    assert_eq!((counted.0, counted.1), (n, false), "{what:?}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }
