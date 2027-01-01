@@ -89,7 +89,7 @@ mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod granted_job;
-use granted_job::GrantedJob;
+use granted_job::{GrantedJob, HeldJobs};
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -140,6 +140,7 @@ mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
 mod serving_lock_dirs;
+mod shutdown;
 mod split_history_tasks;
 mod stub_impls;
 
@@ -15361,9 +15362,20 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         protocol: &'static str,
     ) -> ForwardCreateOutcome {
-        let res = match self.peer_link(node).await {
+        // Nothing is sent before the link is up, so a create that still waits for
+        // it at a shutdown (#5138) is answered as retryable. Not `Unreachable`:
+        // that would reroute it.
+        let link = tokio::select! {
+            biased;
+            () = crate::shutdown::current().answer_due() => {
+                let detail = "this node is shutting down; the create was not sent";
+                return ForwardCreateOutcome::Error(503, detail.into());
+            }
+            link = self.peer_link(node) => link,
+        };
+        let res = match link {
             Ok(link) => {
-                link.forward_create(
+                let create = link.forward_create(
                     by_id,
                     by_key,
                     variables,
@@ -15374,8 +15386,12 @@ impl ServerImpl {
                     request_timeout,
                     protocol,
                     operation_reference,
-                )
-                .await
+                );
+                if await_completion {
+                    await_completion::forwarded_awaited_create(&link, create).await
+                } else {
+                    create.await
+                }
             }
             Err((_, m)) => return ForwardCreateOutcome::Unreachable(m),
         };
@@ -29410,18 +29426,6 @@ impl ServerImpl {
         }
     }
 
-    /// `InstanceCompleted` frame. Reuses the REST await path verbatim.
-    pub(crate) async fn await_completion_for_stream(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-        held: HeldEnds,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
-            .await
-    }
-
     /// Signals that new jobs may have become activatable. Wakes both the
     /// long-polling `activateJobs` REST waiters (broadcast) and the
     /// falcon dispatcher (permit-storing, so the wake survives an
@@ -36015,8 +36019,11 @@ fn gateway_usage() -> String {
     )
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    shutdown::run_main(async_main());
+}
+
+async fn async_main() {
     handle_cli_flags();
     // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
     if let Err(e) = nano_tls::init_from_env() {
@@ -37827,6 +37834,9 @@ async fn main() {
     // re-dialling them, which exhausted the host's ephemeral ports.
     app = app.layer(axum::middleware::from_fn(keep_alive::layer));
 
+    // Outermost: ends event streams at shutdown and knows what is open (#5138).
+    app = app.layer(axum::middleware::from_fn(shutdown::layer));
+
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
     // (journaled); lock expiry is volatile (not journaled). Wakes any long-polling
@@ -38632,7 +38642,7 @@ async fn main() {
     // cluster listener and the loopback companion serve the app too, so their
     // in-flight requests must drain gracefully and be awaited before `main`
     // returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_rx = shutdown::subscribe();
     let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
     if let Some((internal_port, internal_cluster_router)) = internal_cluster {
         let internal_addr =
@@ -38710,7 +38720,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(tls_listener, peer_app)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38726,7 +38736,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38816,7 +38826,7 @@ async fn main() {
                             NoDelayListener(companion),
                             companion_app.into_make_service_with_connect_info::<PeerAddr>(),
                         )
-                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(companion_rx))
                         .await;
                         if let Err(e) = served {
                             tracing::error!("loopback companion listener {loopback} failed: {e}");
@@ -38855,46 +38865,32 @@ async fn main() {
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
-        axum::serve(
-            tls_listener,
-            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+        shutdown::serve(
+            axum::serve(
+                tls_listener,
+                app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+            )
+            .with_graceful_shutdown(shutdown::started()),
+            drain_tasks,
         )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
         .await
         .expect("server error");
-        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
         clippy::expect_used,
         reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
     )]
-    axum::serve(
-        NoDelayListener(listener),
-        app.into_make_service_with_connect_info::<PeerAddr>(),
+    shutdown::serve(
+        axum::serve(
+            NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown::started()),
+        drain_tasks,
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    })
     .await
     .expect("server error");
-    await_drain(drain_tasks).await;
-}
-
-/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
-/// internal cluster listener and the loopback companion — so `main` never
-/// returns, and the runtime never aborts, while one still has in-flight
-/// requests.
-async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
-    for (name, task) in tasks {
-        if let Err(e) = task.await {
-            tracing::error!("{name} task failed: {e}");
-        }
-    }
 }
 
 /// Routes every panic through `tracing::error!` (thread name, location, payload,
@@ -38928,54 +38924,6 @@ fn install_panic_hook() {
         );
         default(info);
     }));
-}
-
-/// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
-/// so one [`shutdown_signal`] can gracefully drain several servers (#2575).
-async fn shutdown_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
-    let _ = rx.wait_for(|down| *down).await;
-}
-
-async fn shutdown_signal() {
-    // Resolve on SIGINT (ctrl-c) **or** SIGTERM. c8ctl `nano stop`/`restart`
-    // terminates the server with SIGTERM (escalating to SIGKILL after a grace
-    // window); without a SIGTERM handler the process would die abruptly, so the
-    // axum graceful-shutdown future below would never fire and supervised apps
-    // would never be reaped.
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to install SIGTERM handler; SIGINT only");
-                let _ = tokio::signal::ctrl_c().await;
-                reap_supervised_projects().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown signal received (SIGINT)"),
-            _ = term.recv() => tracing::info!("shutdown signal received (SIGTERM)"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown signal received");
-    }
-    reap_supervised_projects().await;
-}
-
-/// Reaps every studio-supervised project (and its process group) before the
-/// server exits, so runs started from the console don't orphan to init on
-/// `c8 nano stop`/`restart`. No-op without the `console` feature.
-async fn reap_supervised_projects() {
-    #[cfg(feature = "console")]
-    {
-        tracing::info!("stopping supervised project runs");
-        nano_server_console::projects::supervisor().stop_all().await;
-    }
 }
 
 /// Resolves the journal and read-model database paths from the environment.
@@ -40389,9 +40337,6 @@ fn install_commit_outcome(
 
 #[cfg(test)]
 mod install_commit_outcome_tests;
-
-#[cfg(test)]
-mod shared_shutdown_tests;
 
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]

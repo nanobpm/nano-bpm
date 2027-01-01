@@ -257,8 +257,9 @@ where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Debug,
 {
+    let routes = routes.layer(axum::middleware::from_fn(crate::shutdown::layer));
     if let Err(e) = axum::serve(listener, routes)
-        .with_graceful_shutdown(crate::shutdown_wait(shutdown))
+        .with_graceful_shutdown(crate::shutdown::shutdown_wait(shutdown))
         .await
     {
         tracing::error!("standby source listener: {e}");
