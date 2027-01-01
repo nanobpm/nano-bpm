@@ -688,6 +688,369 @@ fn a_negated_filter_answers_like_one_store() {
     assert!(spent > 0);
 }
 
+/// A sparse negated filter (#4180), and a presence floor whose trial in the
+/// ordinary order finds too few rows (#5072), are read through their matches in
+/// the hot store and in a segment, each by its own choice, all paid from the
+/// one allowance (Q4).
+#[test]
+fn a_sparse_filter_drives_every_store_from_one_allowance() {
+    let mut rig = narrow();
+    for k in [30_000_u64, 60_000] {
+        rig.log.push(created(k, None));
+        // In each table all rows but the last two are of the one excluded kind:
+        // type `t1`, and a decision without a version.
+        rig.log.extend((0..1_500).map(|i| job(k, k + 1 + 3 * i)));
+        rig.log.extend([job(k, k + 9_002), job(k, k + 9_003)]);
+        let mut bulk = decided(k, k + 1);
+        if let Event::DecisionEvaluated {
+            evaluated_decisions: all,
+            ..
+        } = &mut bulk
+        {
+            all.truncate(1);
+            all[0].decision_version = 0;
+            *all = vec![all[0].clone(); 1_500];
+        }
+        rig.log.extend([bulk, decided(k, k + 2)]);
+    }
+    rig.log.push(completed(30_000));
+    rig.catch_up();
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 1);
+    let one = plain(&rig.log);
+    let not = Predicate::new("type", Op::Neq, vec![Sql::Text("t1".into())]);
+    let floor = Predicate::new("decisionDefinitionVersion", Op::Gt, vec![Sql::Int(0)]);
+    // One driven read per store, after a trial for the floor.
+    for (resource, p, statements) in [(&JOBS, not, 2), (&DECISION_INSTANCES, floor, 4)] {
+        let spec = QuerySpec {
+            predicates: vec![p],
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        assert_eq!(total(rig.store(), resource, &spec.predicates), 4);
+        assert_eq!(
+            keys_of(rig.store(), resource, &spec),
+            keys_of(&one, resource, &spec)
+        );
+        let read = |steps: Option<u64>| {
+            let mut opts = ReadOptions {
+                explain: true,
+                ..opts(RowBudget(10_000))
+            };
+            if let Some(steps) = steps {
+                opts.charge(&QueryStats {
+                    vm_steps: crate::query::step_budget::steps_for_rows(10_000) - steps,
+                    ..QueryStats::default()
+                });
+            }
+            rig.store()
+                .select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))
+        };
+        let (_, stats) = read(None).unwrap();
+        let plan = stats.plan.join("\n");
+        // The key order of the ordinary plan is not walked.
+        let by_key = ["(rowid=?)", "(decision_instance_key=?)"];
+        assert!(by_key.iter().any(|k| plan.contains(k)), "{plan}");
+        assert_eq!(stats.statements, statements);
+        assert_eq!(stats.rows_scanned, 4);
+        // The reads are paid for: with less there is no page.
+        assert!(matches!(
+            read(Some(stats.executed_steps() / 2)),
+            Err(ReadModelError::RowBudgetExceeded { budget: 10_000 })
+        ));
+    }
+}
+
+/// An allowance with `steps` left for reading and `planning` for choosing how.
+fn left(steps: u64, planning: u64) -> Allowance {
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let mut left = Allowance::for_rows(1_000_000);
+    left.charge(&QueryStats {
+        vm_steps: (all - steps) + (all - planning),
+        planning_steps: all - planning,
+        ..QueryStats::default()
+    });
+    left
+}
+
+/// 4,000 jobs in the hot store and as many in a segment, with the times `set`
+/// gives them by key: `key % 30000` counts them in their store.
+fn dated(set: &str) -> Rig {
+    jobs_in_two_files(4_000, set)
+}
+
+/// `n` jobs in the hot store and as many in a segment, like [`dated`].
+fn jobs_in_two_files(n: u64, set: &str) -> Rig {
+    let mut rig = narrow();
+    for k in [30_000_u64, 60_000] {
+        rig.log.push(created(k, None));
+        rig.log.extend((1..=n).map(|i| job(k, k + i)));
+    }
+    rig.log.push(completed(30_000));
+    rig.catch_up();
+    let conn = rig.store().conn.lock().unwrap();
+    conn.execute(&format!("UPDATE jobs SET {set}"), []).unwrap();
+    drop(conn);
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 1);
+    rig
+}
+
+fn floors(fields: &[&str]) -> Vec<Predicate> {
+    let floor = |f: &&str| Predicate::new(*f, Op::Gt, vec![Sql::Int(0)]);
+    fields.iter().map(floor).collect()
+}
+
+/// A page and a count with just enough steps for their ordinary plan keep them
+/// all, although a trial and probes ran before it in each store (#5072).
+#[test]
+fn choosing_a_plan_leaves_the_budget_of_a_split_read_whole() {
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    // What the last statement may do unseen by the progress handler.
+    let granule = crate::query::step_budget::STEP_GRANULARITY;
+
+    // The page passes 1,500 rows without a time first, so its trial fails.
+    let rig = dated("created_at_ms = key % 30000 > 1500");
+    let spec = QuerySpec {
+        predicates: floors(&["creationTime"]),
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let page = |split| {
+        let opts = ReadOptions {
+            split: Some(split),
+            ..opts(LARGE)
+        };
+        let store = rig.store();
+        store.select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+    };
+    let (expected, ordinary) = page(left(all, 0)).unwrap();
+    assert_eq!((expected.items.len(), ordinary.planning_steps), (5, 0));
+    let enough = ordinary.vm_steps + granule;
+    let (got, stats) = page(left(enough, enough)).unwrap();
+    assert!(stats.planning_steps > 0, "a plan was chosen");
+    assert_eq!(got.items, expected.items);
+    assert!(page(left(ordinary.vm_steps / 2, all)).is_err());
+
+    // Two floors that most rows pass: neither drives the count.
+    let rig = dated("last_update_ms = 1, deadline_ms = 1");
+    let both = floors(&["lastUpdateTime", "deadline"]);
+    let count = |mut split| {
+        let conn = rig.store().read_conn();
+        count_matching_capped_within(&conn, &JOBS, &both, 100_000, &mut split).unwrap()
+    };
+    let (n, capped, ordinary) = count(left(all, 0));
+    assert_eq!((n, capped, ordinary.planning_steps), (8_000, false, 0));
+    let enough = ordinary.vm_steps + granule;
+    let (n, capped, stats) = count(left(enough, enough));
+    assert!(stats.planning_steps > 0, "a plan was chosen");
+    assert_eq!((n, capped), (8_000, false));
+    let (n, capped, _) = count(left(ordinary.vm_steps / 2, all));
+    assert!(n < 8_000 && capped, "an incomplete count says so");
+}
+
+/// A trial that ends past the budget, unseen by the progress handler, is given
+/// up like an interrupted one: a page whose matches fit is read through them,
+/// though its ordinary plan does not fit (#5072).
+#[test]
+fn a_trial_that_ends_over_the_budget_is_no_part_of_the_read() {
+    let granule = crate::query::step_budget::STEP_GRANULARITY;
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    // A walk the progress handler never sees, and one it sees the start of.
+    for (jobs, granules) in [(60_u64, 0), (300, 1)] {
+        let mut rig = narrow();
+        rig.log.push(created(30_000, None));
+        rig.log.extend((1..=jobs).map(|i| job(30_000, 30_000 + i)));
+        rig.catch_up();
+        let conn = rig.store().conn.lock().unwrap();
+        let sparse = format!("key = {}", 30_000 + jobs);
+        conn.execute(&format!("UPDATE jobs SET created_at_ms = {sparse}"), [])
+            .unwrap();
+        drop(conn);
+        let spec = QuerySpec {
+            predicates: floors(&["creationTime"]),
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let page = |split| {
+            let opts = ReadOptions {
+                split: Some(split),
+                ..opts(LARGE)
+            };
+            let store = rig.store();
+            store.select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+        };
+        let (expected, ordinary) = page(left(all, 0)).unwrap();
+        assert_eq!(expected.items.len(), 1);
+        assert_eq!(ordinary.vm_steps / granule, granules, "{ordinary:?}");
+        let short = ordinary.vm_steps - 1;
+        assert!(page(left(short, 0)).is_err(), "the ordinary plan fits");
+        let (got, stats) = page(left(short, all)).unwrap();
+        assert_eq!(got.items, expected.items);
+        // All of the trial is paid from the planning steps.
+        assert!(stats.planning_steps >= ordinary.vm_steps, "{stats:?}");
+        assert!(stats.executed_steps() <= short, "{stats:?}");
+    }
+}
+
+/// The planning steps are one allowance for all stores of a request: once they
+/// are too few for a probe, the next store is read by the ordinary plan.
+#[test]
+fn the_stores_of_a_request_share_the_planning_steps() {
+    let rig = dated("last_update_ms = 1, deadline_ms = 1");
+    let both = floors(&["lastUpdateTime", "deadline"]);
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let least = 4 * crate::query::step_budget::STEP_GRANULARITY;
+    let mut split = left(all, least);
+    let conn = rig.store().read_conn();
+    let mut count =
+        || count_matching_capped_within(&conn, &JOBS, &both, 100_000, &mut split).unwrap();
+    let (n, capped, stats) = count();
+    assert_eq!((n, capped), (8_000, false));
+    assert!((1..=least).contains(&stats.planning_steps), "{stats:?}");
+    let (n, capped, stats) = count();
+    assert_eq!((n, capped, stats.planning_steps), (8_000, false, 0));
+}
+
+/// A negation with few matches is sought in every file before anything else is
+/// tried (#4180): no walk over the excluded rows of one file takes the steps of
+/// the next, and it does not depend on the planning steps that are left.
+#[test]
+fn a_sparse_negation_is_sought_first_in_every_file() {
+    let rig = dated("job_type = iif(key % 30000 > 3995, 'rare', 'common')");
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let not = vec![Predicate::new(
+        "type",
+        Op::Neq,
+        vec![Sql::Text("common".into())],
+    )];
+    let want: Vec<i64> = [30_000, 60_000]
+        .iter()
+        .flat_map(|k| k + 3_996..=k + 4_000)
+        .collect();
+    // The ordinary plan reads the 1,000-row page within its trial.
+    for limit in [50, 1_000] {
+        let spec = QuerySpec {
+            predicates: not.clone(),
+            limit,
+            ..QuerySpec::default()
+        };
+        for planning in [all, 3_000, 0] {
+            let opts = ReadOptions {
+                split: Some(left(10_000, planning)),
+                ..opts(LARGE)
+            };
+            let store = rig.store();
+            let (got, stats) = store
+                .select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+                .unwrap_or_else(|e| panic!("{limit} rows, {planning} planning steps: {e}"));
+            let keys: Vec<i64> = got.rows.iter().map(|c| c.key).collect();
+            assert_eq!(keys, want);
+            assert_eq!(stats.statements, 2, "one driven read per file");
+            assert!(stats.vm_steps < 4_000, "{stats:?}");
+        }
+    }
+    let conn = rig.store().read_conn();
+    let mut split = left(10_000, 0);
+    let (n, capped, _) = count_matching_capped_within(&conn, &JOBS, &not, 100, &mut split).unwrap();
+    assert_eq!((n, capped), (10, false));
+}
+
+/// Hundreds of matches behind a long excluded history are still sought when the
+/// planning steps are spent: the probe of a negation is then paid from the steps
+/// of the read, as it was before those steps existed (#4180).
+#[test]
+fn a_negation_is_probed_from_the_read_once_planning_is_spent() {
+    let rig = jobs_in_two_files(
+        20_000,
+        "job_type = iif(key % 30000 > 19400, 'rare', 'common')",
+    );
+    let not = vec![Predicate::new(
+        "type",
+        Op::Neq,
+        vec![Sql::Text("common".into())],
+    )];
+    let steps = 128_000;
+    for planning in [3_000, 0] {
+        let spec = QuerySpec {
+            predicates: not.clone(),
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let opts = ReadOptions {
+            split: Some(left(steps, planning)),
+            ..opts(LARGE)
+        };
+        let store = rig.store();
+        let (got, stats) = store
+            .select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+            .unwrap_or_else(|e| panic!("{planning} planning steps: {e}"));
+        let keys: Vec<i64> = got.rows.iter().map(|c| c.key).collect();
+        assert_eq!(keys, (49_401..=49_450).collect::<Vec<i64>>());
+        assert!(stats.planning_steps <= planning, "{stats:?}");
+
+        let conn = rig.store().read_conn();
+        let mut split = left(steps, planning);
+        let (n, capped, stats) =
+            count_matching_capped_within(&conn, &JOBS, &not, 10_000, &mut split).unwrap();
+        assert_eq!((n, capped), (1_200, false));
+        assert!(stats.planning_steps <= planning, "{stats:?}");
+        // Every step is charged once, to one of the two.
+        assert_eq!(split.steps(), steps - stats.executed_steps());
+    }
+
+    // A negation most rows pass is probed in vain: that is paid for as well.
+    let conn = rig.store().read_conn();
+    let dense = vec![Predicate::new(
+        "type",
+        Op::Neq,
+        vec![Sql::Text("rare".into())],
+    )];
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let count = |mut split| {
+        count_matching_capped_within(&conn, &JOBS, &dense, 100_000, &mut split).unwrap()
+    };
+    let (n, capped, planned) = count(left(all, all));
+    assert_eq!((n, capped), (38_800, false));
+    let (n, capped, paid) = count(left(all, 0));
+    assert_eq!((n, capped, paid.planning_steps), (38_800, false, 0));
+    let granule = crate::query::step_budget::STEP_GRANULARITY;
+    assert!(planned.planning_steps > granule, "{planned:?}");
+    assert!(
+        paid.executed_steps() > planned.executed_steps() + granule,
+        "{paid:?}"
+    );
+}
+
+/// A count that cannot pay for a probe does without one: with 100 steps left,
+/// that of an empty store is complete (#5072).
+#[test]
+fn a_count_with_few_steps_left_does_not_probe() {
+    let rig = narrow();
+    let conn = rig.store().read_conn();
+    let both = floors(&["creationTime", "deadline"]);
+    let (n, capped, stats) =
+        count_matching_capped_within(&conn, &JOBS, &both, 100, &mut left(100, 100)).unwrap();
+    assert_eq!((n, capped, stats.planning_steps), (0, false, 0));
+    // The same for a filter SQL cannot fully express.
+    let mut predicates = floors(&["startDate"]);
+    predicates.push(Predicate::new("matcher", Op::Eq, vec![Sql::Int(1)]));
+    let spec = QuerySpec {
+        predicates,
+        ..QuerySpec::default()
+    };
+    let mut split = left(200, 200);
+    let (n, complete, stats) = crate::query::resources::element_instances::count_matched_capped(
+        &conn,
+        &spec,
+        100,
+        &mut split,
+        &mut |_| true,
+    )
+    .unwrap();
+    assert_eq!((n, complete, stats.planning_steps), (0, true, 0));
+}
+
 /// Q3: a full page is no reason to stop.
 #[test]
 fn overlapping_segments_are_all_read_for_a_full_page() {
