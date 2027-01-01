@@ -824,6 +824,57 @@ fn choosing_a_plan_leaves_the_budget_of_a_split_read_whole() {
     assert!(n < 8_000 && capped, "an incomplete count says so");
 }
 
+/// A trial that ends past the budget, unseen by the progress handler, is given
+/// up like an interrupted one: a page whose matches fit is read through them,
+/// though its ordinary plan does not fit (#5072).
+#[test]
+fn a_trial_that_ends_over_the_budget_is_no_part_of_the_read() {
+    let not = Predicate::new("type", Op::Neq, vec![Sql::Text("common".into())]);
+    let [floor] = <[Predicate; 1]>::try_from(floors(&["creationTime"])).unwrap();
+    let granule = crate::query::step_budget::STEP_GRANULARITY;
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    // A walk the progress handler never sees, and one it sees the start of.
+    for (jobs, granules) in [(60_u64, 0), (300, 1)] {
+        let mut rig = narrow();
+        rig.log.push(created(30_000, None));
+        rig.log.extend((1..=jobs).map(|i| job(30_000, 30_000 + i)));
+        rig.catch_up();
+        let conn = rig.store().conn.lock().unwrap();
+        let sparse = format!("key = {}", 30_000 + jobs);
+        conn.execute(
+            &format!("UPDATE jobs SET created_at_ms = {sparse}, job_type = iif({sparse}, 'rare', 'common')"),
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        for p in [&not, &floor] {
+            let spec = QuerySpec {
+                predicates: vec![p.clone()],
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let page = |split| {
+                let opts = ReadOptions {
+                    split: Some(split),
+                    ..opts(LARGE)
+                };
+                let store = rig.store();
+                store.select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+            };
+            let (expected, ordinary) = page(left(all, 0)).unwrap();
+            assert_eq!(expected.items.len(), 1);
+            assert_eq!(ordinary.vm_steps / granule, granules, "{ordinary:?}");
+            let short = ordinary.vm_steps - 1;
+            assert!(page(left(short, 0)).is_err(), "the ordinary plan fits");
+            let (got, stats) = page(left(short, all)).unwrap();
+            assert_eq!(got.items, expected.items);
+            // All of the trial is paid from the planning steps.
+            assert!(stats.planning_steps >= ordinary.vm_steps, "{stats:?}");
+            assert!(stats.executed_steps() <= short, "{stats:?}");
+        }
+    }
+}
+
 /// The planning steps are one allowance for all stores of a request: once they
 /// are too few for a probe, the next store is read by the ordinary plan.
 #[test]

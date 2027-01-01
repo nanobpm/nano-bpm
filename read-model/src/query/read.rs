@@ -409,13 +409,19 @@ fn read_chunk(
         let steps = trial.unwrap_or(before);
         let (rows, exhausted) =
             run_chunk(conn, resource, &q, how, steps, &mut allowed.steps, stats)?;
-        if !(trial.is_some() && exhausted && matches!(&rows, Err(e) if is_interrupt(e))) {
+        // A trial can also end past the budget without an interrupt, between two
+        // calls of the progress handler. It must not fail the read either.
+        let gave_up = match &rows {
+            Ok(_) => true,
+            Err(e) => is_interrupt(e),
+        };
+        if !(trial.is_some() && exhausted && gave_up) {
             return Ok((rows, exhausted));
         }
         // The trial was no part of the read after all.
-        let tried = before.saturating_sub(allowed.steps);
-        allowed.steps = before;
         let worked = stats.vm_steps.saturating_sub(vm_before);
+        let tried = before.saturating_sub(allowed.steps).max(worked);
+        allowed.steps = before;
         stats.planning_steps = stats.planning_steps.saturating_add(worked);
         let (driver, cost) = allowed.choose(conn, std::mem::take(&mut plan.candidates))?;
         plan.driver = driver;
