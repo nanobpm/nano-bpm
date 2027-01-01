@@ -19,7 +19,7 @@ use super::compiler::{
     row_order_resolved,
 };
 use super::field::{ResourceDecl, Value};
-use super::negation::{self, Driver, Floors, Purpose};
+use super::negation::{self, Driver, Floors, Purpose, SPARSE_ROWS};
 use super::step_budget::{is_interrupt, steps_for_rows, with_step_budget};
 use crate::store::history::sources;
 
@@ -112,10 +112,11 @@ impl Allowance {
     }
 
     /// The steps the ordinary plan may take for `rows` rows on trial, or `None`
-    /// when too little is left to choose another one after it.
-    fn trial_steps(&self, rows: usize) -> Option<u64> {
+    /// when too little is left to choose another one after it, by a probe for up
+    /// to `bound` matches.
+    fn trial_steps(&self, rows: usize, bound: u64) -> Option<u64> {
         negation::can_probe(self.planning)
-            .then(|| negation::trial_steps(rows, self.planning).min(self.steps))
+            .then(|| negation::trial_steps(rows, bound, self.planning).min(self.steps))
     }
 
     /// [`negation::choose`] for a read on what is left, and what it cost, which
@@ -348,6 +349,8 @@ type ChunkRows = (Result<Vec<Candidate>, ReadModelError>, bool);
 struct Plan {
     /// What may still drive the read; empty once that is decided.
     candidates: Vec<Driver>,
+    /// The most matches the next probe of a floor looks for.
+    bound: u64,
     /// `None`: the ordinary plan.
     driver: Option<Driver>,
 }
@@ -356,6 +359,7 @@ impl Plan {
     fn new(resource: &ResourceDecl, spec: &QuerySpec) -> Self {
         Self {
             candidates: negation::candidates(resource, &spec.predicates, Purpose::Page),
+            bound: SPARSE_ROWS,
             driver: None,
         }
     }
@@ -373,8 +377,9 @@ struct Chunk {
 
 /// Reads one keyset chunk from one store by `plan`, which is settled here: for
 /// negations before the first chunk, for presence floors when a trial of the
-/// ordinary plan runs out. Each happens at most once per store, on the planning
-/// steps of `allowed`: the chosen plan starts with the steps left before them.
+/// ordinary plan runs out, and again while they have too many matches for the
+/// last probe. All of it is paid from the planning steps of `allowed`: the chosen
+/// plan starts with the steps left before them.
 /// Once too few are left, the ordinary plan runs without a trial.
 #[allow(
     clippy::too_many_arguments,
@@ -407,7 +412,7 @@ fn read_chunk(
         }
         let (before, vm_before) = (allowed.steps, stats.vm_steps);
         let trial = if drivable && !plan.candidates.is_empty() {
-            allowed.trial_steps(fetch_n)
+            allowed.trial_steps(fetch_n, plan.bound)
         } else {
             None
         };
@@ -428,8 +433,14 @@ fn read_chunk(
         let tried = before.saturating_sub(allowed.steps).max(worked);
         allowed.steps = before;
         stats.planning_steps = stats.planning_steps.saturating_add(worked);
-        let (driver, cost) = allowed.choose(conn, &mut plan.candidates, Floors::All)?;
+        let (driver, cost) =
+            allowed.choose(conn, &mut plan.candidates, Floors::UpTo(plan.bound))?;
         plan.driver = driver;
+        // What is left has more matches, and can only drive a read of one chunk.
+        plan.bound = negation::widened(plan.bound);
+        if !q.residual.is_empty() {
+            plan.candidates.clear();
+        }
         stats.add(&cost);
         // After the probes, whose share is one of all that was left.
         allowed.planning = allowed.planning.saturating_sub(tried);
@@ -805,6 +816,7 @@ pub fn candidate_keys(
 ) -> Result<(Vec<i64>, QueryStats), ReadModelError> {
     let mut candidates = negation::candidates(resource, &spec.predicates, Purpose::Page);
     let mut driver = None;
+    let mut bound = SPARSE_ROWS;
     let mut stats = QueryStats::default();
     let mut planning = Allowance::for_steps(u64::MAX);
     if candidates.first().is_some_and(|d| d.negation) {
@@ -823,14 +835,15 @@ pub fn candidate_keys(
             stats.add_statement(&stmt, keys.len());
             return Ok((keys, stats));
         }
-        let steps = negation::trial_steps(spec.limit, u64::MAX);
+        let steps = negation::trial_steps(spec.limit, bound, u64::MAX);
         let (keys, spent) = with_step_budget(steps, read);
         match keys {
             Err(e) if spent.exhausted && is_interrupt(&e) => {
                 stats.add_statement(&stmt, 0);
                 stats.planning_steps = stats.vm_steps;
                 let cost;
-                (driver, cost) = planning.choose(conn, &mut candidates, Floors::All)?;
+                (driver, cost) = planning.choose(conn, &mut candidates, Floors::UpTo(bound))?;
+                bound = negation::widened(bound);
                 stats.add(&cost);
             }
             keys => {
@@ -856,7 +869,7 @@ fn count_source(
     let (driver, cost) = allowed.choose(
         conn,
         &mut negation::candidates(resource, predicates, Purpose::Count),
-        Floors::All,
+        Floors::UpTo(SPARSE_ROWS),
     )?;
     if driver.is_none()
         && let Some(rows) = matching_rows_sql(resource, predicates, &w)

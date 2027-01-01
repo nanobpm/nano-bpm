@@ -23,6 +23,13 @@
 //! whenever that plan seeks its rows or finds them densely, and probes its
 //! floors only when that runs out.
 //!
+//! A floor with more matches than that, behind a long run of absent rows, suits
+//! neither bound: the walk passes every absent row (#5108). So a page that is
+//! read in one chunk goes on in turns, a longer trial and then a probe
+//! [`widened`] in step, until either plan ends. That costs a small multiple of
+//! the cheaper plan, however much the other one would. A page read in many
+//! chunks keeps the ordinary plan: a driven one sorts its matches once a chunk.
+//!
 //! If the entries end within that bound, the read is *driven* by the ranges
 //! and sorts at most that many rows; of several such filters the one with the
 //! fewest matches drives. Otherwise the ordinary plan runs. Both
@@ -50,6 +57,10 @@ const MAX_EXCLUDED: usize = 64;
 /// VM instructions of the read's budget required per row the ranges may
 /// drive, so a driven read cannot spend a budget the order walk would fit.
 const BUDGET_STEPS_PER_ROW: u64 = 128;
+
+/// The same for a floor probed on its own. The order walk then already ran out
+/// of its trial, so less is kept for it: a driven read takes about 20 per row.
+const FLOOR_STEPS_PER_ROW: u64 = 32;
 
 /// Alias of the key a [`Driver`] yields; no table has such a column.
 const DRIVER_KEY: &str = "nano_drv_k";
@@ -309,32 +320,50 @@ pub(crate) fn candidates(
         .collect()
 }
 
+/// How much wider each probe of a floor is than the last one, which it passed.
+const WIDEN: u64 = 4;
+
+/// The bound of the next probe of a floor that has more than `bound` matches.
+pub(crate) fn widened(bound: u64) -> u64 {
+    bound.saturating_mul(WIDEN)
+}
+
 /// The VM instructions the ordinary plan may spend on `rows` rows before the
-/// [`candidates`] are probed, of `steps` left for planning: what a plan that
-/// finds its rows without a long walk needs, and at most an eighth of `steps`.
-pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
+/// [`candidates`] are probed for up to `bound` matches, of `steps` left for
+/// planning: what a plan that finds its rows without a long walk needs, or once
+/// a narrower probe was passed, what reading that many matches could cost. At
+/// most an eighth of `steps`.
+pub(crate) fn trial_steps(rows: usize, bound: u64, steps: u64) -> u64 {
+    let passed = if bound > SPARSE_ROWS {
+        bound / WIDEN
+    } else {
+        0
+    };
     u64::try_from(rows)
         .unwrap_or(u64::MAX)
         .min(SPARSE_ROWS)
+        .max(passed)
         .saturating_mul(STEPS_PER_ROW)
         .min(steps / 8)
 }
 
-/// The most the probes of one store may spend when `steps` are left for them.
-fn probe_steps(steps: u64) -> u64 {
-    (steps / 4).min(steps_for_rows(SPARSE_ROWS))
+/// The most the probes of one store for up to `bound` matches may spend when
+/// `steps` are left for them.
+fn probe_steps(steps: u64, bound: u64) -> u64 {
+    (steps / 4).min(steps_for_rows(bound))
 }
 
 /// Whether `planning` steps pay for the probe of a floor: one that runs until
 /// the progress handler is called once, as no shorter one can be bounded.
 pub(crate) fn can_probe(planning: u64) -> bool {
-    probe_steps(planning) >= STEP_GRANULARITY
+    probe_steps(planning, SPARSE_ROWS) >= STEP_GRANULARITY
 }
 
 /// Which presence floors [`choose`] probes. Negations are always probed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Floors {
-    All,
+    /// All, and one with at most this many matches can drive.
+    UpTo(u64),
     /// Only to beat a negation that can drive. Otherwise they stay candidates,
     /// for after a trial of the ordinary plan.
     BesideDriver,
@@ -342,8 +371,9 @@ pub(crate) enum Floors {
 
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
-/// for the ordinary plan. Leaves in `candidates` what is still undecided. Also
-/// returns the steps the probes took: about a quarter of `planning` at most, but
+/// for the ordinary plan. Leaves in `candidates` what is still undecided: floors
+/// not probed yet, or that passed the bound where a wider one could still be
+/// paid. Also returns the steps the probes took: about a quarter of `planning` at most, but
 /// up to a quarter of `steps` to find a first negation that can drive, however
 /// little planning is left. [`Allowance::choose`](super::read::Allowance::choose)
 /// takes what `planning` cannot pay from `steps`.
@@ -357,19 +387,25 @@ pub(crate) fn choose(
     let mut worked = 0u64;
     // A probe reads up to `limit` keys, and its filter drives the read if it
     // ends sooner. The next one then only has to beat it.
-    let mut limit = SPARSE_ROWS
-        .min(steps / BUDGET_STEPS_PER_ROW)
-        .saturating_add(1);
+    let (bound, per_row) = match floors {
+        Floors::UpTo(rows) if candidates.iter().all(|d| !d.negation) => (rows, FLOOR_STEPS_PER_ROW),
+        Floors::UpTo(rows) => (rows, BUDGET_STEPS_PER_ROW),
+        Floors::BesideDriver => (SPARSE_ROWS, BUDGET_STEPS_PER_ROW),
+    };
+    let payable = steps / per_row;
+    let mut limit = bound.min(payable).saturating_add(1);
+    let mut passed = Vec::new();
     let mut best = None;
-    let share = probe_steps(planning);
+    let share = probe_steps(planning, bound);
     let mut left = share;
     // However little is left, a negation is worth a probe: the ordinary plan can
     // need far more to pass the rows it excludes.
     if candidates.first().is_some_and(|d| d.negation) {
-        left = left.max(probe_steps(steps)).max(STEP_GRANULARITY);
+        left = left.max(probe_steps(steps, bound)).max(STEP_GRANULARITY);
     }
     let mut rest = std::mem::take(candidates).into_iter().peekable();
-    while let Some(driver) = rest.next_if(|d| d.negation || floors == Floors::All || best.is_some())
+    while let Some(driver) =
+        rest.next_if(|d| d.negation || floors != Floors::BesideDriver || best.is_some())
     {
         // Only the first negation found is worth steps of the read.
         if !driver.negation || best.is_some() {
@@ -407,14 +443,18 @@ pub(crate) fn choose(
                     break;
                 }
             }
+            Ok(()) if !driver.negation && bound < payable => passed.push(driver),
             Ok(()) => {}
             // No index seeks these ranges: the order walk is no worse.
             Err(e) if spent.exhausted && is_interrupt(&e) => break,
             Err(e) => return Err(e),
         }
     }
-    if best.is_none() && floors == Floors::BesideDriver {
-        candidates.extend(rest.filter(|d| !d.negation));
+    if best.is_none() {
+        candidates.extend(passed);
+        if floors == Floors::BesideDriver {
+            candidates.extend(rest.filter(|d| !d.negation));
+        }
     }
     Ok((best, worked))
 }
@@ -475,7 +515,7 @@ mod tests {
 
     fn driver(c: &Connection, p: &[Predicate]) -> Option<Driver> {
         let mut of = candidates(&JOBS, p, Purpose::Page);
-        choose(c, &mut of, Floors::All, u64::MAX, u64::MAX)
+        choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), u64::MAX, u64::MAX)
             .unwrap()
             .0
     }
@@ -643,7 +683,7 @@ mod tests {
                         choose(
                             c,
                             &mut candidates(&DECISION_INSTANCES, &[floor(op)], Purpose::Page),
-                            Floors::All,
+                            Floors::UpTo(SPARSE_ROWS),
                             u64::MAX,
                             u64::MAX,
                         )
@@ -682,6 +722,175 @@ mod tests {
             assert!(!dense(2_000).0, "{field}");
             assert_eq!(dense(2_000), dense(8_000), "{field} dense");
         }
+    }
+
+    /// Matches just past [`SPARSE_ROWS`] do not send a page back to walking the
+    /// whole absent history (#5108): no page size costs more as it grows, nor
+    /// runs out of a budget that a read of the matches fits. Of two such floors
+    /// the one with fewer matches drives.
+    #[test]
+    fn a_floor_past_the_bound_does_not_walk_the_absent_rows() {
+        let floor = |f: &str| Predicate::new(f, Op::Gt, vec![Value::Int(0)]);
+        let run = |n: i64, dated: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    // The dated jobs have the highest keys, and values that fall
+                    // as keys rise. Three times as many were updated.
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms) \
+                         WITH RECURSIVE k(key) AS \
+                         (SELECT 1 UNION ALL SELECT key + 1 FROM k WHERE key < ?1 + ?2) \
+                         SELECT key, 1, 2, 'e', 'a', 4, 3, 'p', '7', \
+                         iif(key > ?1, ?1 + ?2 + 1 - key, 0), key > ?3 FROM k",
+                        [n + 2 * dated, dated, n],
+                    )?;
+                    let first = n + 2 * dated + 1;
+                    let mut costs = Vec::new();
+                    for p in [
+                        vec![floor("creationTime")],
+                        vec![floor("lastUpdateTime"), floor("creationTime")],
+                    ] {
+                        for limit in [1, 5, 10, 20, 50] {
+                            let s = QuerySpec {
+                                predicates: p.clone(),
+                                limit,
+                                ..QuerySpec::default()
+                            };
+                            let want: Vec<i64> = (first..).take(limit).collect();
+                            let opts = ReadOptions {
+                                budget: RowBudget(5_000),
+                                explain: false,
+                                split: None,
+                            };
+                            let (got, stats) = select_page(
+                                c,
+                                &JOBS,
+                                &s,
+                                opts,
+                                |_, _, _| Ok(true),
+                                |_, k| Ok(k.to_vec()),
+                            )?;
+                            assert_eq!(got.items, want);
+                            costs.push(stats.vm_steps);
+                            let (keys, stats) = candidate_keys(c, &JOBS, &s)?;
+                            assert_eq!(keys, want);
+                            costs.push(stats.vm_steps);
+                        }
+                    }
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        let past = i64::try_from(SPARSE_ROWS).unwrap() + 1;
+        assert_eq!(run(80_000, past), run(160_000, past));
+    }
+
+    /// A page with the least budget there is, as agent and process searches
+    /// use, still reads a floor just past [`SPARSE_ROWS`] (#5108).
+    #[test]
+    fn a_small_budget_reads_a_floor_past_the_bound() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 31_001, |_| ("a".into(), 4));
+                c.execute("UPDATE jobs SET created_at_ms = max(key - 30000, 0)", [])?;
+                for limit in [5, 50] {
+                    let s = QuerySpec {
+                        limit,
+                        ..spec(Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]))
+                    };
+                    let opts = ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                        split: None,
+                    };
+                    let (got, _) = select_page(
+                        c,
+                        &JOBS,
+                        &s,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |_, k| Ok(k.to_vec()),
+                    )?;
+                    assert_eq!(got.items, (30_001..).take(limit).collect::<Vec<_>>());
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A count has no order to keep, so a floor beside another filter seeks its
+    /// matches, however many absent rows there are (#5108).
+    #[test]
+    fn a_count_of_a_floor_never_walks_the_absent_rows() {
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n + 1_500, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = max(key - ?1, 0), last_update_ms = 5",
+                        [n],
+                    )?;
+                    let p = [
+                        Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]),
+                        Predicate::new("lastUpdateTime", Op::Gte, vec![Value::Int(0)]),
+                    ];
+                    let (count, capped, stats) = count_matching_capped_stats(c, &JOBS, &p, 10_000)?;
+                    assert_eq!((count, capped), (1_500, false));
+                    Ok(stats.vm_steps)
+                })
+                .unwrap()
+        };
+        assert_eq!(run(10_000), run(20_000));
+    }
+
+    /// The other side: behind a short absent start, a page of a dense floor
+    /// walks on instead of reading ever more matches (#5108), also when an
+    /// in-memory filter makes it read many chunks.
+    #[test]
+    fn a_dense_floor_behind_absent_rows_keeps_the_order_walk() {
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = iif(key > 2000, ?1 + 1 - key, 0)",
+                        [n],
+                    )?;
+                    let mut s = spec(Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]));
+                    let mut costs = Vec::new();
+                    for limit in [5, 50] {
+                        s.limit = limit;
+                        let (keys, stats) = page(c, &s);
+                        assert_eq!(keys, (2_001..).take(limit).collect::<Vec<_>>());
+                        costs.push(stats.vm_steps);
+                    }
+                    let like = vec![Value::Text("*".into())];
+                    s.predicates.push(Predicate::new("type", Op::Like, like));
+                    let (p, stats) = select_page(
+                        c,
+                        &JOBS,
+                        &s,
+                        ReadOptions {
+                            budget: RowBudget(100_000),
+                            explain: false,
+                            split: None,
+                        },
+                        |_, k, _| Ok(k > 4_000),
+                        |_, k| Ok(k.to_vec()),
+                    )?;
+                    assert_eq!(p.items, (4_001..=4_050).collect::<Vec<_>>());
+                    costs.push(stats.vm_steps);
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        assert_eq!(run(8_000), run(16_000));
     }
 
     /// An equality whose index continues into the floor's column keeps its
@@ -1249,7 +1458,7 @@ mod tests {
                     .collect();
                 let steps = steps_for_rows(100);
                 let mut of = candidates(&JOBS, &p, Purpose::Page);
-                let (best, probe) = choose(c, &mut of, Floors::All, steps, steps)?;
+                let (best, probe) = choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), steps, steps)?;
                 assert!(best.is_some());
                 assert!(probe <= steps / 4 + STEP_GRANULARITY, "{probe}");
                 Ok(())
@@ -1356,7 +1565,7 @@ mod tests {
                 let (small, probe) = choose(
                     c,
                     &mut candidates(&JOBS, &p, Purpose::Page),
-                    Floors::All,
+                    Floors::UpTo(SPARSE_ROWS),
                     steps_for_rows(100),
                     steps_for_rows(100),
                 )
@@ -1455,7 +1664,7 @@ mod tests {
                     let (filter, params) = exact_where(&JOBS, &p)?;
                     let steps = cost(&format!("SELECT 1 FROM jobs{filter}"), &params);
                     let mut of = candidates(&JOBS, &p, Purpose::Count);
-                    let (chosen, _) = choose(c, &mut of, Floors::All, steps, steps)?;
+                    let (chosen, _) = choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), steps, steps)?;
                     assert_eq!(chosen.is_some(), drives);
                     let (count, capped, _) =
                         count_matching_capped_steps(c, &JOBS, &p, 10_000, steps)?;
@@ -1509,7 +1718,8 @@ mod tests {
                         Predicate::new("tenantId", Op::In, tenants.collect()),
                     ];
                     let mut of = candidates(&DECISION_INSTANCES, &p, Purpose::Count);
-                    let (best, _) = choose(c, &mut of, Floors::All, u64::MAX, u64::MAX)?;
+                    let (best, _) =
+                        choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), u64::MAX, u64::MAX)?;
                     assert!(best.is_some());
                     assert_eq!(count_matching(c, &DECISION_INSTANCES, &p)?, 0);
                     Ok(())
