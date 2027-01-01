@@ -7,6 +7,8 @@ use std::{
 use nanobpmn_read_model::ReadStore;
 use tokio::sync::Semaphore;
 
+use crate::await_completion::{Wanted, root_scope_variables};
+
 /// Runs `f` while another thread holds the only connection of `store`, as a
 /// projection does.
 async fn while_held<T>(store: &Arc<ReadStore>, f: impl Future<Output = T>) -> T {
@@ -99,17 +101,30 @@ async fn an_awaited_completion_reads_its_variables_under_the_deadline() {
         )
         .await
         .expect("deploy");
-    let vars = [("x".to_string(), nanobpmn_engine_core::Value::Int(7))].into();
+    let vars = ["x", "y"]
+        .map(|name| (name.to_string(), nanobpmn_engine_core::Value::Int(7)))
+        .into();
     let (key, _) = server
         .create_for_stream(Some("straight-through".into()), None, vars)
         .await
         .expect("create");
-    let wait = server.await_completion_for_stream(key, None, Some(20_000), Default::default());
+    let names = vec!["x".to_string()];
+    let wait =
+        server.await_completion_for_stream(key, Some(&names), Some(20_000), Default::default());
     let (variables, completed) = super::within(Duration::from_secs(60), wait)
         .await
         .expect("ends");
     assert!(completed);
+    assert_eq!(variables.len(), 1);
     assert_eq!(variables.get("x").map(|x| &x.0), Some(&7.into()));
+    // The read itself leaves the others out, so they are never decoded.
+    let read = |names: &[&str]| {
+        let wanted = Wanted(names.iter().map(ToString::to_string).collect());
+        let vars = root_scope_variables(&server.store, key, &wanted);
+        vars.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(read(&["x"]), ["x"]);
+    assert_eq!(read(&[]), ["x", "y"]);
 }
 
 /// Lines of production code in `src` that set a Tokio timeout directly.

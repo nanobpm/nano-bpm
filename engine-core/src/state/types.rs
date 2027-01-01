@@ -7742,6 +7742,47 @@ mod streaming_serializer_tests {
     /// Streaming must not allocate per entry; a fixed small allowance.
     const STREAM_BUDGET: usize = 4 * 1024;
 
+    /// #5222 review: the digest leaves out `ended_at` without copying the
+    /// dated instances into a second map.
+    #[test]
+    fn the_full_digest_copies_one_dated_instance_at_a_time() {
+        use crate::{Command, Engine, ProcessBuilder};
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("build");
+        let mut engine = Engine::new();
+        let commands = [Command::DeployProcess(def), Command::create_instance("p")];
+        for command in commands {
+            engine.apply_command_at(command, 1).expect("applies");
+        }
+        let mut undated = engine.snapshot();
+        let (key, instance) = undated.state.instances.pop_first().expect("an instance");
+        for i in 0..5_000 {
+            let mut copy = instance.clone();
+            copy.key = key + i;
+            undated.state.instances.insert(copy.key, copy);
+        }
+        let mut dated = undated.clone();
+        for instance in dated.state.instances.values_mut() {
+            instance.ended_at = Some(7);
+        }
+        let digest = |s: &crate::engine::EngineSnapshot| {
+            crate::digest::full_engine_digest(s).expect("digest")
+        };
+        let mut of_dated = 0;
+        let peak = peak_during(|| of_dated = digest(&dated));
+        assert_eq!(of_dated, digest(&undated));
+        assert!(peak < 64 * 1024, "the digest held {peak} bytes");
+        // Everything else about an instance still counts.
+        if let Some(instance) = dated.state.instances.get_mut(&key) {
+            instance.created_at += 1;
+        }
+        assert_ne!(digest(&dated), of_dated);
+    }
+
     #[derive(serde::Serialize)]
     struct Joins {
         #[serde(with = "join_map_serde")]

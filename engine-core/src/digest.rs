@@ -18,12 +18,14 @@
 //! and stable across platforms. It detects divergence; it is not a defence
 //! against an adversary who forges state.
 
+use std::borrow::Cow;
 use std::io;
 
 use crate::engine::{Engine, EngineSnapshot};
+use crate::shared_map::SharedMap;
 use crate::state::{
     BufferedMessage, DeferredMessageStart, Incident, IncidentState, InstanceSnapshot, Job,
-    JobState, MessageStartLockHolder, MessageSubscription, MessageSubscriptionState,
+    JobState, Key, MessageStartLockHolder, MessageSubscription, MessageSubscriptionState,
     ProcessInstance, ProcessInstanceState, StartTimer, State, Timer, TimerKind, TimerState,
 };
 
@@ -100,11 +102,34 @@ impl io::Write for ConsistencyHasher {
 /// bookkeeping).
 #[derive(serde::Serialize)]
 struct DigestView<'a> {
+    /// Without its instances, which follow.
     state: &'a State,
+    instances: &'a UndatedInstances,
     partition_id: u64,
     next_local: u64,
     num_partitions: u64,
     start_dispatch_rr: u64,
+}
+
+/// The instances without their end dates: a member that applied the end under
+/// an older release has none (#4791), and keeps none after its upgrade.
+struct UndatedInstances(SharedMap<Key, ProcessInstance>);
+
+impl serde::Serialize for UndatedInstances {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // One copy at a time: clearing the dates in the map would copy every
+        // dated instance and keep the copies.
+        s.collect_map(self.0.iter().map(|(key, instance)| {
+            let instance = if instance.ended_at.is_some() {
+                let mut undated = instance.clone();
+                undated.ended_at = None;
+                Cow::Owned(undated)
+            } else {
+                Cow::Borrowed(instance)
+            };
+            (key, instance)
+        }))
+    }
 }
 
 /// Full engine digest: same-release peers holding equal state agree on it.
@@ -118,23 +143,12 @@ pub fn full_engine_digest(snapshot: &EngineSnapshot) -> Result<u128, serde_json:
     // the collections.
     let mut state = snapshot.state.clone();
     state.ended_elements = Default::default();
-    // A member that applied the end under an older release has no end date
-    // (#4791), and keeps none after its upgrade.
-    let dated: Vec<_> = state
-        .instances
-        .iter()
-        .filter(|(_, i)| i.ended_at.is_some())
-        .map(|(key, _)| *key)
-        .collect();
-    for key in dated {
-        if let Some(instance) = state.instances.get_mut(&key) {
-            instance.ended_at = None;
-        }
-    }
+    let instances = UndatedInstances(std::mem::take(&mut state.instances));
     serde_json::to_writer(
         &mut hasher,
         &DigestView {
             state: &state,
+            instances: &instances,
             partition_id: snapshot.partition_id,
             next_local: snapshot.next_local,
             num_partitions: snapshot.num_partitions,
