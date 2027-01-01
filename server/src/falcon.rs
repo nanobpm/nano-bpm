@@ -1009,7 +1009,10 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker, principal, session, None).await
+        Box::pin(handle_socket(
+            socket, state, worker, principal, session, None,
+        ))
+        .await
     })
 }
 
@@ -1106,8 +1109,16 @@ async fn cluster_ws_handler(
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
-    let mut response =
-        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None, Some(fence)));
+    let mut response = ws.on_upgrade(move |socket| {
+        Box::pin(handle_socket(
+            socket,
+            state,
+            worker,
+            None,
+            None,
+            Some(fence),
+        ))
+    });
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -1173,6 +1184,9 @@ impl PeerFence {
 /// Drives one connection: spawns the writer task, registers the connection, then
 /// reads client frames in arrival order (preserving per-connection ordering)
 /// until the socket closes.
+///
+/// Its callers box it, and it boxes its reader (#5143): every frame is handled
+/// on top of these polls, and a large future held by value makes them larger.
 async fn handle_socket(
     socket: WebSocket,
     state: CsState,
@@ -1254,7 +1268,7 @@ async fn handle_socket(
     // grant would believe they hold twice the window the server enforces.
     conn.send(welcome_frame(submission_window));
 
-    reader_loop(
+    Box::pin(reader_loop(
         Inbound { stream, fence },
         &server,
         &registry,
@@ -1265,7 +1279,7 @@ async fn handle_socket(
             principal: principal.as_ref(),
             session: session.as_ref(),
         },
-    )
+    ))
     .await;
 
     // Disconnect: drop the connection from the registry. That stops the writer,
@@ -1849,9 +1863,10 @@ async fn handle_client_frame_timed(
 /// That function's poll frame takes about 900 KiB of stack in a debug build,
 /// because every arm has its own slots in it. An arm that awaits a deep call
 /// chain inline adds that chain on top, which overflowed a worker thread's
-/// 2 MiB stack on a forwarded deployment, and on a promotion that rebuilds the
-/// partition's Raft member. Such an arm hands its work back
-/// instead, and the caller awaits it without the dispatch's frame beneath it.
+/// 2 MiB stack on a forwarded deployment, and on a promotion or a leadership
+/// hand-off, which rebuild the partition's Raft member (#5143). Boxing the chain
+/// alone is not enough: this frame stays beneath it. Such an arm hands its work
+/// back instead, and the caller awaits it without the dispatch's frame beneath it.
 /// The frame is still handled in order: the reader awaits both.
 type DeferredFrame<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
