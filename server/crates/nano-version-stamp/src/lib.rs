@@ -98,9 +98,17 @@ pub fn resolve_explicit_or_git() -> Option<String> {
         }
     }
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    describe_version(Path::new(&manifest))
+}
+
+/// The `git describe` version (leading `v` stripped) of the checkout holding
+/// `dir`, or `None` when git cannot name it. Only server release tags (`v0.31.0`)
+/// count: package tags (`nano-app-schema-npm-v0.12.0`) share the history (#5162).
+fn describe_version(dir: &Path) -> Option<String> {
     Command::new("git")
-        .args(["describe", "--tags", "--always", "--dirty"])
-        .current_dir(&manifest)
+        .args(["describe", "--tags", "--match", "v[0-9]*"])
+        .args(["--always", "--dirty"])
+        .current_dir(dir)
         .output()
         .ok()
         .filter(|out| out.status.success())
@@ -116,6 +124,56 @@ pub fn resolve_explicit_or_git() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs git in `dir`, independent of the developer's identity, signing and
+    /// hook configuration.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"])
+            .args(["-c", "core.hooksPath=.no-hooks"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// An empty commit, then `tag` on it.
+    fn commit_tagged(dir: &Path, tag: &str) {
+        git(dir, &["commit", "-q", "--allow-empty", "-m", tag]);
+        git(dir, &["tag", tag]);
+    }
+
+    #[test]
+    fn version_comes_from_the_server_tag_not_a_later_package_tag() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        let dir = repo.path();
+        git(dir, &["init", "-q"]);
+        commit_tagged(dir, "v0.31.0");
+        assert_eq!(describe_version(dir).as_deref(), Some("0.31.0"));
+
+        commit_tagged(dir, "nano-app-schema-npm-v0.12.0");
+        // Starts with `v`, but names no version.
+        commit_tagged(dir, "vscode-npm-v0.1.0");
+        let sha = git(dir, &["rev-parse", "--short", "HEAD"]);
+        assert_eq!(describe_version(dir), Some(format!("0.31.0-2-g{sha}")));
+    }
+
+    #[test]
+    fn without_a_server_tag_the_version_is_the_commit() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        let dir = repo.path();
+        git(dir, &["init", "-q"]);
+        commit_tagged(dir, "nano-app-schema-npm-v0.12.0");
+        let sha = git(dir, &["rev-parse", "--short", "HEAD"]);
+        assert_eq!(describe_version(dir), Some(sha));
+    }
 
     #[test]
     fn cluster_identity_never_falls_back_to_a_crate_version() {

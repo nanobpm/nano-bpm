@@ -1,3 +1,5 @@
+use nano_falcon_protocol::{DefinitionSelection, DefinitionSuspensionOutcome};
+
 use super::*;
 use crate::rest::{
     DEPLOY_OWNERS_SATURATED, deploy_error_status, deploy_problem, forward_deploy_response,
