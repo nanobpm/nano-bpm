@@ -393,7 +393,7 @@ fn only_equality_operators_are_pushed() {
 fn correlation_definitions_read_the_snapshots_by_primary_key() {
     with_seeded(|c| {
         c.execute(
-            "INSERT INTO message_correlation_definitions VALUES (7, 8, 9, '42'), (7, 10, 9, '43')",
+            "INSERT INTO message_correlation_definitions VALUES (7, 8, 9, '42', 0), (7, 10, 9, '43', 0)",
             [],
         )?;
         let got = correlation_definitions(c, &[(9, 7, 8), (9, 7, 9), (9, 7, 10)])?;
@@ -1470,7 +1470,7 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
         // One of instance 11's correlations consumed under the visible
         // definition (#2045 snapshot): it is visible.
         c.execute(
-            "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70')",
+            "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70', 0)",
             [],
         )?;
         let visible = vec!["vis".to_owned()];
@@ -1557,7 +1557,7 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
             "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
                instance_key, element_instance_key, element_id, message_name, correlation_key, \
                correlation_time_ms, partition_id) VALUES (8001, 8001, 999, 1, 'e', 'm', 'k', 0, 1);
-             INSERT INTO message_correlation_definitions VALUES (8001, 8001, 999, '70');",
+             INSERT INTO message_correlation_definitions VALUES (8001, 8001, 999, '70', 0);",
         )?;
         let has = |rows: &[CorrelatedMessageSubscriptionRow], k: u64| {
             rows.iter().any(|r| r.message_key == k)
@@ -1614,7 +1614,7 @@ fn high_bit_snapshot_definition_key_is_attributed() {
                    correlation_time_ms, partition_id) VALUES (8100, 8100, 11, 1, 'e', 'm', 'k', 0, 1);",
             )?;
             c.execute(
-                "INSERT INTO message_correlation_definitions VALUES (8100, 8100, 11, ?1)",
+                "INSERT INTO message_correlation_definitions VALUES (8100, 8100, 11, ?1, 0)",
                 [def_key.to_string()],
             )?;
             let pa = vec!["pa".to_owned()];

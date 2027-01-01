@@ -2273,6 +2273,11 @@ impl ServerImpl {
         scope: Option<&ReadScope>,
         restricted: bool,
     ) -> Result<MsgSubPage, CorrPageError> {
+        // As in [`Self::correlated_page`].
+        let fixed = Self {
+            store: std::sync::Arc::new(self.store.fixed()),
+            ..self.clone()
+        };
         let pushed = Pushed::open(filter);
         // A sort every source can be walked in (#4142) reads only the page's
         // candidates; any other sort (a joined attribute, `elementId`,
@@ -2285,7 +2290,7 @@ impl ServerImpl {
                 .filter(|(order, _)| subscription_walk_admitted(*order, &pushed)),
             scope,
         ) {
-            (Some(walk_order), _) => self.subscription_page_walked(
+            (Some(walk_order), _) => fixed.subscription_page_walked(
                 filter,
                 &pushed,
                 sort,
@@ -2294,9 +2299,9 @@ impl ServerImpl {
                 (CANDIDATE_BUDGET, scope, restricted),
             ),
             (None, None) => {
-                self.subscription_page_in_memory(filter, sort, page_request, restricted)
+                fixed.subscription_page_in_memory(filter, sort, page_request, restricted)
             }
-            (None, Some(scope)) => self.subscription_page_scoped(
+            (None, Some(scope)) => fixed.subscription_page_scoped(
                 filter,
                 &pushed,
                 sort,
@@ -3997,16 +4002,21 @@ mod tests {
         unattributed: u64,
         split: bool,
     ) -> ServerImpl {
-        use nanobpmn_engine_core::{Event, MessageSubscriptionKind, compose_key};
         std::fs::create_dir_all(dir).expect("dir");
         let store = |pid| {
-            std::sync::Arc::new(if split {
+            if split {
                 super::super::agent_wait::agent_layer_tests::split_store(dir, pid)
             } else {
-                readstore::ReadStore::open(Some(&dir.join(format!("{pid}.db")))).expect("store")
-            })
+                ReadStore::open(Some(&dir.join(format!("{pid}.db")))).expect("store")
+            }
         };
-        let (messages, owner) = (store(1), store(2));
+        correlations_in([store(1), store(2)], instances, unattributed)
+    }
+
+    /// [`stored_correlations`] in these stores.
+    fn correlations_in(stores: [ReadStore; 2], instances: u64, unattributed: u64) -> ServerImpl {
+        use nanobpmn_engine_core::{Event, MessageSubscriptionKind, compose_key};
+        let [messages, owner] = stores.map(std::sync::Arc::new);
         for i in 0..instances {
             let instance_key = compose_key(2, 10 + i);
             let message_key = compose_key(1, 5_000 + i);
@@ -4082,14 +4092,23 @@ mod tests {
         use super::super::agent_wait::interleave::{self, Point};
         let visible = ["p".to_string()];
         let scope = ReadScope::Only(visible.iter().cloned().collect());
-        for (subscriptions, split) in [(false, false), (false, true), (true, false), (true, true)] {
-            let case = format!("{subscriptions} {split}");
+        let cases = [false, true].into_iter().flat_map(|subscriptions| {
+            [(false, false), (true, false), (false, true)]
+                .map(|(split, memory)| (subscriptions, split, memory))
+        });
+        for (subscriptions, split, memory) in cases {
+            let case = format!("{subscriptions} {split} {memory}");
             let dir = std::env::temp_dir().join(format!(
                 "nano-4692-total-{subscriptions}-{split}-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            let server = stored_correlations(&dir, 3, 1, split);
+            let server = if memory {
+                let stores = [(); 2].map(|()| ReadStore::open(None).expect("a store"));
+                correlations_in(stores, 3, 1)
+            } else {
+                stored_correlations(&dir, 3, 1, split)
+            };
             // (items, total, cursor of the last item) of two rows after `after`.
             let search = |after: Option<String>, limit: i32| {
                 let page = serde_json::from_value(match after {
@@ -4124,22 +4143,74 @@ mod tests {
             let (items, total, first) = search(None, 1);
             assert_eq!((items, total), (1, 2), "{case}");
             let messages = server.store.shard_for_partition(1).expect("a shard");
+            let rows = messages.unattributed_correlations(None, 10).expect("rows");
+            assert_eq!(rows.len(), 1);
+            let definition = readstore::CorrelationDefinition {
+                process_id: "p".into(),
+                key: 42,
+                version: 1,
+            };
+            let last = [(rows[0], definition)];
+            let writer = std::sync::Arc::clone(&messages);
+            let meanwhile = last.clone();
             let reached = std::rc::Rc::new(std::cell::Cell::new(false));
             let seen = std::rc::Rc::clone(&reached);
             let (items, total, _) = interleave::with(
                 move |point| {
                     if point == Point::CorrelationsRead && !seen.replace(true) {
-                        let rows = messages.unattributed_correlations(None, 10).expect("rows");
-                        assert_eq!(rows.len(), 1);
-                        attribute(&messages, &rows);
+                        let filled = writer.attribute_correlations(&meanwhile).expect("written");
+                        // A store without snapshots puts it off.
+                        assert_eq!(filled, usize::from(!memory));
                     }
                 },
                 || search(first.clone(), 2),
             );
             assert!(reached.get(), "{case}");
             assert_eq!((items, total), (1, 2), "{case}");
+            let filled = messages.attribute_correlations(&last).expect("written");
+            assert_eq!(filled, usize::from(memory), "{case}");
             let (items, total, _) = search(first, 2);
             assert_eq!((items, total), (2, 3), "{case}: in both of the next search");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: a store replaced between a page of subscriptions and its
+    /// total, as a voter's refill does, changes neither.
+    #[test]
+    fn a_store_replaced_between_a_page_and_its_total_is_in_neither() {
+        use super::super::agent_wait::interleave::{self, Point};
+        for split in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("nano-4692-replaced-{split}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = stored_correlations(&dir, 3, 0, split);
+            let scope = ReadScope::Only(["p".to_string()].into());
+            let search = |page: serde_json::Value| {
+                let page = serde_json::from_value(page).expect("a page request");
+                let page = server
+                    .subscription_page(None, &[], Some(&page), Some(&scope), true)
+                    .ok()
+                    .expect("a page");
+                (page.items.len(), page.response)
+            };
+            let (_, first) = search(serde_json::json!({ "limit": 1 }));
+            let after = serde_json::to_value(&first).expect("json")["endCursor"].clone();
+            let model = std::sync::Arc::clone(&server.store);
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&reached);
+            let (items, response) = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead && !seen.replace(true) {
+                        let empty = ReadStore::open(None).expect("a store");
+                        model.replace_shard(2, std::sync::Arc::new(empty));
+                    }
+                },
+                || search(serde_json::json!({ "after": after, "limit": 2 })),
+            );
+            assert!(reached.get(), "{split}");
+            assert_eq!((items, response.total_items), (2, 3), "{split}");
             drop(server);
             let _ = std::fs::remove_dir_all(&dir);
         }

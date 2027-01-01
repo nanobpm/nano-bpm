@@ -39,6 +39,7 @@
 use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use rusqlite::Connection;
@@ -89,6 +90,28 @@ thread_local! {
 #[derive(Default)]
 pub struct Pins {
     _held: Vec<Pin>,
+    _unattributed: Vec<AttributionHold>,
+}
+
+/// Keeps the attribution of correlations (#4692) off a store without a second
+/// connection: the one background write that would change which rows a
+/// restricted caller sees between a page and its total.
+struct AttributionHold(Arc<AtomicUsize>);
+
+impl AttributionHold {
+    fn of(store: &ReadStore) -> Self {
+        let holds = Arc::clone(&store.attribution_holds);
+        holds.fetch_add(1, Ordering::SeqCst);
+        // An attribution that did not see the hold has the connection.
+        drop(store.conn.lock().unwrap_or_else(|e| e.into_inner()));
+        Self(holds)
+    }
+}
+
+impl Drop for AttributionHold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Pins {
@@ -114,7 +137,8 @@ impl Pins {
     /// [`Self::scan_over`] that also pins each store that is not split, for a
     /// request that joins rows of several stores and must not lose one to a
     /// removal in between. Every snapshot is taken now. An in-memory store has
-    /// no second connection and so no snapshot.
+    /// no second connection and so no snapshot: only the attribution of its
+    /// correlations waits until this is dropped.
     #[track_caller]
     pub fn scan_snapshot_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
         Self::each(stores, true, true)
@@ -126,11 +150,14 @@ impl Pins {
         scan: bool,
         unsplit: bool,
     ) -> Self {
-        let mut held = Vec::new();
+        let mut pins = Self::default();
         for store in stores {
-            held.extend(Pin::of(store, scan, unsplit));
+            if unsplit && store.read_pool.is_none() {
+                pins._unattributed.push(AttributionHold::of(store));
+            }
+            pins._held.extend(Pin::of(store, scan, unsplit));
         }
-        Self { _held: held }
+        pins
     }
 }
 

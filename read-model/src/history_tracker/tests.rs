@@ -258,6 +258,11 @@ fn a_rolled_back_v61_peer_does_not_compare_the_process_of_a_correlation() {
         let columns = never_upgraded.tables.get_mut(correlations).unwrap();
         assert!(columns.remove(&column));
     }
+    let definitions = never_upgraded
+        .tables
+        .get_mut("message_correlation_definitions")
+        .unwrap();
+    assert!(definitions.remove("event_position"));
     for peer in [&rolled_back, &never_upgraded] {
         for plan in [live_plan(peer, &ours), live_plan(&ours, peer)] {
             let plan = plan.expect("comparable");

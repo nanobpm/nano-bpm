@@ -175,6 +175,10 @@ const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
 /// warm cursor, which is at or past its events. Archived rows keep `0`
 /// (unknown).
 const FLOW_EVENT_POSITION_SCHEMA_VERSION: i64 = 61;
+/// v62: `event_position` on `message_correlation_definitions` (#4692), so the
+/// definition of a consumption the journal lost never answers for another one
+/// under the same keys. Migrated rows are stamped as in v61.
+const CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION: i64 = 62;
 /// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
 /// backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
@@ -319,7 +323,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3162119634289173892;
+const SCHEMA_FINGERPRINT: i64 = -5295280444497284442;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -905,6 +909,8 @@ CREATE TABLE message_correlation_definitions (
     subscription_key       INTEGER NOT NULL,
     instance_key           INTEGER NOT NULL,
     process_definition_key TEXT NOT NULL,
+    -- The journal position of the consumption; 0 = unknown (#4692).
+    event_position         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_message_correlation_definitions_instance ON message_correlation_definitions(instance_key);
@@ -1666,19 +1672,19 @@ const TAKEN_FLOW_TABLES: [&str; 2] = ["sequence_flows_taken", "sequence_flow_ids
 /// The archived history of an instance that no engine state carries, with the
 /// journal position of each row (`event_position`, 0 = unknown).
 /// [`ReadStore::retract_archived_running`] keeps the rows the journal has.
-const POSITIONED_HISTORY_TABLES: [&str; 3] = [
+const POSITIONED_HISTORY_TABLES: [&str; 4] = [
     "decision_instances",
+    "message_correlation_definitions",
     TAKEN_FLOW_TABLES[0],
     TAKEN_FLOW_TABLES[1],
 ];
 
 /// The archived history [`ReadStore::retract_archived_running`] leaves in place
-/// for a running instance: [`POSITIONED_HISTORY_TABLES`], and the
-/// consumption-time definition snapshots, which correlation history refers to.
+/// for a running instance, as far as the journal has it.
 /// [`ReadStore::restore_kept_history`] restores exactly these. (Correlation
 /// history itself stays as well, but needs no instance to be restored.)
 fn kept_for_running(table: &str) -> bool {
-    table == "message_correlation_definitions" || POSITIONED_HISTORY_TABLES.contains(&table)
+    POSITIONED_HISTORY_TABLES.contains(&table)
 }
 
 /// The statement that copies the taken flows `select` yields into
@@ -4283,11 +4289,10 @@ fn retract_lost_flows(
     running: Option<i64>,
     end: i64,
 ) -> rusqlite::Result<()> {
-    let lost = |column: &str| match running {
-        Some(_) => format!("instance_key = ?2 AND ({column} = 0 OR {column} > ?1)"),
-        None => format!("?2 IS NULL AND {column} > ?1"),
-    };
-    let (take, stamp) = (lost("event_position"), lost("origin_position"));
+    let (take, stamp) = (
+        lost_rows("event_position", running),
+        lost_rows("origin_position", running),
+    );
     for table in TAKEN_FLOW_TABLES {
         conn.prepare_cached(&format!("DELETE FROM {schema}.{table} WHERE {take}"))?
             .execute(params![end, running])?;
@@ -4297,6 +4302,32 @@ fn retract_lost_flows(
         ))?
         .execute(params![end, running])?;
     }
+    Ok(())
+}
+
+/// The rows whose `column` is a position the journal, which ends at `?1`, lost;
+/// `?2` is `running` (see [`retract_lost_flows`]).
+fn lost_rows(column: &str, running: Option<i64>) -> String {
+    match running {
+        Some(_) => format!("instance_key = ?2 AND ({column} = 0 OR {column} > ?1)"),
+        None => format!("?2 IS NULL AND {column} > ?1"),
+    }
+}
+
+/// Removes from `schema` the definitions of the consumptions the journal lost
+/// (#4692), by the rules of [`retract_lost_flows`]. Another consumption may get
+/// the same keys, and the first definition recorded for them wins.
+fn retract_lost_definitions(
+    conn: &Connection,
+    schema: &str,
+    running: Option<i64>,
+    end: i64,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM {schema}.message_correlation_definitions WHERE {}",
+        lost_rows("event_position", running)
+    ))?
+    .execute(params![end, running])?;
     Ok(())
 }
 
@@ -5262,17 +5293,22 @@ fn is_resource_tombstoned(
     .map(|r| r.is_some())
 }
 
-/// Every `(message_key, subscription_key, instance_key, process_definition_key)`
-/// consumption-time snapshot on `conn` (#2045), read so a schema rebuild can
-/// carry them over.
-fn correlation_definition_snapshots(
-    conn: &Connection,
-) -> rusqlite::Result<Vec<(i64, i64, i64, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT message_key, subscription_key, instance_key, process_definition_key \
-         FROM message_correlation_definitions",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+/// A carried consumption-time snapshot: `(message_key, subscription_key,
+/// instance_key, process_definition_key, event_position)`.
+type CarriedDefinition = (i64, i64, i64, String, i64);
+
+/// Every consumption-time snapshot on `conn` (#2045), read so a schema rebuild
+/// can carry them over.
+fn correlation_definition_snapshots(conn: &Connection) -> rusqlite::Result<Vec<CarriedDefinition>> {
+    let table = "message_correlation_definitions";
+    let position = column_or(conn, table, "event_position", "0")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT message_key, subscription_key, instance_key, process_definition_key, {position} \
+         FROM {table}"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
     rows.collect()
 }
 
@@ -5280,19 +5316,20 @@ fn correlation_definition_snapshots(
 /// freshly created schema (first write wins, like projection).
 fn restore_correlation_definition_snapshots(
     conn: &Connection,
-    snapshots: &[(i64, i64, i64, String)],
+    snapshots: &[CarriedDefinition],
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-         instance_key, process_definition_key) VALUES (?1, ?2, ?3, ?4) \
+         instance_key, process_definition_key, event_position) VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT(message_key, subscription_key) DO NOTHING",
     )?;
-    for (message_key, subscription_key, instance_key, definition_key) in snapshots {
+    for (message_key, subscription_key, instance_key, definition_key, position) in snapshots {
         stmt.execute(params![
             message_key,
             subscription_key,
             instance_key,
-            definition_key
+            definition_key,
+            position
         ])?;
     }
     Ok(())
@@ -9352,6 +9389,10 @@ pub struct ReadStore {
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
     pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
+    /// The requests that read this store, which has no `read_pool` to take a
+    /// snapshot from, as if they had one: [`Self::attribute_correlations`]
+    /// waits for them (#4692).
+    pub(crate) attribution_holds: Arc<std::sync::atomic::AtomicUsize>,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
@@ -9740,6 +9781,7 @@ impl ReadStore {
                     .over(sources.clone()),
                 )
             }),
+            attribution_holds: Arc::default(),
             search_file,
             #[cfg(feature = "native")]
             wal_file,
@@ -10358,6 +10400,14 @@ impl ReadStore {
                     [],
                 )?;
             }
+        }
+        if stored_version.is_none_or(|v| v < CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE message_correlation_definitions SET event_position = \
+                 COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
+                 WHERE event_position = 0",
+                [],
+            )?;
         }
         if stored_version.is_none_or(|v| v < DECISION_INSTANCE_KEY_SCHEMA_VERSION) {
             assign_decision_instance_keys(conn)?;
@@ -11022,12 +11072,13 @@ impl ReadStore {
     /// instance, a reseed then has what `state` holds. Correlation history
     /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
     ///
-    /// Decision evaluations and taken flows at or before `end`, the journal's
-    /// last position, stay as well: `state` has none, so no reseed could bring
+    /// Decision evaluations, taken flows and the definitions of consumptions at
+    /// or before `end`, the journal's last position, stay as well: `state` has none, so no reseed could bring
     /// them back. One of unknown position goes: a lost flow was never taken,
     /// and a lost evaluation happens again, possibly under the same key, where
     /// the old row would hide the new one. A kept flow whose process id a lost
-    /// migration set loses that id ([`retract_lost_flows`]).
+    /// migration set loses that id ([`retract_lost_flows`]). The definition of a
+    /// lost consumption goes whatever its instance, which may be lost as well.
     ///
     /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
     pub fn retract_archived_running(
@@ -11052,7 +11103,7 @@ impl ReadStore {
                 !archived_independently(table) && !kept_for_running(table)
             });
             let end = i64::try_from(end).unwrap_or(i64::MAX);
-            let body = running_instances(state).try_for_each(|key| {
+            let retract = |key| {
                 retract_archived_parent(&conn, key, usize::MAX)?;
                 // Also without that row: a first capture may be half done.
                 delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
@@ -11061,17 +11112,21 @@ impl ReadStore {
                      AND (event_position = 0 OR event_position > ?2)",
                 )?
                 .execute(params![key, end])?;
+                retract_lost_definitions(&conn, "terminal_archive", Some(key), end)?;
                 retract_lost_flows(&conn, "terminal_archive", Some(key), end)
-            });
+            };
+            let body = retract_lost_definitions(&conn, "terminal_archive", None, end)
+                .and_then(|()| running_instances(state).try_for_each(retract));
             commit_or_rollback(&conn, body)
         })();
         detach_archive(&conn);
         body
     }
 
-    /// Drops from the live taken flows what the journal lost (#4554): `state` is
-    /// the engine state at its end, `end` its last position.
-    /// [`Self::reset_for_reseed`] carries every flow over, lost ones included.
+    /// Drops from the live taken flows and consumption-time definitions what the
+    /// journal lost (#4554, #4692): `state` is the engine state at its end, `end`
+    /// its last position.
+    /// [`Self::reset_for_reseed`] carries every row over, lost ones included.
     /// One of unknown position (restored from an archive older than the
     /// positions) goes only if its instance runs in `state`: an ended
     /// instance's events are all in the journal. See [`retract_lost_flows`].
@@ -11085,10 +11140,12 @@ impl ReadStore {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = retract_lost_flows(&conn, "main", None, end).and_then(|()| {
-            running_instances(state)
-                .try_for_each(|key| retract_lost_flows(&conn, "main", Some(key), end))
-        });
+        let retract = |running| {
+            retract_lost_definitions(&conn, "main", running, end)?;
+            retract_lost_flows(&conn, "main", running, end)
+        };
+        let body = retract(None)
+            .and_then(|()| running_instances(state).try_for_each(|key| retract(Some(key))));
         commit_or_rollback(&conn, body)
     }
 
@@ -14348,7 +14405,8 @@ impl ReadStore {
     /// attributed again. A row a split store moved to its history is filled
     /// there, in the segment it was read from. One that moved after it was read
     /// as a hot row is filled if the newest segment has it, and is left to the
-    /// next sweep otherwise.
+    /// next sweep otherwise. So is every row while a request holds the
+    /// attribution off ([`Self::attribution_holds`]).
     pub fn attribute_correlations(
         &self,
         attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
@@ -14358,6 +14416,13 @@ impl ReadStore {
         }
         let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .attribution_holds
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            return Ok(0);
+        }
         let archive = match self.archive_path.as_deref() {
             Some(archive) if archive_present(archive)? => Some(archive),
             _ => None,
@@ -19716,16 +19781,18 @@ fn snapshot_correlation_definition(
     message_key: Key,
     subscription_key: Key,
     instance_key: Key,
+    position: u64,
 ) -> rusqlite::Result<()> {
     tx.cexecute(
         "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-         instance_key, process_definition_key) \
-         SELECT ?1, ?2, key, process_definition_key FROM process_instances WHERE key = ?3 \
+         instance_key, process_definition_key, event_position) \
+         SELECT ?1, ?2, key, process_definition_key, ?4 FROM process_instances WHERE key = ?3 \
          ON CONFLICT(message_key, subscription_key) DO NOTHING",
         params![
             message_key as i64,
             subscription_key as i64,
-            instance_key as i64
+            instance_key as i64,
+            position as i64
         ],
     )?;
     Ok(())
@@ -20997,7 +21064,13 @@ fn project_event(
             // Emitted on the INSTANCE partition for every consumption
             // (local or remote, paced or not), so this shard knows the
             // definition the instance runs at consumption (#2045).
-            snapshot_correlation_definition(tx, *message_key, *subscription_key, *instance_key)?;
+            snapshot_correlation_definition(
+                tx,
+                *message_key,
+                *subscription_key,
+                *instance_key,
+                position,
+            )?;
             project_message_correlation(
                 tx,
                 now_ms,
@@ -21203,13 +21276,15 @@ fn project_event(
             // The instance was just created from this definition (#2045).
             tx.cexecute(
                 "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-                 instance_key, process_definition_key) VALUES (?1, ?2, ?3, ?4) \
+                 instance_key, process_definition_key, event_position) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
                  ON CONFLICT(message_key, subscription_key) DO NOTHING",
                 params![
                     *message_key as i64,
                     message_start_subscription_key(*process_definition_key, message_name) as i64,
                     *instance_key as i64,
                     process_definition_key.to_string(),
+                    position as i64,
                 ],
             )?;
         }
@@ -39084,6 +39159,28 @@ mod element_instance_tests {
         assert_eq!(store.message_correlation_definitions(), before);
     }
 
+    /// #4692 review: the definition of a consumption the journal lost is gone
+    /// after the recovery, so another consumption under the same keys records
+    /// its own. One the journal still has stays.
+    #[test]
+    fn a_lost_consumption_leaves_no_definition_for_its_reused_keys() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deploy(), &created(), &consumed(4001, 9)])
+            .unwrap();
+        let end = store.exported_position();
+        let kept = store.message_correlation_definitions();
+        assert_eq!(kept.len(), 1);
+        store.export(&[&consumed(4002, 10)]).unwrap();
+        assert_eq!(store.message_correlation_definitions().len(), 2);
+
+        store.reset_for_reseed().unwrap();
+        store
+            .retract_lost_sequence_flows(&nanobpmn_engine_core::State::default(), end as u64)
+            .unwrap();
+        assert_eq!(store.message_correlation_definitions(), kept);
+    }
+
     /// #4554 review: the live store is lost and the instance, which ended after
     /// it migrated, runs again. A pending adoption supplies it only after the
     /// archive was replayed, so the later restore must bring the snapshot back.
@@ -39110,8 +39207,12 @@ mod element_instance_tests {
         store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
         let before = store.message_correlation_definitions();
         assert_eq!(before.len(), 1);
+        // The journal loses both of these.
         store
-            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .export(&[
+                &consumed(4002, 10),
+                &Event::ProcessInstanceCompleted { instance_key: INST },
+            ])
             .unwrap();
         while store.drain_terminal_captures(16).unwrap() {}
         drop(store);

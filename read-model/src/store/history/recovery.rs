@@ -896,9 +896,10 @@ fn settle_consumptions(tx: &Connection, split: &Split) -> Result<(), HistoryErro
         let known = tx
             .prepare_cached(
                 "INSERT OR IGNORE INTO message_correlation_definitions \
-                 (message_key, subscription_key, instance_key, process_definition_key) \
+                 (message_key, subscription_key, instance_key, process_definition_key, \
+                 event_position) \
                  SELECT u.message_key, u.subscription_key, u.instance_key, \
-                 COALESCE(u.definition, p.process_definition_key) \
+                 COALESCE(u.definition, p.process_definition_key), u.position \
                  FROM split_unresolved u JOIN process_instances p ON p.key = u.instance_key \
                  WHERE u.message_key = ?1 AND u.subscription_key = ?2 \
                  AND (u.definition IS NOT NULL OR u.migrated = 0)",

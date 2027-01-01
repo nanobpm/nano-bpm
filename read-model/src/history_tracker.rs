@@ -80,7 +80,8 @@ const UNSENT_SINCE: i64 = 62;
 
 /// Columns a live node keeps out of the schema it compares with
 /// ([`live_schema`]): the process of a correlation, copied from the shard that
-/// owns the instance at each node's own pace (#4692).
+/// owns the instance at each node's own pace (#4692), and a journal position as
+/// in [`NODE_LOCAL_COLUMNS`].
 const UNSENT_COLUMNS: &[(&str, &str)] = &[
     ("correlated_message_subscriptions", "process_definition_id"),
     ("correlated_message_subscriptions", "process_definition_key"),
@@ -88,6 +89,7 @@ const UNSENT_COLUMNS: &[(&str, &str)] = &[
         "correlated_message_subscriptions",
         "process_definition_version",
     ),
+    ("message_correlation_definitions", "event_position"),
 ];
 
 /// The schema a live node compares its history by, and sends to its peer.
