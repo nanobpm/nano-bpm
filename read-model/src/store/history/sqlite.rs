@@ -20,8 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
     Batch, CorrelationAnswer, Expired, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
-    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, UnsentAnswer,
-    codec,
+    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, SegmentSize, TableRows, Unit, UnitId,
+    UnsentAnswer, codec,
 };
 use crate::query::step_budget::settle;
 use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
@@ -590,12 +590,16 @@ impl HistoryStore for SqliteHistory {
         Ok(())
     }
 
-    fn segment_bytes(&self, id: u64) -> Result<u64, HistoryError> {
+    fn segment_size(&self, id: u64) -> Result<SegmentSize, HistoryError> {
+        super::split::count("file size read");
         let path = self.segment_path(id);
         let main = std::fs::metadata(&path).map_err(|e| self.unreadable(id, e))?;
         let mut wal = path.into_os_string();
         wal.push("-wal");
-        Ok(main.len() + std::fs::metadata(wal).map_or(0, |m| m.len()))
+        Ok(SegmentSize {
+            content: main.len(),
+            log: std::fs::metadata(wal).map_or(0, |m| m.len()),
+        })
     }
 
     fn instance_keys(&self, id: u64, committed_seq: u64) -> Result<Vec<Key>, HistoryError> {
@@ -607,6 +611,37 @@ impl HistoryStore for SqliteHistory {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(keys)
+    }
+
+    fn end_after(
+        &self,
+        id: u64,
+        committed_seq: u64,
+        end_ms: i64,
+    ) -> Result<Option<i64>, HistoryError> {
+        let conn = self.open_segment(id)?;
+        Ok(conn
+            .prepare(
+                // Older files have the time of the consumption with a correlation.
+                "SELECT CASE WHEN end_ms > 0 AND kind = 0 THEN end_ms ELSE ?3 END \
+                 FROM split_units INDEXED BY idx_split_units_seq \
+                 WHERE seq <= ?1 AND (end_ms > ?2 OR end_ms <= 0 OR kind <> 0) \
+                 ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row(
+                rusqlite::params![committed_seq as i64, end_ms, i64::MAX],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn newest_end(&self, id: u64, committed_seq: u64) -> Result<Option<i64>, HistoryError> {
+        let conn = self.open_segment(id)?;
+        Ok(conn.query_row(
+            "SELECT MAX(end_ms) FROM split_units WHERE seq <= ?1 AND end_ms > 0",
+            [committed_seq as i64],
+            |r| r.get(0),
+        )?)
     }
 
     fn confirmed_log_bound(&self) -> Result<(u64, u64), HistoryError> {
@@ -777,6 +812,7 @@ impl HistoryStore for SqliteHistory {
     }
 
     fn existing_segments(&self) -> Result<Vec<u64>, HistoryError> {
+        super::split::count("directory listed");
         let dir = if self.dir.as_os_str().is_empty() {
             Path::new(".")
         } else {

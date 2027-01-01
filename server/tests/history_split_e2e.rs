@@ -1000,3 +1000,68 @@ fn searches_over_the_split_answer_as_camunda_does() {
         }
     }
 }
+
+fn history_metric(server: &Server, name: &str) -> String {
+    let metrics = request(server.port, "GET", "/metrics", "text/plain", "").unwrap();
+    metrics
+        .1
+        .lines()
+        .find_map(|l| l.strip_prefix(name))
+        .unwrap_or("absent")
+        .trim()
+        .to_string()
+}
+
+/// https://github.com/nanobpm/nano-bpm/issues/4770
+#[test]
+fn an_age_limit_removes_old_history_and_leaves_running_instances() {
+    let scratch = Scratch::new();
+    let [port] = ports::reserve_node_ports::<1>();
+    const AGE: (&str, &str) = ("NANOBPMN_HISTORY_MAX_AGE", "3s");
+
+    // With `off` it removes nothing.
+    let server = Server::boot(&scratch.0, port, &[SPLIT, AGE]);
+    let done = server.complete_demo(3);
+    let running = server.create("demo", "{}");
+    wait("the completed instances have moved", || {
+        moved(&scratch.0).len() == done.len()
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(moved(&scratch.0), done.iter().copied().collect::<Vec<_>>());
+    drop(server);
+
+    let archive = scratch.0.join("archive");
+    let env = [
+        SPLIT,
+        AGE,
+        ("NANOBPMN_HISTORY_ARCHIVE_DIR", archive.to_str().unwrap()),
+    ];
+    let server = Server::boot(&scratch.0, port, &env);
+    // By name: the node may delete a file before the test has opened it.
+    wait("the old history is gone", || {
+        history_files(&scratch.0).is_empty()
+    });
+    let counter = "nanobpm_history_age_evicted_instances_total{mode=\"archive\"}";
+    wait("the removals are counted", || {
+        history_metric(&server, counter) == "3"
+    });
+    assert!(!files(&archive, |n| n.ends_with(".ndjson.gz")).is_empty());
+    assert_eq!(in_hot(&scratch.0), [running]);
+    drop(server);
+
+    // A limit that cannot work is refused.
+    for env in [
+        &[AGE][..],
+        &[SPLIT, ("NANOBPMN_HISTORY_MAX_AGE", "30")],
+        &[SPLIT, ("NANOBPMN_HISTORY_MAX_AGE", "0d")],
+    ] {
+        let fresh = Scratch::new();
+        let server = Server::spawn(&fresh.0, port, env);
+        let mut status = None;
+        wait("the server refuses", || {
+            status = server.guard.exited();
+            status.is_some()
+        });
+        assert!(!status.unwrap().success(), "{env:?}");
+    }
+}
