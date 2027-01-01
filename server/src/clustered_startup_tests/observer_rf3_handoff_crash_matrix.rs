@@ -584,6 +584,49 @@ async fn a_nonempty_copy_with_no_record_is_kept() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #5100: a receiver that runs in memory says nothing about the
+/// directory beside it, whose record is gone. The copy there is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrecorded_copy_beside_a_volatile_receiver_is_kept() {
+    for announced in [true, false] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let observer = u64::from(OBSERVER);
+        assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+        drive_to(node, p, 99, CrashPoint::Released)
+            .await
+            .expect("the vote moved");
+        let dir = node.raft_member_dir(p).expect("dir");
+        restart_member(node, p).await;
+        let engine = node.engine_handle_for(p).expect("engine");
+        let transport = node.raft_transport_for_start().await;
+        let receiver =
+            crate::raft::RaftPartition::bootstrap_fresh_receiver(ME, p, engine, transport)
+                .await
+                .expect("a fresh receiver");
+        assert!(!receiver.has_durable_log(), "it is volatile");
+        node.install_member(std::sync::Arc::new(receiver));
+        assert_eq!(node.known_disk_copy(p), None, "no record");
+
+        let marked = if announced {
+            node.mark_newer_copy_kept(p, 200)
+        } else {
+            node.keep_copy_before_handoff(p, Some(observer), 200).await
+        };
+        assert!(marked, "announced: {announced}");
+        assert!(
+            dir.with_extension("keep.json").exists(),
+            "announced: {announced}: it is marked before the adoption is recorded"
+        );
+        // The crash: boot discards the directory.
+        restart_member(node, p).await;
+        crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+        let kept = kept_copies(&dir);
+        assert!(matches!(&kept[..], [_]), "announced: {announced}, {kept:?}");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
 /// Leaves node 1 crashed with its hand-off of `p` still reserved and a
 /// published snapshot in its directory, which is returned.
 async fn crash_with_a_seeded_reservation(node: &ServerImpl, p: u64) -> std::path::PathBuf {

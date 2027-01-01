@@ -21046,6 +21046,7 @@ impl ServerImpl {
         if !require_seeded {
             self.carry_lineage(p);
         }
+        let partial = require_seeded && self.promotes_partial_copy(p).await;
         let Some(engine) = self
             .retire_and_resolve_engine(p, RebuildEngineMode::Promote)
             .await
@@ -21107,6 +21108,12 @@ impl ServerImpl {
         // ([`Self::settle_durable_lineage`], #4684).
         if require_seeded || self.lineage_gated() {
             part.hold_proposals();
+        }
+        // #5100: on record before it leads. Its log was created in an empty
+        // directory, so not earlier than this.
+        if partial && !self.record_observer_loss(p).await {
+            self_promotion_server::retire_uninstalled_member(&part).await;
+            return None;
         }
         let mut members = std::collections::BTreeMap::new();
         members.insert(

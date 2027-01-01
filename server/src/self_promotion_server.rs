@@ -1031,8 +1031,9 @@ impl ServerImpl {
         if observer {
             locked(&self.lineage.disk).remove(&p);
         }
+        // A volatile member says nothing about the directory beside it.
         if !part.has_durable_log() {
-            return Ok(true);
+            return Ok(locked(&self.lineage.disk).contains_key(&p));
         }
         let metrics = part.raft.metrics().borrow().clone();
         let (term, index) = match (metrics.last_applied, metrics.last_log_index) {
@@ -1055,8 +1056,8 @@ impl ServerImpl {
         Ok(true)
     }
 
-    /// The epoch of the durable log a manual promotion formed here. It has no
-    /// stamp, so what it gave up is not on disk either.
+    /// The epoch of the durable log a manual promotion formed here, which has no
+    /// stamp.
     fn promoted_observer_epoch(&self, p: u64) -> std::io::Result<u64> {
         let marker = self.formed_epoch_marker(p);
         Ok(crate::restart_safe_formed_epoch(None, marker.as_deref())?.unwrap_or_default())
@@ -2324,6 +2325,62 @@ impl ServerImpl {
             .await
             .map_err(std::io::Error::other)??;
         Ok(Some(dir))
+    }
+
+    /// Manual observer promotion, before the predecessor is retired: whether
+    /// the copy of `p` it starts from may lack work ([`may_lack_work`]). No
+    /// voter answers then, so no peer vouches for it, and a copy that cannot
+    /// be read counts as one that does.
+    pub(crate) async fn promotes_partial_copy(&self, p: u64) -> bool {
+        self.losses_tracked()
+            && self.local_copy(p).await.map_or(true, |copy| {
+                may_lack_work(copy.history, copy.partial.is_none(), &[])
+            })
+    }
+
+    /// Manual observer promotion of a copy that may lack work: durably records
+    /// that in the directory `p` forms in, before the new member leads (#5100).
+    /// The promotion's commit publishes it ([`Self::follow_recorded_loss`]), and
+    /// a rollback deletes it with the directory. `false`: not durable, so the
+    /// member must not lead.
+    pub(crate) async fn record_observer_loss(&self, p: u64) -> bool {
+        let Some(dir) = self.raft_member_dir(p) else {
+            return true;
+        };
+        let loss = tokio::task::spawn_blocking(move || self_promotion::record_loss(&dir))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = &loss {
+            tracing::error!(
+                partition = p,
+                "observer promotion: what the lineage gives up cannot be recorded: {e} (#5100)"
+            );
+            return false;
+        }
+        // Until the commit, no peer may count on what the copy gave up before.
+        // After a rollback the observer asks its next leader again.
+        self.follow_loss(p, GaveUp::Unknown);
+        true
+    }
+
+    /// This node leads the promoted observer lineage of `p` in its directory,
+    /// published now or resumed at boot: from here on it reports the loss that
+    /// [`Self::record_observer_loss`] recorded there, if any.
+    pub(crate) fn follow_recorded_loss(&self, p: u64) {
+        let Some(dir) = self.raft_member_dir(p).filter(|_| self.losses_tracked()) else {
+            return;
+        };
+        match self_promotion::recorded(&dir) {
+            Ok((_, loss @ GaveUp::Lost(_))) => self.follow_loss(p, loss),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "observer promotion: what the lineage gave up cannot be read: {e} (#5100)"
+                );
+                self.follow_loss(p, GaveUp::Unknown);
+            }
+        }
     }
 
     /// Makes the lineage this node leads at its promotion epoch survive a
