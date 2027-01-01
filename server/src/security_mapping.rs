@@ -350,7 +350,11 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
             Some((action, Resource::of(ResourceType::Console)))
         }
         "debug" => {
-            let action = if *method == Method::GET || *method == Method::HEAD {
+            // `/debug/instances/{keys}` lists any instance and its jobs, so a
+            // worker's `SYSTEM:READ` is not enough for it.
+            let names_instances = path.trim_start_matches('/').starts_with("debug/instances/");
+            let read = *method == Method::GET || *method == Method::HEAD;
+            let action = if read && !names_instances {
                 Action::Read
             } else {
                 Action::Admin
@@ -503,6 +507,7 @@ pub fn falcon_engine_checked(frame: &ClientFrame) -> bool {
         | F::PromoteSync { .. }
         | F::SetSlaMode { .. }
         | F::PressureReport { .. }
+        | F::EndCompletionWaits
         | F::SolicitPromotions { .. }
         | F::RequestHandoff { .. }
         | F::HandoffAck { .. }
@@ -605,6 +610,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::PromoteSync { .. }
         | F::SetSlaMode { .. }
         | F::PressureReport { .. }
+        | F::EndCompletionWaits
         | F::SolicitPromotions { .. }
         | F::RequestHandoff { .. }
         | F::HandoffAck { .. }
@@ -835,6 +841,19 @@ mod tests {
             rest(&Method::GET, "/console/api/projects//pty"),
             Some((Action::Read, Resource::of(ResourceType::Console)))
         );
+    }
+
+    #[test]
+    fn naming_instances_in_the_debug_dump_needs_system_admin() {
+        let system = |action| Some((action, Resource::of(ResourceType::System)));
+        for m in [Method::GET, Method::HEAD] {
+            for p in ["/debug/instances/7", "/debug/instances/7,8/"] {
+                assert_eq!(rest(&m, p), system(Action::Admin), "{m} {p}");
+            }
+            for p in ["/debug/instances", "/debug/raft"] {
+                assert_eq!(rest(&m, p), system(Action::Read), "{m} {p}");
+            }
+        }
     }
 
     #[test]

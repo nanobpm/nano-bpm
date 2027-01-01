@@ -12,6 +12,9 @@
 //!   It is current on a thread between [`WaitRecorder::enter`] and the drop of
 //!   its guard; [`propagate`] carries it onto a blocking worker.
 //!
+//! A caller that has to wait does so [`off_worker`], so a long hold never stops
+//! the async tasks of the thread that waits for it (#4988).
+//!
 //! `wasm32-unknown-unknown` has no clock (`Instant::now` panics), so nothing
 //! is timed there.
 
@@ -217,6 +220,37 @@ pub(crate) fn released(what: &str, holder: &Location<'_>, since: Timer) {
     }
 }
 
+/// Runs `wait`, which blocks this thread, without blocking the async tasks
+/// this thread is a worker for: they move to another thread first (#4988). A
+/// projection may hold the shared connection for minutes, and on a member with
+/// one worker a single async caller waiting for it stopped everything else,
+/// the Raft heartbeats included. Anywhere but on a worker of a multi-threaded
+/// runtime this only runs `wait`: there are no tasks to move, or (a
+/// single-threaded runtime, a `LocalSet`) they cannot move.
+///
+/// The other thread comes from the runtime's blocking pool. While that pool is
+/// full the tasks do wait, so an async caller that expects a long wait should
+/// not rely on this but run on the blocking pool itself, as the orphan sweep
+/// does.
+#[cfg(feature = "native")]
+fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor, worker_index};
+    // `block_in_place` panics in a `LocalSet`, which no worker thread polls
+    // directly. A single-threaded runtime also reports a worker index.
+    let multi =
+        Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if multi && worker_index().is_some() {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
+#[cfg(not(feature = "native"))]
+fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    wait()
+}
+
 /// A `Mutex` that knows who holds it; see the module docs. The API is the part
 /// of `Mutex` the store uses.
 pub struct HeldMutex<T> {
@@ -277,8 +311,14 @@ impl<T> HeldMutex<T> {
     pub fn lock_yielding(&self) -> LockResult<HeldGuard<'_, T>> {
         let at = Location::caller();
         let started = Timer::start();
-        while self.waiting.load(Ordering::SeqCst) > 0 && started.elapsed() < YIELD_MAX {
-            std::thread::sleep(YIELD_POLL);
+        let others_first =
+            || self.waiting.load(Ordering::SeqCst) > 0 && started.elapsed() < YIELD_MAX;
+        if others_first() {
+            off_worker(|| {
+                while others_first() {
+                    std::thread::sleep(YIELD_POLL);
+                }
+            });
         }
         self.lock_at(at, false)
     }
@@ -304,7 +344,7 @@ impl<T> HeldMutex<T> {
         }
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::SeqCst);
-        let locked = self.inner.lock();
+        let locked = off_worker(|| self.inner.lock());
         if priority {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
         }
@@ -319,6 +359,12 @@ impl<T> HeldMutex<T> {
             Ok(g) => Ok(self.guard(g, at)),
             Err(p) => Err(PoisonError::new(self.guard(p.into_inner(), at))),
         }
+    }
+
+    /// How many callers of [`Self::lock`] wait right now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
     }
 
     /// How many callers have found the lock busy so far.
@@ -425,6 +471,126 @@ mod tests {
             blocked.longest_wait().unwrap(),
             format!("test lock (held by hold.rs:{holder_line})")
         );
+    }
+
+    /// #4988: an async caller that has to wait for the lock stops no other
+    /// task, even on a runtime with a single worker.
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_async_caller_waiting_for_the_lock_stops_no_other_task() {
+        type Take = fn(&HeldMutex<()>);
+        let ways: [(&str, Take); 2] = [
+            ("lock", |l| drop(l.lock())),
+            ("lock_yielding", |l| drop(l.lock_yielding())),
+        ];
+        for (way, take) in ways {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let lock = Arc::new(HeldMutex::new("test lock", ()));
+            let held = lock.lock().unwrap();
+            let waiter = rt.spawn({
+                let lock = Arc::clone(&lock);
+                async move { take(&lock) }
+            });
+            while lock.blocked() == 0 {
+                std::thread::yield_now();
+            }
+            let (ran, other) = std::sync::mpsc::channel();
+            rt.spawn(async move { ran.send(()) });
+            let other = other.recv_timeout(Duration::from_secs(10));
+            drop(held);
+            rt.block_on(waiter).unwrap();
+            assert!(other.is_ok(), "{way} stopped the runtime's other tasks");
+        }
+    }
+
+    /// #4988: nor does an async caller of `lock_yielding` while it lets a
+    /// waiting `lock` caller go first.
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_async_caller_yielding_the_lock_stops_no_other_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let lock = Arc::new(HeldMutex::new("test lock", ()));
+        let held = lock.lock().unwrap();
+        let first = std::thread::spawn({
+            let lock = Arc::clone(&lock);
+            move || drop(lock.lock())
+        });
+        while lock.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        let (started, has_started) = std::sync::mpsc::channel();
+        let yielding = rt.spawn({
+            let lock = Arc::clone(&lock);
+            async move {
+                started.send(()).unwrap();
+                drop(lock.lock_yielding());
+            }
+        });
+        has_started.recv().unwrap();
+        let (ran, other) = std::sync::mpsc::channel();
+        rt.spawn(async move { ran.send(()) });
+        let other = other.recv_timeout(Duration::from_secs(10));
+        // Only `first` has tried the lock, so the other caller still yields.
+        let blocked = lock.blocked();
+        drop(held);
+        first.join().unwrap();
+        rt.block_on(yielding).unwrap();
+        assert!(other.is_ok(), "yielding stopped the runtime's other tasks");
+        assert_eq!(blocked, 1, "lock_yielding did not yield");
+    }
+
+    /// A single-threaded runtime has no other thread for its tasks: the wait
+    /// is a plain one, not a panic.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_single_threaded_runtime_just_waits_for_the_lock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lock = HeldMutex::new("test lock", ());
+        let held = lock.lock().unwrap();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| rt.block_on(async { drop(lock.lock()) }));
+            while lock.blocked() == 0 {
+                std::thread::yield_now();
+            }
+            drop(held);
+            waiter.join().unwrap();
+        });
+    }
+
+    /// A `LocalSet` task may not leave its thread, whatever its runtime: the
+    /// wait is a plain one, not a panic.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_local_task_just_waits_for_the_lock() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let shared = Arc::new(HeldMutex::new("test lock", ()));
+        let holder = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || {
+                let _held = shared.lock().unwrap();
+                locked.send(()).unwrap();
+                while shared.blocked() == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        is_locked.recv().unwrap();
+        let local = tokio::task::LocalSet::new();
+        let waiter = local.spawn_local(async move { drop(shared.lock()) });
+        rt.block_on(local.run_until(waiter)).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]

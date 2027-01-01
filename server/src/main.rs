@@ -46,6 +46,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod instances_debug;
 mod journal_compaction;
 mod json_size;
 mod keep_alive;
@@ -89,7 +90,7 @@ mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod granted_job;
-use granted_job::GrantedJob;
+use granted_job::{GrantedJob, HeldJobs};
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -107,6 +108,7 @@ mod node_identity;
 mod observer_hand_back;
 #[cfg(test)]
 mod optional_body_guard;
+mod orphan_sweep;
 mod promoted_lineage;
 mod promoted_lineage_server;
 mod promoted_projection;
@@ -139,6 +141,7 @@ mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
 mod serving_lock_dirs;
+mod shutdown;
 mod split_history_tasks;
 mod stub_impls;
 
@@ -2500,6 +2503,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#4988): when set, the orphan sweep reports each time it is
+    /// about to use the read model, first to read its suspects and then to
+    /// retire the orphans.
+    #[cfg(test)]
+    sweep_uses_read_model_for_test: orphan_sweep::SweepProbe,
     /// Test-only: fails partition 0's read barrier, so an in-request
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
@@ -2888,8 +2896,13 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled =
-            store.reconcile_orphaned_active_scoped(&reconcile_candidates, &live_keys, &collected);
+        // The gauge is seeded from the reconciled rows below.
+        let reconciled = store.reconcile_orphaned_active_scoped(
+            &reconcile_candidates,
+            &live_keys,
+            &collected,
+            &|_| (),
+        );
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -3369,6 +3382,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            sweep_uses_read_model_for_test: orphan_sweep::SweepProbe::default(),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -4306,28 +4321,19 @@ impl ServerImpl {
         self.raft_transport()
     }
 
-    /// Applies [`RebuildDepthProbe::cut_first_copy`]; `true`: entries are gone.
-    #[cfg(test)]
-    fn cut_first_copy_for_test(
-        &self,
-        partition: u64,
-        mut req: crate::raft_net::RaftRpcRequest,
-    ) -> (crate::raft_net::RaftRpcRequest, bool) {
-        let limit = *self
+    /// How many log entries of `partition` a debug hook lets this node receive.
+    fn copy_limit(&self, partition: u64) -> Option<u64> {
+        #[cfg(test)]
+        if let Some((p, entries)) = *self
             .rebuild_depth_probe
             .cut_first_copy
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut cut = false;
-        if let (Some((p, entries)), crate::raft_net::RaftRpcRequest::AppendEntries(r)) =
-            (limit, &mut req)
+            .unwrap_or_else(|e| e.into_inner())
             && p == partition
         {
-            let sent = r.entries.len();
-            r.entries.retain(|e| e.log_id.index < entries);
-            cut = r.entries.len() < sent;
+            return Some(entries);
         }
-        (req, cut)
+        crate::raft::debug_copy_limit(partition, None)
     }
 
     /// Peer-side of the Raft network: decode an inbound RPC, feed it to the local
@@ -4354,7 +4360,7 @@ impl ServerImpl {
             )
         })?;
         let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let (req, _large_slot) =
+        let (mut req, _large_slot) =
             decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
                 crate::raft_net::DecodeError::Refused => (
                     503u16,
@@ -4383,8 +4389,11 @@ impl ServerImpl {
         self.refuse_unadopted_raft_sender(partition, &part, &req)
             .await
             .map_err(|e| (500u16, e))?;
-        #[cfg(test)]
-        let (req, cut) = self.cut_first_copy_for_test(partition, req);
+        // Debug hook (#4995): never limited in production.
+        let cut = match self.copy_limit(partition) {
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
+        };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -4409,17 +4418,7 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        #[cfg(test)]
-        if cut
-            && !matches!(
-                resp,
-                crate::raft_net::RaftRpcResponse::AppendEntries(
-                    openraft::raft::AppendEntriesResponse::Conflict(_)
-                )
-            )
-        {
-            return Err((500u16, "the first copy is cut off".to_string()));
-        }
+        let resp = cut.answer(resp).map_err(|e| (500u16, e.to_string()))?;
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -5509,7 +5508,9 @@ fn restore_then_publish(
     restored
 }
 
-fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
+/// Returns what this call moved the gauge by, which saturation makes smaller
+/// than `delta`. Two loads around the call would count other writers too.
+fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) -> i64 {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
         let next = if delta >= 0 {
@@ -5518,7 +5519,10 @@ fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
             cur.saturating_sub(delta.unsigned_abs() as usize)
         };
         match gauge.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => {
+                let moved = i64::try_from(next.abs_diff(cur)).unwrap_or(i64::MAX);
+                return if delta >= 0 { moved } else { -moved };
+            }
             Err(observed) => cur = observed,
         }
     }
@@ -15344,9 +15348,20 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         protocol: &'static str,
     ) -> ForwardCreateOutcome {
-        let res = match self.peer_link(node).await {
+        // Nothing is sent before the link is up, so a create that still waits for
+        // it at a shutdown (#5138) is answered as retryable. Not `Unreachable`:
+        // that would reroute it.
+        let link = tokio::select! {
+            biased;
+            () = crate::shutdown::current().answer_due() => {
+                let detail = "this node is shutting down; the create was not sent";
+                return ForwardCreateOutcome::Error(503, detail.into());
+            }
+            link = self.peer_link(node) => link,
+        };
+        let res = match link {
             Ok(link) => {
-                link.forward_create(
+                let create = link.forward_create(
                     by_id,
                     by_key,
                     variables,
@@ -15357,8 +15372,12 @@ impl ServerImpl {
                     request_timeout,
                     protocol,
                     operation_reference,
-                )
-                .await
+                );
+                if await_completion {
+                    await_completion::forwarded_awaited_create(&link, create).await
+                } else {
+                    create.await
+                }
             }
             Err((_, m)) => return ForwardCreateOutcome::Unreachable(m),
         };
@@ -25372,101 +25391,6 @@ impl ServerImpl {
         (live, resident, collected)
     }
 
-    async fn reconcile_orphans_once(&self) -> usize {
-        if !orphan_sweep_admitted(
-            self.orphan_sweep_authoritative.load(Ordering::Relaxed),
-            self.gc_recovery_incomplete.load(Ordering::Relaxed),
-            self.processing.load(Ordering::Relaxed),
-        ) {
-            return 0;
-        }
-        // #3723: heal partitions whose deferred repair was waiting on snapshot
-        // recovery before they are judged by the sweep.
-        self.repair_pending_partitions().await;
-        // #2634: snapshot the remote indexes' candidates BEFORE collecting the
-        // live set, so a key created after this point is never retired.
-        let remote_indexes: Vec<RemoteInflight> = self
-            .remote_inflight_indexes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let remote_candidates: Vec<Vec<Key>> =
-            remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
-        // Resident keys only matter to a remote index: skip collecting them
-        // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
-        let want_resident = !remote_indexes.is_empty();
-        // #3723: a partition with no handle this sweep contributes NOTHING to
-        // `live`, so its running instances would look orphaned; candidates are
-        // scoped to the collected partitions below (fail closed per partition).
-        let (mut live, mut resident, mut collected) =
-            self.collect_hosted_live_sets(want_resident).await;
-        // #4311: page the SQLite Active rows and keep only those this first
-        // live set does not hold, never the whole active backlog.
-        let mut sqlite_candidates = self
-            .store
-            .orphan_suspects(&|k| is_orphan_suspect(k, &live, &collected));
-        // #3106: a suspect may be a row a concurrent snapshot adoption inserted
-        // after that live set (a new running instance), so suspects are judged
-        // only by a live set captured AFTER them. No suspect, no second capture.
-        if !sqlite_candidates.is_empty() {
-            (live, resident, collected) = self.collect_hosted_live_sets(want_resident).await;
-        }
-        // #3448: skip shards with held projection work (a hard pause): a row
-        // whose terminal event the gate still holds is not an orphan.
-        self.store.exclude_held_suffix(&mut collected);
-        sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
-        let remote_candidates: Vec<Vec<Key>> = remote_candidates
-            .into_iter()
-            .map(|c| scope_orphan_candidates(c, &collected))
-            .collect();
-        // Read each exporter queue AFTER `resident`: an empty queue then proves
-        // every terminal enqueued before (incl. ones whose shell a snapshot
-        // adoption evicted) has been applied to the index.
-        let remote_retired = remote_indexes.iter().zip(remote_candidates.iter()).fold(
-            0usize,
-            |acc, ((index, queued), candidates)| {
-                let drained = exporter_queue_drained(queued.as_deref());
-                acc.saturating_add(index.retire_absent(
-                    candidates,
-                    &live,
-                    &resident,
-                    drained,
-                    &|k| orphan_candidate_in_collected(k, &collected),
-                ))
-            },
-        );
-        if remote_retired > 0 {
-            inflight_saturating_add_signed(
-                &self.inflight,
-                -(i64::try_from(remote_retired).unwrap_or(i64::MAX)),
-            );
-            tracing::info!(
-                remote_retired,
-                live = live.len(),
-                "remote in-flight reconcile: retired keys the engine no longer holds \
-                 (terminal never exported, e.g. dropped by an adopted snapshot)"
-            );
-        }
-        let (promoted_reconciled, static_reconciled) =
-            self.reconcile_orphans_split(sqlite_candidates, &live, &collected);
-        let reconciled = promoted_reconciled.saturating_add(static_reconciled);
-        if reconciled > 0 {
-            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
-            inflight_saturating_add_signed(
-                &self.inflight,
-                // Promoted retirements already went through their gauge
-                // fences in `reconcile_orphans_split` (#3732 review).
-                reconcile_inflight_delta(adjusts, static_reconciled),
-            );
-            tracing::info!(
-                reconciled,
-                live = live.len(),
-                "read-model reconcile: retired orphaned Active rows (runtime sweep)"
-            );
-        }
-        reconciled
-    }
-
     /// Stores the latest best-effort lease digest received from `partition`'s
     /// leader (soft state; never journaled). Consulted on leadership takeover by
     /// [`Self::run_lease_digest`]. A no-op-cost overwrite: only the most recent
@@ -29490,18 +29414,6 @@ impl ServerImpl {
         }
     }
 
-    /// `InstanceCompleted` frame. Reuses the REST await path verbatim.
-    pub(crate) async fn await_completion_for_stream(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-        held: HeldEnds,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
-            .await
-    }
-
     /// Signals that new jobs may have become activatable. Wakes both the
     /// long-polling `activateJobs` REST waiters (broadcast) and the
     /// falcon dispatcher (permit-storing, so the wake survives an
@@ -33377,7 +33289,6 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
 /// covers resident state only; `cold_instances` says how many are not in it.
 fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     use std::collections::BTreeMap;
-    use std::fmt::Write as _;
 
     let s = journal.engine().state();
     let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -33393,8 +33304,6 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     }
     let mut active_no_job = 0usize; // Active instance, no owning job at all
     let mut active_with_incident = 0usize;
-    let mut sample = String::new();
-    let mut sampled = 0usize;
     for inst in s.instances.values() {
         if !matches!(inst.state, ProcessInstanceState::Active) {
             continue;
@@ -33408,36 +33317,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         if !has_job {
             active_no_job += 1;
         }
-        if sampled < 20 {
-            sampled += 1;
-            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
-            let jobs: Vec<String> = job_keys
-                .map(|js| {
-                    js.iter()
-                        .filter_map(|k| s.jobs.get(k))
-                        .map(|j| {
-                            let due = j
-                                .deadline
-                                .map(|d| if d <= now { "DUE" } else { "future" })
-                                .unwrap_or("none");
-                            format!(
-                                "{:?}(act={} dl={:?} due={} worker={:?})",
-                                j.state, j.activated, j.deadline, due, j.worker
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = writeln!(
-                sample,
-                "    inst={} elems={:?} incidents={} jobs={:?}",
-                inst.key,
-                elems,
-                inst.incidents.len(),
-                jobs
-            );
-        }
     }
+    let sample = instances_debug::sample(journal, now);
     let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for state in journal.held_job_states() {
         let label = match state {
@@ -33486,10 +33367,7 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// and a sample of `Active` instances with their parked element ids and each
 /// owning job's state / activation / lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
+/// A partition whose engine does not answer is `unavailable`, and the answer a 503.
 async fn instances_debug_body(server: &ServerImpl) -> Response {
     use std::fmt::Write as _;
 
@@ -33497,31 +33375,40 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
     let node_id = server.engine.topology().node_id as u64;
     let num_parts = server.engine.topology().num_partitions;
 
-    let mut body = String::new();
-    let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let mut answer = instances_debug::Answer::default();
+    let _ = writeln!(
+        answer.body,
+        "node={node_id} now={now} partitions={num_parts}"
+    );
     let projected = server
         .store
         .projected_positions_nonblocking(num_parts as usize);
 
-    for p in 0..num_parts {
+    let asked = (0..num_parts).filter_map(|p| {
+        let engine = server.engine_handle_for(p)?;
         let owned = server.engine.local_for_partition(p).is_some();
         let led = server
             .raft_registry()
             .get(p)
             .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
-        let Some(handle) = server.engine_handle_for(p) else {
+        let read = move |journal: &mut Journal| {
+            let journaled = journal.seg_shared().and_then(|shared| {
+                let total = shared.per_partition_total.get(p as usize)?;
+                Some(total.load(Ordering::Acquire))
+            });
+            (instances_debug_summary(journal, now), journaled)
+        };
+        Some(((p, owned, led), engine, read))
+    });
+    for ((p, owned, led), read) in instances_debug::ask_all(asked).await {
+        let Some((summary, journaled)) = read else {
+            answer.unavailable(p);
             continue;
         };
-        let (summary, journaled) = handle
-            .with(move |journal| {
-                let journaled = journal.seg_shared().and_then(|shared| {
-                    let total = shared.per_partition_total.get(p as usize)?;
-                    Some(total.load(Ordering::Acquire))
-                });
-                (instances_debug_summary(journal, now), journaled)
-            })
-            .await;
-        let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        let _ = writeln!(
+            answer.body,
+            "partition={p} owned={owned} led={led}\n{summary}"
+        );
         // Only an owned partition is projected here (#4575).
         if let Some(position) = projected.get(p as usize).filter(|_| owned) {
             // -1: this journal keeps no per-partition event count, or the
@@ -33529,17 +33416,13 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             let position = position.map_or(-1, i128::from);
             let journaled = journaled.map_or(-1, i128::from);
             let _ = writeln!(
-                body,
+                answer.body,
                 "  read_model_position={position} journal_position={journaled}"
             );
         }
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("instances debug response builds")
+    axum::response::IntoResponse::into_response(answer)
 }
 
 /// Per-node partition leadership/recovery counts. Moved to the shared
@@ -33889,6 +33772,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // nodes (and over time) exposes it.
     let progress = raft_progress_rows(server).await;
     body.push_str(&render_raft_progress(&progress));
+    body.push_str(&crate::raft::append_timeouts_prometheus_text());
 
     // Observer replication lag (ADR 0072, #3591), from the leader's openraft
     // replication metrics.
@@ -36094,8 +35978,11 @@ fn gateway_usage() -> String {
     )
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    shutdown::run_main(async_main());
+}
+
+async fn async_main() {
     handle_cli_flags();
     // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
     if let Err(e) = nano_tls::init_from_env() {
@@ -37410,6 +37297,7 @@ async fn main() {
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
     let dbg_server = server.clone();
+    let named_dbg = server.clone();
     // Captured for the Prometheus `/metrics` route (gated on obs_config.metrics),
     // computed on scrape from live engine + Raft state.
     let metrics_server = server.clone();
@@ -37534,8 +37422,11 @@ async fn main() {
         "/debug/raft",
         axum::routing::get(move || {
             let reg = raft_reg_dbg.clone();
-            let held = raft_held_dbg.held_lineage_debug();
-            async move { raft_debug::raft_debug_body(&reg, &held) }
+            let srv = raft_held_dbg.clone();
+            async move {
+                let held = srv.held_lineage_debug();
+                raft_debug::raft_debug_body(&reg, |p| srv.lineage_epoch(p), &held)
+            }
         }),
     )
     .route(
@@ -37551,6 +37442,12 @@ async fn main() {
         axum::routing::get(move || {
             let srv = dbg_server.clone();
             async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/instances/{keys}",
+        axum::routing::get(move |keys: axum::extract::Path<String>| {
+            instances_debug::named_route(named_dbg.clone(), keys)
         }),
     )
     .route(
@@ -37905,6 +37802,9 @@ async fn main() {
     // (undici: 4 s default) reuse idle sockets instead of closing and
     // re-dialling them, which exhausted the host's ephemeral ports.
     app = app.layer(axum::middleware::from_fn(keep_alive::layer));
+
+    // Outermost: ends event streams at shutdown and knows what is open (#5138).
+    app = app.layer(axum::middleware::from_fn(shutdown::layer));
 
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
@@ -38711,7 +38611,7 @@ async fn main() {
     // cluster listener and the loopback companion serve the app too, so their
     // in-flight requests must drain gracefully and be awaited before `main`
     // returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_rx = shutdown::subscribe();
     let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
     if let Some((internal_port, internal_cluster_router)) = internal_cluster {
         let internal_addr =
@@ -38789,7 +38689,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(tls_listener, peer_app)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38805,7 +38705,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38895,7 +38795,7 @@ async fn main() {
                             NoDelayListener(companion),
                             companion_app.into_make_service_with_connect_info::<PeerAddr>(),
                         )
-                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(companion_rx))
                         .await;
                         if let Err(e) = served {
                             tracing::error!("loopback companion listener {loopback} failed: {e}");
@@ -38934,46 +38834,32 @@ async fn main() {
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
-        axum::serve(
-            tls_listener,
-            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+        shutdown::serve(
+            axum::serve(
+                tls_listener,
+                app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+            )
+            .with_graceful_shutdown(shutdown::started()),
+            drain_tasks,
         )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
         .await
         .expect("server error");
-        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
         clippy::expect_used,
         reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
     )]
-    axum::serve(
-        NoDelayListener(listener),
-        app.into_make_service_with_connect_info::<PeerAddr>(),
+    shutdown::serve(
+        axum::serve(
+            NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown::started()),
+        drain_tasks,
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    })
     .await
     .expect("server error");
-    await_drain(drain_tasks).await;
-}
-
-/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
-/// internal cluster listener and the loopback companion — so `main` never
-/// returns, and the runtime never aborts, while one still has in-flight
-/// requests.
-async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
-    for (name, task) in tasks {
-        if let Err(e) = task.await {
-            tracing::error!("{name} task failed: {e}");
-        }
-    }
 }
 
 /// Routes every panic through `tracing::error!` (thread name, location, payload,
@@ -39007,54 +38893,6 @@ fn install_panic_hook() {
         );
         default(info);
     }));
-}
-
-/// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
-/// so one [`shutdown_signal`] can gracefully drain several servers (#2575).
-async fn shutdown_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
-    let _ = rx.wait_for(|down| *down).await;
-}
-
-async fn shutdown_signal() {
-    // Resolve on SIGINT (ctrl-c) **or** SIGTERM. c8ctl `nano stop`/`restart`
-    // terminates the server with SIGTERM (escalating to SIGKILL after a grace
-    // window); without a SIGTERM handler the process would die abruptly, so the
-    // axum graceful-shutdown future below would never fire and supervised apps
-    // would never be reaped.
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to install SIGTERM handler; SIGINT only");
-                let _ = tokio::signal::ctrl_c().await;
-                reap_supervised_projects().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown signal received (SIGINT)"),
-            _ = term.recv() => tracing::info!("shutdown signal received (SIGTERM)"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown signal received");
-    }
-    reap_supervised_projects().await;
-}
-
-/// Reaps every studio-supervised project (and its process group) before the
-/// server exits, so runs started from the console don't orphan to init on
-/// `c8 nano stop`/`restart`. No-op without the `console` feature.
-async fn reap_supervised_projects() {
-    #[cfg(feature = "console")]
-    {
-        tracing::info!("stopping supervised project runs");
-        nano_server_console::projects::supervisor().stop_all().await;
-    }
 }
 
 /// Resolves the journal and read-model database paths from the environment.
@@ -40465,9 +40303,6 @@ fn install_commit_outcome(
 
 #[cfg(test)]
 mod install_commit_outcome_tests;
-
-#[cfg(test)]
-mod shared_shutdown_tests;
 
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]

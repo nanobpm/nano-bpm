@@ -304,6 +304,9 @@ struct Connection {
     /// Flipped to `true` on teardown (unregister); cancels the connection's
     /// detached completion waits (#2302).
     disconnected: tokio::sync::watch::Sender<bool>,
+    /// Flipped to `true` when the peer announces its shutdown; answers the
+    /// awaited creates it forwarded (#5138).
+    peer_stops: tokio::sync::watch::Sender<bool>,
     /// Set by the dispatcher when it had credited demand but the outbound socket
     /// buffer was full; the writer task clears it and wakes the dispatcher once a
     /// frame drains, so re-dispatch is push-driven instead of waiting for the
@@ -1208,6 +1211,7 @@ async fn handle_socket(
         limits,
         closed: AtomicBool::new(false),
         disconnected: tokio::sync::watch::channel(false).0,
+        peer_stops: tokio::sync::watch::Sender::new(false),
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(now_millis()),
         reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -1992,6 +1996,7 @@ async fn handle_client_frame_body<'a>(
         ClientFrame::PromoteSync { .. } => "promote_sync",
         ClientFrame::SetSlaMode { .. } => "set_sla_mode",
         ClientFrame::PressureReport { .. } => "pressure_report",
+        ClientFrame::EndCompletionWaits => "end_completion_waits",
         ClientFrame::SolicitPromotions { .. } => "solicit_promotions",
         ClientFrame::RequestHandoff { .. } => "request_handoff",
         ClientFrame::HandoffAck { .. } => "handoff_ack",
@@ -3715,22 +3720,21 @@ async fn handle_client_frame_body<'a>(
             let vars = to_engine_vars(variables);
             let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
             let server = server.clone();
+            let peer_stops = conn.peer_stops.subscribe();
             spawn_committed_reply(conn, corr, Some(cap), async move {
-                match server
-                    .create_forwarded(
-                        process_definition_id,
-                        process_definition_key,
-                        vars,
-                        tags,
-                        business_id,
-                        await_completion,
-                        fetch_variables,
-                        request_timeout,
-                        origin_protocol.as_deref().unwrap_or("rest"),
-                        operation_reference,
-                    )
-                    .await
-                {
+                let create = server.create_forwarded(
+                    process_definition_id,
+                    process_definition_key,
+                    vars,
+                    tags,
+                    business_id,
+                    await_completion,
+                    fetch_variables,
+                    request_timeout,
+                    origin_protocol.as_deref().unwrap_or("rest"),
+                    operation_reference,
+                );
+                match crate::await_completion::until_caller_stops(peer_stops, create).await {
                     Ok(body) => (200, Some(body)),
                     Err((status, message)) => (status, Some(Value::String(message))),
                 }
@@ -4039,6 +4043,9 @@ async fn handle_client_frame_body<'a>(
             // Record it for weighted placement. Fire-and-forget: no reply, no
             // re-broadcast (each node gossips to every peer directly).
             server.record_peer_pressure(node, load);
+        }
+        ClientFrame::EndCompletionWaits => {
+            conn.peer_stops.send_replace(true);
         }
         ClientFrame::SolicitPromotions { from_node } => {
             // A (re)joining peer is reclaiming its owned partitions and needs the
@@ -5126,6 +5133,12 @@ async fn release_in_partition(server: &ServerImpl, mut pending: VecDeque<Pending
     }
 }
 
+/// [`release_undelivered_jobs`] for jobs activated for a request that was already
+/// answered without them (#5138).
+pub(crate) async fn give_back_jobs(server: &ServerImpl, jobs: &[crate::GrantedJob]) {
+    release_undelivered_jobs(server, jobs.iter().map(UndeliveredJob::of).collect()).await;
+}
+
 /// Pushes `jobs` to `conn` and returns those it did not accept.
 fn refused_jobs(conn: &Connection, jobs: &[crate::GrantedJob]) -> Vec<UndeliveredJob> {
     jobs.iter()
@@ -5778,6 +5791,7 @@ mod registry_tests {
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
             disconnected: tokio::sync::watch::channel(false).0,
+            peer_stops: tokio::sync::watch::Sender::new(false),
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -5991,6 +6005,7 @@ mod registry_tests {
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
             disconnected: tokio::sync::watch::channel(false).0,
+            peer_stops: tokio::sync::watch::Sender::new(false),
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -6020,6 +6035,7 @@ mod registry_tests {
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
             disconnected: tokio::sync::watch::channel(false).0,
+            peer_stops: tokio::sync::watch::Sender::new(false),
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -6369,6 +6385,7 @@ mod registry_tests {
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
             disconnected: tokio::sync::watch::channel(false).0,
+            peer_stops: tokio::sync::watch::Sender::new(false),
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -9007,6 +9024,7 @@ mod limits_tests {
             limits,
             closed: AtomicBool::new(false),
             disconnected: tokio::sync::watch::channel(false).0,
+            peer_stops: tokio::sync::watch::Sender::new(false),
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             reply_overflow: Arc::new(AtomicUsize::new(0)),
@@ -9778,7 +9796,7 @@ mod reject_frame_tests {
 
 #[cfg(test)]
 #[path = "falcon_undelivered_tests.rs"]
-mod undelivered_tests;
+pub(crate) mod undelivered_tests;
 
 /// #2800: a subscription's job activations run on the global dispatcher,
 /// outside the `Subscribe` frame's caller scope, so they must carry the
@@ -10190,6 +10208,7 @@ mod subscription_caller_tests {
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
             disconnected: tokio::sync::watch::channel(false).0,
+            peer_stops: tokio::sync::watch::Sender::new(false),
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             reply_overflow: Arc::new(AtomicUsize::new(0)),
