@@ -11,7 +11,8 @@ use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_k
 
 use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
 use super::{
-    ArchiveTo, HistoryError, RetentionSummary, Scope, TableRows, UnitId, codec, hot, sqlite,
+    ArchiveProgress, ArchiveTo, HistoryError, RetentionSummary, Scope, TableRows, UnitId, codec,
+    hot, sqlite,
 };
 use crate::store::ReadStore;
 
@@ -951,10 +952,11 @@ fn every_step_of_retention_survives_a_crash_and_a_loss() {
     }
 }
 
-/// What archive A acknowledged is not what archive B holds: after a switch of
-/// target, every batch goes to B before the file is dropped.
+/// A file goes only after the archive that is open now took all of it. Nothing
+/// stored says what an archive holds: after a restart the same address can lead
+/// to another store. This also holds for what an earlier release recorded.
 #[test]
-fn archive_switch_sends_again_what_another_target_acknowledged() {
+fn a_newly_opened_archive_is_sent_the_whole_file() {
     let n = 150;
     let mut rig = Rig::with(SplitConfig {
         segment_instances: n,
@@ -963,50 +965,62 @@ fn archive_switch_sends_again_what_another_target_acknowledged() {
         max_bytes: 0,
         ..SplitConfig::default()
     });
-    run(&mut rig, 1..=n + 1);
+    run(&mut rig, 1..=n);
     rig.drain();
-    // A takes the first batch, then fails.
-    let mut calls = 0;
-    let mut a = |_: &[String]| {
-        calls += 1;
-        if calls == 1 {
+    let cursor = |rig: &Rig| {
+        let conn = rig.store().conn.lock().unwrap();
+        hot::control(&conn, "archived_seq").unwrap()
+    };
+    // Sends to `taken`, which fails after `calls` calls.
+    let send = |rig: &Rig, progress: &mut ArchiveProgress, calls: usize| {
+        let (mut taken, mut left) = (Vec::new(), calls);
+        let mut sink = |l: &[String]| {
+            left = left
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("down"))?;
+            taken.extend_from_slice(l);
             Ok(())
-        } else {
-            Err(std::io::Error::other("down"))
-        }
+        };
+        let mut out = RetentionSummary::default();
+        let to = ArchiveTo {
+            sink: &mut sink,
+            progress,
+        };
+        let done = rig.store().enforce_retention_into(Some(to), &mut out);
+        assert_eq!(done.is_err(), out.segments == 0, "{done:?} {out:?}");
+        (taken.len() as u64, out.instances)
+    };
+    let mut a = ArchiveProgress::default();
+    let (first, gone) = send(&rig, &mut a, 1);
+    assert!(0 < first && first < n && gone == 0, "{first} {gone}");
+
+    // A rollback: the earlier release recorded what its archive took.
+    {
+        let conn = rig.store().conn.lock().unwrap();
+        hot::set(&conn, "archived_seq", 1_000).unwrap();
+    }
+    rig.open().unwrap();
+    let mut b = ArchiveProgress::default();
+    assert_eq!(send(&rig, &mut b, 1), (first, 0));
+    assert_eq!(cursor(&rig), 0);
+    // While it stays open it goes on where it was.
+    assert_eq!(send(&rig, &mut b, usize::MAX), (n - first, n));
+
+    // The file is gone, and so is what was known of it.
+    assert_eq!(send_nothing(&rig, &mut b), 0);
+}
+
+/// One pass with nothing left to send. How many files `progress` is about.
+fn send_nothing(rig: &Rig, progress: &mut ArchiveProgress) -> usize {
+    let to = ArchiveTo {
+        sink: &mut |_| unreachable!("nothing is left to send"),
+        progress,
     };
     let mut out = RetentionSummary::default();
-    let to_a = ArchiveTo {
-        identity: "a",
-        sink: &mut a,
-    };
-    assert!(
-        rig.store()
-            .enforce_retention_into(Some(to_a), &mut out)
-            .is_err()
-    );
-    assert!(out.archived > 0 && out.segments == 0, "{out:?}");
-    // B is the target now: it must get every instance of the file.
-    let mut lines = Vec::new();
-    let mut b = |l: &[String]| {
-        lines.extend_from_slice(l);
-        Ok(())
-    };
-    let mut out = RetentionSummary::default();
-    let to_b = ArchiveTo {
-        identity: "b",
-        sink: &mut b,
-    };
     rig.store()
-        .enforce_retention_into(Some(to_b), &mut out)
+        .enforce_retention_into(Some(to), &mut out)
         .unwrap();
-    assert!(out.segments > 0, "{out:?}");
-    assert!(
-        lines[0].contains("\"instanceKey\":1,") || lines[0].contains("\"instanceKey\":1}"),
-        "{}",
-        lines[0]
-    );
-    assert_eq!(lines.len() as u64, out.instances, "{out:?}");
+    progress.files()
 }
 
 #[test]

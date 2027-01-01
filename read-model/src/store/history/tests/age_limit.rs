@@ -776,9 +776,6 @@ fn a_file_the_archive_refuses_does_not_keep_a_later_one() {
     assert_eq!((done.aged_segments, done.archived), (2, 2));
     assert_eq!(taken.len(), 2);
     assert_eq!(a.keys(), [1]);
-    // It does not pass for archived.
-    let conn = a.rig.store().conn.lock().unwrap();
-    assert_eq!(hot::archived(&conn, 1).unwrap(), 0);
 }
 
 #[test]

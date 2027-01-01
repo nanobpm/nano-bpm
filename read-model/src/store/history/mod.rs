@@ -32,7 +32,7 @@ pub(super) mod recovery;
 pub use recovery::ReplayEnd;
 pub mod ranges;
 mod retention;
-pub use retention::{ArchiveTo, RetentionSummary};
+pub use retention::{ArchiveProgress, ArchiveTo, RetentionSummary};
 pub(crate) mod shadow;
 pub(crate) mod sources;
 pub mod split;

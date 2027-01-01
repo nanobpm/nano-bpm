@@ -137,6 +137,12 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
   delete it, and otherwise deducted like the terminal archive.
 - A fixed cap counts process instances. On a partition that only holds messages
   it counts the instances its message correlations belong to.
+- In `archive` mode a file is deleted only after the archive acknowledged all of
+  it since the node last started. After a restart the node sends a file that was
+  partly archived again from its beginning, because the archive can be another
+  one by then. Deduplicate on `instanceKey`.
+  Stop the node before you move, replace or empty the archive: it does not
+  notice that while it runs.
 - In `archive` mode a file that holds message correlations of instances on
   another partition is kept: the archive has no record for them yet, so such
   files can exceed the budget. A warning names the file.

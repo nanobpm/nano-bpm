@@ -14,14 +14,26 @@ use crate::store::{ReadStore, archive_line, page_stats};
 /// Takes archive records. What it returned `Ok` for is archived durably.
 pub type ArchiveSink<'a> = &'a mut dyn FnMut(&[String]) -> std::io::Result<()>;
 
-/// An archive target: what identifies it, and where its batches go. What one
-/// target acknowledged never lets a file go to another: when the identity
-/// differs from the one that acknowledged, every batch is sent again.
+/// What one opened archive acknowledged of the files that are still here: per
+/// segment, the last batch. It belongs to that opened archive and is never
+/// stored. After a restart nothing proves that the archive is the same one: its
+/// address can lead to another store, and a directory can be replaced. So a
+/// newly opened archive starts from an empty one and is sent the whole file.
+#[derive(Debug, Default)]
+pub struct ArchiveProgress(BTreeMap<u64, u64>);
+
+impl ArchiveProgress {
+    /// How many files it is about.
+    #[cfg(test)]
+    pub(super) fn files(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// An opened archive: where its batches go, and what it acknowledged so far.
 pub struct ArchiveTo<'a> {
-    /// Names the target; stable across restarts for the same target, and
-    /// different for another one. Holds no secret: it is stored.
-    pub identity: &'a str,
     pub sink: ArchiveSink<'a>,
+    pub progress: &'a mut ArchiveProgress,
 }
 
 /// Units per call of the [`ArchiveSink`].
@@ -176,14 +188,18 @@ impl ReadStore {
     /// acknowledged; without a `sink` nothing is archived, and so nothing is
     /// dropped. One call drops a bounded number of files, so call it again for
     /// the rest.
-    /// The archive is one target throughout (`""`); production names it with
-    /// [`Self::enforce_retention_into`].
+    /// The `sink` is a newly opened archive in every call. To go on with one
+    /// that is open, use [`Self::enforce_retention_into`].
     pub fn enforce_retention(
         &self,
         sink: Option<ArchiveSink<'_>>,
     ) -> Result<RetentionSummary, HistoryError> {
         let mut out = RetentionSummary::default();
-        let archive = sink.map(|sink| ArchiveTo { identity: "", sink });
+        let mut progress = ArchiveProgress::default();
+        let archive = sink.map(|sink| ArchiveTo {
+            sink,
+            progress: &mut progress,
+        });
         self.enforce_retention_into(archive, &mut out)?;
         Ok(out)
     }
@@ -192,20 +208,16 @@ impl ReadStore {
     /// it: what is gone before an error is counted, as no later pass can.
     pub fn enforce_retention_into(
         &self,
-        archive: Option<ArchiveTo<'_>>,
+        mut archive: Option<ArchiveTo<'_>>,
         out: &mut RetentionSummary,
     ) -> Result<(), HistoryError> {
         let (split, path) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sink = match archive {
-            None => None,
-            Some(ArchiveTo { identity, sink }) => {
-                let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                hot::durably(&mut conn, |tx| Ok(hot::claim_archive_target(tx, identity)?))?;
-                Some(sink)
-            }
-        };
+        if archive.is_some() {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::void_archive_cursor(&mut conn)?;
+        }
         let config = split.limits();
         // What an earlier pass could not delete still takes space. While that
         // stays so, dropping more would lose history and free nothing.
@@ -244,6 +256,11 @@ impl ReadStore {
             if !std::mem::replace(&mut pruned, true) {
                 let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
                 live.keep(&segments);
+                if let Some(to) = archive.as_mut() {
+                    to.progress
+                        .0
+                        .retain(|id, _| segments.iter().any(|s| s.id == *id));
+                }
             }
             // One budget covers both stores.
             let mut bytes = hot_bytes;
@@ -330,10 +347,10 @@ impl ReadStore {
                 self.seal_segments(split)?;
             }
             if archives {
-                let Some(sink) = sink.as_mut() else {
+                let Some(to) = archive.as_mut() else {
                     return Ok(());
                 };
-                self.archive_segment(split, path, segment, sink, &mut out.archived)?;
+                self.archive_segment(split, path, segment, to, &mut out.archived)?;
             }
             // Until a running request ends, the file stays and takes space.
             if !self.drop_segment(split, segment, aged, out)? {
@@ -444,14 +461,11 @@ impl ReadStore {
         split: &Split,
         path: &Path,
         segment: &Segment,
-        sink: &mut ArchiveSink<'_>,
+        to: &mut ArchiveTo<'_>,
         archived: &mut u64,
     ) -> Result<(), HistoryError> {
         loop {
-            let after = {
-                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                hot::archived(&conn, segment.id)?
-            };
+            let after = to.progress.0.get(&segment.id).copied().unwrap_or(0);
             // A file that could not be dropped is asked for again.
             if after >= segment.last_seq {
                 return Ok(());
@@ -473,15 +487,13 @@ impl ReadStore {
             drop(view);
             split.step("archive batch read")?;
             for part in lines.chunks(ARCHIVE_BATCH) {
-                sink(part).map_err(|e| {
+                (to.sink)(part).map_err(|e| {
                     HistoryError::Blocked(format!("the archive did not take the history: {e}"))
                 })?;
             }
             *archived += lines.len() as u64;
-            split.step("archived, not recorded")?;
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::durably(&mut conn, |tx| Ok(hot::set_archived(tx, segment.id, upto)?))?;
+            to.progress.0.insert(segment.id, upto);
+            split.step("archive batch acknowledged")?;
         }
     }
 
@@ -513,7 +525,6 @@ impl ReadStore {
                 )?;
                 super::ranges::forget(tx, segment.id)?;
                 age_clock::forget(tx, segment.id)?;
-                hot::forget_archived(tx, segment.id)?;
                 let version = hot::bump_version(tx)?;
                 for e in &expired {
                     hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;

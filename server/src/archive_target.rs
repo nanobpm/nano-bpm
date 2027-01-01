@@ -32,22 +32,6 @@ impl std::fmt::Display for ArchiveTarget {
     }
 }
 
-impl ArchiveTarget {
-    /// What names this target in the read model's record of acknowledged
-    /// batches: the same for one target across restarts, different for another.
-    /// Holds no credential.
-    pub(crate) fn identity(&self) -> String {
-        match self {
-            ArchiveTarget::Dir(d) => format!("dir:{}", d.display()),
-            ArchiveTarget::S3(c) => format!("s3:{}/{}/{}", c.endpoint, c.bucket, c.prefix),
-            ArchiveTarget::Exporter(ep) => format!(
-                "exporter:{}",
-                crate::ReadExporterCfg::endpoint_for_log(Some(ep))
-            ),
-        }
-    }
-}
-
 /// The configured archive target (`NANOBPMN_HISTORY_ARCHIVE_DIR`, else
 /// `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), whatever the retention mode.
 pub(crate) fn archive_target_from_env() -> Option<ArchiveTarget> {
@@ -106,51 +90,5 @@ fn resolve_archive_dir(dir: &Path) -> Option<PathBuf> {
             }
             Err(_) => return None,
         }
-    }
-}
-
-#[cfg(test)]
-mod identity_tests {
-    use nano_server_storage::history_archive_s3::S3Config;
-
-    use super::ArchiveTarget;
-
-    fn s3(bucket: &str, secret: &str) -> ArchiveTarget {
-        ArchiveTarget::S3(S3Config {
-            endpoint: "https://s3.example.com".into(),
-            bucket: bucket.into(),
-            region: "r".into(),
-            prefix: "p".into(),
-            access_key_id: "AKID-VALUE".into(),
-            secret_access_key: secret.into(),
-            session_token: None,
-            path_style: true,
-            max_attempts: 1,
-        })
-    }
-
-    /// Another target has another identity, the same one keeps it, and no
-    /// credential is in it (it is stored).
-    #[test]
-    fn archive_identity_tells_targets_apart_without_credentials() {
-        let all = [
-            ArchiveTarget::Dir("/a".into()),
-            ArchiveTarget::Dir("/b".into()),
-            s3("one", "SECRET-VALUE"),
-            s3("two", "SECRET-VALUE"),
-            ArchiveTarget::Exporter("https://user:pw@exp.example.com/archive".into()),
-            ArchiveTarget::Exporter("https://other.example.com/archive".into()),
-        ];
-        for (i, a) in all.iter().enumerate() {
-            let id = a.identity();
-            assert_eq!(id, a.clone().identity());
-            for leak in ["SECRET-VALUE", "AKID-VALUE", "pw@"] {
-                assert!(!id.contains(leak), "{id}");
-            }
-            for b in &all[i + 1..] {
-                assert_ne!(id, b.identity());
-            }
-        }
-        assert_eq!(s3("one", "x").identity(), s3("one", "y").identity());
     }
 }

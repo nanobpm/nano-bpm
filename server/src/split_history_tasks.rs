@@ -91,8 +91,7 @@ pub(crate) fn open_history_archive(
     target: &ArchiveTarget,
     owner_check: OwnerCheck,
 ) -> std::io::Result<BoundedArchive> {
-    let identity = target.identity();
-    let opened = match target {
+    match target {
         ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
             .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
         ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
@@ -125,8 +124,7 @@ pub(crate) fn open_history_archive(
                     .with_boundary_sink(exporter_deletion_coverage_sink(store.clone(), partition))
             })
             .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
-    };
-    opened.map(|a| a.named(identity))
+    }
 }
 
 /// Opens the archive for the caller that does not try again. `None`, logged,
@@ -310,12 +308,14 @@ fn pass(
             match a.begin_capture() {
                 Err(_) => return moved,
                 Ok(_capture) => {
-                    let identity = a.identity().to_owned();
-                    let archive = ArchiveTo {
-                        identity: &identity,
+                    let mut progress = std::mem::take(a.progress_mut());
+                    let to = ArchiveTo {
                         sink: &mut |lines| a.append(lines),
+                        progress: &mut progress,
                     };
-                    store.enforce_retention_into(Some(archive), &mut summary)
+                    let done = store.enforce_retention_into(Some(to), &mut summary);
+                    *a.progress_mut() = progress;
+                    done
                 }
             }
         }
@@ -539,10 +539,18 @@ mod tests {
     }
 
     fn completed_with(name: &str, config: SplitConfig) -> (std::path::PathBuf, ReadStore) {
+        completed_count(name, config, 3)
+    }
+
+    fn completed_count(
+        name: &str,
+        config: SplitConfig,
+        count: u64,
+    ) -> (std::path::PathBuf, ReadStore) {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let events: Vec<Event> = (1..=3)
+        let events: Vec<Event> = (1..=count)
             .flat_map(|key| {
                 [
                     Event::ProcessInstanceCreated {
@@ -680,6 +688,50 @@ mod tests {
             }
         }
         assert_eq!(archived.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An archive that fails in the middle of a file goes on there in the next
+    /// pass. One that is opened later, in place of it, is sent the whole file.
+    #[test]
+    fn what_an_archive_took_counts_while_it_is_open() {
+        const COUNT: u64 = 150;
+        let (dir, store) = completed_count("split-archive-progress", SplitConfig::default(), COUNT);
+        while move_backlog(&store, Duration::ZERO).unwrap() {}
+        store.set_split_limits(limits(
+            crate::ShardRetention::Adaptive { high_bytes: 0 },
+            true,
+            None,
+        ));
+        // Fails at its second call only.
+        let open = || {
+            let taken = Arc::new(std::sync::Mutex::new((0, Vec::new())));
+            let seen = Arc::clone(&taken);
+            let archive = BoundedArchive::spawn(
+                Box::new(move |batch: &[String]| {
+                    let mut seen = seen.lock().unwrap();
+                    seen.0 += 1;
+                    if seen.0 == 2 {
+                        return Err(std::io::Error::other("no acknowledgement"));
+                    }
+                    seen.1.extend_from_slice(batch);
+                    Ok(())
+                }),
+                Duration::from_secs(60),
+            );
+            (archive.unwrap(), taken)
+        };
+        let (mut first, _) = open();
+        assert!(pass(&store, 0, Some(&mut first)).is_err());
+        drop(first);
+        let (mut second, taken) = open();
+        assert!(pass(&store, 0, Some(&mut second)).is_err());
+        pass(&store, 0, Some(&mut second)).unwrap();
+        assert_eq!(store.split_history_bytes(), 0);
+        let taken = &taken.lock().unwrap().1;
+        let different: std::collections::BTreeSet<_> = taken.iter().collect();
+        assert_eq!((taken.len(), different.len()), (150, 150));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

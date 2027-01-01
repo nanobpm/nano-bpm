@@ -89,17 +89,6 @@ CREATE TABLE IF NOT EXISTS split_correlation_pins (
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX IF NOT EXISTS idx_split_correlation_pins ON split_correlation_pins(pin);
--- The last batch of a segment that the archive acknowledged. Per segment, as
--- the age limit does not take them in order. `archived_seq` in `split_control`
--- is from before this table: everything up to there is archived too.
-CREATE TABLE IF NOT EXISTS split_segment_archived (
-    segment INTEGER PRIMARY KEY, seq INTEGER NOT NULL
-);
--- The archive target that acknowledged what `split_segment_archived` and
--- `archived_seq` record. Another or an unknown target has none of it.
-CREATE TABLE IF NOT EXISTS split_archive_target (
-    k INTEGER PRIMARY KEY CHECK (k = 0), identity TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 ";
 
@@ -166,48 +155,13 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
     format!("(({column} >> {LOCAL_BITS}) & {MAX_PARTITION_ID}) <> {partition}")
 }
 
-/// The last batch of `segment` that is archived.
-pub(super) fn archived(conn: &Connection, segment: u64) -> rusqlite::Result<u64> {
-    let own: i64 = conn
-        .prepare_cached(
-            "SELECT COALESCE(MAX(seq), 0) FROM split_segment_archived WHERE segment = ?1",
-        )?
-        .query_row([segment as i64], |r| r.get(0))?;
-    Ok(own.max(control(conn, "archived_seq")?) as u64)
-}
-
-pub(super) fn set_archived(conn: &Connection, segment: u64, seq: u64) -> rusqlite::Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO split_segment_archived VALUES (?1, ?2)")?
-        .execute([segment as i64, seq as i64])?;
-    Ok(())
-}
-
-/// Makes the acknowledgements recorded so far belong to `identity`. When they
-/// belong to another target, or to one not known (a record from before this
-/// table), they are forgotten: that target's acknowledgements say nothing of
-/// what `identity` holds, so every batch is sent to it again.
-pub(super) fn claim_archive_target(conn: &Connection, identity: &str) -> rusqlite::Result<bool> {
-    let known: Option<String> = conn
-        .prepare_cached("SELECT identity FROM split_archive_target WHERE k = 0")?
-        .query_row([], |r| r.get(0))
-        .optional()?;
-    if known.as_deref() == Some(identity) {
-        return Ok(false);
+/// Voids the archive cursor that an earlier release keeps in the store. This
+/// one does not use it ([`super::ArchiveProgress`]). After a rollback it must
+/// not say that the archive configured then holds what went to another one.
+pub(super) fn void_archive_cursor(conn: &mut Connection) -> Result<(), HistoryError> {
+    if control(conn, "archived_seq")? != 0 {
+        durably(conn, |tx| Ok(set(tx, "archived_seq", 0)?))?;
     }
-    conn.execute("DELETE FROM split_segment_archived", [])?;
-    set(conn, "archived_seq", 0)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO split_archive_target (k, identity) VALUES (0, ?1)",
-        [identity],
-    )?;
-    Ok(true)
-}
-
-pub(super) fn forget_archived(conn: &Connection, segment: u64) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM split_segment_archived WHERE segment = ?1",
-        [segment as i64],
-    )?;
     Ok(())
 }
 

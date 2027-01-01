@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use nanobpmn_read_model::history::ArchiveProgress;
 
 use crate::durable_fs::sync_dir;
 
@@ -1815,9 +1816,9 @@ pub struct BoundedArchive {
     /// The archive directory whose in-flight appends this archive registers
     /// (#2716), so the tombstone sweep can wait them out.
     tracked: Option<PathBuf>,
-    /// Names the target, so what one target acknowledged is never taken for
-    /// what another holds ([`Self::identity`]).
-    identity: String,
+    /// What this opened archive acknowledged of the history files. It goes with
+    /// the archive, so that one opened later never inherits it.
+    progress: ArchiveProgress,
 }
 
 /// Per archive directory: how many [`BoundedArchive`] appends are captured but
@@ -1940,17 +1941,9 @@ impl Drop for CaptureGuard {
 }
 
 impl BoundedArchive {
-    /// Names the target this archive writes to. Stable for one target across
-    /// restarts, different for another; holds no secret, as it is stored.
-    #[must_use]
-    pub fn named(mut self, identity: String) -> Self {
-        self.identity = identity;
-        self
-    }
-
-    /// The name given by [`Self::named`] (empty when none was).
-    pub fn identity(&self) -> &str {
-        &self.identity
+    /// What this opened archive acknowledged of the history files.
+    pub fn progress_mut(&mut self) -> &mut ArchiveProgress {
+        &mut self.progress
     }
 
     /// Registers a capture window (see [`CaptureGuard`]) for a tracked
@@ -2105,7 +2098,7 @@ impl BoundedArchive {
             timeout,
             stalled: false,
             tracked,
-            identity: String::new(),
+            progress: ArchiveProgress::default(),
         })
     }
 
