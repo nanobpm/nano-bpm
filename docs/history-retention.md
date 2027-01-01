@@ -144,6 +144,20 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
 - Existing completed instances move in the background. This needs disk space
   for a second copy of the retained history, because deleting rows does not
   shrink the read model's file. The move never uses the reserve.
+- The move shares the read model's write lock with the projection. The lock is
+  first come, first served, and one projected batch takes about 4000 events or
+  4 MiB at most, before journal compression (a single command's events stay
+  together, and a command that reaches the limit alone is a batch of its own).
+  After the projection had to wait, the move rests for three times as long, at
+  most 5 s at a time. So the move goes on while the projection is behind, but
+  slowly.
+- The batch limit applies with the split off as well: there the capture worker
+  competes for the write lock. In sustained runs at 300 instances/s with the
+  split off, the projection kept up with flat latency both with the limit and
+  without it. Batches there averaged about 80 events, about 2% of the limit, so
+  those runs show that the limit costs nothing at that rate. They do not show
+  how it behaves when the projection is far behind, and they do not cover the
+  split on, where the projection has not been shown to keep up at that rate.
 - A deletion also finds the instances and decision evaluations that moved, by
   key and by every filter. What only the old terminal archive held can be
   deleted by instance, not by single decision evaluation.
@@ -444,6 +458,10 @@ passed, or no batch has arrived for 250 ms; then it drains the whole queue,
 whatever its size. While more batches wait, up to 4096 instances stay queued,
 and beyond that one step runs per batch (#4534). A failed step is retried after
 1 s, then at growing intervals of up to 60 s.
+An instance that is already archived and changes is archived again. If that takes
+several steps, its new rows are staged beside the archived ones and replace them
+only once all are there, so a rebuild at any point restores the older or the
+newer version whole, never a mix (#4494).
 Queued instances stay in the read model and remain searchable. A rebuild that
 wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues

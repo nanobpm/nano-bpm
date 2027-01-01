@@ -3227,6 +3227,21 @@ async fn applies_every_log(node: &ServerImpl, leader: &ServerImpl) -> bool {
     .await
 }
 
+/// [`applies_every_log`] for a `node` that refuses the snapshot `leader` holds
+/// and waits for a newer one. On an idle partition only the compaction governor
+/// takes it, at the second tick after the last entry, so that wait comes on top
+/// of the usual one.
+async fn applies_every_log_after_a_newer_snapshot(node: &ServerImpl, leader: &ServerImpl) -> bool {
+    let quiescence = std::time::Duration::from_millis(2 * crate::raft::compaction_tick_ms());
+    let deadline = tokio::time::Instant::now() + quiescence;
+    while tokio::time::Instant::now() < deadline {
+        if applies_every_log(node, leader).await {
+            return true;
+        }
+    }
+    applies_every_log(node, leader).await
+}
+
 /// Hands every partition of the promoted observer back to voter 0.
 async fn hand_back_to_voter_0(nodes: &[ServerImpl]) {
     let observer = &nodes[OBSERVER as usize];
@@ -3795,7 +3810,7 @@ async fn a_handed_back_observer_refuses_the_lost_lineage(mode: ReplicationMode) 
             .expect("voter 0 commits");
     }
     assert!(
-        applies_every_log(observer, &nodes[0]).await,
+        applies_every_log_after_a_newer_snapshot(observer, &nodes[0]).await,
         "the recovered observer follows voter 0"
     );
     // Red before the fix: seeded with the snapshot voter 0 inherited, whose
