@@ -164,25 +164,21 @@ impl ServerImpl {
             Some(ms) if ms > 0 => ms as u64,
             _ => DEFAULT_AWAIT_COMPLETION_TIMEOUT_MS,
         };
-        let wanted = |name: &str| {
-            fetch_variables.is_none_or(|names| names.is_empty() || names.iter().any(|n| n == name))
-        };
+        let wanted = Wanted(fetch_variables.cloned().unwrap_or_default().into());
         let timeout = Duration::from_millis(timeout_ms);
-        let wait = self.instance_end(instance_key, held, RECHECK.min(timeout / 2));
-        match tokio::time::timeout(timeout, wait).await {
-            Ok(InstanceEnd::Projected) => (self.root_scope_variables(instance_key, wanted), true),
+        let wait = self.instance_end(instance_key, &wanted, held, RECHECK.min(timeout / 2));
+        match crate::store_read::within(timeout, wait).await {
             Ok(InstanceEnd::Applied(vars)) => {
                 let vars = vars
                     .iter()
-                    .filter(|(name, _)| wanted(name))
+                    .filter(|(name, _)| wanted.has(name))
                     .map(|(name, value)| (name.clone(), types::Object(value_to_json(value))))
                     .collect();
                 (vars, true)
             }
-            Ok(InstanceEnd::Fetched(vars)) => {
+            Ok(InstanceEnd::Read(vars)) => {
                 let vars = vars
                     .into_iter()
-                    .filter(|(name, _)| wanted(name))
                     .map(|(name, value)| (name, types::Object(value)))
                     .collect();
                 (vars, true)
@@ -198,6 +194,7 @@ impl ServerImpl {
     async fn instance_end(
         &self,
         instance_key: Key,
+        wanted: &Wanted,
         mut held: HeldEnds,
         patience: Duration,
     ) -> InstanceEnd {
@@ -217,21 +214,33 @@ impl ServerImpl {
             let notified = self.instances_changed.notified();
             if self.store.owns_partition(p) {
                 held.ends.clear();
-                match self.store.process_instance(instance_key).map(|r| r.state) {
-                    Some(ProcessInstanceState::Completed) => return InstanceEnd::Projected,
+                let (store, wanted) = (self.store.clone(), wanted.clone());
+                // The variables are read with the state, so the deadline covers both.
+                let read = crate::store_read::read(move || {
+                    let state = store.process_instance(instance_key)?.state;
+                    let vars = (state == ProcessInstanceState::Completed)
+                        .then(|| root_scope_variables(&store, instance_key, &wanted));
+                    Some((state, vars.unwrap_or_default()))
+                });
+                // A read that failed is made again, like one that found no row.
+                match read.await.ok().flatten() {
+                    Some((ProcessInstanceState::Completed, vars)) => {
+                        return InstanceEnd::Read(vars);
+                    }
                     // Terminated/canceled instances never complete; stop
                     // waiting and report not-completed. A `Terminating`
                     // instance (a canceling task-listener chain draining) is
                     // on its way to `Terminated`, so it won't complete either.
-                    Some(ProcessInstanceState::Terminated | ProcessInstanceState::Terminating) => {
-                        return InstanceEnd::NotCompleted;
-                    }
+                    Some((
+                        ProcessInstanceState::Terminated | ProcessInstanceState::Terminating,
+                        _,
+                    )) => return InstanceEnd::NotCompleted,
                     // A suspended instance is still in-flight — it may resume
                     // and complete later — so keep waiting, exactly as Active.
-                    Some(ProcessInstanceState::Active | ProcessInstanceState::Suspended) | None => {
-                    }
+                    Some((ProcessInstanceState::Active | ProcessInstanceState::Suspended, _))
+                    | None => {}
                 }
-                let _ = tokio::time::timeout(RECHECK, notified).await;
+                let _ = crate::store_read::within(RECHECK, notified).await;
                 continue;
             }
             let pass_ends = tokio::time::Instant::now() + patience;
@@ -240,7 +249,7 @@ impl ServerImpl {
             let mut again = false;
             let mut late = false;
             {
-                let ask = self.ask_peers(instance_key, !absent);
+                let ask = self.ask_peers(instance_key, wanted, !absent);
                 let local = self.end_here(instance_key, &mut watch, &mut held, pass_ends);
                 tokio::pin!(ask, local);
                 let mut watching = known.is_none();
@@ -296,7 +305,7 @@ impl ServerImpl {
         // engine keeps the earlier registration, and an end that already reached
         // it carries over.
         if let Some(part) = self.raft.get(partition_of(instance_key))
-            && let Ok(Ok(fresh)) = tokio::time::timeout_at(
+            && let Ok(Ok(fresh)) = crate::store_read::within_at(
                 until,
                 crate::replica_read::bounded_engine_turn(part.sm_engine(), move |journal| {
                     journal.watch_ended(instance_key)
@@ -320,9 +329,9 @@ impl ServerImpl {
     /// What the preferred leader of the instance's partition answers. While it
     /// does not, a node without a replica takes an end from the `others`.
     /// `None` when nobody answers.
-    async fn ask_peers(&self, instance_key: Key, others: bool) -> Option<Answer> {
+    async fn ask_peers(&self, instance_key: Key, wanted: &Wanted, others: bool) -> Option<Answer> {
         let owner = self.remote_owner_of(instance_key)?;
-        if let Some(answer) = self.ask_owner(owner, instance_key).await {
+        if let Some(answer) = self.ask_owner(owner, instance_key, wanted).await {
             return Some(answer);
         }
         let p = partition_of(instance_key);
@@ -338,9 +347,9 @@ impl ServerImpl {
             }
             let ask = async {
                 let link = self.peer_link(node).await.ok()?;
-                Self::completion_from(&link, instance_key).await
+                Self::completion_from(&link, instance_key, wanted).await
             };
-            if let Ok(Some(end)) = tokio::time::timeout(OWNER_ANSWER, ask).await {
+            if let Ok(Some(end)) = crate::store_read::within(OWNER_ANSWER, ask).await {
                 return Some(Answer::Ended(end));
             }
         }
@@ -349,7 +358,7 @@ impl ServerImpl {
 
     /// What the read model of the partition's preferred leader shows, `None`
     /// when it does not answer.
-    async fn ask_owner(&self, owner: u32, instance_key: Key) -> Option<Answer> {
+    async fn ask_owner(&self, owner: u32, instance_key: Key, wanted: &Wanted) -> Option<Answer> {
         let ask = async {
             let link = self.peer_link(owner).await.ok()?;
             let row = link
@@ -363,26 +372,30 @@ impl ServerImpl {
             match row.get("state")?.as_str()? {
                 "TERMINATED" => Some(Answer::Ended(InstanceEnd::NotCompleted)),
                 // It already ended there, so this is answered at once.
-                "COMPLETED" => Self::completion_from(&link, instance_key)
+                "COMPLETED" => Self::completion_from(&link, instance_key, wanted)
                     .await
                     .map(Answer::Ended),
                 _ => Some(Answer::Exists),
             }
         };
-        tokio::time::timeout(OWNER_ANSWER, ask).await.ok().flatten()
+        crate::store_read::within(OWNER_ANSWER, ask)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The completion of `instance_key`, awaited briefly on the peer at `link`.
     async fn completion_from(
         link: &crate::peer::PeerLink,
         instance_key: Key,
+        wanted: &Wanted,
     ) -> Option<InstanceEnd> {
         let answer = link
             .request_within(OWNER_ANSWER, |corr| {
                 crate::falcon::ClientFrame::AwaitInstance {
                     corr,
                     process_instance_key: instance_key.to_string(),
-                    fetch_variables: None,
+                    fetch_variables: Some(wanted.0.to_vec()),
                     request_timeout: Some(OWNER_ANSWER.as_millis() as i64),
                 }
             })
@@ -394,38 +407,47 @@ impl ServerImpl {
             return None;
         }
         let vars = answer.get("variables")?.as_object()?.clone();
-        Some(InstanceEnd::Fetched(vars))
+        Some(InstanceEnd::Read(vars))
     }
+}
 
-    /// The root-scope variables of an instance from the read model whose names
-    /// are `wanted`.
-    fn root_scope_variables(
-        &self,
-        instance_key: Key,
-        wanted: impl Fn(&str) -> bool,
-    ) -> HashMap<String, types::Object> {
-        self.store
-            .instance_variables(instance_key)
-            .into_iter()
-            // Only the root scope (scope == the instance itself) is "visible in
-            // the root scope" per the API contract.
-            .filter(|v| v.scope_key == instance_key && wanted(&v.name))
-            .map(|v| {
-                let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
-                (v.name, types::Object(value))
-            })
-            .collect()
+/// The names of the variables the caller asked for. An empty list means all.
+#[derive(Clone)]
+pub(crate) struct Wanted(pub(crate) Arc<[String]>);
+
+impl Wanted {
+    fn has(&self, name: &str) -> bool {
+        self.0.is_empty() || self.0.iter().any(|n| n == name)
     }
+}
+
+/// The `wanted` root-scope variables of an instance from the read model. Only
+/// the root scope (scope == the instance itself) is "visible in the root scope"
+/// per the API contract. The others are not decoded: one may be large, and the
+/// caller's deadline runs. Blocks: call it on the blocking pool (#4791).
+pub(crate) fn root_scope_variables(
+    store: &ReadModel,
+    instance_key: Key,
+    wanted: &Wanted,
+) -> serde_json::Map<String, serde_json::Value> {
+    store
+        .instance_variables(instance_key)
+        .into_iter()
+        .filter(|v| v.scope_key == instance_key && wanted.has(&v.name))
+        .map(|v| {
+            let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
+            (v.name, value)
+        })
+        .collect()
 }
 
 /// How an awaited instance ended, and where its variables are.
 enum InstanceEnd {
-    /// Completed; the local shard holds the variables.
-    Projected,
     /// Completed on a partition without a local shard, with these variables.
     Applied(Arc<BTreeMap<String, Value>>),
-    /// Completed; the preferred leader's shard answered with these variables.
-    Fetched(serde_json::Map<String, serde_json::Value>),
+    /// Completed; the read-model shard here or the preferred leader's answered
+    /// with these variables, all of them wanted.
+    Read(serde_json::Map<String, serde_json::Value>),
     /// Terminated.
     NotCompleted,
 }

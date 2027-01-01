@@ -253,6 +253,7 @@ impl ReadPool {
     /// opens one past the bound instead of waiting (closed on return).
     #[track_caller]
     fn acquire(self: &Arc<Self>) -> rusqlite::Result<PooledConn> {
+        hold::assert_may_block(self.what);
         let at = Location::caller();
         let nested = HELD.with(|h| h.get() > 0);
         let mut waited = None;
@@ -266,7 +267,8 @@ impl ReadPool {
                 break None;
             }
             waited.get_or_insert_with(Timer::start);
-            state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
+            state =
+                hold::off_worker(|| self.returned.wait(state)).unwrap_or_else(|e| e.into_inner());
         };
         drop(state);
         if let Some(since) = waited {
@@ -309,7 +311,8 @@ impl ReadPool {
             if nested || state.opened == 0 {
                 return None;
             }
-            state = self.returned.wait(state).unwrap_or_else(|e| e.into_inner());
+            state =
+                hold::off_worker(|| self.returned.wait(state)).unwrap_or_else(|e| e.into_inner());
         }
     }
 

@@ -19,7 +19,7 @@
 //! `wasm32-unknown-unknown` has no clock (`Instant::now` panics), so nothing
 //! is timed there.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
@@ -94,6 +94,45 @@ pub struct WaitRecorder {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<WaitRecorder>>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    static UNDER_DEADLINE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the current thread as polling a future that a deadline bounds, until
+/// the guard drops.
+///
+/// A store read blocks the poll it runs in, and a timeout fires only between
+/// polls. So a read inside such a future makes the deadline worthless just when
+/// it matters: while a projection holds the store (#4791). Such a read belongs
+/// on a blocking worker. Debug builds panic when one is made here instead.
+pub fn enter_deadline() -> UnderDeadline {
+    UnderDeadline {
+        outer: UNDER_DEADLINE.with(|d| d.replace(true)),
+    }
+}
+
+/// Restores the thread's previous mark on drop.
+pub struct UnderDeadline {
+    outer: bool,
+}
+
+impl Drop for UnderDeadline {
+    fn drop(&mut self) {
+        UNDER_DEADLINE.with(|d| d.set(self.outer));
+    }
+}
+
+/// Every way to a store connection or lock passes here.
+#[track_caller]
+pub(crate) fn assert_may_block(what: &str) {
+    debug_assert!(
+        !UNDER_DEADLINE.with(Cell::get),
+        "read-model {what} taken inside a future with a deadline, which cannot fire while \
+         this blocks: run the read on a blocking worker \
+         (https://github.com/nanobpm/nano-bpm/issues/4791)"
+    );
 }
 
 /// Restores the thread's previous recorder on drop.
@@ -279,8 +318,11 @@ fn pass_on(mut turns: MutexGuard<'_, Turns>) {
 /// full the tasks do wait, so an async caller that expects a long wait should
 /// not rely on this but run on the blocking pool itself, as the orphan sweep
 /// does.
+///
+/// Only *other* tasks go on: whatever the waiting task itself polls stands
+/// still, a deadline around the read included. See [`enter_deadline`].
 #[cfg(feature = "native")]
-fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+pub(crate) fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor, worker_index};
     // `block_in_place` panics in a `LocalSet`, which no worker thread polls
     // directly. A single-threaded runtime also reports a worker index.
@@ -294,7 +336,7 @@ fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(not(feature = "native"))]
-fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
+pub(crate) fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
     wait()
 }
 
@@ -397,6 +439,7 @@ impl<T> HeldMutex<T> {
     /// `Mutex::lock`, recording the wait and the holder.
     #[track_caller]
     pub fn lock(&self) -> LockResult<HeldGuard<'_, T>> {
+        assert_may_block(self.what);
         self.lock_at(Location::caller(), true)
     }
 
@@ -408,6 +451,7 @@ impl<T> HeldMutex<T> {
     #[cfg(feature = "native")]
     #[track_caller]
     pub fn lock_yielding(&self) -> LockResult<HeldGuard<'_, T>> {
+        assert_may_block(self.what);
         let at = Location::caller();
         let started = Timer::start();
         let others_first =
@@ -591,6 +635,28 @@ mod tests {
             rt.block_on(waiter).unwrap();
             assert!(other.is_ok(), "{way} stopped the runtime's other tasks");
         }
+    }
+
+    /// #4791: a debug build refuses a store lock taken inside a future with a
+    /// deadline, and allows it again outside it and on any other thread.
+    #[test]
+    fn a_lock_under_a_deadline_is_refused() {
+        let lock = HeldMutex::new("test lock", ());
+        let refused = |lock: &HeldMutex<()>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(lock.lock()))).is_err()
+        };
+        assert!(!refused(&lock));
+        {
+            let _outer = enter_deadline();
+            drop(enter_deadline());
+            assert_eq!(
+                refused(&lock),
+                cfg!(debug_assertions),
+                "the inner guard ended the outer mark"
+            );
+            std::thread::scope(|s| assert!(!s.spawn(|| refused(&lock)).join().unwrap()));
+        }
+        assert!(!refused(&lock));
     }
 
     /// #4988: nor does an async caller of `lock_yielding` while it lets a

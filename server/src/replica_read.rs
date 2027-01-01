@@ -18,10 +18,9 @@ fn survivor_probe_timeout() -> std::time::Duration {
     REPLICA_READ_BOUND.saturating_add(crate::peer::fast_forward_timeout())
 }
 
-/// `answer` bounded by [`REPLICA_READ_BOUND`]; `None` once it is spent. Boxed,
-/// so the fence's debug-build poll frames stay off the caller's stack.
+/// `answer` bounded by [`REPLICA_READ_BOUND`]; `None` once it is spent.
 async fn within_replica_read_bound<T>(answer: impl Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(REPLICA_READ_BOUND, Box::pin(answer))
+    crate::store_read::within(REPLICA_READ_BOUND, answer)
         .await
         .ok()
         .flatten()
@@ -357,7 +356,13 @@ impl ServerImpl {
         let chain = self
             .process_instance_from_replica(key, legacy_leader)
             .await?;
-        serde_json::to_value(self.replica_instance_result(&chain)).ok()
+        // A cross-partition parent is read from the store.
+        let server = self.clone();
+        crate::store_read::read(move || {
+            serde_json::to_value(server.replica_instance_result(&chain)).ok()
+        })
+        .await
+        .ok()?
     }
 
     /// The REST entity of `chain[0]`, a non-empty replica row chain. Ancestors
@@ -657,7 +662,7 @@ impl ServerImpl {
         if leader == Some(me) {
             let before = self.local_read_lineage(&part, p);
             let adopting_before = self.promotion_adoption_pending(p);
-            match tokio::time::timeout(timeout, part.ensure_linearizable()).await {
+            match crate::store_read::within(timeout, part.ensure_linearizable()).await {
                 Ok(Ok(_)) => {
                     // #3479 review: the barrier only proves this group's
                     // own log. A promotion adopted (or a rebuild) around
@@ -800,7 +805,7 @@ where
     R: Send + 'static,
 {
     let lease = Arc::new(
-        tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+        crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
             .await
             .map_err(|_| "the partition's engine lifecycle is busy".to_string())?,
     );

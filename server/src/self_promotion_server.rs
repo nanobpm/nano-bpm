@@ -53,6 +53,14 @@ pub(crate) struct LineageState {
     /// What the lineage gave up that this node's receiver was built for: a
     /// promotion of this node continues it.
     followed_gave_up: Mutex<HashMap<u64, FollowedLoss>>,
+    /// The last epoch a returning voter reserved for each partition this
+    /// promoted observer hands back (#5244).
+    pub(crate) hand_back_reservations:
+        Mutex<HashMap<u64, crate::observer_hand_back::HandBackReservation>>,
+    /// The promotion epoch this observer gave up for each partition whose
+    /// committed membership showed that the vote moved to a voter (#5244).
+    /// Written and read with the promotion register's lock held, taken first.
+    pub(crate) moved_votes: Mutex<HashMap<u64, u64>>,
     /// Promotions from their reservation until their lineage is durable.
     promotions: Mutex<HashMap<u64, Promotion>>,
     /// The epoch each led lineage is durably stamped with.
@@ -715,7 +723,8 @@ impl ServerImpl {
     }
 
     async fn ask_lineage(&self, node: u32, seal: Option<LineageSeal>) -> LineageAnswer {
-        let Ok(Ok(link)) = tokio::time::timeout(REPORT_BUDGET, self.peers.raft_link(node)).await
+        let Ok(Ok(link)) =
+            crate::store_read::within(REPORT_BUDGET, self.peers.raft_link(node)).await
         else {
             return LineageAnswer::Unreachable;
         };
@@ -723,7 +732,8 @@ impl ServerImpl {
             return LineageAnswer::Legacy;
         }
         let answer =
-            tokio::time::timeout(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal)).await;
+            crate::store_read::within(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal))
+                .await;
         let report = match answer {
             Ok(Ok(answer)) if answer.status == 200 => answer
                 .body

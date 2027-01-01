@@ -333,14 +333,18 @@ impl ServerImpl {
         // A dropped fence means the exporter is gone or hard-paused: not
         // projected.
         fence.await.ok()?;
-        self.projected_history_row(p, &part, &shard, key)
+        let server = self.clone();
+        crate::store_read::read(move || server.projected_history_row(p, &part, &shard, key))
+            .await
+            .ok()?
     }
 
     /// The second half of [`promoted_history_body`](Self::promoted_history_body):
     /// `key`'s row in `shard`, which projected through the fence `part`
     /// passed. Both are judged AFTER the row is read, so a shard retired or
     /// replaced, or leadership lost, in between serves nothing. Only an ended
-    /// row is history; the engine answers for every other state.
+    /// row is history; the engine answers for every other state. Blocks while a
+    /// batch is projected into the shard: call it on the blocking pool (#4791).
     pub(crate) fn projected_history_row(
         &self,
         p: u64,

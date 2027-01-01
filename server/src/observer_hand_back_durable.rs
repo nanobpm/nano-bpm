@@ -25,6 +25,7 @@ use std::{sync::Arc, time::Duration};
 
 use nano_falcon_protocol::cluster_join::FEATURE_DURABLE_HAND_BACK;
 
+use crate::observer_hand_back::HandBackReservation;
 use crate::{
     CatchupStep, DeepthiHandle, HANDOFF_LAG_POLL, HANDOFF_LAG_THRESHOLD, ReplicationMode,
     ServerImpl,
@@ -279,7 +280,9 @@ impl ServerImpl {
             // The observer stopped between the two membership entries, and this
             // node won the joint election: finish what it began.
             let change = part.change_voters_to(vec![me]);
-            match tokio::time::timeout(super::observer_hand_back::HAND_BACK_TIMEOUT, change).await {
+            match crate::store_read::within(super::observer_hand_back::HAND_BACK_TIMEOUT, change)
+                .await
+            {
                 Ok(Ok(())) => self.follow_moved_vote(p),
                 Ok(Err(e)) => {
                     tracing::warn!(partition = p, "observer hand-back: not finished yet: {e}");
@@ -455,11 +458,21 @@ impl ServerImpl {
             // Before the catch-up: the voter restarts on an empty log, so
             // progress it reported earlier proves nothing.
             let reserved = self.await_handoff_reservation(p, target, epoch).await?;
+            // Before the vote can move: an attempt that fails from here on may
+            // still hand the lineage over at this epoch.
+            self.note_hand_back_reservation(
+                p,
+                HandBackReservation {
+                    promoted: epoch,
+                    voter: target,
+                    reserved,
+                },
+            );
             self.await_handoff_catchup(part, p, target).await?;
             reserved
         };
         let change = part.change_voters_to(vec![target]);
-        let changed = tokio::time::timeout(change_timeout, change)
+        let changed = crate::store_read::within(change_timeout, change)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {change_timeout:?}")));
         if let Err(e) = changed {
