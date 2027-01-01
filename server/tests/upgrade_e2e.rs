@@ -10353,11 +10353,40 @@ fn await_owners_lead(c: &Cluster) {
     );
 }
 
-/// What partition 0's leader logs once its boot registered the observer, the
-/// last entry a boot writes. The boot waits for its peers first, so this can
-/// follow the first commits by seconds.
-fn observer_added_log() -> String {
-    format!("raft: node {FIRST_LEADER} added node {OBSERVER} as a learner for partition 0")
+/// Whether partition 0's leader, by its log, is done registering the observer,
+/// the last entry a boot writes. The boot waits for its peers first, so this can
+/// follow the first commits by seconds. It gives up when the node does not lead
+/// within 30 s, as after a refused first campaign under [`SLOW_ELECTIONS`]: the
+/// observer is a learner since the first boot then, and nothing more is written.
+fn observer_registration_ended(log: &str) -> bool {
+    [
+        format!("raft: node {FIRST_LEADER} added node {OBSERVER} as a learner for partition 0"),
+        format!(
+            "raft: node {FIRST_LEADER} could not add node {OBSERVER} as a learner for partition 0 \
+             at bootstrap"
+        ),
+    ]
+    .iter()
+    .any(|end| log.contains(end))
+}
+
+/// The failed run: node 0 won its second election 34 s after its start, when the
+/// boot had given up, and the scenario waited for "added" until its deadline.
+#[test]
+fn a_boot_that_gave_up_registering_the_observer_has_ended() {
+    let retry = "raft: add_learner node 3 for partition 0 failed (attempt 19): add_learner(3): \
+                 has to forward request to: None, None; retrying";
+    assert!(!observer_registration_ended(retry));
+    assert!(observer_registration_ended(
+        "raft: node 0 could not add node 3 as a learner for partition 0 at bootstrap; the \
+         recovery tick will reconcile it"
+    ));
+    assert!(observer_registration_ended(
+        "raft: node 0 added node 3 as a learner for partition 0"
+    ));
+    assert!(!observer_registration_ended(
+        "raft: node 0 added node 3 as a learner for partition 1"
+    ));
 }
 
 /// How long a leader's log must not grow to count as idle: several of its
@@ -10502,8 +10531,7 @@ impl SlowBroadcast {
     fn await_idle_leader(&self) {
         let c = &self.c;
         await_idle_partition_0(c, || {
-            c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER))
-                .contains(&observer_added_log())
+            observer_registration_ended(&c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER)))
         });
     }
 
