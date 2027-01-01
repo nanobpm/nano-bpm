@@ -82,7 +82,7 @@ fn spawn_live_exporter(
         sink,
         queued,
         ShardRetention::Off,
-        server.engine.clone(),
+        server.engine.downgrade(),
         server.instances_changed.clone(),
         server.inflight.clone(),
         None,
@@ -153,13 +153,9 @@ async fn a_projection_fence_is_released_after_the_backlog_is_updated() {
     assert_eq!(held.recv().await, Some(true));
 }
 
-#[tokio::test]
-async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
-    let server = crate::subscription_placement_tests::single_node_multi_partition();
-    let handle = server.engine_handle_for(PARTITION).expect("hosted");
-
-    // Rewire the partition's exporter to a remote-only sink, as `build_server`
-    // does under NANOBPMN_READ_EXPORTER=remote.
+/// Rewires the partition's exporter to a remote-only sink, as `build_server`
+/// does under NANOBPMN_READ_EXPORTER=remote.
+async fn export_to_remote_only(server: &ServerImpl, handle: &DeepthiHandle) {
     let sink = remote_sink::RemoteSink::new(
         PARTITION,
         Arc::new(ReadStore::open(None).expect("watermark store")),
@@ -172,7 +168,14 @@ async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
         .unwrap()
         .push((sink.index_handle(), Some(queued.clone())));
     server.inflight_remote_owned.store(true, Ordering::Relaxed);
-    rewire_exporter(&server, &handle, Arc::new(sink), queued).await;
+    rewire_exporter(server, handle, Arc::new(sink), queued).await;
+}
+
+#[tokio::test]
+async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let handle = server.engine_handle_for(PARTITION).expect("hosted");
+    export_to_remote_only(&server, &handle).await;
     let backlog = || server.inflight.load(Ordering::Relaxed);
 
     let (_, cancelled) = handle.with(shared_prefix).await;
@@ -206,6 +209,76 @@ async fn instances_adopted_from_a_snapshot_install_are_in_the_active_backlog() {
     projected(&handle).await;
     server.reconcile_orphans_once().await;
     assert_eq!(backlog(), 2);
+}
+
+/// #5179: the engine does not hold a counted instance when the sweep collects
+/// the live set, and a snapshot brings it back before the sweep retires. The
+/// verdict is then out of date: the instance runs, so it must stay counted. In
+/// remote-only mode the SQLite scan is empty, so no second live set corrects it.
+#[tokio::test]
+async fn a_snapshot_adopted_during_the_sweep_keeps_its_live_instances_counted() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let handle = server.engine_handle_for(PARTITION).expect("hosted");
+    export_to_remote_only(&server, &handle).await;
+    let backlog = || server.inflight.load(Ordering::Relaxed);
+
+    // The engine goes back to a state without the second instance.
+    let (behind, returning, ahead) = handle
+        .with(|j| {
+            let _ = j
+                .apply_synced(Command::DeployProcess(waiting()))
+                .expect("deploy");
+            create(j);
+            let behind = j.engine_snapshot();
+            let returning = create(j);
+            (behind, returning, j.engine_snapshot())
+        })
+        .await;
+    let again = behind.clone();
+    handle
+        .with(move |j| j.adopt_snapshot_as_base(behind, None))
+        .await
+        .expect("install the older state");
+    projected(&handle).await;
+    assert_eq!(backlog(), 2, "a dropped instance is left to the sweep");
+
+    let engine = handle.clone();
+    *server.after_orphan_scan_for_test.lock().unwrap() = Some(Box::pin(async move {
+        engine
+            .with(move |j| j.adopt_snapshot_as_base(ahead, None))
+            .await
+            .expect("install the newer state");
+        projected(&engine).await;
+    }));
+    server.reconcile_orphans_once().await;
+    assert!(
+        server.after_orphan_scan_for_test.lock().unwrap().is_none(),
+        "the snapshot was adopted inside the sweep"
+    );
+    assert_eq!(backlog(), 2, "the sweep retired an instance that runs");
+
+    // Its own terminal is still the one decrement.
+    handle.with(move |j| cancel(j, returning)).await;
+    projected(&handle).await;
+    server.reconcile_orphans_once().await;
+    assert_eq!(backlog(), 1);
+
+    // A sweep that skipped leaves the work to the next one: with no adoption
+    // inside it, an instance the engine really dropped is retired.
+    let dropped = handle.with(create).await;
+    projected(&handle).await;
+    assert_eq!(backlog(), 2);
+    handle
+        .with(move |j| {
+            j.adopt_snapshot_as_base(again, None)
+                .expect("install the older state");
+            assert!(!j.engine().state().instances.contains_key(&dropped));
+        })
+        .await;
+    projected(&handle).await;
+    assert_eq!(backlog(), 2);
+    server.reconcile_orphans_once().await;
+    assert_eq!(backlog(), 1);
 }
 
 /// Accepts every batch and acknowledges none until told to.
