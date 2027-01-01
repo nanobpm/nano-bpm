@@ -407,6 +407,15 @@ impl ServerImpl {
     }
 
     fn hold_lineage(&self, p: u64, reason: String) {
+        // Nothing releases an observer's partition: whoever announces a
+        // lineage to it tries again.
+        if !self.lineage_gated() {
+            tracing::error!(
+                partition = p,
+                "leader-durable: not following another lineage yet: {reason} (#5100)"
+            );
+            return;
+        }
         let mut held = locked(&self.lineage.held);
         if held.get(&p) != Some(&reason) {
             tracing::warn!(
@@ -915,10 +924,18 @@ impl ServerImpl {
             None => self.receiver_adopted_for(p).is_none(),
         };
         if resumable {
-            let found = self.read_lineage(p, dir).await?;
+            let mut found = self.read_lineage(p, dir).await?;
+            let observer = self.engine.topology().is_local_observer();
+            if observer && found.kind == LocalKind::Original {
+                found.history.epoch = self.promoted_observer_epoch(p)?;
+                found.gave_up = GaveUp::Unknown;
+            }
             // Another member's first lineage: this node only ever held an
             // in-memory copy of it.
-            if self.engine.topology().is_local(p) || found.kind == LocalKind::Stamped {
+            if self.engine.topology().is_local(p)
+                || found.kind == LocalKind::Stamped
+                || (observer && found.history.entries > 0)
+            {
                 locked(&self.lineage.disk).insert(p, found);
             }
         }
@@ -945,7 +962,9 @@ impl ServerImpl {
     /// Whether what the disk held of `p` is known, reading it if it is not.
     /// Call it with no live member of `p`, under the rebuild lock.
     pub(crate) async fn lineage_readable(&self, p: u64) -> bool {
-        if !self.lineage_gated() {
+        // An observer's member tells what its directory holds
+        // ([`Self::refresh_disk_record`]).
+        if !self.losses_tracked() || (!self.lineage_gated() && self.raft.get(p).is_some()) {
             return true;
         }
         if let Err(e) = self.read_lineage_once(p).await {
@@ -967,11 +986,24 @@ impl ServerImpl {
         if self.lineage_forming(p) {
             return Ok(());
         }
-        let Some(part) = self.raft.get(p).filter(|part| part.has_durable_log()) else {
+        let Some(part) = self.raft.get(p) else {
             return Ok(());
         };
-        let Some(applied) = part.raft.metrics().borrow().last_applied else {
+        // No recovery tick maintains an observer's record, so none outlives
+        // the member it was about.
+        let observer = self.engine.topology().is_local_observer();
+        if observer {
+            locked(&self.lineage.disk).remove(&p);
+        }
+        if !part.has_durable_log() {
             return Ok(());
+        }
+        let metrics = part.raft.metrics().borrow().clone();
+        let (term, index) = match (metrics.last_applied, metrics.last_log_index) {
+            (Some(applied), _) => (applied.leader_id.term, applied.index),
+            // It resumed its log and did not apply it yet.
+            (None, Some(index)) if observer => (metrics.current_term, index),
+            _ => return Ok(()),
         };
         let known = locked(&self.lineage.disk).get(&p).copied();
         let mut disk = match known {
@@ -980,11 +1012,18 @@ impl ServerImpl {
         };
         disk.history = disk.history.max(History {
             epoch: disk.history.epoch,
-            term: applied.leader_id.term,
-            entries: applied.index.saturating_add(1),
+            term,
+            entries: index.saturating_add(1),
         });
         locked(&self.lineage.disk).insert(p, disk);
         Ok(())
+    }
+
+    /// The epoch of the durable log a manual promotion formed here. It has no
+    /// stamp, so what it gave up is not on disk either.
+    fn promoted_observer_epoch(&self, p: u64) -> std::io::Result<u64> {
+        let marker = self.formed_epoch_marker(p);
+        Ok(crate::restart_safe_formed_epoch(None, marker.as_deref())?.unwrap_or_default())
     }
 
     /// The lineage of the durable log that `part` runs, or ran, on, for a copy
@@ -994,6 +1033,12 @@ impl ServerImpl {
         let (stamped, gave_up) = match self.raft_member_dir(p) {
             Some(dir) => self_promotion::recorded(&dir)?,
             None => (None, GaveUp::Unknown),
+        };
+        let (stamped, gave_up) = if stamped.is_none() && self.engine.topology().is_local_observer()
+        {
+            (Some(self.promoted_observer_epoch(p)?), GaveUp::Unknown)
+        } else {
+            (stamped, gave_up)
         };
         let me = u64::from(self.engine.topology().node_id);
         let votes = part
@@ -1211,7 +1256,7 @@ impl ServerImpl {
     /// later point keeps it. `false`: not durable, so the adoption must not be
     /// recorded.
     pub(crate) fn mark_newer_copy_kept(&self, p: u64, epoch: u64) -> bool {
-        if !self.lineage_gated() {
+        if !self.losses_tracked() {
             return true;
         }
         match self.copy_to_keep(p, epoch) {
@@ -1266,6 +1311,7 @@ impl ServerImpl {
                 };
                 locked(&self.lineage.disk).insert(p, empty);
                 locked(&self.lineage.stamped).remove(&p);
+                locked(&self.lineage.not_carried).remove(&p);
                 true
             }
             Err(e) => {

@@ -8810,3 +8810,68 @@ async fn a_promoted_observer_reports_what_its_lineage_gave_up() {
     assert_eq!(report["partitions"]["0"]["leads"], true, "{report}");
     shutdown_partitions(&[observer]).await;
 }
+
+/// #5100: a promoted observer adopts the lineage of another observer, which
+/// does not say what it gave up, and crashes right after it recorded that. Boot
+/// discards the directory then, so the copy is marked to be kept before the
+/// record: of partition 0 while its member runs, of partition 1 when the
+/// announcement comes before a restarted process hosts a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_observer_marks_its_copy_before_it_records_an_adoption() {
+    const OTHER: u32 = OBSERVER + 1;
+    let nodes = start_served_cluster_in_mode(&[OBSERVER, OTHER], ReplicationMode::LeaderDurable)
+        .await
+        .nodes;
+    let observer = &nodes[OBSERVER as usize];
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(observer, root.path());
+    seed_every_partition(&nodes).await;
+    kill_every_voter(&nodes).await;
+    observer.peers.fail_node(OTHER).await;
+    observer.promote_observer(5).await.expect("promoted");
+    for p in [0, 1] {
+        let log = observer.raft_registry().get(p).expect("promoted");
+        create_obs_instance(&log, p).await;
+    }
+    let newer = observer
+        .current_app_epoch(0)
+        .max(observer.current_app_epoch(1))
+        + 1_000;
+    // Stops right after the record, like a crash there.
+    let adopt = async |node: &ServerImpl, p: u64| {
+        node.fail_receiver_rebuild_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!node.handle_promotion(p, newer, u64::from(OTHER)).await);
+        assert!(crate::adopted_lineage::is_recorded(root.path(), p));
+        let dir = node.raft_member_dir(p).expect("dir");
+        assert!(dir.exists(), "p{p}: nothing is discarded yet");
+        assert!(dir.with_extension("keep.json").exists(), "p{p}: not marked");
+    };
+    let restarted = async |node: &ServerImpl| {
+        crash_members(node).await;
+        let mut node = restart_process(node);
+        node.replication_mode = ReplicationMode::LeaderDurable;
+        set_promotion_root(&node, root.path());
+        let topology = node.engine.topology().clone();
+        node.recover_promoted_lineage_at_boot(&topology);
+        node.recover_adopted_lineages_at_boot(&topology);
+        node
+    };
+    let kept = |p: u64| {
+        let prefix = format!("p{p}.diverged-");
+        std::fs::read_dir(root.path().join("raft"))
+            .expect("listing")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    };
+
+    adopt(observer, 0).await;
+    let second = restarted(observer).await;
+    assert_eq!(kept(0), 1);
+    assert!(second.raft_registry().get(1).is_none(), "not hosted yet");
+    adopt(&second, 1).await;
+    let third = restarted(&second).await;
+    assert_eq!(kept(1), 1);
+    shutdown_partitions(&[observer, &second, &third]).await;
+}
