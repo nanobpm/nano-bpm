@@ -11073,8 +11073,8 @@ impl ReadStore {
     /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
     ///
     /// Decision evaluations, taken flows and the definitions of consumptions at
-    /// or before `end`, the journal's last position, stay as well: `state` has none, so no reseed could bring
-    /// them back. One of unknown position goes: a lost flow was never taken,
+    /// or before `end`, the journal's last position, stay as well: `state` has
+    /// none, so no reseed could bring them back. One of unknown position goes: a lost flow was never taken,
     /// and a lost evaluation happens again, possibly under the same key, where
     /// the old row would hide the new one. A kept flow whose process id a lost
     /// migration set loses that id ([`retract_lost_flows`]). The definition of a
