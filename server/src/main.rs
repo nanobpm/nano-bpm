@@ -7270,6 +7270,8 @@ pub(crate) struct RebuildDepthProbe {
     pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
     /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
     pub(crate) lead_from_empty: Arc<std::sync::atomic::AtomicBool>,
+    /// The partition that joins a whole lineage while its report is read (#5100).
+    pub(crate) adopt_during_report: Arc<std::sync::Mutex<Option<u64>>>,
     /// The disk refuses to commit a promoted lineage (#4684).
     pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
     /// `(reached, release)` pause point of a self-promotion that retired its
@@ -19633,6 +19635,7 @@ impl ServerImpl {
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
         let view = self.lineage_view().await;
+        self.track_observed_losses().await;
         for p in topology.replica_partitions() {
             self.follow_moved_vote(p);
             if let Some(view) = &view {
@@ -20197,9 +20200,7 @@ impl ServerImpl {
         // predecessor engine is reconstructed from durable state instead of
         // reusing a handle whose mailbox is never drained (which would hang the
         // rebuild) or whose journal refuses every apply (#1405).
-        if !require_seeded {
-            self.carry_lineage(p);
-        }
+        let partial = self.promotes_partial_copy(p, require_seeded).await;
         let Some(engine) = self
             .retire_and_resolve_engine(p, RebuildEngineMode::Promote)
             .await
@@ -20262,6 +20263,7 @@ impl ServerImpl {
         if require_seeded || self.lineage_gated() {
             part.hold_proposals();
         }
+        self.record_partial_promotion(p, partial, &part).await?;
         let mut members = std::collections::BTreeMap::new();
         members.insert(
             me,
@@ -22339,7 +22341,8 @@ impl ServerImpl {
         expected: Option<(u64, u64)>,
         rebuild_guard: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
-        self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None, None)
+        // Boxed: the frame handler's future is already deep on a worker's stack.
+        Box::pin(self.rebuild_as_receiver_on(p, leader_node, expected, rebuild_guard, None, None))
             .await
     }
 
@@ -37100,11 +37103,8 @@ fn legacy_formed_epoch_baseline(marker: &Path) -> std::io::Result<Option<u64>> {
         return Ok(None);
     };
     let member = marker.with_file_name(name);
-    match std::fs::read_dir(&member) {
-        Ok(mut entries) => Ok(entries
-            .next()
-            .is_some()
-            .then_some(LEGACY_FORMED_EPOCH_BASELINE)),
+    match self_promotion::holds_state(&member) {
+        Ok(holds) => Ok(holds.then_some(LEGACY_FORMED_EPOCH_BASELINE)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -37399,8 +37399,8 @@ fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Ho
     // stamp the marker, and a later boot (once readable) would resume its
     // unmarked legacy state as if it were new-format, skipping the replica
     // resync or the owner compaction. Only a dir that does not exist is fresh.
-    let has_local_state = match std::fs::read_dir(&dir) {
-        Ok(mut entries) => entries.next().is_some(),
+    let has_local_state = match self_promotion::holds_state(&dir) {
+        Ok(holds) => holds,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
             tracing::error!(

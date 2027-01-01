@@ -65,6 +65,26 @@ pub enum LineageVerdict {
     Refuse(usize),
 }
 
+/// Whether nobody vouches that `local` is a whole copy: it is empty, or part of
+/// a first copy ([`decide`]), and no peer holds a whole one of its lineage. A
+/// lineage that begins from it may lack acknowledged work, whether a silent peer
+/// was given up or an empty node answers in its place (#5100): a disk that
+/// comes back later can hold more.
+pub fn may_lack_work(local: History, caught_up: bool, peers: &[PeerLineage]) -> bool {
+    if local.entries == 0 {
+        return true;
+    }
+    let mut whole = caught_up;
+    let mut i = 0;
+    while i < peers.len() {
+        if let Some(PeerLineage::Holds(history)) = peers.get(i) {
+            whole = whole || history.epoch == local.epoch;
+        }
+        i = i.saturating_add(1);
+    }
+    !whole
+}
+
 /// Decides whether a node holding `local` may lead, given its `peers`. Equal
 /// histories are a tie the first in line wins: `peers_first` is how many
 /// leading entries of `peers` outrank this node.
@@ -79,7 +99,6 @@ pub fn decide(
     peers: &[PeerLineage],
     peers_first: usize,
 ) -> LineageVerdict {
-    let mut complete = caught_up;
     let mut pending = false;
     let mut unknown: Option<usize> = None;
     let mut best: Option<(usize, History)> = None;
@@ -89,10 +108,7 @@ pub fn decide(
             Some(PeerLineage::Leads(_)) => return LineageVerdict::Yield(i),
             Some(PeerLineage::Pending) => pending = true,
             Some(PeerLineage::Unknown) if unknown.is_none() => unknown = Some(i),
-            Some(peer @ (PeerLineage::Holds(history) | PeerLineage::HoldsPart(history))) => {
-                if matches!(peer, PeerLineage::Holds(_)) && history.epoch == local.epoch {
-                    complete = true;
-                }
+            Some(PeerLineage::Holds(history) | PeerLineage::HoldsPart(history)) => {
                 let better = match best {
                     Some((_, held)) => history > held,
                     None => true,
@@ -118,7 +134,7 @@ pub fn decide(
         return LineageVerdict::Yield(peer);
     }
     match unknown {
-        Some(peer) if local.entries == 0 || !complete => LineageVerdict::Refuse(peer),
+        Some(peer) if may_lack_work(local, caught_up, peers) => LineageVerdict::Refuse(peer),
         _ => LineageVerdict::Lead,
     }
 }
@@ -240,6 +256,26 @@ mod tests {
             }
         }
     }
+
+    /// #5100: that everybody answered does not make a part whole.
+    #[test]
+    fn a_part_nobody_vouches_for_may_lack_work_even_if_all_answer() {
+        let part = h(1, 1, 50);
+        let empty = PeerLineage::Empty;
+        assert_eq!(
+            decide(part, false, &[empty, empty], 0),
+            LineageVerdict::Lead
+        );
+        assert!(may_lack_work(part, false, &[empty, empty]));
+        assert!(may_lack_work(History::default(), true, &[empty, empty]));
+        assert!(!may_lack_work(part, true, &[empty, PeerLineage::Unknown]));
+        let whole = |epoch| PeerLineage::Holds(h(epoch, 1, 9));
+        assert!(!may_lack_work(part, false, &[empty, whole(1)]));
+        assert!(may_lack_work(part, false, &[empty, whole(0)]));
+        let other_part = PeerLineage::HoldsPart(h(1, 1, 9));
+        assert!(may_lack_work(part, false, &[empty, other_part]));
+    }
+
     #[test]
     fn a_partial_copy_counts_as_empty_beside_a_silent_peer() {
         let part = h(1, 1, 50);
