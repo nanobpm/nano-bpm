@@ -7794,7 +7794,7 @@ impl FreshCorrelations {
 pub struct HistorySweep {
     segment: u64,
     /// The last row read there.
-    after: Option<(Key, Key)>,
+    below: Option<(Key, Key)>,
 }
 
 /// A row [`ReadStore::unattributed_correlations_since`] reads.
@@ -13926,15 +13926,15 @@ impl ReadStore {
     }
 
     /// The next `limit` correlation history rows without a process id (#4692),
-    /// in primary-key order after `after`, on a pooled read connection through
+    /// in descending primary-key order below `below`, on a pooled read connection through
     /// the partial index of exactly those rows. On a split store these are the
     /// hot ones; [`Self::unattributed_correlations_in_history`] has the others.
     pub fn unattributed_correlations(
         &self,
-        after: Option<(Key, Key)>,
+        below: Option<(Key, Key)>,
         limit: usize,
     ) -> Result<Vec<UnattributedCorrelation>, crate::query::ReadModelError> {
-        let (m, s) = after.map_or((i64::MIN, i64::MIN), |(m, s)| (m as i64, s as i64));
+        let (m, s) = below.map_or((i64::MAX, i64::MAX), |(m, s)| (m as i64, s as i64));
         self.with_read_conn(|c| {
             let mut stmt = c.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?;
             let rows = stmt.query_map(
@@ -13946,7 +13946,7 @@ impl ReadStore {
     }
 
     /// The next rows without a process id (#4692) that a split store moved to
-    /// its history: at most `limit`, all from one segment, through that
+    /// its history, newest segment first: at most `limit`, all from one, through that
     /// segment's own partial index. `position` goes past them, and past a
     /// segment that cannot be read, so it holds up no other. It is `None`
     /// before the first segment and after the last.
@@ -13964,23 +13964,23 @@ impl ReadStore {
                 return Ok(Vec::new());
             };
             let at = was.unwrap_or(HistorySweep {
-                segment: 0,
-                after: None,
+                segment: u64::MAX,
+                below: None,
             });
             let mut ids = request.segments_since(0).map_err(rusqlite::Error::from)?;
-            ids.retain(|id| *id >= at.segment);
-            ids.sort_unstable();
+            ids.retain(|id| *id <= at.segment);
+            ids.sort_unstable_by(|a, b| b.cmp(a));
             let Some(&segment) = ids.first() else {
                 return Ok(Vec::new());
             };
             *position = ids.get(1).map(|next| HistorySweep {
                 segment: *next,
-                after: None,
+                below: None,
             });
             let (m, s) = at
-                .after
+                .below
                 .filter(|_| segment == at.segment)
-                .map_or((i64::MIN, i64::MIN), |(m, s)| (m as i64, s as i64));
+                .map_or((i64::MAX, i64::MAX), |(m, s)| (m as i64, s as i64));
             let max = i64::try_from(limit).unwrap_or(i64::MAX);
             let mut rows: Vec<UnattributedCorrelation> = request.on_segment(segment, |file| {
                 file.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?
@@ -13993,7 +13993,7 @@ impl ReadStore {
             if let Some(last) = rows.last().filter(|_| rows.len() >= limit) {
                 *position = Some(HistorySweep {
                     segment,
-                    after: Some(last.id()),
+                    below: Some(last.id()),
                 });
             }
             Ok(rows)
@@ -15982,8 +15982,8 @@ pub(crate) fn map_message_start_subscription(
 /// The page read of [`ReadStore::unattributed_correlations`].
 const UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, instance_key \
      FROM main.correlated_message_subscriptions \
-     WHERE process_definition_id IS NULL AND (message_key, subscription_key) > (?1, ?2) \
-     ORDER BY message_key, subscription_key LIMIT ?3";
+     WHERE process_definition_id IS NULL AND (message_key, subscription_key) < (?1, ?2) \
+     ORDER BY message_key DESC, subscription_key DESC LIMIT ?3";
 
 /// The page read of [`ReadStore::unattributed_correlations_since`]. `NOT
 /// INDEXED` makes it a `rowid` range: the partial index would read, and sort,
@@ -49759,11 +49759,12 @@ mod agent_instance_search_tests {
         let first = store.unattributed_correlations(None, 2).unwrap();
         let ids: Vec<_> = first.iter().map(|r| (r.id(), r.instance_key)).collect();
         // Keys are ordered by their signed bit pattern.
-        assert_eq!(ids, [((-9i64 as u64, 6), 12), ((1, 5), 10)]);
+        assert_eq!(ids, [((2, 5), 10), ((1, 5), 10)]);
         let rest = store
             .unattributed_correlations(Some(first[1].id()), 2)
             .unwrap();
-        assert_eq!(rest.iter().map(|r| r.id()).collect::<Vec<_>>(), [(2, 5)]);
+        let ids: Vec<_> = rest.iter().map(|r| (r.id(), r.instance_key)).collect();
+        assert_eq!(ids, [((-9i64 as u64, 6), 12)]);
 
         let as_p = |row, id: &str| {
             let definition = super::CorrelationDefinition {

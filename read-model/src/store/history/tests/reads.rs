@@ -2260,6 +2260,31 @@ fn swept(s: &ReadStore) -> Vec<crate::store::UnattributedCorrelation> {
     }
 }
 
+/// #4692 review: files that arrive as fast as the sweep reads them do not keep
+/// it from the older ones.
+#[test]
+fn arriving_files_do_not_keep_the_sweep_from_older_ones() {
+    let (mut rig, _) = moved_correlations(3);
+    let mut at = None;
+    let mut read = Vec::new();
+    for k in (4..=13).map(|i| i * 10) {
+        let page = rig
+            .store()
+            .unattributed_correlations_in_history(&mut at, 100)
+            .unwrap();
+        read.extend(page.iter().map(|r| r.instance_key));
+        if at.is_none() {
+            break;
+        }
+        let [waits, correlated] = consumed(k, compose_key(0, 500 + k));
+        rig.push([created(k, None), waits, correlated, completed(k)]);
+        rig.drain();
+    }
+    assert!(at.is_none(), "the sweep ends: {read:?}");
+    read.sort_unstable();
+    assert_eq!(read, [10, 20, 30]);
+}
+
 /// #4692: an attribution between two reads of one request is not seen by the
 /// second, also where its files were closed and are opened again.
 #[test]

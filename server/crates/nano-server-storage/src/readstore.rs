@@ -488,7 +488,8 @@ const WAITING_CORRELATIONS: usize = 4096;
 /// existed) stays without one. However many such rows a store holds, they do
 /// not delay new ones: each pass first reads the rows projected since the
 /// last pass, then retries a bounded number of recent rows, and only then
-/// continues its sweep over every row left.
+/// continues its sweep over every row left. The sweep goes from the newest row
+/// to the oldest, so rows that arrive meanwhile do not make it longer.
 #[derive(Default)]
 pub struct CorrelationAttribution {
     lanes: Vec<AttributionLane>,
@@ -643,7 +644,18 @@ fn attribute_page(
             .iter()
             .filter_map(|m| m.shard_for_partition(partition))
         {
-            let found = owner.with_read_conn(|c| correlation_definitions(c, &ids))?;
+            let found = match owner.with_read_conn(|c| correlation_definitions(c, &ids)) {
+                Ok(found) => found,
+                // Its rows are left for later; the other owners' are filled.
+                Err(e) => {
+                    tracing::warn!(
+                        partition,
+                        error = %e,
+                        "the definitions of consumed messages could not be read (#4692)"
+                    );
+                    continue;
+                }
+            };
             snapshots.extend(
                 found
                     .into_iter()
@@ -903,6 +915,24 @@ impl ReadModel {
     /// never mix two shard sets.
     fn topo(&self) -> Arc<ShardTopology> {
         Arc::clone(&self.topo.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A model for the reads of one request: the shards and the definition
+    /// mirror held now, whichever are added, replaced or removed later. It has
+    /// no staged boot state.
+    pub fn fixed(&self) -> Self {
+        let mirror = self
+            .definition_mirror
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            topo: std::sync::RwLock::new(self.topo()),
+            boot_redelivery: std::sync::Mutex::default(),
+            boot_deferred_entries: std::sync::Mutex::default(),
+            boot_phases: std::sync::Mutex::default(),
+            definition_mirror: std::sync::RwLock::new(mirror),
+        }
     }
 
     /// Adds a shard for partition `pid` at runtime (ADR 0072, #3732): a
@@ -4998,37 +5028,8 @@ mod tests {
         let base = ReadModel::from_shards(vec![(0, msg.clone())]);
         let view = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
         let models = [&view, &base];
-        let correlate = |instance: Key, message: Key| {
-            msg.with_read_conn(|c| {
-                c.execute(
-                    "INSERT INTO correlated_message_subscriptions (message_key, \
-                       subscription_key, instance_key, element_instance_key, element_id, \
-                       message_name, correlation_key, correlation_time_ms, partition_id) \
-                     VALUES (?1, 5, ?2, 1, 'e', 'm', 'k', 0, 1)",
-                    [message as i64, instance as i64],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        };
-        let consume = |message: Key, instance: Key| {
-            owner
-                .with_read_conn(|c| {
-                    c.execute(
-                        "INSERT OR IGNORE INTO process_definitions \
-                           (process_id, key, version, xml) VALUES ('p', 21, 3, '')",
-                        [],
-                    )?;
-                    c.execute(
-                        "INSERT INTO message_correlation_definitions \
-                           (message_key, subscription_key, instance_key, process_definition_key) \
-                         VALUES (?1, 5, ?2, '21')",
-                        [message as i64, instance as i64],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-        };
+        let correlate = |instance: Key, message: Key| seed_correlation(&msg, instance, message);
+        let consume = |message: Key, instance: Key| seed_snapshot(&owner, instance, message);
         let recorded = |message: Key| {
             msg.correlated_message_subscriptions()
                 .into_iter()
@@ -5083,6 +5084,105 @@ mod tests {
         // A replaced store is forgotten.
         attribution.pass(&[&base], 1, 1);
         assert_eq!(attribution.lanes.len(), 1);
+    }
+
+    /// A correlation of `instance` held in `store`, without its process.
+    fn seed_correlation(store: &ReadStore, instance: Key, message: Key) {
+        store
+            .with_read_conn(|c| {
+                c.execute(
+                    "INSERT INTO correlated_message_subscriptions (message_key, \
+                       subscription_key, instance_key, element_instance_key, element_id, \
+                       message_name, correlation_key, correlation_time_ms, partition_id) \
+                     VALUES (?1, 5, ?2, 1, 'e', 'm', 'k', 0, 1)",
+                    [message as i64, instance as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The consumption-time snapshot of a [`seed_correlation`] in its owner.
+    fn seed_snapshot(owner: &ReadStore, instance: Key, message: Key) {
+        owner
+            .with_read_conn(|c| {
+                c.execute(
+                    "INSERT OR IGNORE INTO process_definitions \
+                       (process_id, key, version, xml) VALUES ('p', 21, 3, '')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO message_correlation_definitions \
+                       (message_key, subscription_key, instance_key, process_definition_key) \
+                     VALUES (?1, 5, ?2, '21')",
+                    [message as i64, instance as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// #4692 review: rows that arrive faster than the sweep reads, and are
+    /// never attributed, do not keep it from the older ones.
+    #[test]
+    fn arriving_correlations_do_not_keep_the_sweep_from_older_ones() {
+        use nanobpmn_engine_core::compose_key;
+        let (msg, owner) = (shard(), shard());
+        let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
+        for message in 1..=3 {
+            seed_correlation(&msg, compose_key(1, message), message);
+        }
+        let mut attribution = CorrelationAttribution::default();
+        assert_eq!(attribution.pass(&[&model], 1, 1), 0);
+        let mut next = 10;
+        // The lowest and the highest of the old ones: each was read already or
+        // is read later, whichever way the sweep goes.
+        for message in [1, 3] {
+            seed_snapshot(&owner, compose_key(1, message), message);
+            let filled = (0..40).any(|_| {
+                for _ in 0..2 {
+                    seed_correlation(&msg, compose_key(7, next), next);
+                    next += 1;
+                }
+                attribution.pass(&[&model], 1, 1) == 1
+            });
+            assert!(filled, "{message}");
+        }
+    }
+
+    /// #4692 review: an owner whose snapshots cannot be read holds up its own
+    /// rows only, and those until it can be read again.
+    #[test]
+    fn an_unreadable_owner_does_not_stop_the_attribution_of_others() {
+        use nanobpmn_engine_core::compose_key;
+        let (msg, broken, healthy) = (shard(), shard(), shard());
+        let model = ReadModel::from_shards(vec![
+            (0, msg.clone()),
+            (1, broken.clone()),
+            (2, healthy.clone()),
+        ]);
+        let rename = |from: &str, to: &str| {
+            broken
+                .with_read_conn(|c| {
+                    c.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let table = "message_correlation_definitions";
+        // Once for the sweep, once for the new rows.
+        let mut attribution = CorrelationAttribution::default();
+        for first in [1, 11] {
+            for (owner, partition, message) in [(&broken, 1, first), (&healthy, 2, first + 1)] {
+                let instance = compose_key(partition, message);
+                seed_correlation(&msg, instance, message);
+                seed_snapshot(owner, instance, message);
+            }
+            rename(table, "aside");
+            assert_eq!(attribution.pass(&[&model], 10, 1), 1, "{first}");
+            rename("aside", table);
+            assert_eq!(attribution.pass(&[&model], 10, 1), 1, "{first}");
+        }
     }
 
     /// A `ProcessInstanceCreated` carrying a parent linkage, so a call-activity

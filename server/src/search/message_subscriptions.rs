@@ -1635,8 +1635,14 @@ impl ServerImpl {
         visible: Option<&[String]>,
         mut scan: Option<&mut Allowance>,
     ) -> Result<CorrPage, CorrPageError> {
+        // One shard set for the whole page: a store replaced meanwhile would
+        // answer the join of rows read from the one before it.
+        let fixed = Self {
+            store: std::sync::Arc::new(self.store.fixed()),
+            ..self.clone()
+        };
         // One snapshot for both plans, off the indexed readers.
-        let _snapshot = scan.is_some().then(|| self.store.pin_scan_snapshot());
+        let _snapshot = scan.is_some().then(|| fixed.store.pin_scan_snapshot());
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
@@ -1651,7 +1657,7 @@ impl ServerImpl {
             .filter(|(order, _)| walk_admitted(*order, &pushed, visible.is_some()))
         {
             let limits = (CANDIDATE_BUDGET, visible, scan.as_deref_mut());
-            match self.correlated_page_walked(
+            match fixed.correlated_page_walked(
                 filter,
                 &pushed,
                 sort,
@@ -1666,7 +1672,7 @@ impl ServerImpl {
             }
         }
         if let Some(work) = scan {
-            return self.correlated_page_scanned(
+            return fixed.correlated_page_scanned(
                 filter,
                 &pushed,
                 sort,
@@ -1674,7 +1680,7 @@ impl ServerImpl {
                 (visible, work),
             );
         }
-        self.correlated_page_in_memory(filter, &pushed, sort, page_request, visible)
+        fixed.correlated_page_in_memory(filter, &pushed, sort, page_request, visible)
     }
 
     /// [`Self::correlated_page_in_memory`] charging only the rows whose
@@ -4023,19 +4029,19 @@ mod tests {
     }
 
     /// #4692: the second attempt of a restricted search reads the correlations
-    /// and their instances in one snapshot, in both of its plans.
+    /// and their instances in one snapshot, in both of its plans,
+    /// also when a store is replaced in between, as a voter's refill does.
     #[test]
     fn a_removal_during_the_second_attempt_drops_no_row() {
         use super::super::agent_wait::interleave::{self, Point};
         let visible = ["p".to_string()];
-        for (field, split) in [
-            ("messageKey", true),
-            ("elementId", true),
-            ("messageKey", false),
-            ("elementId", false),
-        ] {
+        let cases = ["messageKey", "elementId"].into_iter().flat_map(|field| {
+            [(true, false), (false, false), (true, true), (false, true)]
+                .map(|(split, replaced)| (field, split, replaced))
+        });
+        for (field, split, replaced) in cases {
             let dir = std::env::temp_dir().join(format!(
-                "nano-4692-pin-{field}-{split}-{}",
+                "nano-4692-pin-{field}-{split}-{replaced}-{}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
@@ -4049,7 +4055,8 @@ mod tests {
                     .items
                     .len()
             };
-            let owner = server.store.shard_for_partition(2).expect("a shard");
+            let model = std::sync::Arc::clone(&server.store);
+            let owner = model.shard_for_partition(2).expect("a shard");
             let removed = nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted {
                 instance_key: nanobpmn_engine_core::compose_key(2, 10),
             };
@@ -4058,14 +4065,23 @@ mod tests {
             let found = interleave::with(
                 move |point| {
                     if point == Point::CorrelationsRead && !seen.replace(true) {
-                        owner.export(&[&removed]).expect("removed");
+                        if replaced {
+                            let empty = ReadStore::open(None).expect("a store");
+                            model.replace_shard(2, std::sync::Arc::new(empty));
+                        } else {
+                            owner.export(&[&removed]).expect("removed");
+                        }
                     }
                 },
                 search,
             );
-            assert!(reached.get(), "{field} {split}");
-            assert_eq!(found, 1, "{field} {split}");
-            assert_eq!(search(), 0, "{field} {split}: removed for the next search");
+            assert!(reached.get(), "{field} {split} {replaced}");
+            assert_eq!(found, 1, "{field} {split} {replaced}");
+            assert_eq!(
+                search(),
+                0,
+                "{field} {split} {replaced}: removed for the next search"
+            );
             drop(server);
             let _ = std::fs::remove_dir_all(&dir);
         }
