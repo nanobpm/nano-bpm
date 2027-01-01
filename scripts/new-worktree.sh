@@ -31,8 +31,8 @@
 # Env:     NANOBPMN_SEED  checkout whose server/target/debug seeds the clone
 #                         (default: the main checkout of this repository).
 #
-# Keep the seed warm: run `cargo test --workspace --no-run` in the seed's
-# server/ after pulling main. The seed is only read, never written.
+# Keep the seed warm: run `make server-test-build` in the seed after pulling
+# main. The seed is only read, never written.
 set -euo pipefail
 
 name=${1:?usage: scripts/new-worktree.sh <name> [<branch>] [<base>]}
@@ -170,4 +170,4 @@ wait "$seed_pid"
 
 echo
 echo "Worktree ready: $wt (branch $branch)"
-echo "  cd $wt/server && cargo test --workspace --no-run"
+printf '  make -C %q server-test-build\n' "$wt"

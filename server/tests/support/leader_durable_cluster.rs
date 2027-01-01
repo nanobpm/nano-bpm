@@ -8,9 +8,12 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "log_end.rs"]
+mod log_end;
 #[path = "member_report.rs"]
 mod member_report;
 
+pub use log_end::log_end_after_a_write;
 use nano_server_raft::raft::DEBUG_CUT_COPY_ENV;
 
 use crate::common::server_command;
@@ -429,18 +432,28 @@ pub fn wait_leads_of(c: &Cluster, p: u64, leader: usize, what: &str) -> RaftView
     out.unwrap()
 }
 
-/// Waits until every running member has APPLIED [`P`] through `leader`'s
-/// current log index (promotion seeds from the applied replica engine, so an
-/// equal `last_log` alone could still hide an unapplied acknowledged create).
+/// The index at which `leader`'s log of partition `p` ends, past every write
+/// acknowledged before the call. Makes uncounted creates on `p`, so `demo` must be
+/// deployed; the index may or may not cover those.
+pub fn acknowledged_log_end(c: &Cluster, p: u64, leader: usize) -> i64 {
+    log_end_after_a_write(
+        || raft_view_of(c.port(leader), p).map(|v| v.last_log),
+        || {
+            try_create(c, leader);
+        },
+    )
+}
+
+/// Waits until every running member has APPLIED [`P`] through every write that
+/// `leader` has acknowledged (promotion seeds from the applied replica engine, so
+/// an equal `last_log` alone could still hide an unapplied acknowledged create).
 pub fn wait_caught_up(c: &Cluster, leader: usize, step: &str) {
     wait_caught_up_on(c, P as u64, leader, step);
 }
 
 /// [`wait_caught_up`] for partition `p`.
 pub fn wait_caught_up_on(c: &Cluster, p: u64, leader: usize, step: &str) {
-    let target = raft_view_of(c.port(leader), p)
-        .expect("leader view before the catch-up")
-        .last_log;
+    let target = acknowledged_log_end(c, p, leader);
     wait_for(
         &format!("{step}: the learners to apply through index {target}"),
         Duration::from_secs(60),
