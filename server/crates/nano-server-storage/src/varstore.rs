@@ -243,7 +243,7 @@ pub fn lean_snapshot_enabled() -> bool {
 /// The interval between truncating WAL checkpoints of the durable var-store,
 /// from `NANOBPMN_VARSTORE_WAL_CHECKPOINT_SECS` (default 30s; `0`/`off` disables).
 /// Bounds the `-wal` file's disk growth under a sustained write load (see
-/// [`VarStore::checkpoint_wal`]). Driven from the maintenance loop, never the hot
+/// [`VarStore::checkpoint_wal`]). Driven by a task of its own, never the hot
 /// engine thread.
 pub fn wal_checkpoint_interval() -> Option<std::time::Duration> {
     match std::env::var("NANOBPMN_VARSTORE_WAL_CHECKPOINT_SECS") {
@@ -721,8 +721,8 @@ impl VarStore {
     /// SQLite's automatic checkpoint moves pages into the db file but never
     /// *shrinks* the `-wal` file, and a long-lived reader can pin the checkpoint
     /// so the WAL only grows — observed climbing to ~843 MB during a large-payload
-    /// soak. A periodic truncating checkpoint (driven off-thread from the
-    /// maintenance loop, never the hot engine thread) bounds that disk growth. It
+    /// soak. A periodic truncating checkpoint (driven off-thread by a task of
+    /// its own, never the hot engine thread) bounds that disk growth. It
     /// is a no-op cost when the WAL is already small.
     ///
     /// A `SQLITE_BUSY` from a concurrent reader is not fatal — the WAL is simply

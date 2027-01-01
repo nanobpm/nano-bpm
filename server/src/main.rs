@@ -32442,18 +32442,20 @@ async fn async_main() {
                 let store = server.store.clone();
                 let lean = varstore.is_some();
                 let varstore = varstore.clone();
+                // Not part of the loop below, which may wait or fail (#4520).
+                if let (Some(vars), Some(every)) = (&varstore, varstore::wal_checkpoint_interval())
+                {
+                    tokio::spawn(journal_compaction::truncate_variable_wal(
+                        Arc::clone(vars),
+                        every,
+                    ));
+                }
                 let health = snapshot_health::global();
                 health.start(std::time::Instant::now());
                 tokio::spawn(async move {
                     let mut ticker = tokio::time::interval(interval);
                     // Skip the immediate first tick.
                     ticker.tick().await;
-                    // Periodic truncating WAL checkpoint of the durable var-store:
-                    // SQLite's auto-checkpoint never shrinks the `-wal` file, so a
-                    // sustained write load grows it unbounded (~843 MB observed).
-                    // Truncate it off this maintenance thread on its own cadence.
-                    let wal_interval = varstore::wal_checkpoint_interval();
-                    let mut last_wal_truncate = std::time::Instant::now();
                     // Previous tick's global compaction floor (min covered across
                     // partitions). The shared cold journal archive is pruned one
                     // generation back to it after each fresh combined snapshot,
@@ -32693,19 +32695,6 @@ async fn async_main() {
                         }
                         if let Some(reply) = reply {
                             let _ = reply.send(owned_pairs);
-                        }
-
-                        // Bound the durable var-store WAL: truncate it back to zero
-                        // on its own cadence so a sustained write load can't grow it
-                        // without limit. A `SQLITE_BUSY` from a concurrent reader is
-                        // harmless — the next tick retries.
-                        if let (Some(vs), Some(wal_every)) = (&varstore, wal_interval)
-                            && last_wal_truncate.elapsed() >= wal_every
-                        {
-                            if let Err(e) = vs.checkpoint_wal() {
-                                tracing::debug!("var-store WAL checkpoint(TRUNCATE) skipped: {e}");
-                            }
-                            last_wal_truncate = std::time::Instant::now();
                         }
                     }
                 });

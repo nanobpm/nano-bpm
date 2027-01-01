@@ -563,11 +563,14 @@ and logs how many were not archived.
 
 The engine drops a completed instance once the read model has it, so a journal
 snapshot does not contain it. Each periodic snapshot (and each checkpoint of a
-standby) therefore waits until the terminal archive has every instance that was
-queued. Then the history survives the loss of the read model's file, even when
+standby) therefore waits until the terminal archive has every completed instance
+that the read model still holds, also when the archive file was replaced by an
+older one. Then the history survives the loss of the read model's file, even when
 the journal was compacted. If the archive cannot be written, no snapshot is
 written and the journal is not compacted. The journal then grows, and snapshot
-health reports the failure.
+health reports the failure. A periodic snapshot is also skipped when the archive
+does not catch up in time (5 minutes before the snapshot is captured, 10 seconds
+after); the next one goes on from there.
 
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the capture is deferred and best-effort, so

@@ -2133,6 +2133,21 @@ fn archive_present(archive: &Path) -> rusqlite::Result<bool> {
     })
 }
 
+/// Fails if the archive file is missing. For a caller that needs everything
+/// archived: attaching would create an empty file and hide the loss.
+fn require_archive(archive: &Path) -> rusqlite::Result<()> {
+    if archive_present(archive)? {
+        return Ok(());
+    }
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+        Some(format!(
+            "terminal archive {} is missing; completed instances cannot be archived",
+            archive.display()
+        )),
+    ))
+}
+
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
 /// path escaping is needed.
@@ -5962,17 +5977,18 @@ struct CaptureHold {
 fn capture_terminal_hold(
     conn: &Connection,
     archive: &Path,
+    only: Option<&[i64]>,
     max_rows: usize,
 ) -> rusqlite::Result<CaptureHold> {
     if !table_exists(conn, "terminal_capture")? {
         return Ok(CaptureHold::default());
     }
     // Cheap exit (index probes): nothing to copy, nothing to attach.
-    if !terminal_captures_pending(conn)? {
+    if only.is_none() && !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
     attach_archive(conn, archive)?;
-    let held = capture_attached_hold(conn, None, max_rows);
+    let held = capture_attached_hold(conn, None, only, max_rows);
     detach_archive(conn);
     held
 }
@@ -5986,12 +6002,24 @@ fn capture_terminal_hold(
 /// SQLite drop a connection's whole page cache, so committing it on `conn`
 /// made the projection re-read its working set after every hold (#4571). It is
 /// locked only for that commit, so the copy itself blocks none of its readers.
+///
+/// With `only`, the hold captures those of these instances that have work left,
+/// in that order, and no other, so a backlog cannot keep them waiting (#4520).
+/// It then also compares the archive with the saved captures
+/// ([`sync_capture_epoch`]) when nothing is pending, which an ordinary hold
+/// does not: an empty `only` does just that.
 fn capture_attached_hold(
     conn: &Connection,
     shared: Option<&HeldMutex<Connection>>,
+    only: Option<&[i64]>,
     max_rows: usize,
 ) -> rusqlite::Result<CaptureHold> {
-    if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
+    if !table_exists(conn, "terminal_capture")? {
+        return Ok(CaptureHold::default());
+    }
+    if only.is_some() {
+        sync_capture_epoch(conn)?;
+    } else if !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
     let (cleared, retractions_done) = apply_history_retractions_before_capture(conn, max_rows)?;
@@ -6031,6 +6059,29 @@ fn capture_attached_hold(
         let pending: Vec<(i64, i64, Option<i64>, bool)> = {
             let limit = TERMINAL_CAPTURE_HOLD_INSTANCES;
             let mut out = Vec::new();
+            let start = |r: &rusqlite::Row<'_>| {
+                let made_in = r.get::<_, i64>(3)?;
+                let of_staged = made_in == recapture::progress_epoch(epoch);
+                Ok(if made_in == epoch || of_staged {
+                    (r.get(0)?, r.get(1)?, r.get(2)?, of_staged)
+                } else {
+                    // Progress of another epoch: start over.
+                    (r.get(0)?, 0, None, false)
+                })
+            };
+            let sqls = if let Some(keys) = only {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT key, stage, cursor, epoch FROM main.terminal_capture \
+                     WHERE key = ?2 AND ({} OR epoch <> ?1)",
+                    terminal_capture_pending_predicate()
+                ))?;
+                for key in keys.iter().take(limit) {
+                    out.extend(stmt.query_row(params![epoch, key], start).optional()?);
+                }
+                Vec::new()
+            } else {
+                rotated_pending_capture_sqls().to_vec()
+            };
             // #4467 review: unfinished captures are visited round-robin from
             // after the last key a hold visited, so one large instance whose
             // capture keeps restarting cannot take every hold.
@@ -6042,19 +6093,10 @@ fn capture_attached_hold(
                 )
                 .optional()?
                 .unwrap_or(i64::MIN);
-            for sql in rotated_pending_capture_sqls() {
+            for sql in sqls {
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let left = limit.saturating_sub(out.len());
-                let rows = stmt.query_map(params![epoch, left as i64, rotor], |r| {
-                    let made_in = r.get::<_, i64>(3)?;
-                    let of_staged = made_in == recapture::progress_epoch(epoch);
-                    Ok(if made_in == epoch || of_staged {
-                        (r.get(0)?, r.get(1)?, r.get(2)?, of_staged)
-                    } else {
-                        // Progress of another epoch: start over.
-                        (r.get(0)?, 0, None, false)
-                    })
-                })?;
+                let rows = stmt.query_map(params![epoch, left as i64, rotor], start)?;
                 for row in rows {
                     out.push(row?);
                 }
@@ -6395,14 +6437,12 @@ fn capture_attached_hold(
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, ..)) = progress.last() {
-                set_capture_meta(
-                    progress_conn,
-                    "main",
-                    &[
-                        (TERMINAL_CAPTURE_ROTOR_KEY, last),
-                        (TERMINAL_CAPTURE_COMMIT_KEY, commit),
-                    ],
-                )?;
+                let mut entries = vec![(TERMINAL_CAPTURE_COMMIT_KEY, commit)];
+                if only.is_none() {
+                    // A hold for chosen instances takes no one's turn.
+                    entries.push((TERMINAL_CAPTURE_ROTOR_KEY, last));
+                }
+                set_capture_meta(progress_conn, "main", &entries)?;
             }
             Ok(())
         })();
@@ -6752,20 +6792,68 @@ fn terminal_captures_pending(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
-/// The captures with work left now, and the live epoch that says so.
+/// A walk over the captures that have work left, one bounded page at a time
+/// (#4520), so no lock is held for a time that grows with the queue. It covers
+/// every capture that waited when it was made: no key above the largest one at
+/// that time, so captures queued later cannot keep it going.
 #[cfg(feature = "native")]
-fn pending_capture_keys(conn: &Connection) -> rusqlite::Result<(Option<i64>, Vec<i64>)> {
-    let epoch = live_capture_epoch(conn)?;
-    let mut keys = Vec::new();
-    for sql in pending_capture_key_sqls() {
-        keys.extend(rowids_page(
-            conn,
-            &sql,
-            params![epoch.unwrap_or(0)],
-            usize::MAX,
-        )?);
+struct PendingCaptureWalk {
+    last: i64,
+    /// Nothing below it is unfinished in `epoch`.
+    from: i64,
+    epoch: Option<i64>,
+}
+
+#[cfg(feature = "native")]
+impl PendingCaptureWalk {
+    /// `None` if no instance was ever queued.
+    fn new(conn: &Connection) -> rusqlite::Result<Option<Self>> {
+        if !table_exists(conn, "terminal_capture")? {
+            return Ok(None);
+        }
+        let last: Option<i64> =
+            conn.query_row("SELECT MAX(key) FROM main.terminal_capture", [], |r| {
+                r.get(0)
+            })?;
+        Ok(last.map(|last| Self {
+            last,
+            from: i64::MIN,
+            epoch: None,
+        }))
     }
-    Ok((epoch, keys))
+
+    /// The next captures with work left, at most as many as one hold visits.
+    /// Empty when the walk is over. A capture is returned again until it is
+    /// finished.
+    fn page(&mut self, conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+        let epoch = live_capture_epoch(conn)?;
+        if epoch != self.epoch {
+            // Another archive file (#4507): what was finished is not in it.
+            self.epoch = epoch;
+            self.from = i64::MIN;
+        }
+        let limit = TERMINAL_CAPTURE_HOLD_INSTANCES;
+        let [unfinished, older, newer] = pending_capture_key_sqls();
+        // The finished ones of another epoch first: one that is started over
+        // becomes unfinished, and `from` has not moved yet.
+        for sql in [older, newer] {
+            let page = rowids_page(conn, &sql, params![epoch.unwrap_or(0)], limit)?;
+            if !page.is_empty() {
+                return Ok(page);
+            }
+        }
+        let range = unfinished.replace(" ORDER BY key", " AND key BETWEEN ?2 AND ?3 ORDER BY key");
+        let page = rowids_page(
+            conn,
+            &range,
+            params![epoch.unwrap_or(0), self.from, self.last],
+            limit,
+        )?;
+        if let Some(&first) = page.first() {
+            self.from = first;
+        }
+        Ok(page)
+    }
 }
 
 /// How many captures have work left, counted up to `limit` (#4534): at most
@@ -6941,16 +7029,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
     if !queued {
         return Ok(());
     }
-    if !archive_present(archive)? {
-        // Attaching would create an empty file and hide the loss.
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-            Some(format!(
-                "terminal archive {} is missing; completed instances cannot be archived",
-                archive.display()
-            )),
-        ));
-    }
+    require_archive(archive)?;
     attach_archive(conn, archive)?;
     let drained = (|| -> rusqlite::Result<()> {
         // A replaced archive file holds none of the finished captures either,
@@ -6959,7 +7038,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
-            capture_attached_hold(conn, None, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_attached_hold(conn, None, None, TERMINAL_CAPTURE_HOLD_ROWS)
         })? {}
         Ok(())
     })();
@@ -9005,7 +9084,7 @@ fn prune_oldest_terminal_gated(
             let _write = write_lock
                 .lock_yielding()
                 .unwrap_or_else(|e| e.into_inner());
-            capture_terminal_hold(conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_terminal_hold(conn, archive, None, TERMINAL_CAPTURE_HOLD_ROWS)
         }) {
             tracing::warn!(
                 error = %e,
@@ -11188,6 +11267,12 @@ impl ReadStore {
     /// before each hold. Returns whether capture work is left. A no-op without
     /// an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
+        self.run_capture_holds(max_holds, None)
+    }
+
+    /// [`Self::drain_terminal_captures`], or holds for the instances `only`
+    /// ([`capture_attached_hold`]).
+    fn run_capture_holds(&self, max_holds: usize, only: Option<&[i64]>) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
@@ -11204,7 +11289,7 @@ impl ReadStore {
             let Some(path) = own_path else {
                 let _write = lock_for_capture(&self.write_lock);
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
+                return capture_terminal_hold(&conn, archive, only, TERMINAL_CAPTURE_HOLD_ROWS);
             };
             // Opening the archive's first connection reads its whole WAL to
             // rebuild the WAL index: never under the write lock (#4532).
@@ -11225,8 +11310,12 @@ impl ReadStore {
             // `None` if, during the wait for the lock, another pass discarded
             // the connection or the archive was replaced: open it again.
             let Some(capture) = current else { continue };
-            let held =
-                capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
+            let held = capture_attached_hold(
+                &capture.conn,
+                Some(&self.conn),
+                only,
+                TERMINAL_CAPTURE_HOLD_ROWS,
+            );
             // Keep the connection only while it is known good: after an error
             // the next hold starts from a fresh one.
             if held.is_ok() {
@@ -11236,57 +11325,54 @@ impl ReadStore {
         };
         drain_terminal_captures_with(archive, max_holds, || {
             let held = hold()?;
-            self.batches_since_capture
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            if only.is_none() {
+                self.batches_since_capture
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(held)
         })
     }
 
-    /// Returns once the archive durably has every terminal instance that waited
-    /// for its capture when this was called (#4520). Until then the live store
-    /// has the only copy of an instance that the engine dropped after its
-    /// export, so a journal snapshot without that instance must wait for this.
-    /// Captures queued meanwhile are not waited for. An error means that some
-    /// may be missing. Takes and releases the locks like
+    /// Returns once the archive durably has every terminal instance the live
+    /// store had when this was called (#4520). Until then the live store has the
+    /// only copy of an instance that the engine dropped after its export, so a
+    /// journal snapshot without that instance must wait for this.
+    ///
+    /// It compares the archive with the saved captures first, also when none is
+    /// pending: an archive that was replaced (#4507) gets every retained
+    /// instance again. Instances created later are not waited for, so a steady
+    /// load cannot keep it going, and the pages and holds are bounded.
+    ///
+    /// An error means that some may be missing. With `within`, one is that the
+    /// time is up; it is checked between holds, and what was archived stays, so
+    /// a later call goes on from there. Takes and releases the locks like
     /// [`Self::drain_terminal_captures`], and may run next to a capture worker.
     #[cfg(feature = "native")]
-    pub fn archive_pending_captures(&self) -> rusqlite::Result<()> {
-        if self.archive_path.is_none() {
+    pub fn archive_pending_captures(
+        &self,
+        within: Option<std::time::Duration>,
+    ) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
             return Ok(());
-        }
-        let (mut epoch, mut keys) = {
-            let conn = lock_for_capture(&self.conn);
-            if !table_exists(&conn, "terminal_capture")? {
+        };
+        let started = crate::hold::Timer::start();
+        let Some(mut walk) = PendingCaptureWalk::new(&lock_for_capture(&self.conn))? else {
+            return Ok(());
+        };
+        require_archive(archive)?;
+        self.run_capture_holds(1, Some(&[]))?;
+        loop {
+            let page = walk.page(&lock_for_capture(&self.conn))?;
+            if page.is_empty() {
                 return Ok(());
             }
-            pending_capture_keys(&conn)?
-        };
-        let mut archived = 0usize;
-        loop {
-            {
-                let conn = lock_for_capture(&self.conn);
-                let now = live_capture_epoch(&conn)?;
-                if now != epoch {
-                    // Another archive file (#4507): it lacks the captures that
-                    // were finished before, too.
-                    (epoch, keys) = pending_capture_keys(&conn)?;
-                    archived = 0;
-                }
-                let mut pending = conn.prepare_cached(&format!(
-                    "SELECT 1 FROM main.terminal_capture \
-                     WHERE key = ?1 AND (stage < {TERMINAL_CAPTURE_DONE} OR epoch <> ?2)"
-                ))?;
-                while let Some(key) = keys.get(archived) {
-                    if pending.exists(params![key, epoch.unwrap_or(0)])? {
-                        break;
-                    }
-                    archived = archived.saturating_add(1);
-                }
-                if archived >= keys.len() {
-                    return Ok(());
-                }
+            if within.is_some_and(|within| started.elapsed() >= within) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("the terminal archive is still behind when the time is up".to_string()),
+                ));
             }
-            self.drain_terminal_captures(1)?;
+            self.run_capture_holds(1, Some(&page))?;
         }
     }
 
@@ -51641,7 +51727,13 @@ mod terminal_capture_tests {
 
     fn hold(store: &ReadStore) -> CaptureHold {
         let conn = store.conn.lock().unwrap();
-        capture_terminal_hold(&conn, store.archive_path.as_deref().unwrap(), HOLD_ROWS).unwrap()
+        capture_terminal_hold(
+            &conn,
+            store.archive_path.as_deref().unwrap(),
+            None,
+            HOLD_ROWS,
+        )
+        .unwrap()
     }
 
     fn stage(store: &ReadStore, key: i64) -> Option<i64> {
@@ -51707,12 +51799,12 @@ mod terminal_capture_tests {
             .unwrap();
         assert_eq!(stage(&store, 10), Some(0), "queued, not started");
 
-        store.archive_pending_captures().unwrap();
+        store.archive_pending_captures(None).unwrap();
         assert_eq!(archived_parent(&store), 1);
         assert_eq!(archived_vars(&store), VARS);
         assert_eq!(stage(&store, 11), Some(TERMINAL_CAPTURE_DONE));
         // Nothing left to wait for.
-        store.archive_pending_captures().unwrap();
+        store.archive_pending_captures(None).unwrap();
     }
 
     /// #4520: an archive that cannot be written is an error, never success.
@@ -51728,7 +51820,7 @@ mod terminal_capture_tests {
             let _ = std::fs::remove_file(file);
         }
         std::fs::create_dir(&archive).unwrap();
-        assert!(store.archive_pending_captures().is_err());
+        assert!(store.archive_pending_captures(None).is_err());
         std::fs::remove_dir(&archive).unwrap();
     }
 
@@ -54483,6 +54575,134 @@ mod terminal_capture_tests {
         finish(&store);
         assert_eq!(archived_of_version(&store, 2), 1);
         assert!(!prune_keeps_10(&store));
+    }
+
+    /// #4520: with every capture finished, an archive replaced by an older
+    /// backup while the store is open is still found, and gets what it lacks.
+    #[test]
+    fn waiting_for_captures_with_none_queued_notices_a_restored_archive() {
+        let d = dir("await-restored");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        let backup = back_up_archive(&store, &d);
+        store.export(&[&vars(1, 2)]).unwrap();
+        finish(&store);
+        restore_archive(&path, &backup);
+        assert_eq!(archived_of_version(&store, 2), 0);
+
+        store.archive_pending_captures(None).unwrap();
+        assert_eq!(archived_of_version(&store, 2), 1);
+    }
+
+    /// #4520: likewise a missing archive, which must not be created empty.
+    #[test]
+    fn waiting_for_captures_with_none_queued_notices_a_missing_archive() {
+        let d = dir("await-missing");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        let archive = store.archive_path.clone().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        let error = store.archive_pending_captures(None).unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert!(!archive.exists());
+    }
+
+    /// #4520: after an epoch reset, a hold for chosen instances captures the
+    /// finished one among them first, however many unfinished ones wait. An
+    /// ordinary hold is filled by those.
+    #[test]
+    fn a_backlog_does_not_delay_the_captures_a_snapshot_waits_for() {
+        let d = dir("await-backlog");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        let backlog: Vec<Event> = (1000..1300).flat_map(completes).collect();
+        store.export(&backlog.iter().collect::<Vec<_>>()).unwrap();
+        let current = || {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM terminal_capture WHERE key = 10 AND stage = ?1 \
+                 AND epoch = (SELECT v FROM meta WHERE k = 'terminal_capture_epoch')",
+                [TERMINAL_CAPTURE_DONE],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        hold(&store);
+        assert_eq!(current(), 0);
+        for _ in 0..4 {
+            store.run_capture_holds(1, Some(&[10])).unwrap();
+        }
+        assert_eq!(current(), 1);
+        let waiting = {
+            let conn = store.conn.lock().unwrap();
+            super::count_pending_captures(&conn, usize::MAX).unwrap()
+        };
+        assert!(waiting > 200, "the others keep waiting: {waiting}");
+    }
+
+    /// #4520: the walk over the queue reads it in pages no larger than a hold,
+    /// through the indexes, covers every capture that waited, also after the
+    /// epoch changes, and leaves out the ones queued after it began.
+    #[test]
+    fn the_walk_over_pending_captures_is_paged_and_ends() {
+        let limit = super::TERMINAL_CAPTURE_HOLD_INSTANCES;
+        let d = dir("await-pages");
+        let _no_auto = NoAutoHolds::new();
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        let export = |keys: std::ops::Range<u64>| {
+            let events: Vec<Event> = keys.flat_map(completes).collect();
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        };
+        let walk_on = |walk: &mut super::PendingCaptureWalk| {
+            let page = walk.page(&store.conn.lock().unwrap()).unwrap();
+            assert!(page.len() <= limit, "{}", page.len());
+            if !page.is_empty() {
+                store.run_capture_holds(1, Some(&page)).unwrap();
+            }
+            !page.is_empty()
+        };
+        let pending = || {
+            let conn = store.conn.lock().unwrap();
+            super::count_pending_captures(&conn, usize::MAX).unwrap()
+        };
+        export(1..301);
+        let begin = || super::PendingCaptureWalk::new(&store.conn.lock().unwrap());
+        let mut walk = begin().unwrap().unwrap();
+        assert!(walk_on(&mut walk));
+        // Queued later, and then everything is stale half way.
+        export(1000..1100);
+        assert!(walk_on(&mut walk));
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        let mut steps = 0;
+        while walk_on(&mut walk) {
+            steps += 1;
+            assert!(steps < 50, "does not end");
+        }
+        assert_eq!(pending(), 100, "exactly the later ones are left");
+        for key in [1, 150, 300] {
+            assert_eq!(stage(&store, key), Some(TERMINAL_CAPTURE_DONE), "{key}");
+        }
+    }
+
+    /// #4520: a bounded wait fails when its time is up, and only if something
+    /// is still missing.
+    #[test]
+    fn waiting_for_pending_captures_ends_when_its_time_is_up() {
+        let d = dir("await-timeout");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        let none = Some(std::time::Duration::ZERO);
+        let error = store.archive_pending_captures(none).unwrap_err();
+        assert!(error.to_string().contains("time is up"), "{error}");
+        assert_eq!(archived_parent(&store), 0);
+        store.archive_pending_captures(None).unwrap();
+        store.archive_pending_captures(none).unwrap();
     }
 
     /// #4507: a capture does not go on from progress whose rows the restored

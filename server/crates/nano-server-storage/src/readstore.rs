@@ -3205,13 +3205,18 @@ impl ReadModel {
     }
 
     /// [`ReadStore::archive_pending_captures`] of every owned partition
-    /// (#4520). On an error the caller must not write a journal snapshot.
-    /// Blocking file I/O: call it on the blocking pool.
-    pub fn archive_pending_captures(&self) -> std::io::Result<()> {
+    /// (#4520), all together `within` that time if there is one. On an error
+    /// the caller must not write a journal snapshot. Blocking file I/O: call it
+    /// on the blocking pool.
+    pub fn archive_pending_captures(
+        &self,
+        within: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        let started = std::time::Instant::now();
         let topo = self.topo();
         for &idx in topo.slot_by_partition.values() {
             topo.shards[idx]
-                .archive_pending_captures()
+                .archive_pending_captures(within.map(|w| w.saturating_sub(started.elapsed())))
                 .map_err(std::io::Error::other)?;
         }
         Ok(())

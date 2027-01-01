@@ -14,14 +14,24 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::readstore::ReadModel;
 use crate::seglog::{self, SegShared};
+use crate::varstore::VarStore;
+
+/// How long [`archive_before_capture`] may take. What it archived stays when the
+/// time is up, so the next tick goes on from there.
+const BEFORE_CAPTURE: Duration = Duration::from_secs(300);
+
+/// How long [`write_snapshot`] may wait for the archive. Its caller holds the
+/// checkpoint permit, which a Raft snapshot adoption needs.
+const UNDER_PERMIT: Duration = Duration::from_secs(10);
 
 /// Waits until the terminal archives have every completed instance the read
-/// model has now.
-fn archive_completed(store: &ReadModel) -> io::Result<()> {
-    store.archive_pending_captures().map_err(|e| {
+/// model has now, at most `within`.
+fn archive_completed(store: &ReadModel, within: Duration) -> io::Result<()> {
+    store.archive_pending_captures(Some(within)).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("archiving the completed instances it leaves out failed: {e}"),
@@ -34,20 +44,51 @@ fn archive_completed(store: &ReadModel) -> io::Result<()> {
 /// blocking pool. An error is the reason to skip this snapshot.
 pub(crate) async fn archive_before_capture(store: &Arc<ReadModel>) -> Result<(), String> {
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || archive_completed(&store))
+    tokio::task::spawn_blocking(move || archive_completed(&store, BEFORE_CAPTURE))
         .await
         .unwrap_or_else(|e| Err(io::Error::other(e)))
         .map_err(|e| format!("journal snapshot skipped: {e}"))
 }
 
 /// Runs `write`, which publishes a snapshot captured before this call, once the
-/// archives have the instances it may lack.
+/// archives have the instances it may lack. If they do not within
+/// [`UNDER_PERMIT`], it is an error and nothing is written.
 pub(crate) fn write_snapshot(
     store: &ReadModel,
     write: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    archive_completed(store)?;
+    write_snapshot_within(store, UNDER_PERMIT, write)
+}
+
+fn write_snapshot_within(
+    store: &ReadModel,
+    within: Duration,
+    write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    archive_completed(store, within)?;
     write()
+}
+
+/// Truncates the variable store's WAL `every` so often, for ever. SQLite's
+/// auto-checkpoint never shrinks the file, and spills write to it all the time,
+/// so this is a task of its own: a snapshot that fails or waits must not stop
+/// it (#4520). An error, such as `SQLITE_BUSY` from a concurrent reader, is
+/// harmless: the next round tries again.
+pub(crate) async fn truncate_variable_wal(vars: Arc<VarStore>, every: Duration) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick.
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let vars = Arc::clone(&vars);
+        let truncated = tokio::task::spawn_blocking(move || vars.checkpoint_wal()).await;
+        match truncated {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("var-store WAL checkpoint(TRUNCATE) skipped: {e}"),
+            Err(e) => tracing::error!("var-store WAL checkpoint task panicked: {e}"),
+        }
+    }
 }
 
 /// Compacts a single-partition journal up to `bound`, but never past what the
@@ -147,6 +188,10 @@ mod tests {
         std::fs::remove_dir(&archive).unwrap();
         std::fs::rename(&aside, &archive).unwrap();
 
+        // Nor when the archive takes too long: the permit is given back.
+        let late = write_snapshot_within(&store, Duration::ZERO, || panic!("written too early"));
+        assert!(late.unwrap_err().to_string().contains("time is up"));
+
         archive_before_capture(&store).await.unwrap();
         write_snapshot(&store, || Ok(())).unwrap();
 
@@ -163,6 +208,29 @@ mod tests {
         let route = seglog::TailRoute::Local;
         seglog::catch_up_shard(&rebuilt, end, &[], Some(engine.state()), route).unwrap();
         assert!(rebuilt.process_instance(key).is_some(), "history lost");
+    }
+
+    /// #4520: the variable store's WAL is truncated with no snapshot loop
+    /// running at all, so a loop that waits or fails cannot let it grow.
+    #[tokio::test]
+    async fn the_variable_wal_is_truncated_without_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vars.sqlite");
+        let vars = Arc::new(VarStore::open(Some(&path)).unwrap());
+        let wal = || std::fs::metadata(dir.path().join("vars.sqlite-wal")).map_or(0, |m| m.len());
+        let values = std::collections::BTreeMap::new();
+        vars.put_current(0, 1, &values).unwrap();
+        assert!(wal() > 0);
+        let task = tokio::spawn(truncate_variable_wal(
+            Arc::clone(&vars),
+            Duration::from_millis(5),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while wal() > 0 {
+            assert!(std::time::Instant::now() < deadline, "never truncated");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task.abort();
     }
 
     /// One shard that cannot be synced keeps the journal for every partition.
