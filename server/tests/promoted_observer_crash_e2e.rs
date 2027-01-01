@@ -39,6 +39,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "support/log_end.rs"]
+mod log_end;
 #[path = "support/ports.rs"]
 mod ports;
 mod server_guard;
@@ -52,6 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::server_command;
+use log_end::log_end_after_a_write;
 use ports::reserve_node_ports;
 use server_guard::ServerGuard;
 
@@ -396,13 +399,21 @@ fn agreed_leaders(
 }
 
 /// Waits until every running member other than each partition's leader has
-/// APPLIED it through the leader's current log index (a promotion seeds from
-/// the applied replica engine).
+/// APPLIED it through every write the leader has acknowledged (a promotion seeds
+/// from the applied replica engine). Makes uncounted creates, so `demo` must be
+/// deployed.
 fn wait_caught_up(c: &Cluster, leaders: &[usize], step: &str) {
     let targets: Vec<i64> = leaders
         .iter()
         .enumerate()
-        .map(|(p, &l)| raft_views(c.port(l)).expect("leader view")[p].last_log)
+        .map(|(p, &l)| {
+            log_end_after_a_write(
+                || raft_views(c.port(l)).map(|v| v[p].last_log),
+                || {
+                    try_create(c.port(l));
+                },
+            )
+        })
         .collect();
     wait_for(
         &format!("{step}: every member to apply through {targets:?}"),
