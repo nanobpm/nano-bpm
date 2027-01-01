@@ -26,24 +26,13 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /**
  * The findings `urban check` reports for a spec's text, as it words them.
  *
- * The rules are urban's own (ADR 0059: one validator, no second copy). urban
- * only exports them through `@nanobpm/urban/toolkit`, which pulls in Node code,
- * so these two browser-safe modules are imported by file path. That skips the
- * package's `exports`, which is why package.json pins an exact urban version.
- * Loaded on demand: they carry the OpenAPI meta-schemas.
+ * The rules and their wording are urban's own (ADR 0059: one validator, no
+ * second copy), taken from its browser-safe `@nanobpm/urban/openapi` entry.
+ * Loaded on demand: it carries the OpenAPI meta-schemas.
  */
 async function specFindings(text: string): Promise<string[]> {
-  const [{ parseSpec }, { specIssues }] = await Promise.all([
-    import("../../node_modules/@nanobpm/urban/dist/openapi/spec.js"),
-    import("../../node_modules/@nanobpm/urban/dist/openapi/validate.js"),
-  ]);
-  let doc: ReturnType<typeof parseSpec>;
-  try {
-    doc = parseSpec(text);
-  } catch (e) {
-    return [`unreadable OpenAPI spec: ${errorText(e)}`];
-  }
-  return specIssues(doc).map((i) => `${i.message} [${i.rule}]`);
+  const openapi = await import("@nanobpm/urban/openapi");
+  return openapi.specFindings(text);
 }
 
 /**
