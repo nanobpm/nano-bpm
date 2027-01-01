@@ -262,6 +262,36 @@ impl Request {
         self.snapshot.as_ref().ok_or(HistoryError::Rebuilding)
     }
 
+    /// The newest batch this request sees.
+    pub(crate) fn committed_seq(&self) -> Result<u64, HistoryError> {
+        Ok(self.snapshot()?.committed_seq)
+    }
+
+    /// The segments that took a batch after batch `seq`, newest first.
+    pub(crate) fn segments_since(&self, seq: u64) -> Result<Vec<u64>, HistoryError> {
+        let segments = self.snapshot()?.segments.iter().rev();
+        Ok(segments
+            .filter(|(s, _)| s.last_seq > seq)
+            .map(|(s, _)| s.id)
+            .collect())
+    }
+
+    /// Runs `read` on segment `id`. `main.<table>` is all the file holds there,
+    /// void copies too, with its indexes.
+    pub(crate) fn on_segment<T>(
+        &self,
+        id: u64,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let snapshot = self.snapshot()?;
+        let (segment, _) = snapshot
+            .segments
+            .iter()
+            .find(|(s, _)| s.id == id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        read(&self.source(segment)?.conn)
+    }
+
     /// Calls `each` with the hot store and then, newest first, with every
     /// segment that may hold a match, and with `resource` as it is named there.
     /// `skip` is asked right before a segment is opened. Opening one is paid

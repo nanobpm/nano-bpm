@@ -32,6 +32,13 @@ pub(crate) use narrow_response;
 /// the caller to narrow it, never a silent full-table load.
 const CANDIDATE_BUDGET: usize = 100_000;
 
+/// The rows a restricted correlated search may read in its second attempt
+/// (#4692), over every shard and both of its plans, and the SQLite work for as
+/// many. It has room for the rows of removed instances, which are not charged
+/// against [`CANDIDATE_BUDGET`], and still ends: the attempt holds a scan permit
+/// even after its request is cancelled.
+const SCAN_WORK: usize = 10 * CANDIDATE_BUDGET;
+
 /// The equality-pushable part of a message-subscription filter: the
 /// candidate value set each indexed column is pinned to (`None` = unpinned).
 /// The in-memory matcher still runs over the narrowed rows, so this only
@@ -1121,7 +1128,7 @@ impl ServerImpl {
             ReadScope::Only(ids) => Some(ids.iter().cloned().collect()),
         };
         let mut read =
-            self.correlated_page(filter, &sort, page_request, visible_ids.as_deref(), false);
+            self.correlated_page(filter, &sort, page_request, visible_ids.as_deref(), None);
         // Rows kept on another partition than their instance outlive it, and
         // may have spent the budget, before the page was full or while its
         // total was counted: read again under scan admission, charging only
@@ -1140,7 +1147,7 @@ impl ServerImpl {
                     &sort,
                     body.as_ref().and_then(|q| q.page.as_ref()),
                     visible_ids.as_deref(),
-                    true,
+                    Some(&mut Allowance::for_rows(SCAN_WORK)),
                 )
             })
             .await?;
@@ -1462,9 +1469,13 @@ struct CorrWalk<'a> {
     /// row). Applied in SQL, so hidden rows are never read or charged.
     visible: Option<&'a [String]>,
     /// Charge only the rows the search can answer with against `budget`, not
-    /// those whose instance is gone (#4692). Rows read are then unbounded:
-    /// only under scan admission ([`super::scan_blocking`]).
+    /// those whose instance is gone (#4692). Every row read is then charged to
+    /// the allowance of the walk: only under scan admission
+    /// ([`super::scan_blocking`]).
     scan: bool,
+    /// Read in the order of the stored rows instead of `order`, which then reads
+    /// no group of equal keys whole ([`layer::correlations_by_row`]).
+    by_row: bool,
 }
 
 /// What a walk found on one shard.
@@ -1615,15 +1626,17 @@ impl ServerImpl {
     /// `None`: every process). The restriction is part of every SQL read, so
     /// hidden rows are never loaded and never count against the candidate or
     /// group budget. `scan` ([`CorrWalk::scan`]) is the restricted caller's
-    /// second attempt.
+    /// second attempt and all it may read.
     fn correlated_page(
         &self,
         filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
         sort: &[query::SortKey],
         page_request: Option<&models::SearchQueryPageRequest>,
         visible: Option<&[String]>,
-        scan: bool,
+        mut scan: Option<&mut Allowance>,
     ) -> Result<CorrPage, CorrPageError> {
+        // One snapshot for both plans, off the indexed readers.
+        let _snapshot = scan.is_some().then(|| self.store.pin_scan());
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
@@ -1637,7 +1650,7 @@ impl ServerImpl {
         if let Some(walk_order) = correlated_walk_order(sort)
             .filter(|(order, _)| walk_admitted(*order, &pushed, visible.is_some()))
         {
-            let limits = (CANDIDATE_BUDGET, visible, scan);
+            let limits = (CANDIDATE_BUDGET, visible, scan.as_deref_mut());
             match self.correlated_page_walked(
                 filter,
                 &pushed,
@@ -1648,12 +1661,18 @@ impl ServerImpl {
             ) {
                 // The walk reads a tie group whole, so one gone instance can
                 // fail it; the scan below reads past that group.
-                Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if scan => {}
+                Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if scan.is_some() => {}
                 page => return page,
             }
         }
-        if scan {
-            return self.correlated_page_scanned(filter, &pushed, sort, page_request, visible);
+        if let Some(work) = scan {
+            return self.correlated_page_scanned(
+                filter,
+                &pushed,
+                sort,
+                page_request,
+                (visible, work),
+            );
         }
         self.correlated_page_in_memory(filter, &pushed, sort, page_request, visible)
     }
@@ -1666,10 +1685,9 @@ impl ServerImpl {
         pushed: &Pushed,
         sort: &[query::SortKey],
         page: Option<&models::SearchQueryPageRequest>,
-        visible: Option<&[String]>,
+        (visible, work): (Option<&[String]>, &mut Allowance),
     ) -> Result<CorrPage, CorrPageError> {
         let mut matched = Vec::new();
-        let mut split = Allowance::unlimited();
         if let Some(predicates) = pushed.predicates("subscriptionKey", true) {
             let walk = CorrWalk {
                 filter,
@@ -1680,15 +1698,11 @@ impl ServerImpl {
                 budget: CANDIDATE_BUDGET,
                 visible,
                 scan: true,
+                by_row: true,
             };
             for (_, shard) in self.store.shards() {
-                let out = self.walk_correlations(
-                    &shard,
-                    &walk,
-                    None,
-                    (usize::MAX, usize::MAX),
-                    &mut split,
-                )?;
+                let out =
+                    self.walk_correlations(&shard, &walk, None, (usize::MAX, usize::MAX), work)?;
                 matched.extend(out.kept);
             }
         }
@@ -1755,16 +1769,29 @@ impl ServerImpl {
                 chunk.min(reach.saturating_sub(charged))
             };
             let read = shard.with_read_conn(|c| {
-                layer::correlations_in_order_visible(
-                    c,
-                    walk.predicates,
-                    (walk.order, walk.descending, walk.backwards),
-                    pos.as_ref(),
-                    (n, walk.budget),
-                    walk.visible,
-                    split,
-                )
+                let from = pos.as_ref();
+                let rows = if walk.by_row {
+                    layer::correlations_by_row(c, walk.predicates, from, n, walk.visible, split)?
+                } else {
+                    layer::correlations_in_order_visible(
+                        c,
+                        walk.predicates,
+                        (walk.order, walk.descending, walk.backwards),
+                        from,
+                        (n, walk.budget),
+                        walk.visible,
+                        split,
+                    )?
+                };
+                if walk.scan && !shard.is_split() {
+                    split.charge_rows(rows.len())?;
+                }
+                Ok(rows)
             });
+            #[cfg(test)]
+            super::agent_wait::interleave::reach(
+                super::agent_wait::interleave::Point::CorrelationsRead,
+            );
             let mut rows = match read.map_err(narrow) {
                 // Nothing is left to count with: the total is a lower bound.
                 Err(NarrowFilter::Budget(_)) if split.is_spent() && out.kept.len() >= keep => {
@@ -1873,9 +1900,10 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        (budget, visible, scan): (usize, Option<&[String]>, bool),
+        (budget, visible, work): (usize, Option<&[String]>, Option<&mut Allowance>),
     ) -> Result<CorrPage, CorrPageError> {
         let _snapshot = self.store.pin();
+        let scan = work.is_some();
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let pinned = match window {
             PageWindow::Forward { after, .. } => after,
@@ -1935,13 +1963,11 @@ impl ServerImpl {
             budget,
             visible,
             scan,
+            by_row: false,
         };
         // One allowance for all the split stores; the page is paid first.
-        let mut split = if scan {
-            Allowance::unlimited()
-        } else {
-            Allowance::for_files(budget.saturating_add(1))
-        };
+        let mut own = Allowance::for_files(budget.saturating_add(1));
+        let split = work.unwrap_or(&mut own);
         let page_first = shards.iter().any(|s| s.is_split());
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
@@ -1988,7 +2014,7 @@ impl ServerImpl {
                 &walk(backwards),
                 from.clone(),
                 (keep, count_upto),
-                &mut split,
+                split,
             )?;
             if counts {
                 total = total.saturating_add(out.counted);
@@ -2006,7 +2032,7 @@ impl ServerImpl {
                     &walk(false),
                     None,
                     (0, budget.saturating_add(1)),
-                    &mut split,
+                    split,
                 )?;
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
@@ -3023,7 +3049,7 @@ mod tests {
                                 &sort,
                                 (order, desc),
                                 page.as_ref(),
-                                (CANDIDATE_BUDGET, None, false),
+                                (CANDIDATE_BUDGET, None, None),
                             )
                             .ok()
                             .expect("walked page");
@@ -3105,7 +3131,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (CANDIDATE_BUDGET, None, false),
+                (CANDIDATE_BUDGET, None, None),
             );
             let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p), None);
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
@@ -3135,7 +3161,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (budget, None, false),
+                (budget, None, None),
             )
         };
         let exact = page(None, &pushed, 90).ok().expect("exact budget");
@@ -3169,7 +3195,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (89, None, false),
+                (89, None, None),
             )
             .ok()
             .expect("bounded");
@@ -3254,7 +3280,7 @@ mod tests {
                             &sort,
                             (order, desc),
                             Some(&page),
-                            (CANDIDATE_BUDGET, None, false),
+                            (CANDIDATE_BUDGET, None, None),
                         )
                         .ok()
                         .expect("walked page");
@@ -3327,7 +3353,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (400, None, false),
+                (400, None, None),
             )
         };
         let in_budget = (0..400).filter(|i| i % 37 == 0).count();
@@ -3915,5 +3941,165 @@ mod tests {
             .unwrap_err();
         assert!(!format!("{p:?}").contains(secret));
         assert!(!format!("{p:?}").contains("InvalidQuery"));
+    }
+
+    /// Two split partitions in `dir`: the second has `instances` completed
+    /// instances, each of which consumed a message of the first.
+    fn split_correlations(dir: &std::path::Path, instances: u64) -> ServerImpl {
+        use nanobpmn_engine_core::{Event, MessageSubscriptionKind, compose_key};
+        std::fs::create_dir_all(dir).expect("dir");
+        let store = |pid| {
+            std::sync::Arc::new(super::super::agent_wait::agent_layer_tests::split_store(
+                dir, pid,
+            ))
+        };
+        let (messages, owner) = (store(1), store(2));
+        for i in 0..instances {
+            let instance_key = compose_key(2, 10 + i);
+            let message_key = compose_key(1, 5_000 + i);
+            let subscription_key = compose_key(1, 9_000 + i);
+            let waits = Event::MessageSubscriptionCreated {
+                subscription_key,
+                instance_key,
+                element_instance_key: instance_key,
+                element_id: "e".into(),
+                message_name: "m".into(),
+                correlation_key: "c".into(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            };
+            let sent = Event::RemoteMessageCorrelation {
+                subscription_key,
+                message_key,
+                instance_key,
+                element_instance_key: instance_key,
+                element_id: "e".into(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                variables: Default::default(),
+                delivery_key: 0,
+                ack_partition: None,
+            };
+            messages.export(&[&waits, &sent]).expect("export");
+            let created = Event::ProcessInstanceCreated {
+                instance_key,
+                process_id: "p".into(),
+                variables: Default::default(),
+                created_at: 1,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 42,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            };
+            let completed = Event::ProcessInstanceCompleted { instance_key };
+            owner.export(&[&created, &completed]).expect("export");
+        }
+        let rows = messages
+            .unattributed_correlations(None, 1_000)
+            .expect("rows");
+        assert_eq!(rows.len() as u64, instances);
+        let definition = readstore::CorrelationDefinition {
+            process_id: "p".into(),
+            key: 42,
+            version: 1,
+        };
+        let rows: Vec<_> = rows.iter().map(|r| (*r, definition.clone())).collect();
+        messages.attribute_correlations(&rows).expect("attributed");
+        ServerImpl {
+            store: std::sync::Arc::new(readstore::ReadModel::from_shards(vec![
+                (1, messages),
+                (2, owner),
+            ])),
+            ..ServerImpl::default()
+        }
+    }
+
+    fn sorted(field: &str) -> Vec<query::SortKey> {
+        vec![query::SortKey {
+            field: field.to_string(),
+            descending: false,
+        }]
+    }
+
+    /// #4692: the second attempt of a restricted search reads the correlations
+    /// and their instances in one snapshot, in both of its plans.
+    #[test]
+    fn a_removal_during_the_second_attempt_drops_no_row_of_a_split_store() {
+        use super::super::agent_wait::interleave::{self, Point};
+        let visible = ["p".to_string()];
+        for field in ["messageKey", "elementId"] {
+            let dir =
+                std::env::temp_dir().join(format!("nano-4692-pin-{field}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = split_correlations(&dir, 1);
+            let search = || {
+                let mut work = Allowance::for_rows(1_000);
+                server
+                    .correlated_page(None, &sorted(field), None, Some(&visible), Some(&mut work))
+                    .ok()
+                    .expect("a page")
+                    .items
+                    .len()
+            };
+            let owner = server.store.shard_for_partition(2).expect("a shard");
+            let removed = nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted {
+                instance_key: nanobpmn_engine_core::compose_key(2, 10),
+            };
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&reached);
+            let found = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead && !seen.replace(true) {
+                        owner.export(&[&removed]).expect("removed");
+                    }
+                },
+                search,
+            );
+            assert!(reached.get(), "{field}");
+            assert_eq!(found, 1, "{field}");
+            assert_eq!(search(), 0, "{field}: removed for the next search");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692: the plans of the second attempt share one finite allowance, over
+    /// split stores and others.
+    #[test]
+    fn the_second_attempt_of_a_restricted_search_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("nano-4692-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let split = split_correlations(&dir, 20);
+        let one = ServerImpl::default();
+        seed_correlations(&one);
+        let visible = ["p".to_string(), "proc0".to_string()];
+        for server in [&split, &one] {
+            for field in ["messageKey", "elementId"] {
+                let search = |rows| {
+                    let mut work = Allowance::for_rows(rows);
+                    let page = server.correlated_page(
+                        None,
+                        &sorted(field),
+                        None,
+                        Some(&visible),
+                        Some(&mut work),
+                    );
+                    (page, work)
+                };
+                let (page, left) = search(10_000);
+                assert!(!page.ok().expect("a page").items.is_empty(), "{field}");
+                assert!(left.rows() < 10_000, "{field}: the work is charged");
+                let (page, left) = search(5);
+                assert!(
+                    matches!(page, Err(CorrPageError::Narrow(NarrowFilter::Budget(5)))),
+                    "{field}"
+                );
+                assert!(left.is_spent(), "{field}");
+            }
+        }
+        drop(split);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

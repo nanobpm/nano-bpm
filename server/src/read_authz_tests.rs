@@ -2368,6 +2368,41 @@ async fn correlations_of_removed_instances_never_exhaust_a_restricted_search() {
     }
 }
 
+/// #4692: as above when all the removed instances consumed one message, so
+/// that their rows are one group of equal keys.
+#[tokio::test]
+async fn one_message_of_many_removed_instances_never_fails_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_correlations_of(&f, 3, 0, f.instances["pa"]);
+    hide(
+        &f,
+        HIDDEN_ROWS,
+        "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+         instance_key, element_instance_key, element_id, message_name, correlation_key, \
+         correlation_time_ms, partition_id, process_definition_id, process_definition_key, \
+         process_definition_version) \
+         SELECT 1, i + 7000000, ?1 + i, 1, 'work', 'm', 'k', 0, 1, 'pa', 1, 1 FROM n",
+        4_000_000_000,
+    );
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for body in [
+        serde_json::json!({}),
+        sorted_by("messageKey"),
+        sorted_by("messageName"),
+        sorted_by("processInstanceKey"),
+    ] {
+        let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(total(&page), 3, "{body}");
+    }
+}
+
 /// R9309 (#4136): a restricted walk pages across several SQL chunks with
 /// hidden rows interleaved, page-for-page as the unrestricted caller pages
 /// the visible rows alone.

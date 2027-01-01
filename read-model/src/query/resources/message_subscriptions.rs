@@ -1209,6 +1209,75 @@ pub fn correlations_in_order_visible(
     )
 }
 
+/// At most `limit` correlations matching `predicates` after the row at `from`,
+/// in the stored order of the primary key `(message_key, subscription_key)`:
+/// both signed, so no order a search returns. Unlike
+/// [`correlations_in_order_visible`] it reads no group of equal keys whole, so
+/// one message may have any number of rows (#4692). `visible` and `split` are
+/// as there.
+pub fn correlations_by_row(
+    conn: &Connection,
+    predicates: &[Predicate],
+    from: Option<&CorrelationPos>,
+    limit: usize,
+    visible: Option<&[String]>,
+    split: &mut Allowance,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let reserved = 1usize.saturating_add(usize::from(visible.is_some()));
+    let mut where_ = bounded_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates, reserved)?;
+    if let Some(p) = where_.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "correlation reads by row push every predicate into SQL",
+        });
+    }
+    let mut stores = Stores::Each;
+    if let Some(ids) = visible {
+        where_.clauses.push(CORRELATION_VISIBLE_SQL.to_owned());
+        where_.params.push(visible_param(ids)?);
+        stores = Stores::AsOne;
+    }
+    if let Some(p) = from {
+        // Not bound: a filter list may have taken every parameter but these.
+        where_.clauses.push(format!(
+            "(message_key, subscription_key) > ({}, {})",
+            p.message_key as i64, p.subscription_key as i64
+        ));
+    }
+    let where_sql = if where_.clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", where_.clauses.join(" AND "))
+    };
+    let mut params = where_.params;
+    params.push(Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let key =
+        |r: &CorrelatedMessageSubscriptionRow| (r.message_key as i64, r.subscription_key as i64);
+    first_of_all_stores(
+        conn,
+        stores,
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        predicates,
+        ("message_key", false, limit),
+        |_| None,
+        |a, b| key(a).cmp(&key(b)),
+        |conn, table, cost| {
+            let sql = format!(
+                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {table}{where_sql} \
+                 ORDER BY message_key, subscription_key LIMIT ?"
+            );
+            read_rows(
+                conn,
+                &sql,
+                &params,
+                map_correlated_message_subscription,
+                cost,
+            )
+        },
+        split,
+    )
+}
+
 /// The order SQLite gives two values of one column, engine keys unsigned.
 fn value_cmp(a: &Value, b: &Value, is_key: bool) -> std::cmp::Ordering {
     let rank = |v: &Value| match v {

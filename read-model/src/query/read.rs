@@ -83,15 +83,6 @@ impl Allowance {
         Self::for_rows(rows.max(100_000))
     }
 
-    /// For a read under scan admission, whose rows are counted elsewhere.
-    pub fn unlimited() -> Self {
-        Self {
-            budget: usize::MAX,
-            rows: usize::MAX,
-            steps: u64::MAX,
-        }
-    }
-
     /// The allowance a request with `opts` starts with.
     pub fn of(opts: ReadOptions) -> Self {
         opts.split.unwrap_or_else(|| Self::for_rows(opts.budget.0))
@@ -102,6 +93,19 @@ impl Allowance {
         let rows = usize::try_from(cost.rows_scanned).unwrap_or(usize::MAX);
         self.rows = self.rows.saturating_sub(rows);
         self.steps = self.steps.saturating_sub(cost.vm_steps);
+    }
+
+    /// Takes off `rows` rows that were read from a store of one table. Running
+    /// out ends it as in [`Self::pay`].
+    pub fn charge_rows(&mut self, rows: usize) -> Result<(), ReadModelError> {
+        if let Some(left) = self.rows.checked_sub(rows).filter(|_| !self.is_spent()) {
+            self.rows = left;
+            return Ok(());
+        }
+        (self.rows, self.steps) = (0, 0);
+        Err(ReadModelError::RowBudgetExceeded {
+            budget: self.budget,
+        })
     }
 
     /// The rows that are left.

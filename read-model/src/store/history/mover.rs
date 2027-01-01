@@ -184,6 +184,63 @@ impl ReadStore {
         })
     }
 
+    /// [`ReadStore::attribute_correlations`] of the rows that are not hot, in
+    /// the segments that may hold them. An unreadable segment holds up no other:
+    /// its rows stay listed.
+    pub(in crate::store) fn attribute_moved_correlations(
+        &self,
+        attributed: &[(
+            crate::store::UnattributedCorrelation,
+            crate::store::CorrelationDefinition,
+        )],
+    ) -> rusqlite::Result<usize> {
+        let Ok((split, _)) = self.split_on() else {
+            return Ok(0);
+        };
+        let mut moved = Vec::new();
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hot = conn.prepare_cached(&format!(
+                "SELECT 1 FROM main.{} WHERE message_key = ?1 AND subscription_key = ?2",
+                codec::CORRELATIONS
+            ))?;
+            for a in attributed {
+                if !hot.exists(params![a.0.message_key as i64, a.0.subscription_key as i64])? {
+                    moved.push(a.clone());
+                }
+            }
+        }
+        if moved.is_empty() {
+            return Ok(0);
+        }
+        // No segment is dropped, archived or copied meanwhile.
+        let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        let segments = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::segments(&conn)?
+        };
+        let mut filled = 0usize;
+        for s in segments {
+            let here: Vec<_> = moved
+                .iter()
+                .filter(|(row, _)| (s.min_key..=s.max_key).contains(&(row.instance_key as i64)))
+                .cloned()
+                .collect();
+            if here.is_empty() {
+                continue;
+            }
+            match split.store.attribute(s.id, &here) {
+                Ok(n) => filled = filled.saturating_add(n),
+                Err(e) => tracing::warn!(
+                    segment = s.id,
+                    error = %e,
+                    "correlations in a history file could not be attributed (#4692)"
+                ),
+            }
+        }
+        Ok(filled)
+    }
+
     /// The commit that moves ownership. Declines when a unit is no longer what
     /// was copied.
     fn release(&self, batch: &Batch) -> Result<bool, HistoryError> {

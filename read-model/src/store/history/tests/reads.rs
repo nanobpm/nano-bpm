@@ -2082,3 +2082,149 @@ fn new_correlations_of_a_split_store_are_listed_for_attribution() {
     }
     assert_eq!(rig.files("segment").len(), 2);
 }
+
+fn consumed(instance: Key, message: Key) -> [Event; 2] {
+    let waits = Event::MessageSubscriptionCreated {
+        subscription_key: compose_key(0, 700),
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "e".into(),
+        message_name: "m".to_string(),
+        correlation_key: "c".to_string(),
+        kind: MessageSubscriptionKind::IntermediateCatch,
+        start_message_key: None,
+        process_id: None,
+    };
+    [waits, remote(instance, message).1]
+}
+
+fn attributed(
+    rows: &[crate::store::UnattributedCorrelation],
+) -> Vec<(
+    crate::store::UnattributedCorrelation,
+    crate::store::CorrelationDefinition,
+)> {
+    let definition = crate::store::CorrelationDefinition {
+        process_id: "p".to_string(),
+        key: 42,
+        version: 1,
+    };
+    rows.iter().map(|r| (*r, definition.clone())).collect()
+}
+
+/// #4692: a correlation that went to a history file without its process gets it
+/// there, so a restricted reader finds it, also after the store is reopened.
+#[test]
+fn a_correlation_moved_before_its_attribution_is_attributed_in_its_file() {
+    let mut rig = narrow();
+    // The first read starts the position, as the background pass does.
+    let mut position = None;
+    let since = |s: &ReadStore, position: &mut Option<_>| {
+        s.unattributed_correlations_since(position, 100).unwrap().0
+    };
+    assert!(since(rig.store(), &mut position).is_empty());
+    for k in [10, 20, 30] {
+        let [waits, correlated] = consumed(k, compose_key(0, 500 + k));
+        rig.push([created(k, None), waits, correlated, completed(k)]);
+    }
+    rig.drain();
+    assert!(
+        rig.store()
+            .unattributed_correlations(None, 100)
+            .unwrap()
+            .is_empty(),
+        "none is hot"
+    );
+    // The new ones are found in the files, and the sweep finds every one.
+    assert_eq!(since(rig.store(), &mut position).len(), 3);
+    assert!(since(rig.store(), &mut position).is_empty());
+    let sweep = |s: &ReadStore| {
+        let (mut at, mut found) = (None, Vec::new());
+        loop {
+            found.extend(s.unattributed_correlations_in_history(&mut at, 1).unwrap());
+            if at.is_none() {
+                return found;
+            }
+        }
+    };
+    let rows = sweep(rig.store());
+    assert_eq!(rows.len(), 3);
+    let visible = |s: &ReadStore| {
+        let ids = ["p".to_string()];
+        let read = |c: &rusqlite::Connection| {
+            crate::query::resources::message_subscriptions::correlations_visible(
+                c,
+                Vec::new(),
+                100,
+                false,
+                Some(&ids),
+            )
+        };
+        let rows = s.with_read_conn(read).unwrap();
+        let recorded = |r: &crate::store::CorrelatedMessageSubscriptionRow| r.definition.is_some();
+        rows.iter().filter(|r| recorded(r)).count()
+    };
+    assert_eq!(visible(rig.store()), 0);
+    let rows = attributed(&rows);
+    assert_eq!(rig.store().attribute_correlations(&rows).unwrap(), 3);
+    assert_eq!(rig.store().attribute_correlations(&rows).unwrap(), 0);
+    assert_eq!(visible(rig.store()), 3);
+    assert!(sweep(rig.store()).is_empty());
+    rig.store = None;
+    rig.open().unwrap();
+    assert_eq!(visible(rig.store()), 3);
+    assert!(sweep(rig.store()).is_empty());
+}
+
+/// #4692: looking for new correlations costs the same however many a split
+/// store keeps.
+#[test]
+fn an_idle_look_for_new_correlations_reads_no_history() {
+    let cost = |correlations: u64| {
+        let mut rig = narrow();
+        for k in [10, 20] {
+            rig.push([created(k, None)]);
+            for i in 0..correlations {
+                rig.push(consumed(k, compose_key(0, 1_000 * k + i)));
+            }
+            rig.push([completed(k)]);
+        }
+        let mut at = None;
+        let read = |at: &mut _| rig_since(rig.store(), at);
+        read(&mut at);
+        rig.drain();
+        let mut sweep = None;
+        loop {
+            let found = rig
+                .store()
+                .unattributed_correlations_in_history(&mut sweep, 1_000)
+                .unwrap();
+            rig.store()
+                .attribute_correlations(&attributed(&found))
+                .unwrap();
+            if sweep.is_none() {
+                break;
+            }
+        }
+        rig_since(rig.store(), &mut at);
+        let steps = || {
+            let mut at = at;
+            let (rows, spent) = crate::query::step_budget::with_step_budget(u64::MAX, || {
+                rig_since(rig.store(), &mut at)
+            });
+            assert_eq!(rows, 0);
+            spent.steps
+        };
+        steps();
+        steps()
+    };
+    let (few, many) = (cost(1), cost(600));
+    assert!(many <= few + 1_000, "{few} steps grew to {many}");
+}
+
+fn rig_since(s: &ReadStore, at: &mut Option<crate::store::FreshCorrelations>) -> usize {
+    s.unattributed_correlations_since(at, 1_000)
+        .unwrap()
+        .0
+        .len()
+}

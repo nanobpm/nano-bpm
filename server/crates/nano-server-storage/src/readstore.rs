@@ -503,6 +503,8 @@ struct AttributionLane {
     fresh: Option<nanobpmn_read_model::FreshCorrelations>,
     waiting: std::collections::VecDeque<UnattributedCorrelation>,
     sweep: Option<(Key, Key)>,
+    /// The sweep of the rows a split store moved to its history.
+    history: Option<nanobpmn_read_model::HistorySweep>,
 }
 
 type AttributionResult<T> = Result<T, nanobpmn_read_model::query::ReadModelError>;
@@ -510,7 +512,7 @@ type AttributionResult<T> = Result<T, nanobpmn_read_model::query::ReadModelError
 impl CorrelationAttribution {
     /// One pass over every store of `models`, each once however many models
     /// share it. An owning partition is looked up in all of them. New rows and
-    /// the sweep each read at most `max_pages` pages of `limit` rows per
+    /// the sweeps each read at most `max_pages` pages of `limit` rows per
     /// store. No lock is held across pages or stores. Returns the rows filled;
     /// an error is logged and that store is continued on the next pass.
     pub fn pass(&mut self, models: &[&ReadModel], limit: usize, max_pages: usize) -> usize {
@@ -531,6 +533,7 @@ impl CorrelationAttribution {
                     fresh: None,
                     waiting: std::collections::VecDeque::new(),
                     sweep: None,
+                    history: None,
                 });
             }
             let Some(lane) = self.lanes.iter_mut().find(|l| known(l)) else {
@@ -604,6 +607,13 @@ impl AttributionLane {
                 page.last().map(UnattributedCorrelation::id)
             };
             if self.sweep.is_none() {
+                break;
+            }
+        }
+        for _ in 0..max_pages {
+            let page = store.unattributed_correlations_in_history(&mut self.history, limit)?;
+            attribute_page(store, models, &page, filled)?;
+            if self.history.is_none() {
                 break;
             }
         }
@@ -4880,6 +4890,91 @@ mod tests {
         // Nothing is left to fill.
         assert_eq!(attribution.pass(&[&model], 1, 8), 0);
         assert_eq!(recorded(), attributed);
+    }
+
+    /// #4692: the pass also fills a row a split store moved to its history
+    /// before its owner projected the consumption.
+    #[test]
+    fn a_correlation_in_the_history_is_attributed_by_the_pass() {
+        use nanobpmn_engine_core::{MessageSubscriptionKind, compose_key};
+
+        use crate::split_history::{LogRange, SplitConfig};
+        let dir = std::env::temp_dir().join(format!("nano-4692-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let split = ReadStore::open_split(
+            &dir.join("1.db"),
+            SplitConfig {
+                partition: 1,
+                ..SplitConfig::default()
+            },
+            LogRange { floor: 0, end: 0 },
+            0,
+            Box::new(|| Some(u64::MAX)),
+        )
+        .unwrap();
+        if split.split_rebuilding().unwrap() {
+            split.finish_split_rebuild().unwrap();
+        }
+        let (msg, owner) = (Arc::new(split), shard());
+        let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
+        let instance = compose_key(1, 100);
+        msg.export(&[
+            &created(instance),
+            &Event::MessageSubscriptionCreated {
+                start_message_key: None,
+                subscription_key: 5,
+                instance_key: instance,
+                element_instance_key: instance + 1,
+                element_id: "e".to_string(),
+                message_name: "m".to_string(),
+                correlation_key: "k".to_string(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
+            },
+            &Event::RemoteMessageCorrelation {
+                subscription_key: 5,
+                message_key: 1,
+                instance_key: instance,
+                element_instance_key: instance + 1,
+                element_id: "e".to_string(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                variables: Default::default(),
+                delivery_key: 0,
+                ack_partition: None,
+            },
+            &Event::ProcessInstanceCompleted {
+                instance_key: instance,
+            },
+        ])
+        .unwrap();
+        while msg.move_completed().unwrap().moved > 0 {}
+        let moved = msg.unattributed_correlations(None, 10).unwrap();
+        assert!(moved.is_empty(), "no longer hot");
+        let mut attribution = CorrelationAttribution::default();
+        assert_eq!(attribution.pass(&[&model], 1, 1), 0);
+        owner
+            .with_read_conn(|c| {
+                c.execute(
+                    "INSERT INTO process_definitions (process_id, key, version, xml) \
+                     VALUES ('p', 21, 3, '')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO message_correlation_definitions \
+                       (message_key, subscription_key, instance_key, process_definition_key) \
+                     VALUES (1, 5, ?1, '21')",
+                    [instance as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // A new start: only the sweep of the history can find it.
+        let mut attribution = CorrelationAttribution::default();
+        assert_eq!(attribution.pass(&[&model], 1, 1), 1);
+        assert_eq!(attribution.pass(&[&model], 1, 1), 0);
+        drop((model, msg));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #4692: rows that stay unresolved do not delay new ones, whatever their
