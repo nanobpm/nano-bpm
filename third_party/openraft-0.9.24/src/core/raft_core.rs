@@ -1346,7 +1346,13 @@ where
                             // caller that triggers faster than a vote is saved would keep a sole voter
                             // from ever leading.
                             tracing::debug!("ExternalCommand: an election is already starting");
-                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
+                        } else if self.engine.state.membership_state.effective().is_voter(&self.id)
+                            // nanobpmn patch (nano-bpm#4673): a node that its latest, uncommitted
+                            // membership removes may still have to lead to commit that membership
+                            // (Raft dissertation, 4.2.2): the voters that remain may lack the entry and
+                            // cannot win against its longer log. It needs their votes, not its own.
+                            || self.engine.state.membership_state.committed().is_voter(&self.id)
+                        {
                             // TODO: reject if it is already a leader?
                             self.engine.elect();
                             tracing::debug!("ExternalCommand: triggered election");

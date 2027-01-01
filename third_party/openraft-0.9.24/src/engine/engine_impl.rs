@@ -253,9 +253,12 @@ where C: RaftTypeConfig
 
     /// Whether this node is a candidate that has not yet counted its own vote.
     ///
-    /// The local grant is always delivered, unless a higher vote ends the candidacy first.
+    /// The local grant is always delivered, unless a higher vote ends the candidacy first. A
+    /// candidate that the membership it campaigns in removes has no vote of its own to wait for.
     pub(crate) fn is_own_vote_pending(&self) -> bool {
-        self.candidate.as_ref().map_or(false, |c| !c.granters().any(|id| id == self.config.id))
+        self.candidate.as_ref().map_or(false, |c| {
+            c.progress().iter().any(|(id, granted)| *id == self.config.id && !*granted)
+        })
     }
 
     pub(crate) fn candidate_ref(&self) -> Option<&Candidate<C, LeaderQuorumSet<C::NodeId>>> {
