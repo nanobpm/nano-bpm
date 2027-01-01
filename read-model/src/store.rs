@@ -4316,7 +4316,8 @@ fn lost_rows(column: &str, running: Option<i64>) -> String {
 
 /// Removes from `schema` the definitions of the consumptions the journal lost
 /// (#4692), by the rules of [`retract_lost_flows`]. Another consumption may get
-/// the same keys, and the first definition recorded for them wins.
+/// the same keys. Rows of unknown position that stay are replaced then
+/// ([`REPLACE_UNVERIFIED_DEFINITION`]).
 fn retract_lost_definitions(
     conn: &Connection,
     schema: &str,
@@ -19889,10 +19890,20 @@ fn repoint_open_wait_element(
     Ok(())
 }
 
+/// How a projected consumption meets a definition recorded for the same keys
+/// (#4692 review). One of a known position is of this consumption, as a
+/// recovery removes those the journal lost, and stays. One of unknown position
+/// may be of a lost consumption whose keys were given out again: it gives way.
+const REPLACE_UNVERIFIED_DEFINITION: &str = "ON CONFLICT(message_key, subscription_key) DO UPDATE SET \
+     instance_key = excluded.instance_key, \
+     process_definition_key = excluded.process_definition_key, \
+     event_position = excluded.event_position \
+     WHERE event_position = 0";
+
 /// Snapshots the definition `instance_key` runs on this shard at the moment it
 /// consumes `message_key` through `subscription_key` (#2045). A no-op when the
-/// instance is not projected here; first write wins, so a replay after a later
-/// migration never re-attributes the correlation.
+/// instance is not projected here; a replay of the same event after a later
+/// migration never re-attributes the correlation ([`REPLACE_UNVERIFIED_DEFINITION`]).
 fn snapshot_correlation_definition(
     tx: &rusqlite::Transaction,
     message_key: Key,
@@ -19901,10 +19912,12 @@ fn snapshot_correlation_definition(
     position: u64,
 ) -> rusqlite::Result<()> {
     tx.cexecute(
-        "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-         instance_key, process_definition_key, event_position) \
-         SELECT ?1, ?2, key, process_definition_key, ?4 FROM process_instances WHERE key = ?3 \
-         ON CONFLICT(message_key, subscription_key) DO NOTHING",
+        &format!(
+            "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+             instance_key, process_definition_key, event_position) \
+             SELECT ?1, ?2, key, process_definition_key, ?4 FROM process_instances WHERE key = ?3 \
+             {REPLACE_UNVERIFIED_DEFINITION}"
+        ),
         params![
             message_key as i64,
             subscription_key as i64,
@@ -19915,6 +19928,24 @@ fn snapshot_correlation_definition(
     Ok(())
 }
 
+/// How a projected correlation meets a row of the same keys, which a reseed
+/// restored from the archive (#4692 review): it replaces the whole row and
+/// leaves it without a definition, as in the archive
+/// ([`archive_correlation_upsert`]). The row keeps its `rowid`, so its order,
+/// and for the same instance its time, as it may be the same event replayed.
+const REPLACE_CORRELATION: &str = "ON CONFLICT(message_key, subscription_key) DO UPDATE SET \
+     instance_key = excluded.instance_key, \
+     element_instance_key = excluded.element_instance_key, \
+     element_id = excluded.element_id, message_name = excluded.message_name, \
+     correlation_key = excluded.correlation_key, \
+     correlation_time_ms = CASE WHEN instance_key = excluded.instance_key \
+         THEN correlation_time_ms ELSE excluded.correlation_time_ms END, \
+     partition_id = excluded.partition_id, business_id = excluded.business_id, \
+     subscription_business_id = excluded.subscription_business_id, \
+     subscription_business_id_captured = excluded.subscription_business_id_captured, \
+     process_definition_id = NULL, process_definition_key = NULL, \
+     process_definition_version = NULL";
+
 /// The single canonical insert of an instance-scoped correlation history row.
 fn insert_correlation_history(
     tx: &rusqlite::Transaction,
@@ -19922,12 +19953,15 @@ fn insert_correlation_history(
     h: CorrelationHistory<'_>,
 ) -> rusqlite::Result<()> {
     tx.cexecute(
-        "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
-         instance_key, element_instance_key, element_id, message_name, correlation_key, \
-         correlation_time_ms, partition_id, business_id, subscription_business_id, \
-         subscription_business_id_captured) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT business_id FROM process_instances WHERE key = ?3), ?10, ?11) \
-         ON CONFLICT(message_key, subscription_key) DO NOTHING",
+        &format!(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id, business_id, subscription_business_id, \
+             subscription_business_id_captured) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+             (SELECT business_id FROM process_instances WHERE key = ?3), ?10, ?11) \
+             {REPLACE_CORRELATION}"
+        ),
         params![
             h.message_key as i64,
             h.subscription_key as i64,
@@ -20735,6 +20769,15 @@ fn project_event(
                 // re-upserting could resurrect reclaimed variables.
                 upsert_variables(tx, *instance_key, *instance_key, variables)?;
             }
+            // A created instance has consumed nothing yet, so a definition of
+            // unknown position is of a lost instance that had its key (#4692
+            // review). The message's partition may ask for it before this
+            // instance's own consumption is projected.
+            tx.cexecute(
+                "DELETE FROM message_correlation_definitions \
+                 WHERE instance_key = ?1 AND event_position = 0",
+                params![*instance_key as i64],
+            )?;
         }
 
         Event::ProcessInstanceCompleted { instance_key } => {
@@ -21372,11 +21415,15 @@ fn project_event(
             ..
         } => {
             tx.cexecute(
-                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
-                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
-                 correlation_time_ms, partition_id, business_id) \
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, (SELECT business_id FROM process_instances WHERE key = ?3)) \
-                 ON CONFLICT(message_key, subscription_key) DO NOTHING",
+                &format!(
+                    "INSERT INTO correlated_message_subscriptions (message_key, \
+                     subscription_key, instance_key, element_instance_key, element_id, \
+                     message_name, correlation_key, correlation_time_ms, partition_id, \
+                     business_id) \
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, \
+                     (SELECT business_id FROM process_instances WHERE key = ?3)) \
+                     {REPLACE_CORRELATION}"
+                ),
                 params![
                     *message_key as i64,
                     message_start_subscription_key(*process_definition_key, message_name) as i64,
@@ -21392,10 +21439,11 @@ fn project_event(
             )?;
             // The instance was just created from this definition (#2045).
             tx.cexecute(
-                "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-                 instance_key, process_definition_key, event_position) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(message_key, subscription_key) DO NOTHING",
+                &format!(
+                    "INSERT INTO message_correlation_definitions (message_key, \
+                     subscription_key, instance_key, process_definition_key, event_position) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) {REPLACE_UNVERIFIED_DEFINITION}"
+                ),
                 params![
                     *message_key as i64,
                     message_start_subscription_key(*process_definition_key, message_name) as i64,
@@ -39298,6 +39346,95 @@ mod element_instance_tests {
         assert_eq!(store.message_correlation_definitions(), kept);
     }
 
+    /// #4692 review: definitions of unknown position (of an older release)
+    /// outlive a recovery, as their instance may have ended with the journal.
+    /// One whose instance was lost must not answer for the consumption that
+    /// gets its keys next, whichever event records it.
+    #[test]
+    fn a_reused_key_does_not_take_a_definition_of_unknown_position() {
+        let other = INST + 1;
+        let created_as = |instance: Key, definition: u64| {
+            let mut event = created();
+            if let Event::ProcessInstanceCreated {
+                instance_key,
+                process_definition_key,
+                ..
+            } = &mut event
+            {
+                *instance_key = instance;
+                *process_definition_key = definition;
+            }
+            event
+        };
+        let caught = |instance: Key| {
+            let mut event = consumed(4001, 9);
+            if let Event::MessageCorrelated { instance_key, .. } = &mut event {
+                *instance_key = instance;
+            }
+            event
+        };
+        let started = |instance: Key| Event::MessageStartEventCorrelated {
+            message_key: 9,
+            subscription_key: 700,
+            instance_key: instance,
+            process_definition_key: 700,
+            process_id: "p2".to_string(),
+            element_id: "s2".to_string(),
+            message_name: "OrderPlaced".to_string(),
+            correlation_key: "A1".to_string(),
+            lock_partition: None,
+        };
+        let start_key = super::message_start_subscription_key(700, "OrderPlaced");
+        for (instance, start) in [(INST, false), (other, false), (INST, true), (other, true)] {
+            let case = format!("same instance: {}, start: {start}", instance == INST);
+            let store = ReadStore::open(None).unwrap();
+            let key = if start { start_key } else { 4001 };
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO message_correlation_definitions VALUES \
+                     (9, ?1, ?2, '600', 0), (8, 3999, 77, '600', 0)",
+                    [key as i64, INST as i64],
+                )
+                .unwrap();
+            store
+                .retract_lost_sequence_flows(&nanobpmn_engine_core::State::default(), 3)
+                .unwrap();
+            assert_eq!(store.message_correlation_definitions().len(), 2, "{case}");
+
+            let event = if start {
+                started(instance)
+            } else {
+                caught(instance)
+            };
+            store.export(&[&created_as(instance, 700)]).unwrap();
+            // The message's partition may ask before the consumption is here.
+            let early = crate::query::resources::message_subscriptions::correlation_definitions(
+                &store.conn.lock().unwrap(),
+                &[(instance, 9, key)],
+            );
+            assert!(early.unwrap().is_empty(), "{case}");
+            store.export(&[&event]).unwrap();
+            let definitions =
+                crate::query::resources::message_subscriptions::correlation_definitions(
+                    &store.conn.lock().unwrap(),
+                    &[(instance, 9, key), (77, 8, 3999)],
+                )
+                .unwrap();
+            assert_eq!(
+                definitions,
+                [
+                    ((9, key), "700".to_string()),
+                    ((8, 3999), "600".to_string())
+                ]
+                .into(),
+                "{case}"
+            );
+        }
+    }
+
     /// #4554 review: the live store is lost and the instance, which ended after
     /// it migrated, runs again. A pending adoption supplies it only after the
     /// archive was replayed, so the later restore must bring the snapshot back.
@@ -40587,6 +40724,47 @@ mod element_instance_tests {
             store.reset_for_reseed().unwrap();
             store.replay_terminal_archive().unwrap();
             assert_eq!(live(), Some(definition("q")), "{case}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692 review: a reseed restores the correlations the journal lost, with
+    /// their recorded process. The consumption that gets their keys next
+    /// replaces them: it must not be read by the process of the lost one.
+    #[test]
+    fn a_reused_key_replaces_a_restored_correlation() {
+        for other_instance in [false, true] {
+            let base = temp_base("4692-restored-reuse");
+            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let mut events = remote_correlation_events(7_000_023, 63);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let rows = store.unattributed_correlations(None, 10).unwrap();
+            store
+                .attribute_correlations(&[(rows[0], definition("p"))])
+                .unwrap();
+            store.reset_for_reseed().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let restored = store.correlated_message_subscriptions();
+            assert_eq!(restored[0].definition, Some(definition("p")));
+
+            let instance = INST + Key::from(other_instance);
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { instance_key, .. }
+                | Event::MessageSubscriptionCreated { instance_key, .. } = e
+                {
+                    *instance_key = instance;
+                }
+            }
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            for rows in [
+                store.correlated_message_subscriptions(),
+                store.archived_correlated_message_subscriptions().unwrap(),
+            ] {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].instance_key, instance);
+                assert_eq!(rows[0].definition, None, "{other_instance}");
+            }
             drop(store);
             let _ = std::fs::remove_dir_all(&base);
         }
