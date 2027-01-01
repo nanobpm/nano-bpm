@@ -1454,12 +1454,15 @@ fn presence_floor_alone_does_not_scale_with_history() {
                 let mut out = Vec::new();
                 for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
                     for (op, v) in [(Op::Gt, 0), (Op::Gte, 0)] {
-                        let spec = QuerySpec {
-                            predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
-                            limit: 50,
-                            ..Default::default()
-                        };
-                        out.push(vm_steps(c, &spec));
+                        // SQLite weighs the page size (#5108).
+                        for limit in [1, 5, 10, 20, 50] {
+                            let spec = QuerySpec {
+                                predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
+                                limit,
+                                ..Default::default()
+                            };
+                            out.push(vm_steps(c, &spec));
+                        }
                     }
                 }
                 Ok(out)
@@ -1486,7 +1489,7 @@ fn end_time_presence_does_not_scale_with_absent_history() {
     store
         .with_read_conn(|c| {
             for table in [&JOBS, &JOBS_COLD] {
-                assert_eq!(variant_count(table, &shape), 2, "the presence floor");
+                assert_eq!(variant_count(table, &shape), 3, "the presence floor");
                 let v = measure_variant(c, table, &shape, HISTORY, 1).unwrap();
                 assert!(v.is_flat(), "{}: {v:?}", table.name);
             }

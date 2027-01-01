@@ -555,14 +555,20 @@ pub(crate) fn restores_formed_watermark(
 /// this node (`me`) must be the sole voter of the recovered membership
 /// (`voters`), and the persisted formed-epoch watermark (`formed_epoch`)
 /// must be the marked `epoch`. Pure, so the decision is unit-tested.
+///
+/// A crash during an operator hand-back (#4673) leaves the joint membership
+/// of this node and the one returning voter, or that voter alone. Both are
+/// resumed: neither lets this node commit on its own, and the hand-back is
+/// finished, and the marker retired, from there. `to_observer`: another voter
+/// is a configured observer, which no hand-back produces.
 pub(crate) fn verify_recovered_lineage(
-    me: u64,
-    p: u64,
-    epoch: u64,
+    (me, p, epoch): (u64, u64, u64),
     voters: &[u64],
+    to_observer: bool,
     formed_epoch: Option<u64>,
 ) -> Result<(), String> {
-    if voters != [me] {
+    let others = voters.iter().filter(|v| **v != me).count();
+    if voters.is_empty() || others > 1 || to_observer {
         return Err(format!(
             "the observer promotion marker makes node {me} the sole voter of partition {p} \
              (epoch {epoch}), but its recovered Raft log has voters {voters:?}; refusing to \
@@ -872,12 +878,21 @@ mod tests {
 
     #[test]
     fn a_recovered_lineage_must_match_the_marker() {
-        assert_eq!(verify_recovered_lineage(3, 0, 7, &[3], Some(7)), Ok(()));
-        assert!(verify_recovered_lineage(3, 0, 7, &[], Some(7)).is_err());
-        assert!(verify_recovered_lineage(3, 0, 7, &[0, 3], Some(7)).is_err());
-        assert!(verify_recovered_lineage(3, 0, 7, &[0], Some(7)).is_err());
-        assert!(verify_recovered_lineage(3, 0, 7, &[3], Some(8)).is_err());
-        assert!(verify_recovered_lineage(3, 0, 7, &[3], None).is_err());
+        let verify = |voters: &[u64], to_observer, formed| {
+            verify_recovered_lineage((3, 0, 7), voters, to_observer, formed)
+        };
+        assert_eq!(verify(&[3], false, Some(7)), Ok(()));
+        // A hand-back cut short: joint, or only its commit missing (#4673).
+        assert_eq!(verify(&[0, 3], false, Some(7)), Ok(()));
+        assert_eq!(verify(&[0], false, Some(7)), Ok(()));
+        assert!(verify(&[], false, Some(7)).is_err());
+        assert!(verify(&[0, 1, 3], false, Some(7)).is_err());
+        assert!(verify(&[0, 1], false, Some(7)).is_err());
+        assert!(verify(&[3, 4], true, Some(7)).is_err());
+        assert!(verify(&[4], true, Some(7)).is_err());
+        assert!(verify(&[3], false, Some(8)).is_err());
+        assert!(verify(&[0, 3], false, Some(8)).is_err());
+        assert!(verify(&[3], false, None).is_err());
     }
 
     #[test]

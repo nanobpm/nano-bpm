@@ -1,7 +1,7 @@
 //! Moves completed units from the hot store to the history, and removes from
 //! the history what was deleted, recalled or retracted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -11,9 +11,98 @@ use rusqlite::{Connection, params};
 use super::split::{Split, audit_settled, is_movable, is_owned, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
-    codec, hot, ranges,
+    age_clock, codec, hot, ranges,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
+
+/// The window of the open segment, see [`window`], and the span it is of.
+const OPENED_WITH: &str = "opened_with";
+const OPENED_SPAN: &str = "opened_span";
+/// The segment these are about, and its last batch when they were recorded.
+const OPENED_SEGMENT: &str = "opened_segment";
+const OPENED_SEQ: &str = "opened_seq";
+/// The window of a segment that may hold units of any time.
+const ANY_TIME: i64 = -1;
+/// How long a unit waits that is older than the open segment.
+const LATE_WAIT_MS: u64 = 3_600_000;
+/// How many windows [`Waiting`] may keep that the last batch did not show.
+const MAX_WAITING: usize = 1_000;
+
+/// The start of the window of `span` milliseconds that `end_ms` is in. Under an
+/// age limit a segment takes the units of one window: the newest one keeps all
+/// the others. Without an end, a unit never gets too old, so those stay apart,
+/// as window `0`.
+fn window(end_ms: i64, span: i64) -> i64 {
+    if end_ms > 0 {
+        (end_ms - end_ms % span).max(1)
+    } else {
+        0
+    }
+}
+
+/// The window the segment `open` takes units of. Nothing is known about a
+/// segment that says none, or one of another span, or that an older release
+/// added to since: such a segment takes no more units.
+fn open_window(conn: &Connection, open: &Segment, span: i64) -> rusqlite::Result<i64> {
+    let known = hot::control(conn, OPENED_SPAN)? == span
+        && hot::control(conn, OPENED_SEGMENT)? == open.id as i64
+        && hot::control(conn, OPENED_SEQ)? == open.last_seq as i64;
+    if known {
+        hot::control(conn, OPENED_WITH)
+    } else {
+        Ok(ANY_TIME)
+    }
+}
+
+/// Since when units wait in the hot store because others moved before them, by
+/// the running time. Each window waits for itself: units that keep arriving for
+/// one do not make the wait of another longer.
+#[derive(Debug, Default)]
+pub(super) struct Waiting(BTreeMap<i64, u64>);
+
+impl Waiting {
+    /// The window of those in `windows` that waited the longest, if that was
+    /// long enough by `now`.
+    fn overdue(&self, windows: &BTreeSet<i64>, now: u64) -> Option<i64> {
+        windows
+            .iter()
+            .filter_map(|w| Some((*self.0.get(w)?, *w)))
+            .filter(|(since, _)| now.saturating_sub(*since) >= LATE_WAIT_MS)
+            .min()
+            .map(|(_, w)| w)
+    }
+
+    /// Notes that units of `windows` wait by `now`. A batch that is `full` may
+    /// not show all that do, so the others are kept too, up to a limit: their
+    /// units may also have been deleted.
+    fn note(&mut self, windows: &BTreeSet<i64>, full: bool, now: u64) {
+        if !full || self.0.len() > MAX_WAITING {
+            self.0.retain(|w, _| windows.contains(w));
+        }
+        for w in windows {
+            self.0.entry(*w).or_insert(now);
+        }
+    }
+}
+
+/// The window the next batch is for, of units that are in `windows`. `open` is
+/// that of the open segment. Batches are archived in their order, so only one
+/// segment is open, and another window closes it. Time goes on, so a later one
+/// may do that once nothing is left for the open one. A unit of an earlier one
+/// waits in the hot store, or each of them would make two small files. What is
+/// `overdue` goes before all others. `None` when all wait; not when the batch is
+/// `full`, as nothing else would be seen.
+fn next_window(
+    windows: &BTreeSet<i64>,
+    open: Option<i64>,
+    overdue: Option<i64>,
+    full: bool,
+) -> Option<i64> {
+    let from = open.unwrap_or(ANY_TIME);
+    overdue
+        .or_else(|| windows.range(from..).next().copied())
+        .or_else(|| windows.first().copied().filter(|_| full))
+}
 
 /// How long the mover leaves the projection alone, as a multiple of what the
 /// projection waited: three means it waits a quarter of the time at most.
@@ -40,7 +129,7 @@ pub struct MoveSummary {
 /// scan or a sort would make every batch pay for the whole backlog.
 pub(super) fn completed_sql() -> String {
     format!(
-        "SELECT key FROM process_instances INDEXED BY idx_split_completed WHERE {} \
+        "SELECT key, COALESCE(end_date_ms, 0) FROM process_instances INDEXED BY idx_split_completed WHERE {} \
          AND NOT EXISTS (SELECT 1 FROM split_changes c WHERE c.key = process_instances.key) \
          AND NOT EXISTS (SELECT 1 FROM split_answers_out o \
                          WHERE o.instance_key = process_instances.key) \
@@ -51,23 +140,25 @@ pub(super) fn completed_sql() -> String {
     )
 }
 
-/// The next units to move, oldest first.
-fn candidates(conn: &Connection, split: &Split) -> rusqlite::Result<Vec<UnitId>> {
+/// The next units to move, oldest first, and when each ended (`0`: unknown).
+fn candidates(conn: &Connection, split: &Split) -> rusqlite::Result<Vec<(UnitId, i64)>> {
     let limit = split.config.batch_units as i64;
-    let mut out: Vec<UnitId> = conn
+    let mut out: Vec<(UnitId, i64)> = conn
         .prepare_cached(&completed_sql())?
         .query_map([limit], |r| {
-            Ok(UnitId::Instance(r.get::<_, i64>(0)? as Key))
+            Ok((UnitId::Instance(r.get::<_, i64>(0)? as Key), r.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let room = limit - out.len() as i64;
-    let remote: Vec<UnitId> = conn
+    let remote: Vec<(UnitId, i64)> = conn
         .prepare_cached(
             "SELECT a.message_key, a.subscription_key FROM split_answers_in a \
              JOIN correlated_message_subscriptions c USING (message_key, subscription_key) \
              LIMIT ?1",
         )?
-        .query_map([room], |r| Ok(UnitId::from_parts(1, r.get(0)?, r.get(1)?)))?
+        .query_map([room], |r| {
+            Ok((UnitId::from_parts(1, r.get(0)?, r.get(1)?), 0))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     out.extend(remote);
     Ok(out)
@@ -87,15 +178,7 @@ fn bytes_of(units: &[Unit]) -> u64 {
         .sum()
 }
 
-/// The segments that exist, with their sizes.
-fn segment_sizes(split: &Split) -> Result<Vec<(u64, u64)>, HistoryError> {
-    let ids = split.store.existing_segments()?;
-    ids.into_iter()
-        .map(|id| Ok((id, split.store.segment_bytes(id)?)))
-        .collect()
-}
-
-/// Marks every listed segment as full.
+/// Marks every listed segment as full. `sizes` has those that are not yet.
 fn seal(tx: &Connection, sizes: &[(u64, u64)]) -> Result<(), HistoryError> {
     for mut s in hot::segments(tx)?.into_iter().filter(|s| !s.sealed) {
         s.sealed = true;
@@ -131,27 +214,71 @@ impl ReadStore {
     pub fn move_completed(&self) -> Result<MoveSummary, HistoryError> {
         let (split, _) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        self.age_now(split)?;
         self.apply_queued_changes(split)?;
         self.move_completed_locked(split)
     }
 
     pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
-        let units: Vec<Unit> = {
+        let mut waiting = split.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let span = split.limits().age_span();
+        let span = span.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let found = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if hot::control(&conn, "rebuilding")? != 0 {
                 return Ok(MoveSummary::default());
             }
             candidates(&conn, split)?
-                .into_iter()
-                .filter_map(|id| read_hot(&conn, id).transpose())
-                .collect::<Result<_, _>>()?
         };
-        if units.is_empty() {
+        if found.is_empty() {
+            *waiting = Waiting::default();
             self.apply_pending_removals(split)?;
             return Ok(MoveSummary::default());
         }
+        let mut open = self.open_segment(split)?;
+        let mut start = ANY_TIME;
+        if let Some(span) = span {
+            let opened = match &open {
+                Some(s) => {
+                    let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    Some(open_window(&conn, s, span)?)
+                }
+                None => None,
+            };
+            let windows: BTreeSet<i64> = found.iter().map(|(_, end)| window(*end, span)).collect();
+            let now = split.read_clocks().1;
+            let full = found.len() >= split.config.batch_units;
+            waiting.note(&windows, full, now);
+            let overdue = waiting.overdue(&windows, now);
+            let Some(next) = next_window(&windows, opened, overdue, full) else {
+                self.apply_pending_removals(split)?;
+                return Ok(MoveSummary::default());
+            };
+            open = open.filter(|_| opened == Some(next));
+            start = next;
+        } else {
+            *waiting = Waiting::default();
+        }
+        // Whole units only of the window that moves: a backlog can have many.
+        let in_window = |end: i64| span.is_none_or(|span| window(end, span) == start);
+        let units: Vec<Unit> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut units = Vec::new();
+            for (id, _) in found.iter().filter(|(_, end)| in_window(*end)) {
+                // It may have changed since; the release looks once more.
+                units.extend(read_hot(&conn, *id)?.filter(|u| in_window(u.end_ms)));
+            }
+            units
+        };
+        if units.is_empty() {
+            return Ok(MoveSummary {
+                moved: 0,
+                refused: true,
+            });
+        }
         split.step("units read from hot")?;
-        let open = self.open_segment(split)?;
+        // Everything in the batch had ended by now.
+        let ran = split.running_time();
         // Deleting hot rows frees nothing for the history files, so the copy
         // needs room of its own; indexes roughly double it.
         let mut needed = bytes_of(&units).saturating_mul(3);
@@ -188,6 +315,11 @@ impl ReadStore {
                 let seq = hot::control(tx, "next_seq")?.max(1);
                 hot::set(tx, "next_seq", seq + 1)?;
                 hot::set(tx, "staging_segment", segment.id as i64)?;
+                // Before the units: the segment never holds one it does not say.
+                hot::set(tx, OPENED_WITH, start)?;
+                hot::set(tx, OPENED_SPAN, span.unwrap_or(0))?;
+                hot::set(tx, OPENED_SEGMENT, segment.id as i64)?;
+                hot::set(tx, OPENED_SEQ, segment.last_seq as i64)?;
                 Ok((seq as u64, hot::control(tx, "version")? as u64))
             })?
         };
@@ -200,8 +332,11 @@ impl ReadStore {
         let moved = batch.units.len();
         let handed = split.store.hand_off(&batch, version, &mut || {
             split.step("copy synced, hot still owns")?;
-            self.release(&batch)
+            self.release(&batch, ran)
         })?;
+        if handed == HandOff::Released {
+            waiting.0.remove(&start);
+        }
         split.step("hot released, ledger behind")?;
         self.confirm_split(split)?;
         split.step("ledger confirmed")?;
@@ -286,7 +421,7 @@ impl ReadStore {
 
     /// The commit that moves ownership. Declines when a unit is no longer what
     /// was copied.
-    fn release(&self, batch: &Batch) -> Result<bool, HistoryError> {
+    fn release(&self, batch: &Batch, ran: Option<u64>) -> Result<bool, HistoryError> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         hot::durably(&mut conn, |tx| {
@@ -343,6 +478,10 @@ impl ReadStore {
             ranges::record(tx, &recorded, batch.seq, &batch.units)?;
             segment.last_seq = batch.seq;
             hot::put_segment(tx, &segment)?;
+            if let Some(ran) = ran {
+                age_clock::handed_off(tx, segment.id, batch.seq, ran)?;
+            }
+            hot::set(tx, OPENED_SEQ, batch.seq as i64)?;
             hot::set(tx, "committed_seq", batch.seq as i64)?;
             Ok(true)
         })
@@ -364,10 +503,23 @@ impl ReadStore {
         Ok(None)
     }
 
+    /// The segments that are not sealed yet, with their sizes.
+    fn unsealed_sizes(&self, split: &Split) -> Result<Vec<(u64, u64)>, HistoryError> {
+        let listed = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            hot::segments(&conn)?
+        };
+        listed
+            .into_iter()
+            .filter(|s| !s.sealed)
+            .map(|s| Ok((s.id, split.store.segment_bytes(s.id)?)))
+            .collect()
+    }
+
     /// Seals every segment. Takes no disk space for a new one, so retention can
     /// free some when there is none left.
     pub(super) fn seal_segments(&self, split: &Split) -> Result<(), HistoryError> {
-        let sizes = segment_sizes(split)?;
+        let sizes = self.unsealed_sizes(split)?;
         {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,7 +537,7 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, body)
         };
-        let now = now_ms() as i64;
+        let now = split.read_clocks().0 as i64;
         // The number is taken for good first, so a file left by a crash before
         // it is listed is never mistaken for a later one.
         let segment = write(&|tx| {
@@ -401,7 +553,7 @@ impl ReadStore {
         })?;
         split.store.create_segment(segment.id, now)?;
         split.step("segment created, not listed")?;
-        let sizes = segment_sizes(split)?;
+        let sizes = self.unsealed_sizes(split)?;
         let segment = write(&|tx| {
             seal(tx, &sizes)?;
             let fresh = Segment {
@@ -534,5 +686,24 @@ impl ReadStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every batch is full, and what the earlier ones showed is deleted before
+    /// it moves, so no later batch says that it is gone.
+    #[test]
+    fn windows_whose_units_were_deleted_are_forgotten_under_a_backlog() {
+        let mut waiting = Waiting::default();
+        for w in 0..3 * MAX_WAITING as i64 {
+            let shown = BTreeSet::from([w, i64::MAX]);
+            waiting.note(&shown, true, w as u64);
+            assert!(waiting.0.len() <= MAX_WAITING + shown.len());
+        }
+        // What is still there has waited since it was first seen.
+        assert_eq!(waiting.0[&i64::MAX], 0);
     }
 }

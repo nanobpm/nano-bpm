@@ -314,6 +314,13 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Explicit read-model disk budget in MB for `archive`/`drop`. Default: min(60% of capacity, read model + free − reserve).",
     ),
     (
+        "NANOBPMN_HISTORY_MAX_AGE",
+        "Exporter & read model",
+        "History age limit",
+        "(none)",
+        "Removes the history of an instance this long after it ended, e.g. `30d` or `12h`. Needs NANOBPMN_HISTORY_SPLIT=1; has no effect while retention is `off`.",
+    ),
+    (
         "NANOBPMN_HISTORY_RESERVE_MB",
         "Exporter & read model",
         "History disk reserve (MB)",

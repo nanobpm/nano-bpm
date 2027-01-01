@@ -161,6 +161,25 @@ fn a_go_live_with_other_retention_settings_is_refused() {
         assert_eq!(pair.leaders(), (true, false));
         create_n(source.port, 1);
     }
+    // #4770: the server that should lead would refuse to start with these.
+    for age in ["30", "30d"] {
+        let env = [&keep[..], &[("NANOBPMN_HISTORY_MAX_AGE", age)]].concat();
+        let (code, out, err) = pair.go_live(&env);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("NANOBPMN_HISTORY_MAX_AGE"), "{err}");
+        assert!(!out.contains("STANDBY_DRAINED"), "nothing was paused");
+        assert_eq!(pair.leaders(), (true, false));
+    }
+    // The split is refused before it changes the copy: without it, the same
+    // copy goes live.
+    let split = [
+        ("NANOBPMN_HISTORY_SPLIT", "1"),
+        ("NANOBPMN_HISTORY_MAX_AGE", "30d"),
+    ];
+    let (code, out, err) = pair.go_live(&[&keep[..], &split].concat());
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unset NANOBPMN_HISTORY_SPLIT"), "{err}");
+    assert!(!out.contains("STANDBY_DRAINED"), "nothing was paused");
     let (code, _, err) = pair.go_live(&keep);
     assert_eq!(code, 0, "{err}");
     source.restarted();

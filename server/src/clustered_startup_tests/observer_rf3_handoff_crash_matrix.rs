@@ -750,6 +750,48 @@ async fn a_target_that_never_got_the_vote_yields_to_the_longer_copy() {
     shutdown_cluster(&nodes, handles).await;
 }
 
+/// #4673 review: another peer's answer never hides the longer copy. The gate
+/// stops at a peer that is still starting, or that leads the lineage the
+/// promotion superseded, before it names the longer copy. Red before the fix:
+/// the observer's partial copy was resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_other_peer_hides_the_longer_copy_from_an_observers_target() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    let dir = crash_with_a_seeded_reservation(node, p).await;
+    undo_the_vote_transfer(&dir);
+    node.read_lineages_at_boot(|_| false).await;
+    let (_, entries) = node.known_disk_copy(p).expect("reported");
+    node.settle_lineage_peers();
+    let report = |leads: bool, epoch: u64, entries: u64| {
+        serde_json::json!({ "partitions": { p.to_string(): {
+            "leads": leads,
+            "history": { "epoch": epoch, "term": 1, "entries": entries },
+        }}})
+    };
+    let starting = serde_json::json!({ "partitions": null });
+    let superseded_leader = report(true, 1, 500);
+    for other in [starting.clone(), superseded_leader] {
+        for (holder, peer) in [(0, 2), (2, 0)] {
+            let view = LineageView::default()
+                .with_report(holder, report(false, 99, entries + 50))
+                .with_report(peer, other.clone());
+            node.resolve_lineage(p, &view).await.expect("decided");
+            assert!(
+                node.lineage_held(p),
+                "node {holder} holds more, node {peer} says {other}"
+            );
+            assert!(node.raft_registry().get(p).is_none(), "nothing is hosted");
+            assert!(kept_copies(&dir).is_empty(), "the copy stays in place");
+        }
+    }
+    // Without a longer copy a starting peer is not waited for.
+    let view = LineageView::default().with_report(0, starting);
+    node.resolve_lineage(p, &view).await.expect("decided");
+    assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+    shutdown_cluster(&nodes, handles).await;
+}
+
 /// #4773 review: a reserved target that yields to a live leader of an older
 /// lineage follows that leader: its adoption, on disk and in memory, names
 /// it, so the leader's replication is admitted, also after another restart.
