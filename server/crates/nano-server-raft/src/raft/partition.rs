@@ -942,6 +942,9 @@ impl RaftPartition {
     /// Forms the Raft group from `members` (node id → address). Call once, on one
     /// member, after every voter has been booted and registered with the shared
     /// transport. A no-op (skipped) if the group is already initialized.
+    ///
+    /// It returns before the core publishes the new membership in `metrics()`:
+    /// read it with [`effective_voter_ids`](Self::effective_voter_ids) (#5007).
     pub async fn initialize(&self, members: BTreeMap<NodeId, BasicNode>) -> anyhow::Result<()> {
         if !self.raft.is_initialized().await? {
             self.raft.initialize(members).await?;
