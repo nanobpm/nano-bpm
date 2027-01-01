@@ -1819,6 +1819,9 @@ dependencies = [
 [[package]]
 name = "nano-version-stamp"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "nanobpm-console-api"
