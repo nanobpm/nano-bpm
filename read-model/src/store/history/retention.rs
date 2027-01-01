@@ -66,6 +66,22 @@ pub(super) struct Live {
     incomplete_end: Option<i64>,
 }
 
+impl Live {
+    /// Forgets what is about a segment that is gone or has changed.
+    fn keep(&mut self, segments: &[Segment]) {
+        let of: BTreeSet<SegmentState> = segments.iter().map(state).collect();
+        self.unarchivable.retain(|s| of.contains(s));
+        let of: BTreeSet<(u64, u64)> = segments.iter().map(|s| (s.id, s.applied)).collect();
+        self.ends.retain(|s, _| of.contains(s));
+    }
+
+    /// The most files that one of the records is about.
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.unarchivable.len().max(self.ends.len())
+    }
+}
+
 impl Split {
     /// Deletes the file of segment `id`, which `version` of the record does not
     /// list. `false` when a running request may still read it, so that it stays
@@ -203,6 +219,10 @@ impl ReadStore {
                     page_stats(&conn).1,
                 )
             };
+            if !std::mem::replace(&mut pruned, true) {
+                let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+                live.keep(&segments);
+            }
             // One budget covers both stores.
             let mut bytes = hot_bytes;
             for s in &segments {
@@ -259,11 +279,6 @@ impl ReadStore {
                 due = Some((0, false));
             }
             if let (None, Some(expiry)) = (due, expiry) {
-                if !std::mem::replace(&mut pruned, true) {
-                    let of: BTreeSet<_> = segments.iter().map(|s| (s.id, s.applied)).collect();
-                    let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
-                    live.ends.retain(|k, _| of.contains(k));
-                }
                 for (i, s) in segments.iter().enumerate() {
                     if stay.contains(&state(s)) {
                         continue;
@@ -320,7 +335,9 @@ impl ReadStore {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             age_clock::handed_off_at(&conn, segment.id, segment.last_seq)?
         };
-        if handed_off.is_none_or(|ran| ran > expiry.ran) {
+        // Closed before it took a batch: there is no hand-off to wait for.
+        let never_used = segment.sealed && segment.last_seq == 0;
+        if !never_used && handed_off.is_none_or(|ran| ran > expiry.ran) {
             return Ok(false);
         }
         let known = (segment.id, segment.applied);
@@ -373,7 +390,6 @@ impl ReadStore {
                  correlations in this file"
             );
             let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
-            live.unarchivable.retain(|s| s.0 != segment.id);
             live.unarchivable.insert(now);
         }
         Ok(found)

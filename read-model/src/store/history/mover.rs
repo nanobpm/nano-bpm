@@ -25,6 +25,8 @@ const OPENED_SEQ: &str = "opened_seq";
 const ANY_TIME: i64 = -1;
 /// How long a unit waits that is older than the open segment.
 const LATE_WAIT_MS: u64 = 3_600_000;
+/// How many windows [`Waiting`] may keep that the last batch did not show.
+const MAX_WAITING: usize = 1_000;
 
 /// The start of the window of `span` milliseconds that `end_ms` is in. Under an
 /// age limit a segment takes the units of one window: the newest one keeps all
@@ -71,9 +73,10 @@ impl Waiting {
     }
 
     /// Notes that units of `windows` wait by `now`. A batch that is `full` may
-    /// not show all that do.
+    /// not show all that do, so the others are kept too, up to a limit: their
+    /// units may also have been deleted.
     fn note(&mut self, windows: &BTreeSet<i64>, full: bool, now: u64) {
-        if !full {
+        if !full || self.0.len() > MAX_WAITING {
             self.0.retain(|w, _| windows.contains(w));
         }
         for w in windows {
@@ -617,5 +620,24 @@ impl ReadStore {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every batch is full, and what the earlier ones showed is deleted before
+    /// it moves, so no later batch says that it is gone.
+    #[test]
+    fn windows_whose_units_were_deleted_are_forgotten_under_a_backlog() {
+        let mut waiting = Waiting::default();
+        for w in 0..3 * MAX_WAITING as i64 {
+            let shown = BTreeSet::from([w, i64::MAX]);
+            waiting.note(&shown, true, w as u64);
+            assert!(waiting.0.len() <= MAX_WAITING + shown.len());
+        }
+        // What is still there has waited since it was first seen.
+        assert_eq!(waiting.0[&i64::MAX], 0);
     }
 }

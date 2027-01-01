@@ -926,3 +926,69 @@ fn files_that_expire_together_go_in_bounded_passes() {
         assert_eq!(a.rig.files("segment").len(), files - gone);
     }
 }
+
+/// The only instance of a new file is deleted while it is copied, and the next
+/// one is of another window: the file stays empty.
+#[test]
+fn a_file_that_never_took_a_unit_goes_by_age() {
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    a.export(created(1, None));
+    a.export(completed(1));
+    let store = Arc::downgrade(a.rig.store());
+    let mut done = false;
+    a.rig.on_step(move |name| {
+        if name == "copy synced, hot still owns" && !std::mem::replace(&mut done, true) {
+            let s = store.upgrade().unwrap();
+            s.export_at_time(None, &[&deleted(1)], START).unwrap();
+        }
+    });
+    assert!(a.rig.store().move_completed().unwrap().refused);
+    a.rig.no_hook();
+    a.rig.log.push(deleted(1));
+    // Still open, it is there for the next batch.
+    assert_eq!(a.retain().segments, 0);
+    a.run_for(LIMIT);
+    a.complete(2..=2);
+    assert_eq!(a.rig.files("segment").len(), 2);
+    let gone = a.retain();
+    assert_eq!((gone.segments, gone.instances), (1, 0));
+    assert_eq!(a.rig.files("segment").len(), 1);
+    assert_eq!(a.keys(), [2]);
+}
+
+/// What retention remembers about a file goes with the file.
+#[test]
+fn nothing_is_remembered_about_files_that_are_gone() {
+    const N: u64 = 3;
+    for max_age_ms in [0, LIMIT] {
+        let mut a = Aged {
+            rig: only_correlations(
+                SplitConfig {
+                    max_bytes: 0,
+                    max_age_ms,
+                    ..config(RetentionMode::Archive)
+                },
+                N,
+            ),
+            wall: START,
+            ran: 0,
+        };
+        a.set_clocks();
+        let retain = |a: &Aged| {
+            let mut sink = |_: &[String]| Ok(());
+            a.rig.store().enforce_retention(Some(&mut sink)).unwrap()
+        };
+        assert_eq!(retain(&a).segments, 0, "the archive cannot take them");
+        for i in 0..N {
+            a.export(deleted(compose_key(1, 10 * (i + 1))));
+            assert_eq!(retain(&a).segments, 1);
+            // The pass that drops a file may leave that to the next one.
+            retain(&a);
+            let split = a.rig.store().split.as_ref().unwrap();
+            let live = split.live.lock().unwrap();
+            let files = a.rig.files("segment").len();
+            assert_eq!(files as u64, N - i - 1);
+            assert!(live.remembered() <= files, "{max_age_ms}");
+        }
+    }
+}

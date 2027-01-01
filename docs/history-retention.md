@@ -262,7 +262,10 @@ late, and with `12h` at most 1 hour late. It can take longer in these cases:
 
 The archive does not have to be reachable when the node starts. The node keeps
 trying to open it, at most 30 seconds apart, and removes history once it is open
-and has acknowledged that history. No restart is needed.
+and has acknowledged that history. No restart is needed. One exception: when the
+node may not look up the path of the archive directory at startup (for example,
+permission denied on a parent directory), retention stays off and nothing is
+removed. The node logs an error; correct the access and restart it.
 
 Running instances are never affected. Each instance is measured by its own end:
 a called instance that ended can go while its parent still runs. The node does
