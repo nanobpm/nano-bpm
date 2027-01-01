@@ -216,6 +216,25 @@ pub struct InflightIndex {
     /// set to `retired` WITHOUT a gauge decrement, leaving the index equal to
     /// the gauge seed.
     boot_live: Mutex<Option<BTreeSet<Key>>>,
+    /// How many engine states [`adopt`](Self::adopt) took over (#5179). Read
+    /// and written under the `active` lock. An adoption can make a tracked key
+    /// live again, so a sweep that began before it must not retire.
+    adoptions: std::sync::atomic::AtomicU64,
+}
+
+/// What a reconcile sweep may retire, from [`InflightIndex::candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireCandidates {
+    keys: Vec<Key>,
+    /// The index's adoption count when `keys` was read.
+    adoptions: u64,
+}
+
+impl RetireCandidates {
+    /// The keys that were tracked as Active.
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
 }
 
 /// Boot state for a remote sink's in-flight index (#2634, #2775): the Active
@@ -300,6 +319,8 @@ impl InflightIndex {
     pub fn adopt(&self, state: &State) -> i64 {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        self.adoptions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut inflight_delta: i64 = 0;
         for inst in state.instances.values() {
             if crate::journal::live_instance_state(inst.state) {
@@ -329,6 +350,7 @@ impl InflightIndex {
             booting: std::sync::atomic::AtomicBool::new(true),
             unpublished: std::sync::atomic::AtomicBool::new(false),
             boot_live: Mutex::new(None),
+            adoptions: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -387,15 +409,19 @@ impl InflightIndex {
     /// this BEFORE collecting the engine's live set, then pass it to
     /// [`retire_absent`](Self::retire_absent).
     /// Empty while the boot tail is still being redelivered.
-    pub fn candidates(&self) -> Vec<Key> {
-        if self.booting.load(std::sync::atomic::Ordering::Acquire) {
-            return Vec::new();
-        }
+    pub fn candidates(&self) -> RetireCandidates {
+        // Read before the lock: `finish_boot` clears it after its own trim.
+        let booting = self.booting.load(std::sync::atomic::Ordering::Acquire);
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if self.unpublished.load(std::sync::atomic::Ordering::Acquire) {
-            return Vec::new();
+        let hidden = booting || self.unpublished.load(std::sync::atomic::Ordering::Acquire);
+        RetireCandidates {
+            keys: if hidden {
+                Vec::new()
+            } else {
+                active.iter().copied().collect()
+            },
+            adoptions: self.adoptions.load(std::sync::atomic::Ordering::Relaxed),
         }
-        active.iter().copied().collect()
     }
 
     /// Retires every `candidate` absent from the engine's `live` set and still
@@ -405,8 +431,12 @@ impl InflightIndex {
     ///
     /// Race-safe when `candidates` was taken before `live` was collected: an
     /// instance tracked before the live snapshot and absent from it has
-    /// terminated (instance keys never become live again), and an instance
-    /// created after the candidate snapshot is never a candidate. A later
+    /// terminated, and an instance created after the candidate snapshot is
+    /// never a candidate. Only an adopted snapshot can make an absent key live
+    /// again (#5179), so nothing is retired or dropped when the index adopted
+    /// one since `candidates` was taken: `live` and `resident` may be older
+    /// than it, and the next sweep does the work. An adoption the index has yet
+    /// to apply needs no such check: it counts the key again itself. A later
     /// exported terminal for a retired key finds it gone and contributes zero,
     /// so nothing is counted twice.
     ///
@@ -424,10 +454,11 @@ impl InflightIndex {
     ///
     /// `in_scope` names the keys whose partition the sweep actually collected
     /// (#3723): `resident` says nothing about any other partition, so a retired
-    /// key out of scope is always kept, never dropped as non-resident.
+    /// key out of scope is always kept, never dropped as non-resident, and a
+    /// candidate out of scope is never retired.
     pub fn retire_absent(
         &self,
-        candidates: &[Key],
+        candidates: &RetireCandidates,
         live: &BTreeSet<Key>,
         resident: &BTreeSet<Key>,
         exporter_drained: bool,
@@ -435,12 +466,15 @@ impl InflightIndex {
     ) -> usize {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if self.adoptions.load(std::sync::atomic::Ordering::Relaxed) != candidates.adoptions {
+            return 0;
+        }
         if exporter_drained {
             retired.retain(|key| resident.contains(key) || !in_scope(*key));
         }
         let mut removed = 0usize;
-        for key in candidates {
-            if !live.contains(key) && active.remove(key) {
+        for key in &candidates.keys {
+            if in_scope(*key) && !live.contains(key) && active.remove(key) {
                 if !exporter_drained || resident.contains(key) {
                     retired.insert(*key);
                 }
@@ -1412,9 +1446,23 @@ mod tests {
         );
         assert_eq!(index.retired_count(), 1);
         let empty = BTreeSet::new();
-        index.retire_absent(&[], &empty, &empty, true, &|k| k != 2);
+        index.retire_absent(&index.candidates(), &empty, &empty, true, &|k| k != 2);
         assert_eq!(index.retired_count(), 1);
         assert_eq!(index.apply(&[&completed(2)]).terminal_keys, vec![2]);
+    }
+
+    /// #3723: a candidate of a partition the sweep did not collect is absent
+    /// from `live` only because nothing was gathered for it.
+    #[test]
+    fn candidate_of_uncollected_partition_is_not_retired() {
+        let index = InflightIndex::seeded([1, 2].into_iter().collect());
+        index.finish_boot();
+        let empty = BTreeSet::new();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &empty, &empty, true, &|k| k != 2),
+            1
+        );
+        assert_eq!(index.candidates().keys(), [2]);
     }
 
     /// #2634 review: a terminal queued behind a saturated transport keeps its
@@ -1482,7 +1530,7 @@ mod tests {
         let index = InflightIndex::new();
         let c = created(9);
         assert_eq!(index.apply(&[&c]).inflight_delta, 1);
-        assert!(index.candidates().is_empty());
+        assert!(index.candidates().keys().is_empty());
         let empty = BTreeSet::new();
         assert_eq!(
             index.retire_absent(&index.candidates(), &empty, &empty, true, &|_| true),
@@ -1490,7 +1538,7 @@ mod tests {
         );
         assert_eq!(index.active_count(), 1);
         index.outcome_published();
-        assert_eq!(index.candidates(), vec![9]);
+        assert_eq!(index.candidates().keys(), [9]);
     }
 
     /// The remote sink forwards `outcome_published` to its index.
@@ -1500,9 +1548,9 @@ mod tests {
         let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
         let c = created(4);
         sink.export_at(None, &[&c]).expect("export");
-        assert!(sink.index_handle().candidates().is_empty());
+        assert!(sink.index_handle().candidates().keys().is_empty());
         sink.outcome_published();
-        assert_eq!(sink.index_handle().candidates(), vec![4]);
+        assert_eq!(sink.index_handle().candidates().keys(), [4]);
     }
 
     /// #2634 review: reconciliation overtaking a queued completion (already
@@ -1532,7 +1580,7 @@ mod tests {
     fn boot_in_progress_index_exposes_no_candidates() {
         let index = InflightIndex::seeded([1, 2].into_iter().collect());
         let live: BTreeSet<Key> = [2].into_iter().collect();
-        assert!(index.candidates().is_empty());
+        assert!(index.candidates().keys().is_empty());
         assert_eq!(
             index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             0
@@ -1540,7 +1588,7 @@ mod tests {
         let done = completed(1);
         assert_eq!(index.apply(&[&done]).inflight_delta, -1);
         index.finish_boot();
-        assert_eq!(index.candidates(), vec![2]);
+        assert_eq!(index.candidates().keys(), [2]);
         assert_eq!(
             index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             0
@@ -1557,9 +1605,9 @@ mod tests {
                 live: [1].into_iter().collect(),
             },
         );
-        assert!(sink.index_handle().candidates().is_empty());
+        assert!(sink.index_handle().candidates().keys().is_empty());
         sink.boot_redelivered();
-        assert_eq!(sink.index_handle().candidates(), vec![1]);
+        assert_eq!(sink.index_handle().candidates().keys(), [1]);
     }
 
     /// A key created after the candidate snapshot is never retired, even if it
@@ -2661,11 +2709,49 @@ mod tests {
         let live: BTreeSet<Key> = [1].into_iter().collect();
         assert_eq!(
             index.retire_absent(&before, &live, &live, true, &|_| true),
+            0,
+            "a sweep that began before the adoption skips"
+        );
+        sink.outcome_published();
+        assert_eq!(
+            index.retire_absent(&index.candidates(), &live, &live, true, &|_| true),
             1,
             "only key 3: key 2 was uncounted by the adoption"
         );
         let late = sink.export_at(None, &[&completed(2)]).unwrap();
         assert_eq!(late.inflight_delta, 0);
+    }
+
+    /// #5179: a sweep whose live set is older than an adoption neither retires
+    /// a key the adoption made live again, nor forgets a retired key whose
+    /// terminal shell the adoption brought. The next sweep judges normally.
+    #[test]
+    fn a_sweep_older_than_an_adoption_changes_nothing() {
+        use ProcessInstanceState::{Active, Completed};
+        let sink = sink_with(&[created(1), created(2), created(3)]);
+        let index = sink.index_handle();
+        let before = index.candidates();
+        // The live set of the sweep: the engine holds none of the instances.
+        let none = BTreeSet::new();
+        let state = adopted(&[(1, Active), (2, Completed)]);
+        assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), -1);
+        sink.outcome_published();
+        assert_eq!(
+            index.retire_absent(&before, &none, &none, true, &|_| true),
+            0
+        );
+        assert_eq!(index.candidates().keys(), [1, 3]);
+        assert_eq!(index.retired_count(), 1);
+
+        let live: BTreeSet<Key> = [1].into_iter().collect();
+        let resident: BTreeSet<Key> = [1, 2].into_iter().collect();
+        let next = index.candidates();
+        assert_eq!(
+            index.retire_absent(&next, &live, &resident, true, &|_| true),
+            1
+        );
+        assert_eq!(index.candidates().keys(), [1]);
+        assert_eq!(index.retired_count(), 1);
     }
 
     /// #4499: the sweep must not decrement an adopted key before the exporter
@@ -2676,9 +2762,9 @@ mod tests {
         let index = sink.index_handle();
         let state = adopted(&[(1, ProcessInstanceState::Active)]);
         assert_eq!(sink.reseed_from_adopted_state(&state, true).unwrap(), 1);
-        assert!(index.candidates().is_empty());
+        assert!(index.candidates().keys().is_empty());
         sink.outcome_published();
-        assert_eq!(index.candidates(), vec![1]);
+        assert_eq!(index.candidates().keys(), [1]);
     }
 
     /// #4499: an adopted live state overrides an earlier retirement, so the
