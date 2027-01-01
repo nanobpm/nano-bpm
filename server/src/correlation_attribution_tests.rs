@@ -1,5 +1,5 @@
-use super::correlation_definition_attribution as attr;
 use super::readstore::{CorrelationDefinition, ProcessDefinitionRow, ProcessInstanceRow};
+use crate::search::message_subscriptions::correlation_definition_attribution as attr;
 
 #[test]
 fn a_definition_is_attributed_whole() {

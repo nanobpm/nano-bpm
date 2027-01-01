@@ -35921,31 +35921,6 @@ mod process_instance_deletion_tests;
 #[cfg(test)]
 mod dead_actor_command_tests;
 
-/// Definition a correlated subscription is reported against (#2045): the one
-/// `recorded` on the row (#4692), else the consumption-time snapshot when its
-/// definition still resolves, else the owning instance's `current` one. An
-/// unresolvable snapshot (deleted source definition, lagging definition
-/// projection) must never hide the row. The process id, key and version always
-/// come from one of them together.
-fn correlation_definition_attribution(
-    recorded: Option<readstore::CorrelationDefinition>,
-    snapshot: Option<&String>,
-    definitions: &std::collections::HashMap<u64, readstore::ProcessDefinitionRow>,
-    current: &readstore::ProcessInstanceRow,
-) -> (String, String, i32) {
-    if let Some(d) = recorded {
-        return (d.process_id, d.key.to_string(), d.version);
-    }
-    match snapshot.and_then(|key| definitions.get(&key.parse().ok()?)) {
-        Some(d) => (d.process_id.clone(), d.key.to_string(), d.version),
-        None => (
-            current.process_definition_id.clone(),
-            current.process_definition_key.clone(),
-            current.version,
-        ),
-    }
-}
-
 #[cfg(test)]
 mod correlation_attribution_tests;
 
