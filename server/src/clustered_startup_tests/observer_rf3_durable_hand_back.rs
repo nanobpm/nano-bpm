@@ -86,6 +86,12 @@ impl DurableHandBack {
 
     /// [`Self::restart`], running `on_disk` once the old process is gone.
     async fn restart_after(&mut self, n: u32, on_disk: impl FnOnce()) {
+        self.restart_linked(n, true, on_disk).await;
+    }
+
+    /// [`Self::restart_after`]. Unless `linked`, the new process boots cut off
+    /// from the other node too.
+    async fn restart_linked(&mut self, n: u32, linked: bool, on_disk: impl FnOnce()) {
         let root = match n {
             0 => self.voter_root.path(),
             _ => self.observer_root.path(),
@@ -98,7 +104,7 @@ impl DurableHandBack {
         let mut node = restart_process(old);
         node.replication_mode = self.mode;
         set_promotion_root(&node, root);
-        for peer in (0..=OBSERVER).filter(|peer| *peer != n && *peer != other) {
+        for peer in (0..=OBSERVER).filter(|peer| *peer != n && !(linked && *peer == other)) {
             node.peers.fail_node(peer).await;
         }
         let accepted = &self.cluster.accepted[n as usize];
@@ -111,7 +117,9 @@ impl DurableHandBack {
         let (handle, accepted) = serve_peer_facing(&node, listener);
         self.cluster.handles[n as usize] = handle;
         self.cluster.accepted[n as usize] = accepted;
-        self.node(other).peers.heal_node(n).await;
+        if linked {
+            self.node(other).peers.heal_node(n).await;
+        }
         tokio::time::timeout(std::time::Duration::from_secs(90), node.raft_bootstrap())
             .await
             .expect("the restarted node boots");
@@ -570,6 +578,99 @@ async fn a_crash_in_the_joint_membership_is_finished(mode: ReplicationMode) {
     t.stop().await;
 }
 
+/// Only voter 0 crashes in the joint membership: its log holds the joint entry,
+/// nobody's the final one, and the observer keeps running. Voter 0 resumes that
+/// log. It boots cut off from the observer, so nothing can refill it, and it
+/// neither leads nor takes a write alone. Once they are linked again the
+/// hand-back finishes.
+async fn a_voter_crash_in_the_joint_membership_is_finished(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    for p in 0..3u64 {
+        t.prepare(p).await;
+    }
+    assert!(
+        applies_every_log(t.node(0), t.observer()).await,
+        "voter 0 holds the whole log"
+    );
+    set_link(&t.cluster.nodes, 0, OBSERVER, false).await;
+    let both = vec![0, u64::from(OBSERVER)];
+    let mut joint_ids = Vec::new();
+    let mut dirs = Vec::new();
+    for p in 0..3u64 {
+        let part = t.observer().raft_registry().get(p).expect("member");
+        let change = part.change_voters_to(vec![0]);
+        let change = tokio::time::timeout(std::time::Duration::from_secs(2), change).await;
+        assert!(change.is_err(), "p{p} cannot commit without voter 0");
+        // Voter 0 takes the observer's own joint entry; its answer is lost.
+        let metrics = part.raft.metrics().borrow().clone();
+        let joint = metrics.membership_config;
+        let log_id = joint.log_id().expect("a logged membership");
+        assert_eq!(joint.membership().get_joint_config().len(), 2, "p{p}");
+        assert_eq!(metrics.last_log_index, Some(log_id.index), "p{p}: the last");
+        assert!(metrics.last_applied < Some(log_id), "p{p}: uncommitted");
+        let entry = openraft::Entry {
+            log_id,
+            payload: openraft::EntryPayload::Membership(joint.membership().clone()),
+        };
+        append_as(t.node(0), p, &part, vec![entry], None).await;
+        joint_ids.push(log_id);
+        dirs.push(t.node(0).raft_member_dir(p).expect("a data directory"));
+    }
+    t.restart_linked(0, false, || {
+        for dir in &dirs {
+            let voters = crate::raft::durable_voters(dir).expect("a readable log");
+            assert_eq!(voters, both, "{dir:?} holds the joint membership");
+        }
+    })
+    .await;
+
+    let voter = t.node(0);
+    let mut terms = Vec::new();
+    for (p, log_id) in (0u64..).zip(&joint_ids) {
+        let part = voter.raft_registry().get(p).expect("member");
+        assert!(part.has_durable_log(), "p{p} is on disk");
+        assert_eq!(part.effective_voter_ids().await.expect("runs"), both);
+        let held = part
+            .raft
+            .with_raft_state(|s| *s.membership_state.effective().log_id());
+        assert_eq!(held.await.expect("runs"), Some(*log_id), "p{p} is resumed");
+        assert!(voter.is_adopted_receiver(p), "p{p} follows the observer");
+        terms.push(part.raft.metrics().borrow().current_term);
+    }
+    // It campaigns, so it would lead if its own vote were enough.
+    assert!(
+        eventually(|| {
+            (0u64..).zip(&terms).all(|(p, term)| {
+                assert!(!voter.i_lead_raft(p), "voter 0 leads p{p} alone");
+                let part = voter.raft_registry().get(p).expect("member");
+                part.raft.metrics().borrow().current_term > *term
+            })
+        })
+        .await,
+        "voter 0 campaigns"
+    );
+    for p in 0..3u64 {
+        voter.settle_moved_vote(p).await;
+        let part = voter.raft_registry().get(p).expect("member");
+        assert!(part.proposals_held(), "p{p} is held until the vote moves");
+        let create = Command::create_instance_full("obs", Default::default(), Vec::new(), None);
+        let write = part.propose_result(create, now_millis());
+        let write = tokio::time::timeout(std::time::Duration::from_secs(5), write).await;
+        assert!(write.expect("answers").is_err(), "p{p} took a write alone");
+        assert!(!voter.i_lead_raft(p), "voter 0 leads p{p} alone");
+        assert_eq!(voters_of(voter, p), both, "p{p}: the vote has not moved");
+        assert_eq!(
+            voters_of(t.observer(), p),
+            both,
+            "p{p}: nor for the observer"
+        );
+    }
+    set_link(&t.cluster.nodes, 0, OBSERVER, true).await;
+    t.finishes(true, "after voter 0 crashed in the joint membership")
+        .await;
+    t.stop().await;
+}
+
 /// The observer crashes with the final membership in its log but not committed:
 /// voter 0 holds only the joint one. Voter 0 cannot win against the longer log
 /// and the observer no longer votes, so the observer must campaign to finish
@@ -662,6 +763,59 @@ async fn a_crash_before_the_marker_retires_is_finished(mode: ReplicationMode) {
         assert_eq!(pin, Some((epoch + 1, 0)), "p{p} is fenced");
     }
     t.voter_0_serves(2, "after the observer restarted").await;
+    t.stop().await;
+}
+
+/// The observer crashes after it retired its marker and before it noted the new
+/// epoch: only the record of whom it follows says that the vote moved.
+async fn a_crash_before_the_new_epoch_is_noted_is_finished(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    let formed: Vec<_> = (0..3u64)
+        .map(|p| t.observer().formed_epoch_marker(p).expect("on disk"))
+        .collect();
+    let noted = || -> Vec<u64> {
+        let read = |f| crate::restart_safe_formed_epoch(None, Some(f)).expect("readable");
+        formed.iter().map(|f| read(f).expect("noted")).collect()
+    };
+    let old: Vec<u64> = t.promoted.iter().map(|(epoch, _)| *epoch).collect();
+    let moved: Vec<_> = old.iter().map(|epoch| Some((epoch + 1, 0))).collect();
+    assert_eq!(noted(), old);
+    let before: Vec<_> = formed
+        .iter()
+        .map(|f| std::fs::read(f).expect("a formed epoch"))
+        .collect();
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.observer_stands_down("after the hand-back");
+    assert!(noted().iter().zip(&old).all(|(new, old)| *new == old + 1));
+    let root = t.observer_root.path().to_path_buf();
+    t.restart_after(OBSERVER, || {
+        for (file, epoch) in formed.iter().zip(before) {
+            std::fs::write(file, epoch).expect("the old epoch is back");
+        }
+        assert_eq!(noted(), old, "the new epoch is not noted");
+        assert_eq!(crate::promoted_lineage::read_marker(&root), Ok(None));
+        let record = crate::adopted_lineage::read_record(&root)
+            .expect("readable")
+            .expect("whom the observer follows is recorded");
+        let followed = (0..3).map(|p| record.of(p).map(|e| (e.epoch, e.leader)));
+        assert_eq!(followed.collect::<Vec<_>>(), moved);
+    })
+    .await;
+    t.observer_stands_down("after the observer restarted");
+    for (p, pin) in (0u64..).zip(&moved) {
+        assert_eq!(t.observer().receiver_adopted_for(p), *pin, "p{p} is fenced");
+    }
+    assert!(
+        eventually(|| registers_of(t.observer()) == moved).await,
+        "it follows voter 0: {:?}",
+        registers_of(t.observer())
+    );
+    t.voter_0_serves(2, "after the observer restarted").await;
+    assert!(
+        applies_every_log(t.observer(), t.node(0)).await,
+        "the observer learns from voter 0"
+    );
+    t.observer_stands_down("after it caught up");
     t.stop().await;
 }
 
@@ -841,12 +995,18 @@ in_both_modes! {
     a_crash_in_the_joint_membership_is_finished:
         a_durable_hand_back_joint_crash_quorum,
         a_durable_hand_back_joint_crash_leader_durable;
+    a_voter_crash_in_the_joint_membership_is_finished:
+        a_durable_hand_back_joint_voter_crash_quorum,
+        a_durable_hand_back_joint_voter_crash_leader_durable;
     a_crash_before_the_final_membership_commits_is_finished:
         a_durable_hand_back_uncommitted_crash_quorum,
         a_durable_hand_back_uncommitted_crash_leader_durable;
     a_crash_before_the_marker_retires_is_finished:
         a_durable_hand_back_marker_crash_quorum,
         a_durable_hand_back_marker_crash_leader_durable;
+    a_crash_before_the_new_epoch_is_noted_is_finished:
+        a_durable_hand_back_unnoted_epoch_quorum,
+        a_durable_hand_back_unnoted_epoch_leader_durable;
     a_tick_during_boots_seeding_retires_the_marker:
         a_durable_hand_back_boot_race_quorum,
         a_durable_hand_back_boot_race_leader_durable;

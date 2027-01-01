@@ -52,13 +52,18 @@ pub(crate) fn resumes_handed_back(me: u64, durable: &[u64], configured: &[u64]) 
 /// entry; it then cannot win against this longer log, and openraft never
 /// campaigns on its own for a node outside the membership. An explicit election
 /// works for as long as the committed membership still has this node voting.
+///
+/// Once this node won that election it `leads`, although Raft names no leader
+/// that its latest membership excludes. Another election would depose it while
+/// its entries are on their way to the new voter.
 pub(crate) fn must_finish_commit(
     promoted: bool,
     votes: bool,
     committed_votes: Option<bool>,
+    leads: bool,
     has_leader: bool,
 ) -> bool {
-    promoted && !votes && committed_votes != Some(false) && !has_leader
+    promoted && !votes && committed_votes != Some(false) && !leads && !has_leader
 }
 
 /// What a restarted node does with the durable copy it received from an
@@ -210,8 +215,13 @@ impl ServerImpl {
                 return;
             }
             let committed = voting_role_evidence(&part, me).await;
-            let has_leader = part.raft.metrics().borrow().current_leader.is_some();
-            if must_finish_commit(promoted, votes, committed, has_leader) {
+            let (leads, has_leader) = {
+                let metrics = part.raft.metrics();
+                let m = metrics.borrow();
+                let leads = m.state == openraft::ServerState::Leader;
+                (leads, m.current_leader.is_some())
+            };
+            if must_finish_commit(promoted, votes, committed, leads, has_leader) {
                 tracing::warn!(
                     partition = p,
                     "observer hand-back: campaigning to finish the vote's move"
@@ -604,11 +614,13 @@ mod tests {
     #[test]
     fn an_observer_campaigns_only_to_finish_an_uncommitted_hand_back() {
         for committed in [None, Some(true)] {
-            assert!(must_finish_commit(true, false, committed, false));
-            assert!(!must_finish_commit(true, false, committed, true));
-            assert!(!must_finish_commit(true, true, committed, false));
-            assert!(!must_finish_commit(false, false, committed, false));
+            assert!(must_finish_commit(true, false, committed, false, false));
+            assert!(!must_finish_commit(true, false, committed, false, true));
+            // Red before the fix: it campaigned again and deposed itself.
+            assert!(!must_finish_commit(true, false, committed, true, false));
+            assert!(!must_finish_commit(true, true, committed, false, false));
+            assert!(!must_finish_commit(false, false, committed, false, false));
         }
-        assert!(!must_finish_commit(true, false, Some(false), false));
+        assert!(!must_finish_commit(true, false, Some(false), false, false));
     }
 }
