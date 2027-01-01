@@ -1200,7 +1200,7 @@ impl ServerImpl {
             let leader = self
                 .raft
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
+                .and_then(|part| crate::raft::named_leader(&part.raft.metrics().borrow_watched()))
                 .and_then(|leader| u32::try_from(leader).ok());
             let (Some(node), Some(copy)) = (leader, self.applied_history(p)) else {
                 continue;
@@ -1891,7 +1891,7 @@ impl ServerImpl {
         let Some(member) = self.raft.get(p) else {
             return;
         };
-        let current = member.raft.metrics().borrow_watched().current_leader;
+        let current = crate::raft::named_leader(&member.raft.metrics().borrow_watched());
         let outdated = locked(&self.lineage.followed_gave_up)
             .get(&p)
             .is_some_and(|f| view.asked.is_some_and(|asked| asked < f.since));
