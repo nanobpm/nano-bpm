@@ -29143,6 +29143,11 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
 fn running_leader_ignores_shut_down_and_failed_cores() {
     use openraft::{RaftMetrics, ServerState};
     let mut m = RaftMetrics::<crate::raft::RaftConfig>::new_initial(1);
+    // Only a voter counts as leader, so member 1 needs a vote.
+    let voters = vec![std::collections::BTreeSet::from([1])];
+    let nodes = std::collections::BTreeMap::from([(1, openraft::BasicNode::new("n"))]);
+    let membership = openraft::Membership::new(voters, nodes).expect("membership");
+    m.membership_config = std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     m.current_leader = Some(1);
     m.state = ServerState::Leader;
     assert_eq!(crate::raft::running_leader(&m), Some(1));
