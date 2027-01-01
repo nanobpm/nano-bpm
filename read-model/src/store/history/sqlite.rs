@@ -20,8 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
     Batch, CorrelationAnswer, Expired, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
-    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, TableRows, Unit, UnitId, UnsentAnswer,
-    codec,
+    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, SegmentSize, TableRows, Unit, UnitId,
+    UnsentAnswer, codec,
 };
 use crate::query::step_budget::settle;
 use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
@@ -590,13 +590,16 @@ impl HistoryStore for SqliteHistory {
         Ok(())
     }
 
-    fn segment_bytes(&self, id: u64) -> Result<u64, HistoryError> {
+    fn segment_size(&self, id: u64) -> Result<SegmentSize, HistoryError> {
         super::split::count("file size read");
         let path = self.segment_path(id);
         let main = std::fs::metadata(&path).map_err(|e| self.unreadable(id, e))?;
         let mut wal = path.into_os_string();
         wal.push("-wal");
-        Ok(main.len() + std::fs::metadata(wal).map_or(0, |m| m.len()))
+        Ok(SegmentSize {
+            content: main.len(),
+            log: std::fs::metadata(wal).map_or(0, |m| m.len()),
+        })
     }
 
     fn instance_keys(&self, id: u64, committed_seq: u64) -> Result<Vec<Key>, HistoryError> {

@@ -351,6 +351,23 @@ pub trait HistoryView: Send {
     fn read(&self, id: UnitId, seq: u64) -> Result<Option<Unit>, HistoryError>;
 }
 
+/// The bytes a segment takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSize {
+    /// What changes only with its content.
+    pub content: u64,
+    /// Its write-ahead log. That can go at any time without a change of the
+    /// content: when the last reader of the segment ends.
+    pub log: u64,
+}
+
+impl SegmentSize {
+    /// All of it.
+    pub fn total(self) -> u64 {
+        self.content.saturating_add(self.log)
+    }
+}
+
 /// The history side of the split. Every method is idempotent.
 pub trait HistoryStore: Send + Sync {
     /// Names the pair this history belongs to. Before that, and for a segment
@@ -393,8 +410,13 @@ pub trait HistoryStore: Send + Sync {
     /// Deletes segment `id`, which the hot store no longer lists.
     fn drop_segment(&self, id: u64) -> Result<(), HistoryError>;
 
-    /// Size of segment `id` in bytes.
-    fn segment_bytes(&self, id: u64) -> Result<u64, HistoryError>;
+    /// What segment `id` takes now.
+    fn segment_size(&self, id: u64) -> Result<SegmentSize, HistoryError>;
+
+    /// Size of segment `id` in bytes, all of it.
+    fn segment_bytes(&self, id: u64) -> Result<u64, HistoryError> {
+        self.segment_size(id).map(|s| s.total())
+    }
 
     /// The process instances segment `id` holds a unit of, by the batches up
     /// to `committed_seq`: its own, and those of its remote correlations.

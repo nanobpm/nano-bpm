@@ -5215,9 +5215,7 @@ fn build_server(
                 archive_target.is_some(),
                 max_age_ms,
             ));
-            let raft = server.raft.clone();
-            let me = server.engine.topology().node_id as u64;
-            let leads = move || !raft_enabled() || raft_leads(&raft, me, pid);
+            let leads = leadership_check(&server, pid);
             let open = archive_target.clone().map(|target| {
                 split_history_tasks::archive_opener(&shard, pid, target, Arc::new(leads))
             });
@@ -5227,10 +5225,8 @@ fn build_server(
         } else if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             // #3507: after a 409 the archive re-confirms that this node still
             // leads the partition before it reserves another writer epoch.
-            let raft = server.raft.clone();
-            let me = server.engine.topology().node_id as u64;
             let owner_check: nano_server_storage::history_archive::OwnerCheck =
-                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
+                Box::new(leadership_check(&server, pid));
             spawn_adaptive_pruner(
                 shard.clone(),
                 pid,
@@ -6336,6 +6332,15 @@ fn raft_leads(registry: &crate::raft::RaftRegistry, me: u64, p: u64) -> bool {
             m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
         })
         .unwrap_or(false)
+}
+
+/// Whether this node may write the archive of partition `p`: it leads it, or
+/// there is no Raft. The threads that ask end with their shard, which the
+/// members keep through their engines: so this does not keep the members.
+fn leadership_check(server: &ServerImpl, p: u64) -> impl Fn() -> bool + Send + Sync + use<> {
+    let raft = Arc::downgrade(&server.raft);
+    let me = server.engine.topology().node_id as u64;
+    move || !raft_enabled() || raft.upgrade().is_some_and(|r| raft_leads(&r, me, p))
 }
 
 /// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure

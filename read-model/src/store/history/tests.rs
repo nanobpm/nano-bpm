@@ -3086,6 +3086,51 @@ fn the_byte_budget_covers_the_hot_store_and_the_history() {
     assert_eq!(limit(used - 1), 1);
 }
 
+/// The log of a file goes when its last reader ends, also between two drops of
+/// one pass. The next file must not go for space that is free by then.
+#[test]
+fn a_log_that_goes_during_a_pass_does_not_cost_another_file() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 2,
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=5);
+    rig.drain();
+    let reader = rig.store().split_view(Scope::All).unwrap();
+    // Into the last file, which has a reader: its log stays.
+    run(&mut rig, 6..=6);
+    rig.drain();
+    let store = rig.store();
+    let split = store.split.as_ref().unwrap();
+    assert_eq!(rig.files("segment").len(), 3);
+    let log = split.store.segment_size(3).unwrap().log;
+    assert!(log > 0);
+    let first = split.store.segment_bytes(1).unwrap();
+    // Enough without the first file and that log, and not without the log.
+    let used = store.db_page_stats().1 + store.split_history_bytes();
+    store.set_split_limits(super::split::RetentionLimits {
+        mode: RetentionMode::Drop,
+        max_bytes: used - first - log / 2,
+        max_instances: 0,
+        max_age_ms: 0,
+    });
+    let mut reader = Some(reader);
+    rig.on_step(move |name| {
+        if name == "drop announced" {
+            drop(reader.take());
+        }
+    });
+    let gone = store.enforce_retention(None).unwrap();
+    rig.no_hook();
+    assert_eq!(split.store.segment_size(3).unwrap().log, 0);
+    assert_eq!(gone.segments, 1);
+    assert_eq!(
+        rig.places().keys().copied().collect::<Vec<_>>(),
+        [3, 4, 5, 6]
+    );
+}
+
 /// Partition 1 of a store from before the split that deleted `n` instances.
 fn taken_over_with_deletions(n: u64) -> Rig {
     let mut rig = Rig::with(SplitConfig {

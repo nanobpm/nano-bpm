@@ -229,7 +229,8 @@ impl ReadStore {
         // is looked at again.
         let mut stay: BTreeSet<SegmentState> = BTreeSet::new();
         let mut pruned = false;
-        // The sizes of the files, read again only when one changes.
+        // The sizes of the files, read again only when one changes, or had a
+        // log: that can go without a change.
         let mut sizes: BTreeMap<SegmentState, u64> = BTreeMap::new();
         let mut drops = 0;
         while drops < MAX_DROPS {
@@ -263,7 +264,13 @@ impl ReadStore {
                 // A missing file is an error to repair, not space that is free.
                 bytes += match sizes.entry(state(s)) {
                     Entry::Occupied(known) => *known.get(),
-                    Entry::Vacant(new) => *new.insert(split.store.segment_bytes(s.id)?),
+                    Entry::Vacant(new) => {
+                        let size = split.store.segment_size(s.id)?;
+                        if size.log == 0 {
+                            new.insert(size.content);
+                        }
+                        size.total()
+                    }
                 };
             }
             // Where history may be deleted without an archive, the incomplete
