@@ -590,6 +590,19 @@ fn assert_refuses(g: &mut Grow, id: usize, changes: &[(&str, &str)], reason: &st
     assert!(said.contains(reason), "{what}: {said}");
 }
 
+/// The first two members, each started with its `changes`, refuse to start and say
+/// `reason`. The first is still a single node after it, and the second has not joined.
+fn assert_refused_start_changes_nothing(g: &mut Grow, changes: [&[(&str, &str)]; 2], reason: &str) {
+    for (id, changes) in changes.into_iter().enumerate() {
+        assert_refuses(g, id, changes, reason);
+    }
+    let joined = g.c.members[1].data.join("node-identity.json");
+    assert!(!joined.exists(), "{changes:?}");
+    start_single(&mut g.c);
+    g.work(0, 1, &format!("alone, after {changes:?}"));
+    g.c.stop(0);
+}
+
 /// A start that is refused for its settings has changed nothing: the node still
 /// starts as the single node it was. Without Raft a partition that is to grow
 /// would have no leader, and one that has grown would take writes alone.
@@ -598,7 +611,7 @@ fn settings_that_a_cluster_refuses_leave_the_single_node_as_it_was() {
     let mut g = Grow::single_node_with_history();
     let owner = ("NANOBPMN_READ_MODEL_REPLICAS", "owner");
     let no_raft = "NANOBPMN_GROW needs NANOBPMN_RAFT=1";
-    let cases: [(&[(&str, &str)], &str); 12] = [
+    let cases: [(&[(&str, &str)], &str); 13] = [
         (&[owner, ("NANOBPMN_RAFT", "")], no_raft),
         (&[owner, ("NANOBPMN_RAFT", "off")], no_raft),
         (
@@ -632,16 +645,23 @@ fn settings_that_a_cluster_refuses_leave_the_single_node_as_it_was() {
             &[("NANOBPMN_HISTORY_MAX_AGE", "30d")],
             "NANOBPMN_HISTORY_MAX_AGE needs separate history files",
         ),
+        (
+            &[
+                owner,
+                ("NANOBPMN_HISTORY_SPLIT", "1"),
+                ("NANOBPMN_READ_EXPORTER", "remote"),
+            ],
+            "NANOBPMN_HISTORY_SPLIT needs the local read model",
+        ),
     ];
     for (changes, reason) in cases {
-        assert_refuses(&mut g, 0, changes, reason);
-        assert_refuses(&mut g, 1, changes, reason);
-        let joined = g.c.members[1].data.join("node-identity.json");
-        assert!(!joined.exists(), "{changes:?}");
-        start_single(&mut g.c);
-        g.work(0, 1, &format!("alone, after {changes:?}"));
-        g.c.stop(0);
+        assert_refused_start_changes_nothing(&mut g, [changes, changes], reason);
     }
+    // The port on which the other members dial this one.
+    let internal = [0, 1].map(|id| (g.c.port(id) + 1000).to_string());
+    let taken = internal.each_ref().map(|port| [("PORT", port.as_str())]);
+    let reason = "is also the address of the internal cluster listener";
+    assert_refused_start_changes_nothing(&mut g, [&taken[0], &taken[1]], reason);
     g.start_all();
     g.wait_grown("after the refused starts");
     for id in 0..3 {

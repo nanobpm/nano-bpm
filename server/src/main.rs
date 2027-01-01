@@ -4681,14 +4681,7 @@ fn open_sharded_read_model(
     single: bool,
     log: impl Fn(u64) -> Option<split_history::LogRange>,
 ) -> (Arc<ReadModel>, Vec<(u64, Arc<ReadStore>)>) {
-    if split_history::enabled()
-        && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
-    {
-        refuse_to_start(&format!(
-            "{} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off",
-            split_history::ENV_SPLIT
-        ));
-    }
+    split_history_tasks::check_exporter().unwrap_or_else(|e| refuse_to_start(&e));
     // The history files grow only while this much of the disk stays free.
     let reserve = if split_history::enabled() {
         history_reserve_bytes(&history_disk_inputs(0, 0))
@@ -31835,6 +31828,13 @@ async fn async_main() {
     .unwrap_or_else(|e| refuse_to_start(&falcon::cluster_channel_error_message(e)));
     // Who may reach this node (#2299, #2533): the address, the gate, strict mode.
     let listen_ip = listen_ip_or_exit();
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let addr = SocketAddr::new(listen_ip, port);
+    let internal_addr = falcon::internal_listener_addr(cluster_mount, internal_addr, addr)
+        .unwrap_or_else(|e| refuse_to_start(&e));
     let gate = build_security_gate_or_exit(&security_config, listen_ip);
     let enforcement_file = &security_config.file.security.engine_enforcement;
     let enforcement = engine_enforcement::resolve_setting(
@@ -31846,7 +31846,8 @@ async fn async_main() {
             .as_deref(),
     )
     .unwrap_or_else(|e| refuse_to_start(&e));
-    if let Err(e) = split_history::max_age_ms() {
+    if let Err(e) = split_history::max_age_ms().and_then(|_| split_history_tasks::check_exporter())
+    {
         refuse_to_start(&e);
     }
     // Here ends what needs only the settings.
@@ -32842,13 +32843,10 @@ async fn async_main() {
     let self_node_index = topology.node_id as usize;
     // The cluster router lives on the dedicated internal listener, or nowhere
     // (single node). Never on the public listener (#2674, ADR 0070).
-    let internal_cluster = match cluster_mount {
-        falcon::ClusterMount::None => None,
-        falcon::ClusterMount::Internal { port } => Some((
-            port,
-            falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone()),
-        )),
-    };
+    let internal_cluster = internal_addr.map(|addr| {
+        let router = falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+        (addr, router)
+    });
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
     // retrying until each peer (which may still be booting) acknowledges.
@@ -34268,11 +34266,6 @@ async fn async_main() {
         });
     }
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-    let addr = SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
@@ -34299,9 +34292,7 @@ async fn async_main() {
     // returns, like the primary's.
     let shutdown_rx = shutdown::subscribe();
     let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
-    if let Some((internal_port, internal_cluster_router)) = internal_cluster {
-        let internal_addr =
-            internal_addr.unwrap_or_else(|| SocketAddr::new(listen_ip, internal_port));
+    if let Some((internal_addr, internal_cluster_router)) = internal_cluster {
         let internal_listener = match tokio::net::TcpListener::bind(internal_addr).await {
             Ok(l) => l,
             Err(e) => {

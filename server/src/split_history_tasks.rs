@@ -13,7 +13,7 @@ use nano_server_storage::history_archive::{
 };
 use nano_server_storage::metrics;
 use nano_server_storage::readstore::{ReadModel, ReadStore};
-use nano_server_storage::split_history::{ENV_MAX_AGE, LogRange};
+use nano_server_storage::split_history::{self, ENV_MAX_AGE, ENV_SPLIT, LogRange};
 use nanobpmn_read_model::history::exchange::PeerUpdate;
 use nanobpmn_read_model::history::split::{RetentionLimits, RetentionMode};
 use nanobpmn_read_model::history::{ArchiveTo, HistoryError, RetentionSummary};
@@ -36,6 +36,20 @@ const EXCHANGE_LIMIT: usize = 500;
 /// The size of an exchange as JSON. Half of the smallest frame a peer may be
 /// configured to accept, which leaves room for the frame around it.
 const EXCHANGE_BYTES: usize = nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES / 2;
+
+/// An `Err` when the settings ask for separate history files and turn off the
+/// read model they belong to. It only reads settings, so a start can ask before
+/// it changes any data.
+pub(crate) fn check_exporter() -> Result<(), String> {
+    if split_history::enabled()
+        && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
+    {
+        return Err(format!(
+            "{ENV_SPLIT} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off"
+        ));
+    }
+    Ok(())
+}
 
 /// Which of partition `p`'s events the shared journal still has.
 pub(crate) fn log_range(recovery: &crate::seglog::MultiSegRecovery, p: u64) -> LogRange {
