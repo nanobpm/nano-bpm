@@ -184,15 +184,19 @@ impl ServerImpl {
             })
     }
 
+    /// Whether this node is the receiver of an observer's hand-back of `p`.
+    pub(crate) fn takes_vote_from_observer(&self, p: u64) -> bool {
+        self.handoff_source(p)
+            .is_some_and(|n| self.is_observer_node(n))
+    }
+
     /// Moves the register of `p` to the finished hand-off's `(epoch, leader)`,
     /// never backwards. The receiver of a promoted observer's vote also starts
     /// the new lineage's fence and compaction (#4673).
     pub(crate) fn take_handed_off_register(&self, p: u64, epoch: u64, leader: u64) {
         let me = u64::from(self.engine.topology().node_id);
         // Read before the register's lock, which is a leaf.
-        let source_observes = self
-            .handoff_source(p)
-            .is_some_and(|n| self.is_observer_node(n));
+        let source_observes = self.takes_vote_from_observer(p);
         let from_observer = {
             let mut map = self
                 .promotion_epoch
@@ -268,10 +272,7 @@ impl ServerImpl {
             }
             return;
         }
-        if !self
-            .handoff_source(p)
-            .is_some_and(|n| self.is_observer_node(n))
-        {
+        if !self.takes_vote_from_observer(p) {
             return;
         }
         if self.i_lead_raft(p) && self.shares_vote_with_observer(&part).await {

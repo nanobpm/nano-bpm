@@ -550,6 +550,61 @@ async fn a_crash_after_the_vote_moved_keeps_one_leader(mode: ReplicationMode) {
     t.stop().await;
 }
 
+/// Voter 0 crashes after it reserved the hand-off, so it reserves the next
+/// epoch for the retry. The vote moves and the completion is lost. An
+/// announcement the reserved epoch beats must not replace the lineage, whether
+/// it arrives before or after the tick that retires the adoption. Red before
+/// the fix in `quorum` mode: the register named the epoch below.
+async fn a_lost_completion_after_a_second_reservation_keeps_the_lineage(mode: ReplicationMode) {
+    let mut t = DurableHandBack::start(mode).await;
+    for p in 0..3u64 {
+        t.prepare(p).await;
+    }
+    t.restart(0).await;
+    t.observer_serves("after voter 0 crashed").await;
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        let (voter, observer) = (t.node(0), t.observer());
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        let reserved = observer
+            .drive_durable_hand_back(p, &part, 0, std::time::Duration::from_secs(30))
+            .await;
+        observer.release_handoff_lease(p);
+        assert_eq!(reserved, Ok(epoch + 2), "p{p} is reserved above the first");
+
+        let member = voter.raft_registry().get(p).expect("member");
+        assert!(
+            eventually(|| {
+                let applied = member.applied_membership();
+                applied.membership().voter_ids().eq([0])
+            })
+            .await,
+            "voter 0 applies the final membership of p{p}"
+        );
+        let retired = || {
+            let record = crate::adopted_lineage::read_record(t.voter_root.path());
+            record.expect("readable").and_then(|r| r.of(p)).is_none()
+        };
+        // The completion is never sent. p0 meets the announcement without a
+        // tick; an RPC of the observer may retire its adoption at any time.
+        if p != 0 {
+            voter.settle_moved_vote(p).await;
+            assert!(retired(), "p{p}: the tick retires the adoption");
+        }
+        assert!(
+            !voter.handle_promotion(p, epoch + 2, 1).await,
+            "p{p}: the reserved epoch beats voter 1's announcement"
+        );
+        assert_eq!(voter.promotion_register(p), Some((epoch + 2, 0)), "p{p}");
+        let same = voter.raft_registry().get(p).expect("member");
+        assert!(Arc::ptr_eq(&member, &same), "p{p} keeps its member");
+    }
+    t.voter_0_serves(2, "after the announcements").await;
+    t.restart(0).await;
+    t.voter_0_serves(3, "after voter 0 restarted").await;
+    t.stop().await;
+}
+
 /// The vote of p0 moves, but the observer cannot make its marker's retirement
 /// durable. It keeps the promotion, so the operator's retry finishes the
 /// retirement and hands back the rest.
@@ -1093,6 +1148,11 @@ async fn a_joint_voters_core_recovers_on_its_durable_log(mode: ReplicationMode) 
         eventually(|| old.raft.metrics().borrow().last_applied == Some(log_id)).await,
         "voter 0 applies the joint membership"
     );
+    if mode == ReplicationMode::Quorum {
+        assert!(voter.fence_transferred_vote(0).await);
+        let register = voter.promotion_register(0);
+        assert_eq!(register, Some(t.promoted[0]), "the observer still votes");
+    }
     old.raft.shutdown().await.expect("stopped");
     assert!(voter.recover_shutdown_partition(0).await, "recovered");
     let new = voter.raft_registry().get(0).expect("member");
@@ -1171,6 +1231,9 @@ in_both_modes! {
     a_crash_after_the_vote_moved_keeps_one_leader:
         a_durable_hand_back_lost_completion_quorum,
         a_durable_hand_back_lost_completion_leader_durable;
+    a_lost_completion_after_a_second_reservation_keeps_the_lineage:
+        a_durable_hand_back_second_reservation_quorum,
+        a_durable_hand_back_second_reservation_leader_durable;
     a_retry_finishes_a_failed_marker_retirement:
         a_durable_hand_back_failed_retirement_quorum,
         a_durable_hand_back_failed_retirement_leader_durable;

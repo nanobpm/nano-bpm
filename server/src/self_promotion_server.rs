@@ -2555,10 +2555,9 @@ impl ServerImpl {
             return true;
         }
         if !self.lineage_gated() {
-            let handed_back = self
-                .handoff_source(p)
-                .is_some_and(|n| self.is_observer_node(n));
-            if handed_back && let Err(e) = self_promotion::stamp(&dir, epoch, GaveUp::Unknown) {
+            if self.takes_vote_from_observer(p)
+                && let Err(e) = self_promotion::stamp(&dir, epoch, GaveUp::Unknown)
+            {
                 tracing::error!(
                     partition = p,
                     "observer hand-back: the epoch {epoch} is not durable; the vote stays with \
@@ -2605,7 +2604,8 @@ impl ServerImpl {
         if !self.stamp_transferred_epoch(p, part) {
             return false;
         }
-        if !self.lineage_gated()
+        // In `quorum` mode only an observer's hand-back is stamped (#4673).
+        if !(self.lineage_gated() || self.takes_vote_from_observer(p))
             || !part.has_durable_log()
             || self.adoption_record_state(p) != RecordState::HandoffReserved
         {
@@ -2646,10 +2646,15 @@ impl ServerImpl {
             return true;
         }
         let me = u64::from(self.engine.topology().node_id);
-        match crate::promoted_lineage_server::voting_role_evidence(&part, me).await {
-            Some(true) => self.take_over_transferred_lineage(p, &part),
-            _ => true,
+        if crate::promoted_lineage_server::voting_role_evidence(&part, me).await != Some(true) {
+            return true;
         }
+        // #4673: in the joint membership of a hand-back the observer still
+        // votes, so the register must not name this node yet.
+        if !self.lineage_gated() && self.shares_vote_with_observer(&part).await {
+            return true;
+        }
+        self.take_over_transferred_lineage(p, &part)
     }
 
     /// Raises the promotion register of `p` to this node's own lineage at
@@ -2661,9 +2666,7 @@ impl ServerImpl {
         }
         let me = u64::from(self.engine.topology().node_id);
         // Read before the register's lock, which is a leaf.
-        let from_observer = self
-            .handoff_source(p)
-            .is_some_and(|n| self.is_observer_node(n));
+        let from_observer = self.takes_vote_from_observer(p);
         let mut register = locked(&self.promotion_epoch);
         let (seen, leader) = register
             .get(&p)
