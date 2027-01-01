@@ -1116,6 +1116,7 @@ pub(crate) mod layer {
             stats.rows_scanned += page_stats.rows_scanned;
             stats.statements += page_stats.statements;
             stats.vm_steps += page_stats.vm_steps;
+            stats.planning_steps += page_stats.planning_steps;
             stats.fullscan_steps += page_stats.fullscan_steps;
         };
 
@@ -1205,13 +1206,15 @@ pub(crate) mod layer {
                 }
                 if let Some(s) = steps_allowance.as_mut() {
                     // An overrun is rejected even on the final chunk, not
-                    // only before the next one.
-                    if page_stats.vm_steps > *s {
+                    // only before the next one. Choosing a plan is no part
+                    // of what the chunks may spend.
+                    let spent = page_stats.executed_steps();
+                    if spent > *s {
                         return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
                             budget: scan_budget.unwrap_or(0),
                         }));
                     }
-                    *s -= page_stats.vm_steps;
+                    *s -= spent;
                 }
                 left_to_skip = left_to_skip.saturating_sub(page.items.len());
                 match page.last {

@@ -325,6 +325,7 @@ mod tests {
         QueryStats {
             rows_scanned: 21,
             vm_steps: 4_000,
+            planning_steps: 0,
             fullscan_steps: 300,
             rows_returned: 20,
             statements: 1,

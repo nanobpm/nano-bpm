@@ -7,6 +7,7 @@ use crate::rest::{
     EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
     parse_host_port, parse_stale_exporting_revision, unix_millis_now,
 };
+use crate::rest::{MigrateInstanceOutcome, ModifyInstanceOutcome, modify_instructions_from_rest};
 
 mod await_completion_rf3;
 #[cfg(feature = "console")]
@@ -19441,11 +19442,15 @@ async fn boot_rf3_intake_cluster_inner(
             axum::serve(listener, app).await.ok();
         }));
     }
-    tokio::join!(
-        node0.raft_bootstrap(),
-        node1.raft_bootstrap(),
-        node2.raft_bootstrap()
-    );
+    // In tasks of their own: the first dial of a peer is deep, and on top of a
+    // test's own frames it overflows the stack in a debug build.
+    let boots = [&node0, &node1, &node2].map(|node| {
+        let node = node.clone();
+        tokio::spawn(async move { node.raft_bootstrap().await })
+    });
+    for boot in boots {
+        boot.await.expect("a node boots");
+    }
 
     // Every partition must have an elected leader before creates fan out
     // round-robin across all three; otherwise a create routed to a partition
