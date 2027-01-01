@@ -29,9 +29,8 @@
 //! (#5040). Restarted empty after it handed the group over, it is sent the log
 //! from the start, and until the batches reach the hand-off that log names it
 //! as the only voter. Such a replayed membership says nothing about the group
-//! today, so the leader is accepted, and the Raft core does not campaign from
-//! it. The core decides which membership is replayed
-//! (`RaftState::is_replaying_own_sole_vote` in the vendored openraft).
+//! today, so the leader is accepted, and the member does not campaign from it.
+//! `raft/replayed_vote.rs` decides which membership is replayed.
 //!
 //! A snapshot is judged by the membership it carries (#4854). After a hand-off
 //! the new leader's newest snapshot can still name the previous leader as the

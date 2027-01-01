@@ -280,7 +280,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| live_current_leader(&part.raft.metrics().borrow()))
+            .and_then(|part| part.current_leader())
             .and_then(|l| u32::try_from(l).ok());
         let nodes =
             instance_read_fallbacks(&topology.members_of(p), topology.node_id, owner, leader);
@@ -614,8 +614,7 @@ impl ServerImpl {
             // The lineage first: a term never goes back, so a leader read
             // after it is the leader of that term or of a newer one.
             let now = self.local_read_lineage(part, p);
-            let same_leader =
-                live_current_leader(&part.raft.metrics().borrow()) == Some(led.leader);
+            let same_leader = part.current_leader() == Some(led.leader);
             if !follower_fence_lineage_holds(led.lineage, led.lineage, now, same_leader) {
                 return false;
             }
@@ -658,7 +657,7 @@ impl ServerImpl {
             return Ok(());
         };
         let me = u64::from(self.engine.topology().node_id);
-        let leader = live_current_leader(&part.raft.metrics().borrow());
+        let leader = part.current_leader();
         if leader == Some(me) {
             let before = self.local_read_lineage(&part, p);
             let adopting_before = self.promotion_adoption_pending(p);
@@ -669,7 +668,7 @@ impl ServerImpl {
                     // it means that log is no longer the partition's.
                     let same_live_group =
                         self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
-                            && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
+                            && part.current_leader() == Some(me)
                             && !adopting_before
                             && !self.promotion_adoption_pending(p);
                     let after = self.local_read_lineage(&part, p);
@@ -776,7 +775,7 @@ impl ServerImpl {
         // the leader that gave the read index, on an unchanged lineage
         // (#3479 review): a promotion restarts indices.
         let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
-            && live_current_leader(&part.raft.metrics().borrow()) == leader;
+            && part.current_leader() == leader;
         let after = self.local_read_lineage(&part, p);
         // A promotion adopted but not yet installed labels the OLD group
         // with the NEW epoch, so the lineages alone could still match.

@@ -99,9 +99,13 @@ async fn move_leadership(
     transport.isolate(Some(old));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        part.raft.trigger().elect().await.expect("trigger election");
+        part.raft
+            .trigger()
+            .elect(false)
+            .await
+            .expect("trigger election");
         let won = wait_until(500, || {
-            part.raft.metrics().borrow().state == openraft::ServerState::Leader
+            part.raft.metrics().borrow_watched().state == openraft::ServerState::Leader
         })
         .await;
         if won {
@@ -117,7 +121,7 @@ async fn move_leadership(
         wait_until(10_000, || parts.iter().all(|p| p
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .current_leader
             == Some(id)))
         .await,
@@ -178,7 +182,7 @@ async fn stale_gates_are_refused_retryably(
             "precondition: {feature} is closed and unlatched"
         );
     }
-    let gathered_term = parts[0].raft.metrics().borrow().current_term;
+    let gathered_term = parts[0].raft.metrics().borrow_watched().current_term;
     let (entered, release) = transport.arm(park_at);
 
     let race = async {
@@ -208,7 +212,7 @@ async fn stale_gates_are_refused_retryably(
                 );
             }
         }
-        assert!(parts[leader].raft.metrics().borrow().current_term > gathered_term);
+        assert!(parts[leader].raft.metrics().borrow_watched().current_term > gathered_term);
         release.send(()).expect("the batcher is still parked");
         leader
     };
@@ -311,7 +315,7 @@ async fn a_command_fenced_to_an_earlier_term_is_refused_after_re_election() {
         priority: None,
         lease_token: None,
     };
-    let term = || parts[0].raft.metrics().borrow().current_term;
+    let term = || parts[0].raft.metrics().borrow_watched().current_term;
     parts[0]
         .propose(activate("gone", 2_000), 2_000)
         .await

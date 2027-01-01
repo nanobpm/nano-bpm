@@ -54,7 +54,7 @@ impl Cluster {
     }
 
     fn leader_seen_by(&self, node: usize) -> Option<u64> {
-        self.part(node).raft.metrics().borrow().current_leader
+        self.part(node).current_leader()
     }
 
     /// Creates an instance on [`P`], led by node 0; returns it and its job, once
@@ -164,14 +164,18 @@ async fn a_release_refused_without_a_leader_is_kept_until_there_is_one() {
                 cluster.digest_everywhere(job).await;
             }
 
-            // Cut every link, then let each member stand in vain.
+            // Cut every link and depose the leader, then let each member stand
+            // in vain. A leader does not stand (openraft 0.10).
             for node in 0..3 {
                 rf3_harness::cut(cluster.all(), node).await;
             }
             for node in 0..3 {
                 let part = cluster.part(node);
                 part.raft.runtime_config().elect(false);
-                part.raft.trigger().elect().await.expect("stands");
+                if part.current_leader() == Some(node as u64) {
+                    part.depose_for_test(9).await.expect("deposed");
+                }
+                part.raft.trigger().elect(false).await.expect("stands");
             }
             eventually("no member knows a leader", async || {
                 (0..3).all(|node| cluster.leader_seen_by(node).is_none())
@@ -310,7 +314,7 @@ async fn a_release_waits_until_the_new_leader_applied_the_activation() {
     held.await.expect("the engine is held");
     let undelivered = cluster.refused(true).await;
     cluster.lead(1).await;
-    let metrics = cluster.part(1).raft.metrics().borrow().clone();
+    let metrics = cluster.part(1).raft.metrics().borrow_watched().clone();
     assert!(
         metrics.last_applied.map(|id| id.index) < metrics.last_log_index,
         "the new leader has not applied its log: {metrics:?}"

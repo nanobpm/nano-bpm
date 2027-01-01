@@ -77,7 +77,7 @@ impl FirstCopy {
 }
 
 /// How many entries a log that ends at `last` has.
-pub(super) fn entries_through(last: Option<openraft::LogId<u64>>) -> u64 {
+pub(super) fn entries_through(last: Option<crate::oraft::LogId>) -> u64 {
     last.map_or(0, |l| l.index.saturating_add(1))
 }
 

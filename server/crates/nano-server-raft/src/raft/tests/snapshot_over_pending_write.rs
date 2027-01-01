@@ -12,9 +12,9 @@
 
 use std::time::Duration;
 
-use openraft::CommittedLeaderId;
-use openraft::error::{ClientWriteError, Fatal, RaftError};
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
+use openraft::errors::{ClientWriteError, Fatal, RaftError};
+use openraft::raft::AppendEntriesRequest;
+use openraft_legacy::network_v1::{ChunkedSnapshotReceiver, InstallSnapshotRequest};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinHandle;
 
@@ -25,7 +25,7 @@ use crate::raft_net::LocalCluster;
 const ANSWER_BOUND: Duration = Duration::from_secs(10);
 
 /// What the client of a write is told.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Answer {
     /// The result of applying the entry at this index.
     Applied(u64),
@@ -34,13 +34,13 @@ enum Answer {
 }
 
 /// The vote of the leader that deposes member 0.
-fn new_vote() -> Vote<NodeId> {
+fn new_vote() -> Vote {
     Vote::new_committed(50, 1)
 }
 
 /// The log id of an entry of the leader that deposes member 0.
-fn new_log_id(index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(50, 1), index)
+fn new_log_id(index: u64) -> LogId {
+    LogId::new(crate::oraft::leader_id(50, 1), index)
 }
 
 async fn answer(write: JoinHandle<Answer>) -> Answer {
@@ -87,7 +87,7 @@ async fn boot_with_voter(tag: &str) -> (DeposedLeader, Arc<RaftPartition>) {
         .collect::<BTreeMap<_, _>>();
     parts[1].raft.runtime_config().elect(false);
     parts[0].initialize(members).await.expect("form group");
-    let leads = || parts[0].raft.metrics().borrow().current_leader == Some(0);
+    let leads = || parts[0].raft.metrics().borrow_watched().current_leader == Some(0);
     assert!(wait_until(5_000, leads).await, "member 0 leads");
     parts[0].raft.runtime_config().elect(false);
     parts[0]
@@ -101,7 +101,11 @@ async fn boot_with_voter(tag: &str) -> (DeposedLeader, Arc<RaftPartition>) {
 }
 
 fn last_index(part: &RaftPartition) -> u64 {
-    part.raft.metrics().borrow().last_log_index.unwrap_or(0)
+    part.raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0)
 }
 
 impl DeposedLeader {
@@ -122,7 +126,7 @@ impl DeposedLeader {
                     Answer::Applied(done.log_id.index)
                 }
                 Err(error) => match error.into_api_error().expect("the core still runs") {
-                    ClientWriteError::WriteOutcomeUnknown(_) => Answer::Unknown,
+                    ClientWriteError::LogEntryDiscarded(_) => Answer::Unknown,
                     ClientWriteError::ForwardToLeader(_) => Answer::NotApplied,
                     other => panic!("unexpected answer: {other}"),
                 },
@@ -132,14 +136,18 @@ impl DeposedLeader {
         pending
     }
 
-    async fn committed(&self) -> LogId<NodeId> {
-        let committed = self.part.raft.with_raft_state(|s| s.committed).await;
+    async fn committed(&self) -> LogId {
+        let committed = self
+            .part
+            .raft
+            .with_raft_state(|s| s.local_committed().copied())
+            .await;
         committed
             .expect("the core runs")
             .expect("something is committed")
     }
 
-    async fn await_committed(&self, upto: LogId<NodeId>) {
+    async fn await_committed(&self, upto: LogId) {
         let reached = async {
             while self.committed().await != upto {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -151,13 +159,13 @@ impl DeposedLeader {
     }
 
     /// The log id of member 0's own entry at `index`.
-    async fn own_log_id(&self, index: u64) -> LogId<NodeId> {
+    async fn own_log_id(&self, index: u64) -> LogId {
         // Taken before any other leader's entry or snapshot is committed.
         LogId::new(self.committed().await.leader_id, index)
     }
 
     /// Receives a snapshot up to `upto`, without installing it.
-    async fn receive_snapshot(&self, upto: LogId<NodeId>) -> Snapshot<RaftConfig> {
+    async fn receive_snapshot(&self, upto: LogId) -> Snapshot {
         self.receive_edited_snapshot(upto, |_| {}).await
     }
 
@@ -165,17 +173,28 @@ impl DeposedLeader {
     /// by `edit` on its way.
     async fn receive_edited_snapshot(
         &self,
-        upto: LogId<NodeId>,
+        upto: LogId,
         edit: impl FnOnce(&mut Vec<u8>),
-    ) -> Snapshot<RaftConfig> {
+    ) -> Snapshot {
         let donor_dir = unique_log_dir("4969-donor");
         let donor = build_snapshot(&donor_dir, upto).await;
         let mut body = std::fs::read(donor.path()).expect("snapshot body");
         edit(&mut body);
         let meta = donor.meta().clone();
         let _ = std::fs::remove_dir_all(&donor_dir);
-        let receiving = self.part.raft.begin_receiving_snapshot().await;
-        let mut snapshot = receiving.expect("begin receiving");
+        // Where the member itself would receive it.
+        static RECEIVED: AtomicU64 = AtomicU64::new(0);
+        let nth = RECEIVED.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .part
+            .snapshot_dir()
+            .join(format!("incoming-test-{nth}.tmp"));
+        let mut snapshot = SnapshotFile::receiving(
+            std::fs::File::create_new(&path).expect("begin receiving"),
+            path.clone(),
+            InFlightSnapshot::register(&Arc::default(), &path),
+            &self.part.snapshot_gate(),
+        );
         snapshot.write_all(&body).await.expect("write the body");
         snapshot.shutdown().await.expect("finish the body");
         Snapshot { meta, snapshot }
@@ -183,12 +202,7 @@ impl DeposedLeader {
 
     /// The new leader's AppendEntries: `entries` after `prev`, all of it
     /// committed up to `commit`.
-    async fn append(
-        &self,
-        prev: LogId<NodeId>,
-        entries: Vec<Entry<RaftConfig>>,
-        commit: LogId<NodeId>,
-    ) {
+    async fn append(&self, prev: LogId, entries: Vec<Entry>, commit: LogId) {
         let request = AppendEntriesRequest {
             vote: new_vote(),
             prev_log_id: Some(prev),
@@ -196,7 +210,7 @@ impl DeposedLeader {
             leader_commit: Some(commit),
         };
         let response = self.part.raft.append_entries(request).await;
-        assert!(response.expect("append").is_success());
+        assert!(response.expect("append").is_ok());
     }
 
     /// Installs a newer leader's snapshot up to `index`.
@@ -206,14 +220,14 @@ impl DeposedLeader {
         let donor = build_snapshot(&donor_dir, upto).await;
         let request = InstallSnapshotRequest {
             vote: new_vote(),
-            meta: donor.meta().clone(),
+            meta: transfer_meta(donor.meta().clone()),
             offset: 0,
             data: std::fs::read(donor.path()).expect("snapshot body"),
             done: true,
         };
         let installed = self.part.raft.install_snapshot(request).await;
         installed.expect("install");
-        let applied = || self.part.raft.metrics().borrow().last_applied == Some(upto);
+        let applied = || self.part.raft.metrics().borrow_watched().last_applied == Some(upto);
         assert!(wait_until(5_000, applied).await, "snapshot installed");
         let _ = std::fs::remove_dir_all(&donor_dir);
     }
@@ -250,10 +264,43 @@ async fn a_proposal_a_snapshot_covers_is_answered_as_unknown() {
     leader.stop().await;
 }
 
+/// A new leader's entry replaces the proposal's and is committed at its index, so
+/// the proposal was certainly not applied: the retryable [`ProposeError::Leader`].
+/// Until that commit another member could still commit the proposal, so it is not
+/// answered; the truncation alone proves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proposal_another_committed_entry_replaced_is_answered_as_not_applied() {
+    let leader = boot("4156-replaced").await;
+    let committed = leader.committed().await;
+    let part = Arc::clone(&leader.part);
+    let pending = tokio::spawn(async move { part.propose(deploy_command(), 2_000).await });
+    leader.await_last_index(leader.last + 1).await;
+
+    let theirs = new_log_id(leader.last + 1);
+    let entry = Entry {
+        log_id: theirs,
+        payload: EntryPayload::Blank,
+    };
+    leader.append(committed, vec![entry], committed).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pending.is_finished(), "nothing is settled yet");
+
+    leader.append(theirs, vec![], theirs).await;
+    let answer = tokio::time::timeout(ANSWER_BOUND, pending)
+        .await
+        .expect("the replaced proposal is answered")
+        .expect("join");
+    let error = answer.expect_err("not applied");
+    let leader_gone = error.downcast_ref::<ProposeError>() == Some(&ProposeError::Leader);
+    assert!(leader_gone, "{error:?}");
+    leader.stop().await;
+}
+
 /// The snapshot conflicts with a later local entry, so the local tail is
 /// truncated. A write below the conflict may still be part of the snapshot:
-/// "not applied" would let its caller send it twice. Only the write above the
-/// snapshot is provably lost.
+/// "not applied" would let its caller send it twice. openraft 0.10 answers the
+/// write above the snapshot with the same `LogEntryDiscarded`, so it is
+/// "unknown" too: less precise, never wrong.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncating_snapshot_does_not_report_covered_writes_as_lost() {
     let leader = boot("4797-conflict").await;
@@ -267,10 +314,7 @@ async fn a_truncating_snapshot_does_not_report_covered_writes_as_lost() {
     for write in pending {
         answers.push(answer(write).await);
     }
-    assert_eq!(
-        answers,
-        [Answer::Unknown, Answer::Unknown, Answer::NotApplied]
-    );
+    assert_eq!(answers, [Answer::Unknown; 3]);
     leader.stop().await;
 }
 
@@ -387,7 +431,8 @@ async fn a_snapshot_matching_the_log_leaves_the_writes_above_it_pending() {
         payload: EntryPayload::Blank,
     };
     leader.append(kept, vec![conflicting], kept).await;
-    assert_eq!(answer(truncated).await, Answer::NotApplied);
+    // openraft 0.10 does not tell a truncated write from a covered one.
+    assert_eq!(answer(truncated).await, Answer::Unknown);
     leader.stop().await;
 }
 
@@ -419,7 +464,13 @@ async fn a_failed_install_answers_covered_writes_as_unknown_and_stops_the_core()
     assert_eq!(answer(first).await, Answer::Unknown);
     assert_eq!(answer(second).await, Answer::Unknown);
 
-    let running = leader.part.raft.metrics().borrow().running_state.clone();
+    let running = leader
+        .part
+        .raft
+        .metrics()
+        .borrow_watched()
+        .running_state
+        .clone();
     assert!(
         matches!(running, Err(Fatal::StorageError(_))),
         "{running:?}"

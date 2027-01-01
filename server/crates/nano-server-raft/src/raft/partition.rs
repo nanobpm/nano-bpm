@@ -83,7 +83,8 @@ impl HeldPartition {
 
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
 pub struct RaftPartition {
-    pub raft: openraft::Raft<RaftConfig>,
+    pub raft: crate::oraft::Raft,
+    elections: super::election::ElectionTrigger,
     pub node_id: NodeId,
     pub partition_id: u64,
     batcher: Batcher,
@@ -92,6 +93,10 @@ pub struct RaftPartition {
     /// compaction governor simply never byte-triggers. Read by the governor to
     /// decide byte-based snapshots — see [`snapshot_bytes_threshold`].
     log_bytes: Arc<AtomicI64>,
+    /// Per-entry byte probe on the durable log store, so the governor can count
+    /// only the bytes a snapshot does not cover. Empty (reports `0`) for the
+    /// volatile `MemLogStore`.
+    log_probe: crate::raft_logstore::LogBytesProbe,
     /// Cumulative bytes this member (as leader) has streamed to each replication
     /// target during an `InstallSnapshot`. Shared with the partition's
     /// [`PartitionNetwork`]. Read by the hand-off catch-up loop
@@ -118,6 +123,11 @@ pub struct RaftPartition {
     /// Stops this member's orphan propose tasks on retire / drop (#1574
     /// review), breaking the drainer ⇄ journal ownership cycle.
     orphan_stop: OrphanProposeStop,
+    /// Aborts this member's snapshot cadence driver on drop (#3403 review):
+    /// the driver holds a strong `Raft` clone that would otherwise keep the
+    /// core alive after the partition is dropped.
+    #[allow(dead_code, reason = "held for its Drop")]
+    snapshot_cadence: super::snapshot_cadence::SnapshotCadenceGuard,
     /// The orphan watcher + drainer task handles (#1574 review), kept so tests
     /// can assert they exit on shutdown.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -221,16 +231,22 @@ impl RaftPartition {
     /// This leader's quorum-confirmed `(read_log_id, applied)`, refused at once
     /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`](super::MAX_OUTSTANDING_READ_INDEX_CHECKS)
     /// checks are outstanding (#4706 review).
-    pub async fn read_log_id(
-        &self,
-    ) -> Result<(Option<LogId<NodeId>>, Option<LogId<NodeId>>), String> {
+    pub async fn read_log_id(&self) -> Result<(Option<LogId>, Option<LogId>), String> {
         self.read_index.read_log_id().await
     }
 
     /// [`read_log_id`](Self::read_log_id), then wait until this member applied
     /// through it. The caller bounds the wait.
-    pub async fn ensure_linearizable(&self) -> Result<Option<LogId<NodeId>>, String> {
+    pub async fn ensure_linearizable(&self) -> Result<Option<LogId>, String> {
         self.read_index.ensure_linearizable().await
+    }
+
+    /// The leader of this group as far as this member knows: `None` when its core
+    /// stopped, and when a voter no longer hears from the leader it followed.
+    pub fn current_leader(&self) -> Option<NodeId> {
+        let silent_after =
+            super::live_leader::silent_after(self.raft.config().election_timeout_max);
+        super::live_leader::heard_leader(&self.raft.metrics().borrow_watched(), silent_after)
     }
 
     /// Holds every proposal on this member (#3590), client or internal: each
@@ -350,7 +366,9 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id).validate()?);
+        let retention = partition_log_retention(partition_id, LogBacking::Memory);
+        let level_purge = retention.level_purge;
+        let config = Arc::new(partition_raft_config(retention).validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -377,7 +395,12 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let failed_targets = network.failed_targets();
-        let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+        let snapshot_cadence = spawn_snapshot_cadence(
+            &raft,
+            snapshot_logs_for_partition(partition_id),
+            level_purge,
+        );
 
         let mut members = BTreeMap::new();
         members.insert(node_id, BasicNode::new(addr));
@@ -388,11 +411,13 @@ impl RaftPartition {
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         let part = Self {
+            elections: super::election::ElectionTrigger::new(raft.clone()),
             raft,
             node_id,
             partition_id,
             batcher,
             log_bytes: Arc::new(AtomicI64::new(0)),
+            log_probe: Default::default(),
             log_flusher: None,
             snapshot_progress,
             failed_targets,
@@ -402,6 +427,7 @@ impl RaftPartition {
             // A single in-memory voter anchors its snapshots in a temp dir.
             sm_volatile_snap: true,
             orphan_stop,
+            snapshot_cadence,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             sm_meta,
@@ -453,11 +479,14 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id).validate()?);
+        let retention = partition_log_retention(partition_id, LogBacking::Disk);
+        let level_purge = retention.level_purge;
+        let config = Arc::new(partition_raft_config(retention).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
         log_store.gate_purge_on_snapshot(snapshot_dir.clone())?;
         let log_bytes = log_store.bytes_handle();
+        let log_probe = log_store.bytes_probe();
         let log_flusher = Some(log_store.flusher_handle());
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
@@ -487,9 +516,18 @@ impl RaftPartition {
             partition_id,
             snapshot_progress.clone(),
             outbound_open.clone(),
+        )
+        .silent_when_log_hangs(
+            log_store.io_watch(),
+            crate::log_io_watch::hung_after(config.election_timeout_max),
         );
         let failed_targets = network.failed_targets();
-        let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
+        let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+        let snapshot_cadence = spawn_snapshot_cadence(
+            &raft,
+            snapshot_logs_for_partition(partition_id),
+            level_purge,
+        );
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
         // already carries it, so initializing again would be an error.
@@ -504,11 +542,13 @@ impl RaftPartition {
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         let part = Self {
+            elections: super::election::ElectionTrigger::new(raft.clone()),
             raft,
             node_id,
             partition_id,
             batcher,
             log_bytes,
+            log_probe,
             log_flusher,
             snapshot_progress,
             failed_targets,
@@ -518,6 +558,7 @@ impl RaftPartition {
             // Snapshots anchor next to the durable log — never reclaimed on retire.
             sm_volatile_snap: false,
             orphan_stop,
+            snapshot_cadence,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             sm_meta,
@@ -693,11 +734,10 @@ impl RaftPartition {
     /// Opens a member booted by
     /// [`bootstrap_member_held`](Self::bootstrap_member_held) for replication.
     ///
-    /// Replication streams that ran while held may be wedged on RPCs that
-    /// failed or timed out across the compaction's log purge, so a leader
-    /// re-runs its election: a new term rebuilds every replication stream
-    /// from scratch, and a target behind the purged prefix is then sent the
-    /// snapshot. A non-leader has no streams to reset. No effect on a
+    /// Replication streams that ran while held are backing off from their failed
+    /// RPCs, so the backoff is reset. A target behind the compaction's log purge
+    /// is then sent the snapshot. A non-leader has no streams to reset, and
+    /// openraft ignores the request there. No effect on a
     /// [suspended](Self::suspend) member. Fails when a held member's core has
     /// stopped, unless a suspension stopped it.
     pub async fn release_outbound(&self) -> Result<(), String> {
@@ -713,11 +753,9 @@ impl RaftPartition {
         }
         let released = if self.is_shutdown() {
             Err("its raft core has stopped".to_string())
-        } else if self.raft.metrics().borrow().current_leader == Some(self.node_id) {
-            let elected = self.raft.trigger().elect().await;
-            elected.map_err(|e| format!("re-elect after release: {e}"))
         } else {
-            Ok(())
+            let reset = self.raft.trigger().reset_backoff([]).await;
+            reset.map_err(|e| format!("reset the replication backoff: {e}"))
         };
         match released {
             Err(e) if !self.is_suspended() => Err(format!(
@@ -780,7 +818,14 @@ impl RaftPartition {
             BootGate::RecoveryOnly => true,
         };
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id).validate()?);
+        let backing = if log_dir.is_some() {
+            LogBacking::Disk
+        } else {
+            LogBacking::Memory
+        };
+        let retention = partition_log_retention(partition_id, backing);
+        let level_purge = retention.level_purge;
+        let config = Arc::new(partition_raft_config(retention).validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -838,23 +883,42 @@ impl RaftPartition {
         // `Raft` inside each arm avoids needing a common concrete store type. The
         // durable arm also captures the store's live-byte handle for the governor;
         // the volatile arm has none (never byte-triggered).
-        let (raft, log_bytes, log_flusher) = match log_dir {
+        let (raft, log_bytes, log_probe, log_flusher, snapshot_cadence) = match log_dir {
             Some(dir) => {
                 let log_store = crate::raft_logstore::RaftLogStore::open(&dir)?;
                 refuse_unreplicable_retained_log(&log_store)?;
                 log_store.gate_purge_on_snapshot(snapshot_dir_of(&dir))?;
                 state_machine.bind_log_store(&log_store);
                 let log_bytes = log_store.bytes_handle();
+                let log_probe = log_store.bytes_probe();
                 let log_flusher = Some(log_store.flusher_handle());
-                let raft =
-                    openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, log_bytes, log_flusher)
+                let network = network.silent_when_log_hangs(
+                    log_store.io_watch(),
+                    crate::log_io_watch::hung_after(config.election_timeout_max),
+                );
+                let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+                let snapshot_cadence = spawn_snapshot_cadence(
+                    &raft,
+                    snapshot_logs_for_partition(partition_id),
+                    level_purge,
+                );
+                (raft, log_bytes, log_probe, log_flusher, snapshot_cadence)
             }
             None => {
                 let log_store = MemLogStore::default();
-                let raft =
-                    openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
-                (raft, Arc::new(AtomicI64::new(0)), None)
+                let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+                let snapshot_cadence = spawn_snapshot_cadence(
+                    &raft,
+                    snapshot_logs_for_partition(partition_id),
+                    level_purge,
+                );
+                (
+                    raft,
+                    Arc::new(AtomicI64::new(0)),
+                    Default::default(),
+                    None,
+                    snapshot_cadence,
+                )
             }
         };
         let read_index = super::read_index::ReadIndexGate::new(raft.clone());
@@ -862,11 +926,13 @@ impl RaftPartition {
         let (orphan_stop, orphan_watcher, orphan_drainer) =
             wire_orphan_propose(&raft, &batcher, &engine_for_orphans, sm_epoch);
         Ok(Self {
+            elections: super::election::ElectionTrigger::new(raft.clone()),
             raft,
             node_id,
             partition_id,
             batcher,
             log_bytes,
+            log_probe,
             log_flusher,
             snapshot_progress,
             failed_targets,
@@ -875,6 +941,7 @@ impl RaftPartition {
             sm_snapshot_dir,
             sm_volatile_snap: volatile_snap,
             orphan_stop,
+            snapshot_cadence,
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             sm_meta,
@@ -891,6 +958,12 @@ impl RaftPartition {
             read_index,
             inbound: super::inbound::InboundRpcGate::default(),
         })
+    }
+
+    /// Asks this member to campaign now, without waiting for it. Repeating it
+    /// until the member leads is safe (#5052).
+    pub fn trigger_election(&self) {
+        self.elections.trigger();
     }
 
     /// Forms the Raft group from `members` (node id → address). Call once, on one
@@ -1131,7 +1204,7 @@ impl RaftPartition {
                 .fetch_max(c.entries, Ordering::SeqCst);
             self.first_copy.announced(c);
             // The entries this request carried are in the log by now.
-            let logged = self.raft.data_metrics().borrow().last_log;
+            let logged = self.raft.data_metrics().borrow_watched().last_log;
             self.first_copy.holds(
                 self.is_recovering(),
                 super::first_copy::entries_through(logged),
@@ -1152,7 +1225,7 @@ impl RaftPartition {
     /// in-flight batch is not excluded on every sweep.
     pub fn awaiting_leader_state(&self) -> bool {
         let (applied, leader_applied_own_term) = {
-            let m = self.raft.metrics().borrow().clone();
+            let m = self.raft.metrics().borrow_watched().clone();
             let applied = m
                 .last_applied
                 .map(|l| l.index.saturating_add(1))
@@ -1209,11 +1282,8 @@ impl RaftPartition {
         &self,
         budget: std::time::Duration,
     ) -> anyhow::Result<bool> {
-        let me = self.node_id;
-        let read = self
-            .raft
-            .with_raft_state(move |s| s.is_replaying_own_sole_vote(&me));
-        Ok(tokio::time::timeout(budget, read).await??)
+        let replayed = super::replayed_vote::ReplayedVote::of(&self.raft);
+        tokio::time::timeout(budget, replayed.replays(&self.raft)).await?
     }
 
     /// The last entry this member holds of its group's log, applied or not
@@ -1233,11 +1303,17 @@ impl RaftPartition {
     pub async fn received_copy(
         &self,
         budget: std::time::Duration,
-    ) -> anyhow::Result<(Option<openraft::LogId<NodeId>>, Option<PartialCopy>)> {
+    ) -> anyhow::Result<(Option<LogId>, Option<PartialCopy>)> {
         let (last, _) = self.received(budget).await?;
         let entries = super::first_copy::entries_through(last);
         self.first_copy.holds(self.is_recovering(), entries);
-        let leader = self.raft.metrics().borrow().vote.leader_id().node_id;
+        let leader = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .vote
+            .leader_id()
+            .node_id;
         Ok((last, self.first_copy.partial(leader, entries)))
     }
 
@@ -1247,15 +1323,12 @@ impl RaftPartition {
     async fn received(
         &self,
         budget: std::time::Duration,
-    ) -> anyhow::Result<(
-        Option<openraft::LogId<NodeId>>,
-        Option<openraft::Vote<NodeId>>,
-    )> {
-        let applied = || self.raft.metrics().borrow().last_applied;
+    ) -> anyhow::Result<(Option<LogId>, Option<crate::oraft::Vote>)> {
+        let applied = || self.raft.metrics().borrow_watched().last_applied;
         if self.is_shutdown() {
             return Ok((applied(), None));
         }
-        let me = self.raft.metrics().borrow().id;
+        let me = self.raft.metrics().borrow_watched().id;
         let read = self.raft.with_raft_state(move |s| {
             let vote = *s.vote_ref();
             let ms = &s.membership_state;
@@ -1281,7 +1354,12 @@ impl RaftPartition {
                 && halves
                     .iter()
                     .all(|voters| voters.len() == 1 && voters.contains(&me));
-            (s.committed, whole_log, follows.then_some(vote), own_group)
+            (
+                s.local_committed().copied(),
+                whole_log,
+                follows.then_some(vote),
+                own_group,
+            )
         });
         let (committed, whole_log, vote, own_group) = match tokio::time::timeout(budget, read).await
         {
@@ -1298,7 +1376,7 @@ impl RaftPartition {
         }
         // The core publishes its log position before it takes a request, so
         // this is at least what it held when it was asked.
-        let logged = self.raft.data_metrics().borrow().last_log;
+        let logged = self.raft.data_metrics().borrow_watched().last_log;
         Ok((
             committed.max(logged.filter(|_| whole_log)).max(applied()),
             vote,
@@ -1317,7 +1395,7 @@ impl RaftPartition {
             return Ok(());
         };
         let mut metrics = self.raft.metrics();
-        if metrics.borrow().last_applied >= Some(target) {
+        if metrics.borrow_watched().last_applied >= Some(target) {
             return Ok(());
         }
         let apply = async {
@@ -1332,13 +1410,13 @@ impl RaftPartition {
                     })
                     .await?;
                 anyhow::ensure!(
-                    matches!(answer, openraft::raft::AppendEntriesResponse::Success),
+                    answer.is_ok(),
                     "partition {}: its log changed while it was applied: {answer:?}",
                     self.partition_id
                 );
             }
             metrics
-                .wait_for(|m| m.last_applied >= Some(target) || m.running_state.is_err())
+                .wait_until(|m| m.last_applied >= Some(target) || m.running_state.is_err())
                 .await?
                 .running_state
                 .clone()?;
@@ -1357,11 +1435,18 @@ impl RaftPartition {
     /// Fails unless this member's Raft state is that of a fresh receiver: no log,
     /// a default vote, and nothing committed, applied or snapshotted.
     pub async fn ensure_fresh_receiver_state(&self) -> anyhow::Result<()> {
-        let committed = self.raft.with_raft_state(|s| s.committed).await?;
-        let m = self.raft.metrics().borrow().clone();
+        let committed = self
+            .raft
+            .with_raft_state(|s| s.local_committed().copied())
+            .await?;
+        let m = self.raft.metrics().borrow_watched().clone();
         anyhow::ensure!(
             m.last_log_index.is_none()
-                && m.vote == openraft::Vote::default()
+                // openraft 0.10 seeds a fresh vote with this node's own id
+                // (`term 0, node <self>`), not 0.9's all-zero default: fresh
+                // means term 0 and uncommitted, whatever the node id.
+                && m.vote.leader_id.term == 0
+                && !m.vote.committed
                 && committed.is_none()
                 && m.last_applied.is_none()
                 && m.snapshot.is_none(),
@@ -1400,14 +1485,14 @@ impl RaftPartition {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             {
-                let m = metrics.borrow();
+                let m = metrics.borrow_watched();
                 if let Err(fatal) = &m.running_state {
                     anyhow::bail!(
                         "raft core of partition {} stopped before self-election: {fatal}",
                         self.partition_id
                     );
                 }
-                if m.current_leader == Some(self.node_id) {
+                if super::live_leader::named_leader(&m) == Some(self.node_id) {
                     return Ok(true);
                 }
             }
@@ -1424,7 +1509,8 @@ impl RaftPartition {
                     self.partition_id
                 ),
                 Err(_elapsed) => {
-                    return Ok(metrics.borrow().current_leader == Some(self.node_id));
+                    return Ok(super::live_leader::named_leader(&metrics.borrow_watched())
+                        == Some(self.node_id));
                 }
             }
         }
@@ -1438,7 +1524,11 @@ impl RaftPartition {
     /// call returns immediately rather than waiting for the learner to catch up —
     /// catch-up proceeds asynchronously, which is the whole point of the tier.
     pub async fn add_learner(&self, node_id: NodeId, node: BasicNode) -> anyhow::Result<()> {
-        match self.raft.add_learner(node_id, node, false).await {
+        let r = retry_while_leader_log_uncommitted(|| {
+            self.raft.add_learner(node_id, node.clone(), false)
+        })
+        .await;
+        match r {
             Ok(_) => Ok(()),
             // Already a member (learner or voter): nothing to do.
             Err(e) if e.to_string().contains("already") => Ok(()),
@@ -1463,7 +1553,11 @@ impl RaftPartition {
         node_id: NodeId,
         node: BasicNode,
     ) -> anyhow::Result<()> {
-        match self.raft.add_learner(node_id, node, true).await {
+        let r = retry_while_leader_log_uncommitted(|| {
+            self.raft.add_learner(node_id, node.clone(), true)
+        })
+        .await;
+        match r {
             Ok(_) => Ok(()),
             Err(e) if e.to_string().contains("already") => Ok(()),
             Err(e) => Err(anyhow::anyhow!("add_learner_blocking({node_id}): {e}")),
@@ -1485,8 +1579,7 @@ impl RaftPartition {
     /// new voter sets). Callers must treat a mid-flight failure as "joint
     /// suspected" and NOT fall back to forming a fresh competing group (Phase D).
     pub async fn change_voters_to(&self, voters: Vec<NodeId>) -> anyhow::Result<()> {
-        self.raft
-            .change_membership(voters, true)
+        retry_while_leader_log_uncommitted(|| self.raft.change_membership(voters.clone(), true))
             .await
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("change_voters_to: {e}"))
@@ -1499,7 +1592,7 @@ impl RaftPartition {
     /// openraft metrics watch.
     pub fn replication_lag(&self, node_id: NodeId) -> Option<u64> {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         if m.state != openraft::ServerState::Leader {
             return None;
         }
@@ -1520,7 +1613,7 @@ impl RaftPartition {
     /// moving log head a steadily-catching-up learner shows constant lag.
     pub fn learner_matched(&self, node_id: NodeId) -> Option<u64> {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         if m.state != openraft::ServerState::Leader {
             return None;
         }
@@ -1670,7 +1763,7 @@ impl RaftPartition {
     /// partition is `Learner`/`Follower`/`Candidate`/`Leader`; only a dead one is
     /// `Shutdown`. Read on-demand from the openraft metrics watch (cheap borrow).
     pub fn is_shutdown(&self) -> bool {
-        self.raft.metrics().borrow().state == openraft::ServerState::Shutdown
+        self.raft.metrics().borrow_watched().state == openraft::ServerState::Shutdown
     }
 
     /// The replica divergence this member fail-stopped on (ADR 0066 slice 5,
@@ -1687,6 +1780,37 @@ impl RaftPartition {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn latch_divergence_for_test(&self, d: Divergence) {
         self.digest.set_diverged(d);
+    }
+
+    /// TEST-ONLY: asks for an election as the partition itself does, whoever
+    /// leads.
+    #[cfg(test)]
+    pub(crate) fn request_election_for_test(&self) {
+        self.elections.trigger();
+    }
+
+    /// TEST-ONLY: takes the leadership from this member with a higher vote of
+    /// member `by`. The lease of a sole voter never runs out, so the vote says
+    /// that this leader hands over to it. The caller keeps the member from
+    /// electing itself again (`runtime_config().elect(false)`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn depose_for_test(&self, by: u64) -> anyhow::Result<()> {
+        let (vote, last) = {
+            let metrics = self.raft.metrics();
+            let m = metrics.borrow_watched();
+            (m.vote, m.last_log_index.unwrap_or(0))
+        };
+        let term = vote.leader_id.term + 1;
+        let ahead = openraft::LogId::new(crate::oraft::leader_id(term, by), last + 1_000);
+        let mut request =
+            openraft::raft::VoteRequest::new(openraft::Vote::new(term, by), Some(ahead));
+        request.leadership_transfer_from = Some(vote);
+        self.raft.vote(request).await?;
+        self.raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(|m| super::live_leader::named_leader(m).is_none(), "deposed")
+            .await?;
+        Ok(())
     }
 
     /// This member's latest recorded chain digest claim (#1664): the chain
@@ -1889,7 +2013,7 @@ impl RaftPartition {
     /// unlike the metrics' `membership_config` (the EFFECTIVE one) it is never
     /// a merely appended entry, and a later uncommitted one does not hide it.
     /// Readable after a core shutdown.
-    pub fn applied_membership(&self) -> openraft::StoredMembership<NodeId, BasicNode> {
+    pub fn applied_membership(&self) -> StoredMembership {
         self.sm_meta
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1904,7 +2028,7 @@ impl RaftPartition {
     /// fall back to forming a competing group. Read from the metrics watch.
     pub fn in_joint_config(&self) -> bool {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         m.membership_config.membership().get_joint_config().len() > 1
     }
 
@@ -1932,9 +2056,27 @@ impl RaftPartition {
         // owner on every boot. Entries past the snapshot are applied on top of
         // it, so a replica that installs the snapshot never replays the legacy
         // prefix that lacked deployments.
+        //
+        // A sole voter that leads is the exception: nothing can keep its log
+        // from committing, and openraft reports it leader before its first
+        // entry commits. Taking the committed index then would find nothing to
+        // compact, and a promotion would be stamped without the snapshot that
+        // alone holds its baseline (#4156).
+        let me = self.node_id;
         let committed = self
             .raft
-            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .with_raft_state(move |st| {
+                let vote = st.vote_ref();
+                let leads = vote.committed && vote.leader_id.node_id == me;
+                let membership = st.membership_state.effective().membership();
+                let alone = membership.voter_ids().eq([me]);
+                let target = if leads && alone {
+                    st.log_ids.last()
+                } else {
+                    st.local_committed()
+                };
+                target.map(|l| l.index).unwrap_or(0)
+            })
             .await
             .map_err(|e| format!("read raft state: {e}"))?;
         let mut applied = self.compaction_indices().0;
@@ -1991,7 +2133,7 @@ impl RaftPartition {
             .await
             .map_err(|e| format!("purge log: {e}"))?;
         loop {
-            let purged = self.raft.metrics().borrow().purged.map(|l| l.index);
+            let purged = self.raft.metrics().borrow_watched().purged.map(|l| l.index);
             if purged.is_some_and(|p| p >= applied) {
                 return Ok(applied);
             }
@@ -2033,25 +2175,122 @@ impl RaftPartition {
     /// Applied-log index and the index the last local snapshot covers, for the
     /// compaction governor. `unsnapshotted = last_applied − snapshot` is the log
     /// tail a snapshot would compact away.
+    /// Live log bytes above the current snapshot: the part of the retained log
+    /// a snapshot would compact. The compaction governor's byte trigger reads
+    /// this, not [`log_bytes`](Self::log_bytes), so the retained,
+    /// already-snapshotted window never re-triggers a snapshot (#3404).
+    pub(super) fn unsnapshotted_log_bytes(&self) -> i64 {
+        let snapshot = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|l| l.index);
+        self.log_probe.bytes_after(snapshot)
+    }
+
     pub(super) fn compaction_indices(&self) -> (u64, u64) {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         let last_applied = m.last_applied.map(|l| l.index).unwrap_or(0);
         let snapshot = m.snapshot.map(|l| l.index).unwrap_or(0);
         (last_applied, snapshot)
     }
 }
 
+/// Starts the Raft core on the heap. `openraft::Raft::new` keeps the network,
+/// the log store and the state machine inline in its future, about 100 KiB in a
+/// debug build, and it runs at the end of the promotion and hand-off call
+/// chains, where a worker thread's 2 MiB stack is already deep.
+async fn start_raft<LS>(
+    node_id: NodeId,
+    config: Arc<openraft::Config>,
+    network: PartitionNetwork,
+    mut log_store: LS,
+    mut state_machine: Arc<PartitionStateMachine>,
+) -> anyhow::Result<openraft::Raft<RaftConfig, Arc<PartitionStateMachine>>>
+where
+    LS: openraft::storage::RaftLogStorage<RaftConfig>,
+{
+    let vote = log_store.get_log_reader().await.read_vote().await?;
+    let (applied, _) = state_machine.applied_state().await?;
+    if let Some(floor) = vote_covering_applied(vote, applied) {
+        log_store.save_vote(&floor).await?;
+    }
+    let raft = Box::pin(openraft::Raft::new(
+        node_id,
+        config,
+        network,
+        log_store,
+        state_machine,
+    ))
+    .await?;
+    Ok(raft)
+}
+
+/// The vote to save before a member starts, when the stored one is older than
+/// the leader of the last entry it applied (#4156). The engine journal outlives
+/// a lost log directory, and the vote is lost with the log. Without this the
+/// member could campaign in a term whose entries it already applied, and give
+/// their log ids to other commands. The vote is not committed: the member knows
+/// that this leader existed, not that it still leads.
+pub(super) fn vote_covering_applied(vote: Option<Vote>, applied: Option<LogId>) -> Option<Vote> {
+    let leader = *applied?.committed_leader_id();
+    let covered = vote
+        .is_some_and(|v| (v.leader_id.term, v.leader_id.node_id) >= (leader.term, leader.node_id));
+    (!covered).then(|| Vote::new(leader.term, leader.node_id))
+}
+
+/// The partition's log retention: [`log_retention_for`], or the test override.
+fn partition_log_retention(partition_id: u64, backing: LogBacking) -> LogRetention {
+    #[cfg(test)]
+    if let Some(retention) = test_log_retention(partition_id) {
+        return retention;
+    }
+    #[cfg(not(test))]
+    let _ = partition_id;
+    log_retention_for(backing)
+}
+
 /// The partition's openraft config: [`raft_config`], plus the test-only
 /// election switch.
-fn partition_raft_config(partition_id: u64) -> openraft::Config {
+fn partition_raft_config(retention: LogRetention) -> openraft::Config {
     #[allow(unused_mut, reason = "mutated only by the test-only election switch")]
-    let mut config = raft_config(partition_id);
+    let mut config = raft_config(retention);
     #[cfg(test)]
     if TEST_DISABLE_ELECTIONS.with(std::cell::Cell::get) {
         config.enable_elect = false;
     }
     config
+}
+
+/// Test-only per-partition log-retention override, keyed by partition id so a
+/// test that shrinks the window cannot leak it into a concurrently running test
+/// on another partition id.
+#[cfg(test)]
+static TEST_LOG_RETENTION: std::sync::Mutex<BTreeMap<u64, LogRetention>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_log_retention(partition_id: u64, retention: Option<LogRetention>) {
+    let mut map = TEST_LOG_RETENTION.lock().unwrap_or_else(|e| e.into_inner());
+    match retention {
+        Some(r) => {
+            map.insert(partition_id, r);
+        }
+        None => {
+            map.remove(&partition_id);
+        }
+    }
+}
+
+#[cfg(test)]
+fn test_log_retention(partition_id: u64) -> Option<LogRetention> {
+    TEST_LOG_RETENTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&partition_id)
+        .copied()
 }
 
 #[cfg(test)]
