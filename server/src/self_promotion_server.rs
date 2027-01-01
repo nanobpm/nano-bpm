@@ -58,10 +58,11 @@ pub(crate) struct LineageState {
     stamped: Mutex<HashMap<u64, u64>>,
     /// Partitions whose disk was read before their first member was hosted.
     read: Mutex<HashSet<u64>>,
-    /// Partitions whose copy on disk must outlive the lineage this node was
-    /// last asked to follow, whatever the epochs
-    /// ([`ServerImpl::learn_what_was_given_up`]).
-    not_carried: Mutex<HashSet<u64>>,
+    /// Per partition, the epoch of the one lineage whose leader said that it
+    /// carries the copy on disk ([`ServerImpl::learn_what_was_given_up`]).
+    /// Without an entry for the lineage to follow nobody said so, and the copy
+    /// is kept whatever the epochs are (#5109).
+    carried_by: Mutex<HashMap<u64, u64>>,
     /// Connected peers that do not say how much they hold, and since when.
     unanswered: Mutex<HashMap<u32, tokio::time::Instant>>,
     disk_read: AtomicBool,
@@ -333,7 +334,7 @@ impl ServerImpl {
         locked(&l.followed_gave_up).clear();
         locked(&l.promotions).clear();
         locked(&l.stamped).clear();
-        locked(&l.not_carried).clear();
+        locked(&l.carried_by).clear();
         locked(&l.read).clear();
         l.disk_read.store(false, Ordering::SeqCst);
     }
@@ -976,16 +977,16 @@ impl ServerImpl {
         Ok(())
     }
 
-    /// Before a receiver of the lineage at `epoch` replaces the retired member
-    /// of `p`: a copy on disk that lineage does not supersede is kept for the
-    /// operator.
+    /// Before a receiver of the lineage led at `led_at` replaces the retired
+    /// member of `p`: a copy on disk that it does not supersede
+    /// ([`Self::copy_to_keep`]) is kept for the operator.
     /// `false`: it could not be read or kept, so nothing may replace it. The
     /// caller holds the rebuild lock.
-    pub(crate) async fn keep_newer_copy(&self, p: u64, epoch: u64) -> bool {
+    pub(crate) async fn keep_newer_copy(&self, p: u64, led_at: u64, epoch: u64) -> bool {
         if !self.lineage_readable(p).await {
             return false;
         }
-        match self.copy_to_keep(p, epoch) {
+        match self.copy_to_keep(p, led_at, epoch) {
             Ok(Some(l)) => self.set_copy_aside(p, l).await,
             Ok(None) => true,
             Err(e) => Self::copy_unknown(p, &e),
@@ -1124,17 +1125,23 @@ impl ServerImpl {
         false
     }
 
-    /// This node's copy of `p`, when the lineage at `epoch` does not supersede
-    /// it: the copy is of a newer one, or that lineage began without it.
+    /// This node's copy of `p`, when the lineage led at `led_at` does not
+    /// supersede it: the copy is newer than `epoch`, or nobody said that the
+    /// lineage carries it. `epoch` is `led_at`, or the one a hand-off offers.
     /// With no trusted, current record, a nonempty directory is a copy to
     /// keep: missing information never leads to a deletion, at the cost of
     /// keeping some copies longer than needed (#5100).
-    fn copy_to_keep(&self, p: u64, epoch: u64) -> std::io::Result<Option<LocalLineage>> {
+    fn copy_to_keep(
+        &self,
+        p: u64,
+        led_at: u64,
+        epoch: u64,
+    ) -> std::io::Result<Option<LocalLineage>> {
         let current = self.refresh_disk_record(p)?;
-        let not_carried = locked(&self.lineage.not_carried).contains(&p);
+        let carried = locked(&self.lineage.carried_by).get(&p) == Some(&led_at);
         let record = locked(&self.lineage.disk).get(&p).copied();
         let keep =
-            record.filter(|l| l.history.entries > 0 && (not_carried || l.history.epoch > epoch));
+            record.filter(|l| l.history.entries > 0 && (!carried || l.history.epoch > epoch));
         if current || keep.is_some() {
             return Ok(keep);
         }
@@ -1281,11 +1288,11 @@ impl ServerImpl {
             return None;
         }
         let copy = locked(&self.lineage.disk).get(&p).copied();
-        let mut marks = locked(&self.lineage.not_carried);
+        let mut carried_by = locked(&self.lineage.carried_by);
         if copy.is_some_and(|copy| left_out(&copy, gave_up)) {
-            marks.insert(p);
+            carried_by.remove(&p);
         } else {
-            marks.remove(&p);
+            carried_by.insert(p, epoch);
         }
         Some(gave_up)
     }
@@ -1307,19 +1314,47 @@ impl ServerImpl {
         self.learn_what_was_given_up(p, incumbent, epoch)
             .await
             .is_some()
-            && self.mark_newer_copy_kept(p, epoch.saturating_add(1))
+            && self.mark_newer_copy_kept(p, epoch, epoch.saturating_add(1))
     }
 
-    /// Before an adoption of the lineage at `epoch` is recorded, which makes
+    /// Before the recovery of a stopped member of `p` builds an empty receiver
+    /// of `leader`'s lineage in the member directory: asks `leader` whether that
+    /// lineage carries the copy there, and keeps the copy unless it does
+    /// (#5109). `false`: it could not be read or kept, so nothing may replace
+    /// it. The caller holds the rebuild lock and retired the member.
+    pub(crate) async fn keep_copy_before_recovery(&self, p: u64, leader: Option<u64>) -> bool {
+        let (incumbent, offered) = self.durable_handoff_receiver_binding(p);
+        let leader = leader.or(incumbent).unwrap_or(crate::fence::NO_LEADER);
+        let installed_for = self
+            .promotion_register(p)
+            .filter(|r| r.1 == leader)
+            .map(|r| r.0);
+        // With no epoch on record, no answer can be about that lineage.
+        let led_at = installed_for
+            .or(offered
+                .filter(|_| incumbent == Some(leader))
+                .map(|offered| offered.saturating_sub(1)))
+            .unwrap_or(u64::MAX);
+        let Some(gave_up) = self.learn_what_was_given_up(p, leader, led_at).await else {
+            return false;
+        };
+        if !self.keep_newer_copy(p, led_at, led_at).await {
+            return false;
+        }
+        self.follow_loss(p, gave_up);
+        true
+    }
+
+    /// Before an adoption of the lineage led at `led_at` is recorded, which makes
     /// boot discard the directory: marks a copy in it that must be kept
     /// ([`Self::copy_to_keep`]) to be set aside instead, so a crash at any
     /// later point keeps it. `false`: not durable, so the adoption must not be
     /// recorded.
-    pub(crate) fn mark_newer_copy_kept(&self, p: u64, epoch: u64) -> bool {
+    pub(crate) fn mark_newer_copy_kept(&self, p: u64, led_at: u64, epoch: u64) -> bool {
         if !self.losses_tracked() {
             return true;
         }
-        match self.copy_to_keep(p, epoch) {
+        match self.copy_to_keep(p, led_at, epoch) {
             Ok(Some(copy)) => self.mark_copy_kept(p, copy),
             Ok(None) => true,
             Err(e) => Self::copy_unknown(p, &e),
@@ -1371,7 +1406,7 @@ impl ServerImpl {
                 };
                 locked(&self.lineage.disk).insert(p, empty);
                 locked(&self.lineage.stamped).remove(&p);
-                locked(&self.lineage.not_carried).remove(&p);
+                locked(&self.lineage.carried_by).remove(&p);
                 true
             }
             Err(e) => {
@@ -1942,11 +1977,18 @@ impl ServerImpl {
     }
 
     /// The epoch of the lineage that `member` of `p` receives from `leader`: the
-    /// one it was installed for, else the first one reported for it. `None`
-    /// while neither is known.
+    /// one it was installed for, by an announcement or by a hand-off, else the
+    /// first one reported for it. `None` while none is known.
     fn received_epoch(&self, p: u64, leader: u64, member: &Arc<RaftPartition>) -> Option<u64> {
         if let Some((epoch, _)) = self.promotion_register(p).filter(|r| r.1 == leader) {
             return Some(epoch);
+        }
+        // A hand-off offers the epoch after the one its incumbent leads at.
+        if let (Some(from), Some(offered)) = self.durable_handoff_receiver_binding(p)
+            && from == leader
+            && self.is_durable_handoff_receiver(p, member)
+        {
+            return Some(offered.saturating_sub(1));
         }
         locked(&self.lineage.received_from)
             .get(&p)

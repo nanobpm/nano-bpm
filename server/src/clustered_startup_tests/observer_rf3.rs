@@ -8826,6 +8826,57 @@ async fn a_promoted_observer_reports_what_its_lineage_gave_up() {
     shutdown_partitions(&[observer]).await;
 }
 
+/// #5109: an observer is promoted that does not know what its lineage gave up:
+/// its leader was never asked, or spoke of a newer lineage, which the observer
+/// did not receive. It says that it does not know, also after a restart, and
+/// names neither "nothing" nor the other lineage's loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_observer_does_not_guess_what_its_lineage_gave_up() {
+    use crate::self_promotion::GaveUp;
+    for newer_reported in [false, true] {
+        let nodes = start_served_cluster_in_mode(&[OBSERVER], ReplicationMode::LeaderDurable)
+            .await
+            .nodes;
+        let observer = &nodes[OBSERVER as usize];
+        let root = tempfile::tempdir().expect("tempdir");
+        set_promotion_root(observer, root.path());
+        seed_every_partition(&nodes).await;
+        if newer_reported {
+            let id = observer.engine.topology().leader_of(0);
+            let leader = &nodes[id as usize];
+            leader
+                .promotion_epoch
+                .lock()
+                .expect("register")
+                .insert(0, (9, u64::from(id)));
+            leader.follow_loss(0, GaveUp::Lost(9));
+            let report = leader.replica_lineage_report(None).await;
+            let told = &report["partitions"]["0"];
+            assert_eq!(told["history"]["epoch"], 9, "{report}");
+            assert_eq!(told["gave_up"], serde_json::json!({ "Lost": 9 }));
+            observer.track_observed_losses().await;
+        }
+        kill_every_voter(&nodes).await;
+        observer.promote_observer(5).await.expect("promoted");
+        let unknown = async |node: &ServerImpl, when: &str| {
+            let report = node.replica_lineage_report(None).await;
+            let told = &report["partitions"]["0"];
+            assert_eq!(told["leads"], true, "{when}: {report}");
+            assert_eq!(told["gave_up"], "Unknown", "{when}: {report}");
+        };
+        unknown(observer, "promoted").await;
+
+        crash_members(observer).await;
+        let mut again = restart_process(observer);
+        again.replication_mode = ReplicationMode::LeaderDurable;
+        set_promotion_root(&again, root.path());
+        boot_restarted(&again).await;
+        assert!(eventually(|| again.i_lead_raft(0)).await, "it leads again");
+        unknown(&again, "restarted").await;
+        shutdown_partitions(&[observer, &again]).await;
+    }
+}
+
 /// #5100: a promoted observer adopts the lineage of another observer, which
 /// does not say what it gave up, and crashes right after it recorded that. Boot
 /// discards the directory then, so the copy is marked to be kept before the

@@ -460,7 +460,7 @@ async fn a_promotion_during_boot_keeps_the_newer_copy_on_disk() {
         !node.lineage_held(p),
         "a member already hosted is not inspected again"
     );
-    assert!(node.keep_newer_copy(p, 200).await);
+    assert!(node.keep_newer_copy(p, 200, 200).await);
     assert_eq!(kept(), 1, "a retry does not archive again");
     shutdown_cluster(&nodes, handles).await;
 }
@@ -540,7 +540,7 @@ async fn a_handed_over_copy_survives_a_crash_after_a_reserved_takeover() {
         assert_eq!(node.known_disk_copy(p), None, "no tick recorded it");
         node.reserve_promotion_for_test(p);
         let marked = if announced {
-            node.mark_newer_copy_kept(p, 200)
+            node.mark_newer_copy_kept(p, 200, 200)
         } else {
             node.keep_copy_before_handoff(p, Some(observer), 200).await
         };
@@ -576,8 +576,31 @@ async fn a_nonempty_copy_with_no_record_is_kept() {
         crate::self_promotion::holds_state(&dir).expect("readable"),
         "nonempty"
     );
-    assert!(node.mark_newer_copy_kept(p, 200), "marked");
+    assert!(node.mark_newer_copy_kept(p, 200, 200), "marked");
     assert!(dir.with_extension("keep.json").exists(), "it is marked");
+    crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+    let kept = kept_copies(&dir);
+    assert!(matches!(&kept[..], [_]), "{kept:?}");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #5109: an installer that finishes a pending adoption records it without
+/// asking the leader what its lineage gave up. Nobody said that the lineage
+/// carries the copy here, so it is marked to be kept, although its epoch is
+/// older.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_nobody_vouched_for_is_kept_when_an_adoption_is_recorded() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    drive_to(node, p, 99, CrashPoint::Released)
+        .await
+        .expect("the vote moved");
+    let dir = node.raft_member_dir(p).expect("dir");
+    assert!(node.persist_adopted_lineage(p, 200, observer), "recorded");
+    assert!(dir.with_extension("keep.json").exists(), "it is marked");
+    restart_member(node, p).await;
     crate::self_promotion::discard_or_keep(&dir).expect("discarded");
     let kept = kept_copies(&dir);
     assert!(matches!(&kept[..], [_]), "{kept:?}");
@@ -609,7 +632,7 @@ async fn an_unrecorded_copy_beside_a_volatile_receiver_is_kept() {
         assert_eq!(node.known_disk_copy(p), None, "no record");
 
         let marked = if announced {
-            node.mark_newer_copy_kept(p, 200)
+            node.mark_newer_copy_kept(p, 200, 200)
         } else {
             node.keep_copy_before_handoff(p, Some(observer), 200).await
         };

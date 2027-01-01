@@ -349,8 +349,8 @@ impl ServerImpl {
         let followed = expected
             .map(|(epoch, _)| epoch)
             .or(handoff.map(|o| o.offered));
-        if let Some(epoch) = followed
-            && !self.keep_newer_copy(p, epoch).await
+        if let (Some(led_at), Some(epoch)) = (led_at, followed)
+            && !self.keep_newer_copy(p, led_at, epoch).await
         {
             return false;
         }
@@ -414,8 +414,10 @@ impl ServerImpl {
 
 /// Durably removes a superseded Raft member directory (#4303), so a fresh
 /// durable receiver can be built on it: the removal is fsynced on the parent
-/// before the new log is created, so a crash never resumes a mix of both.
+/// before the new log is created, so a crash never resumes a mix of both. A
+/// copy marked to be kept is set aside first, whoever gets here (#5109).
 pub(crate) fn discard_member_dir(dir: &Path) -> std::io::Result<()> {
+    crate::self_promotion::discard_or_keep(dir)?;
     crate::self_promotion::discard(dir)
 }
 

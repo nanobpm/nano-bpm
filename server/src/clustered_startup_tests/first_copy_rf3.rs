@@ -768,6 +768,107 @@ async fn a_newer_lineage_of_the_same_leader_does_not_relabel_the_old_log() {
     c.end().await;
 }
 
+/// #5109: node 1 is the durable receiver of a hand-off from node 0 and had no
+/// recovery tick since. Node 0 reports a newer lineage, which that receiver
+/// does not hold: what the newer one gave up is not recorded for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_newer_lineage_does_not_relabel_a_reserved_handoff() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    assert!(receiver.has_durable_log());
+    let follows = || receiver.raft.metrics().borrow().current_leader == Some(0);
+    assert!(eventually(follows).await, "node 0 sends it the copy");
+    // No announcement named the lineage that the incumbent hands over.
+    node.promotion_epoch.lock().expect("register").remove(&0);
+    let told = c.reported_loss(1).await;
+    assert_ne!(told, GaveUp::Lost(9));
+
+    let newer = serde_json::json!({"partitions": {"0": {
+        "leads": true,
+        "history": {"epoch": 9, "term": 1, "entries": 3},
+        "caught_up": true,
+        "gave_up": {"Lost": 9},
+    }}});
+    node.peers.fail_node(0).await;
+    let view = node.lineage_view().await.expect("the gate applies");
+    node.track_lineage(0, Some(0), &view.with_report(0, newer))
+        .await;
+    assert_eq!(c.reported_loss(1).await, told);
+    assert!(node.stamp_transferred_epoch(0, &receiver), "stamped");
+    let dir = node.raft_member_dir(0).expect("dir");
+    let (epoch, loss) = crate::self_promotion::recorded(&dir).expect("readable");
+    assert_eq!(epoch, Some(2), "the reserved epoch");
+    assert_ne!(loss, GaveUp::Lost(9), "another lineage's loss");
+    drop(receiver);
+    c.end().await;
+}
+
+/// #5109: node 1 holds what node 0 handed it so far, and reserves a hand-off
+/// at an epoch node 0 does not lead at, so nobody vouches for that copy. Its
+/// member stops before the hand-off replaces it, and the recovery builds an empty receiver in the same
+/// directory: the copy there was marked, so it is set aside and not deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_after_a_reserved_handoff_keeps_the_marked_copy() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    let whole = || progress(node) == progress(&c.nodes[0]);
+    assert!(eventually(whole).await, "node 0 sends it the copy");
+    let dir = node.raft_member_dir(0).expect("dir");
+
+    assert!(node.keep_copy_before_handoff(0, Some(0), 7).await);
+    assert!(dir.with_extension("keep.json").exists(), "it is marked");
+    node.reserve_handoff_epoch(0, 8, Some(0)).expect("reserved");
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    receiver.raft.shutdown().await.expect("stopped");
+    drop(receiver);
+    assert!(node.recover_shutdown_partition(0).await, "recovered");
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    assert!(receiver.has_durable_log(), "built in the same directory");
+    drop(receiver);
+    let kept = std::fs::read_dir(dir.parent().expect("raft"))
+        .expect("listing")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("p0.diverged-"))
+        .count();
+    assert_eq!(kept, 1);
+    c.end().await;
+}
+
+/// #5109: the member that a hand-off from node 0 built stops, and its copy is
+/// not marked. The recovery deletes it only if node 0 says that its lineage
+/// carries it. When node 0 leads another lineage by now, the copy is set aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_deletes_a_copy_only_if_its_leader_vouches_for_it() {
+    for moved_on in [false, true] {
+        let c = Cluster::boot().await;
+        let node = &c.nodes[1];
+        node.handle_handoff_ack(0, 1, true, Some(0)).await;
+        let whole = || progress(node) == progress(&c.nodes[0]);
+        assert!(eventually(whole).await, "node 0 sends it the copy");
+        let dir = node.raft_member_dir(0).expect("dir");
+        assert!(!dir.with_extension("keep.json").exists(), "not marked");
+        // The leader vouched at the hand-off: only what it says now counts.
+        let receiver = node.raft_registry().get(0).expect("a receiver");
+        receiver.raft.shutdown().await.expect("stopped");
+        drop(receiver);
+        if moved_on {
+            let mut register = c.nodes[0].promotion_epoch.lock().expect("register");
+            register.insert(0, (9, 0));
+        }
+        assert!(node.recover_shutdown_partition(0).await, "recovered");
+        let kept = std::fs::read_dir(dir.parent().expect("raft"))
+            .expect("listing")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("p0.diverged-"))
+            .count();
+        assert_eq!(kept, usize::from(moved_on), "moved_on: {moved_on}");
+        c.end().await;
+    }
+}
+
 /// A fresh owner wrote before a recovery tick noted it, then another node's
 /// lineage is announced or handed over: its copy does not count as empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
