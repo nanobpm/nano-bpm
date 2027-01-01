@@ -26,7 +26,7 @@ use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::sync::{
     Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 use std::thread::Thread;
 use std::time::Duration;
@@ -290,7 +290,9 @@ fn off_worker<T>(wait: impl FnOnce() -> T) -> T {
 /// module docs. The API is the part of `Mutex` the store uses.
 pub struct HeldMutex<T> {
     what: &'static str,
-    holder: Mutex<Option<&'static Location<'static>>>,
+    /// Where the lock was taken, null while it is free. An atomic, so neither
+    /// setting nor reading it can wait for another caller.
+    holder: AtomicPtr<Location<'static>>,
     turns: Mutex<Turns>,
     /// Locked only by the caller whose turn it is, so never contended.
     inner: Mutex<T>,
@@ -306,7 +308,7 @@ impl<T> HeldMutex<T> {
     pub fn new(what: &'static str, value: T) -> Self {
         Self {
             what,
-            holder: Mutex::new(None),
+            holder: AtomicPtr::new(std::ptr::null_mut()),
             turns: Mutex::default(),
             inner: Mutex::new(value),
             waiting: AtomicUsize::new(0),
@@ -316,7 +318,15 @@ impl<T> HeldMutex<T> {
     }
 
     fn set_holder(&self, at: Option<&'static Location<'static>>) {
-        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = at;
+        let at = at.map_or(std::ptr::null_mut(), |at| std::ptr::from_ref(at).cast_mut());
+        self.holder.store(at, Ordering::Release);
+    }
+
+    fn holder(&self) -> Option<&'static Location<'static>> {
+        let at = self.holder.load(Ordering::Acquire);
+        // SAFETY: only `new` and `set_holder` write the pointer, and it is null
+        // or comes from a `&'static Location`. Nothing writes through it.
+        unsafe { at.cast_const().as_ref() }
     }
 
     /// Locks `inner` for the caller at `at`, whose `turn` it is.
@@ -340,9 +350,15 @@ impl<T> HeldMutex<T> {
         }
     }
 
-    /// The turn, if nobody has it.
+    /// The turn, if nobody has it. Never waits: whoever is at `turns` right now
+    /// has the turn, is taking it, is passing it on, or has just found it
+    /// taken, so the lock counts as busy (#4974).
     fn try_turn(&self) -> Option<Turn<'_>> {
-        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turns = match self.turns.try_lock() {
+            Ok(turns) => turns,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
         (!std::mem::replace(&mut turns.taken, true)).then(|| Turn(&self.turns))
     }
 
@@ -404,7 +420,7 @@ impl<T> HeldMutex<T> {
         if let Some(turn) = self.try_turn() {
             return self.enter(turn, at);
         }
-        let holder = *self.holder.lock().unwrap_or_else(|e| e.into_inner());
+        let holder = self.holder();
         let started = Timer::start();
         if priority {
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -704,6 +720,55 @@ mod tests {
             drop(held);
         });
         assert_eq!(*lock.lock().unwrap(), [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// #4974: a caller that was interrupted in the middle of taking or passing
+    /// on the turn must not make a `try_lock` wait.
+    #[test]
+    fn try_lock_does_not_wait_for_a_caller_busy_with_the_turns() {
+        let lock = Arc::new(HeldMutex::new("test lock", ()));
+        let busy = lock.turns.lock().unwrap();
+        let (tried, result) = std::sync::mpsc::channel();
+        let trying = std::thread::spawn({
+            let lock = Arc::clone(&lock);
+            move || {
+                let blocked = matches!(lock.try_lock(), Err(TryLockError::WouldBlock));
+                tried.send(blocked).unwrap();
+            }
+        });
+        let result = result.recv_timeout(Duration::from_secs(10));
+        drop(busy);
+        trying.join().unwrap();
+        assert_eq!(result, Ok(true));
+        assert!(lock.try_lock().is_ok(), "free again");
+    }
+
+    /// #4974, #4988: nor may it make an async caller of `lock` wait before the
+    /// runtime's other tasks have moved to another thread.
+    #[cfg(feature = "native")]
+    #[test]
+    fn an_async_caller_waiting_for_the_turns_stops_no_other_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let lock = Arc::new(HeldMutex::new("test lock", ()));
+        let busy = lock.turns.lock().unwrap();
+        let (started, has_started) = std::sync::mpsc::channel();
+        let waiter = rt.spawn({
+            let lock = Arc::clone(&lock);
+            async move {
+                started.send(()).unwrap();
+                drop(lock.lock());
+            }
+        });
+        has_started.recv().unwrap();
+        let (ran, other) = std::sync::mpsc::channel();
+        rt.spawn(async move { ran.send(()) });
+        let other = other.recv_timeout(Duration::from_secs(10));
+        drop(busy);
+        rt.block_on(waiter).unwrap();
+        assert!(other.is_ok(), "stopped the runtime's other tasks");
     }
 
     /// The hand-off keeps what callers rely on: a `try_lock` never waits, a
