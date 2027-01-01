@@ -553,7 +553,7 @@ impl ServerImpl {
             else {
                 continue;
             };
-            let changed = tokio::time::timeout(HAND_BACK_TIMEOUT, async {
+            let changed = crate::store_read::within(HAND_BACK_TIMEOUT, async {
                 if step == TransferStep::AwaitCommit {
                     self.vote_moved(&part).await;
                     return Ok(());

@@ -378,7 +378,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     };
     // Without the lock, so the timer can end this drain while the journal's
     // writer stalls.
-    let durable = tokio::time::timeout(drain_timeout(), async {
+    let durable = crate::store_read::within(drain_timeout(), async {
         if handover::hooked("source-journal-slow") {
             tokio::time::sleep(DRAIN_TIMEOUT + Duration::from_secs(1)).await;
         }
@@ -393,7 +393,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     // the same budget too, as another process may hold the store's lock.
     let settled = tokio::task::spawn_blocking(|| documents::store().settle());
     let left = drain_timeout().saturating_sub(began.elapsed());
-    let documents = match tokio::time::timeout(left, settled).await {
+    let documents = match crate::store_read::within(left, settled).await {
         Ok(Ok(Ok(documents))) => documents,
         failure => {
             abort(&attempt).await;

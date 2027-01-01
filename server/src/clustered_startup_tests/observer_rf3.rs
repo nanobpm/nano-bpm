@@ -7938,6 +7938,26 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
     set_phase(nanobpmn_engine_core::ExportingPhase::Exporting, 2).await;
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
 
+    // A batch that holds the shard delays the answer only to the read's bound
+    // (#4791), and the same read is served once the shard is free.
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let shard = Arc::clone(&shard);
+        move || {
+            shard.with_read_conn(|_| {
+                held.send(()).expect("the test waits");
+                let _ = released.recv();
+                Ok(())
+            })
+        }
+    });
+    is_held.await.expect("the shard is held");
+    assert_eq!(read(ended).await, (503, None));
+    drop(release);
+    holder.join().expect("released").expect("reads");
+    assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
+
     // A shard replaced or retired after it was fenced serves nothing.
     let fresh = Arc::new(ReadStore::open(None).expect("a fresh shard"));
     observer.store.replace_shard(0, fresh).expect("replaced");

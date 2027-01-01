@@ -118,6 +118,19 @@ pub fn full_engine_digest(snapshot: &EngineSnapshot) -> Result<u128, serde_json:
     // the collections.
     let mut state = snapshot.state.clone();
     state.ended_elements = Default::default();
+    // A member that applied the end under an older release has no end date
+    // (#4791), and keeps none after its upgrade.
+    let dated: Vec<_> = state
+        .instances
+        .iter()
+        .filter(|(_, i)| i.ended_at.is_some())
+        .map(|(key, _)| *key)
+        .collect();
+    for key in dated {
+        if let Some(instance) = state.instances.get_mut(&key) {
+            instance.ended_at = None;
+        }
+    }
     serde_json::to_writer(
         &mut hasher,
         &DigestView {

@@ -6108,7 +6108,8 @@ impl Journal {
                 self.ended.forget(*instance_key);
             }
         }
-        self.engine.set_raft_applied(index, raft_state);
+        self.engine
+            .set_raft_applied(index, raft_state, self.raft_entry_at_ms);
         let ledger = self.projection_ledger_at(index);
         ledger.record(
             index,
@@ -6170,7 +6171,7 @@ impl Journal {
         {
             v.remove("digest");
             self.engine
-                .set_raft_applied(index, serde_json::Value::Object(v).to_string());
+                .set_raft_applied(index, serde_json::Value::Object(v).to_string(), 0);
         }
     }
 
@@ -6183,7 +6184,7 @@ impl Journal {
             d.chain.hash[0] ^= 0xff;
             if let Ok(dv) = serde_json::to_value(d) {
                 v["digest"] = dv;
-                self.engine.set_raft_applied(index, v.to_string());
+                self.engine.set_raft_applied(index, v.to_string(), 0);
             }
         }
     }

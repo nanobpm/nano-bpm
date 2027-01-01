@@ -1002,6 +1002,17 @@ pub struct ProcessInstance {
     /// before suspend/resume support deserialize as `None`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub suspended_at: Option<u64>,
+    /// When the instance ended (`endDate`, #4791): the instant of the Raft entry
+    /// that ended it, in milliseconds since the Unix epoch. The read model dates
+    /// the end with the same instant, so a replica that answers from its engine
+    /// reports what the projecting member does. `None` while the instance is
+    /// live, without a Raft log, for an entry that carries no instant, and for
+    /// an instance that ended before this field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ended_at: Option<u64>,
     /// The logical instant the instance was started (the `created_at` carried on
     /// the creating command), in milliseconds since the Unix epoch. This is the
     /// instance's start date. `0` for instances created before the engine
@@ -5310,7 +5321,30 @@ impl State {
         self.terminal_epoch += 1;
         if let Some(instance) = self.instances.get_mut(&instance_key) {
             instance.terminated_epoch = self.terminal_epoch;
+            self.ended_elements.note_ended_instance(instance_key);
         }
+    }
+
+    /// The events applied since the last call are those of the Raft entry
+    /// `entry`, which carries the instant `at_ms` (`0`: none). The instant
+    /// follows the events in the log, so the instances that ended are dated
+    /// here (#4791).
+    pub(crate) fn raft_entry_applied(
+        &mut self,
+        entry: crate::state::ended_elements::RaftEntryId,
+        at_ms: u64,
+    ) {
+        for key in self.ended_elements.take_ended_instances() {
+            if at_ms == 0 {
+                continue;
+            }
+            if let Some(instance) = self.instances.get_mut(&key) {
+                instance
+                    .ended_at
+                    .get_or_insert(at_ms.max(instance.created_at));
+            }
+        }
+        self.ended_elements.applied(entry);
     }
 
     /// The replicated terminal epoch at which `instance_key` reached a terminal

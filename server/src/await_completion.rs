@@ -169,7 +169,7 @@ impl ServerImpl {
         };
         let timeout = Duration::from_millis(timeout_ms);
         let wait = self.instance_end(instance_key, held, RECHECK.min(timeout / 2));
-        match tokio::time::timeout(timeout, wait).await {
+        match crate::store_read::within(timeout, wait).await {
             Ok(InstanceEnd::Projected) => (self.root_scope_variables(instance_key, wanted), true),
             Ok(InstanceEnd::Applied(vars)) => {
                 let vars = vars
@@ -217,7 +217,10 @@ impl ServerImpl {
             let notified = self.instances_changed.notified();
             if self.store.owns_partition(p) {
                 held.ends.clear();
-                match self.store.process_instance(instance_key).map(|r| r.state) {
+                let store = self.store.clone();
+                let row = crate::store_read::read(move || store.process_instance(instance_key));
+                // A read that failed is made again, like one that found no row.
+                match row.await.ok().flatten().map(|r| r.state) {
                     Some(ProcessInstanceState::Completed) => return InstanceEnd::Projected,
                     // Terminated/canceled instances never complete; stop
                     // waiting and report not-completed. A `Terminating`
@@ -231,7 +234,7 @@ impl ServerImpl {
                     Some(ProcessInstanceState::Active | ProcessInstanceState::Suspended) | None => {
                     }
                 }
-                let _ = tokio::time::timeout(RECHECK, notified).await;
+                let _ = crate::store_read::within(RECHECK, notified).await;
                 continue;
             }
             let pass_ends = tokio::time::Instant::now() + patience;
@@ -296,7 +299,7 @@ impl ServerImpl {
         // engine keeps the earlier registration, and an end that already reached
         // it carries over.
         if let Some(part) = self.raft.get(partition_of(instance_key))
-            && let Ok(Ok(fresh)) = tokio::time::timeout_at(
+            && let Ok(Ok(fresh)) = crate::store_read::within_at(
                 until,
                 crate::replica_read::bounded_engine_turn(part.sm_engine(), move |journal| {
                     journal.watch_ended(instance_key)
@@ -340,7 +343,7 @@ impl ServerImpl {
                 let link = self.peer_link(node).await.ok()?;
                 Self::completion_from(&link, instance_key).await
             };
-            if let Ok(Some(end)) = tokio::time::timeout(OWNER_ANSWER, ask).await {
+            if let Ok(Some(end)) = crate::store_read::within(OWNER_ANSWER, ask).await {
                 return Some(Answer::Ended(end));
             }
         }
@@ -369,7 +372,10 @@ impl ServerImpl {
                 _ => Some(Answer::Exists),
             }
         };
-        tokio::time::timeout(OWNER_ANSWER, ask).await.ok().flatten()
+        crate::store_read::within(OWNER_ANSWER, ask)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The completion of `instance_key`, awaited briefly on the peer at `link`.

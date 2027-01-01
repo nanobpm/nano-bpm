@@ -115,6 +115,9 @@ pub struct EndedElements {
     /// Off until a Raft entry was applied: a partition that is not replicated
     /// installs no snapshots.
     recording: bool,
+    /// The process instances that ended in the Raft entry being applied, until
+    /// its instant is known (#4791). Empty between entries.
+    ended_instances: Vec<Key>,
 }
 
 impl EndedElements {
@@ -145,6 +148,18 @@ impl EndedElements {
 
     pub(crate) fn is_recording(&self) -> bool {
         self.recording
+    }
+
+    /// The Raft entry being applied ended `instance`.
+    pub(crate) fn note_ended_instance(&mut self, instance: Key) {
+        if self.recording {
+            self.ended_instances.push(instance);
+        }
+    }
+
+    /// The process instances noted since the last call.
+    pub(crate) fn take_ended_instances(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.ended_instances)
     }
 
     pub(crate) fn push(&mut self, record: EndedElement) {

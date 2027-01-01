@@ -1525,10 +1525,11 @@ impl Engine {
     /// [`Event::RaftEntryApplied`] record the journal writes in the entry's
     /// atomic frame, so the in-memory value tracks the durable one without a
     /// replay.
-    pub fn set_raft_applied(&mut self, index: u64, raft_state: String) {
+    /// `at_ms` is the instant the record carries, `0` for none.
+    pub fn set_raft_applied(&mut self, index: u64, raft_state: String, at_ms: u64) {
         let entry = state::RaftEntryId::new(index, &raft_state);
         self.raft_applied = Some((index, raft_state));
-        self.state.ended_elements.applied(entry);
+        self.state.raft_entry_applied(entry, at_ms);
     }
 
     /// Drops the ended element instances (#4957) of the Raft entries up to
@@ -1656,19 +1657,18 @@ impl Replay {
 
     /// Applies one recorded event.
     pub fn push(&mut self, event: &Event) {
-        // A Raft applied-entry record (#1405) carries no keys and mutates no
-        // state; it only reseeds `raft_applied`.
+        // A Raft applied-entry record (#1405) carries no keys: it only reseeds
+        // `raft_applied` and dates what the entry ended.
         if let Event::RaftEntryApplied {
             index,
             raft_state,
             start_dispatch_rr,
-            ..
+            at_ms,
         } = event
         {
             self.raft_applied = Some((*index, raft_state.clone()));
             self.state
-                .ended_elements
-                .applied(state::RaftEntryId::new(*index, raft_state));
+                .raft_entry_applied(state::RaftEntryId::new(*index, raft_state), *at_ms);
             self.start_dispatch_rr = *start_dispatch_rr;
             return;
         }

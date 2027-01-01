@@ -605,7 +605,8 @@ impl ServerImpl {
     }
 
     async fn ask_lineage(&self, node: u32, seal: Option<LineageSeal>) -> LineageAnswer {
-        let Ok(Ok(link)) = tokio::time::timeout(REPORT_BUDGET, self.peers.raft_link(node)).await
+        let Ok(Ok(link)) =
+            crate::store_read::within(REPORT_BUDGET, self.peers.raft_link(node)).await
         else {
             return LineageAnswer::Unreachable;
         };
@@ -613,7 +614,8 @@ impl ServerImpl {
             return LineageAnswer::Legacy;
         }
         let answer =
-            tokio::time::timeout(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal)).await;
+            crate::store_read::within(REPORT_BUDGET, link.replica_lineage(REPORT_BUDGET, seal))
+                .await;
         let report = match answer {
             Ok(Ok(answer)) if answer.status == 200 => answer
                 .body

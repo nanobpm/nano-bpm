@@ -116,6 +116,7 @@ mod promotion_lineage_discovery;
 #[cfg(test)]
 mod promotion_stall_probe;
 mod self_promotion_server;
+mod store_read;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, acknowledge_projected_entry, apply_inflight,
@@ -773,7 +774,7 @@ impl ServerImpl {
         query: instance_collection::InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
         let deadline = self.statistics_read_timeout();
-        tokio::time::timeout(deadline, self.cluster_instance_facts(query))
+        crate::store_read::within(deadline, self.cluster_instance_facts(query))
             .await
             .unwrap_or_else(|_| {
                 Err((
@@ -811,7 +812,7 @@ impl ServerImpl {
                     })
                     .collect::<Vec<_>>()
             });
-            let metas = tokio::time::timeout(deadline, read)
+            let metas = crate::store_read::within(deadline, read)
                 .await
                 .map_err(|_| {
                     format!(
@@ -4163,7 +4164,7 @@ async fn bounded_deletion_copy_with<F, T, E>(
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
-    match tokio::time::timeout(limit, attempt).await {
+    match crate::store_read::within(limit, attempt).await {
         Ok(outcome) => outcome,
         Err(_) => Err(timed_out((
             503,
@@ -5430,7 +5431,7 @@ async fn bounded_exporting_read<T, F>(
 where
     F: std::future::Future<Output = Option<Result<T, (u16, String)>>>,
 {
-    match tokio::time::timeout(bound, read).await {
+    match crate::store_read::within(bound, read).await {
         Ok(Some(r)) => r,
         Ok(None) => Err((
             503,
@@ -6640,7 +6641,7 @@ async fn bound_job_proposal<T>(
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, proposal).await {
+    match crate::store_read::within(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
             503,
@@ -6698,7 +6699,7 @@ async fn bound_direct_job_round_trip(
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, &mut rx.0).await {
+    match crate::store_read::within(limit, &mut rx.0).await {
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome))) => Ok(outcome),
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
@@ -7554,7 +7555,9 @@ const IN_FLIGHT_SCAN_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 /// barrier still pending at the bound, or one that failed, is `false`
 /// (fail closed: nothing derived from the unconfirmed state is exposed).
 async fn durable_within(durable: impl std::future::Future<Output = bool>, bound: Duration) -> bool {
-    tokio::time::timeout(bound, durable).await.unwrap_or(false)
+    crate::store_read::within(bound, durable)
+        .await
+        .unwrap_or(false)
 }
 
 /// Gates each partition's scanned events on its durability barrier: every
@@ -7603,7 +7606,7 @@ async fn warn_if_stalled<T>(
     fut: impl std::future::Future<Output = T>,
 ) -> (T, bool) {
     let mut fut = std::pin::pin!(fut);
-    match tokio::time::timeout(bound, &mut fut).await {
+    match crate::store_read::within(bound, &mut fut).await {
         Ok(out) => (out, false),
         Err(_) => {
             tracing::warn!(
@@ -7648,7 +7651,7 @@ async fn bounded_install(
     p: u64,
     attempt: impl std::future::Future<Output = Result<(), (u16, String)>>,
 ) -> Result<(), (u16, String)> {
-    match tokio::time::timeout(limit, attempt).await {
+    match crate::store_read::within(limit, attempt).await {
         Ok(r) => r,
         Err(_) => Err((
             503,
@@ -11197,7 +11200,7 @@ impl ServerImpl {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.ensure_linearizable()).await,
+            crate::store_read::within(budget, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -12565,7 +12568,7 @@ impl ServerImpl {
         let peer_waits = (0..topology.num_nodes())
             .filter(|&node| node != topology.node_id)
             .map(|node| async move {
-                tokio::time::timeout(
+                crate::store_read::within(
                     budget,
                     self.probe_peer_gate(node, name, correlation_key, deadline),
                 )
@@ -13509,7 +13512,7 @@ impl ServerImpl {
     /// slow route is logged (the detached task still owns and finishes it)
     /// rather than reported as a failure that would hide the committed key.
     async fn await_routing_barrier(target: u64, done: tokio::sync::oneshot::Receiver<()>) {
-        if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, done)
+        if crate::store_read::within(ROUTE_ATTEMPT_OBSERVE, done)
             .await
             .is_err()
         {
@@ -13676,7 +13679,7 @@ impl ServerImpl {
                 }
                 let _ = done_tx.send(());
             });
-            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
+            return match crate::store_read::within(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
                 Ok(Ok(result)) => {
                     let applied = if wants_barrier {
                         signal_broadcast::classify_broadcast(result)
@@ -13848,7 +13851,7 @@ impl ServerImpl {
             }
             RouteAttempt::from_peer(result)
         };
-        let outcome = tokio::time::timeout(write_forward_timeout(), attempt).await;
+        let outcome = crate::store_read::within(write_forward_timeout(), attempt).await;
         match outcome {
             Ok(outcome) => outcome,
             Err(_) => {
@@ -16782,7 +16785,7 @@ impl ServerImpl {
             }
             Ok::<(), ()>(())
         };
-        match tokio::time::timeout(timeout, projected).await {
+        match crate::store_read::within(timeout, projected).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
@@ -16874,7 +16877,7 @@ impl ServerImpl {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
-        match tokio::time::timeout_at(
+        match crate::store_read::within_at(
             deadline,
             self.remote_leader_read_index_unbounded(partition, leader, deadline),
         )
@@ -16939,7 +16942,7 @@ impl ServerImpl {
         if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
-        match tokio::time::timeout(budget, part.read_log_id()).await {
+        match crate::store_read::within(budget, part.read_log_id()).await {
             Ok(Ok((read_log_id, _applied))) => {
                 // The lineage the index belongs to (#3479 review): the
                 // asking follower compares it with its own, so an index from
@@ -17462,7 +17465,7 @@ impl ServerImpl {
         // still applies and distributes the command, in pipeline order, so a
         // late commit reaches every partition (#2702 review).
         let limit = self.resource_deletion_proposal_limit;
-        match tokio::time::timeout(limit, task).await {
+        match crate::store_read::within(limit, task).await {
             Ok(joined) => {
                 joined.map_err(|e| (500, format!("identity owner task failed: {e}"), None))?
             }
@@ -17513,7 +17516,7 @@ impl ServerImpl {
                 // Bounded: a live but wedged actor must not hold
                 // `deploy_pipeline` forever; a timeout is unknown, so the
                 // kernel refuses 503 and the lock is released.
-                Some(handle) => tokio::time::timeout(
+                Some(handle) => crate::store_read::within(
                     ENGINE_HEALTH_PROBE_BOUND,
                     handle.try_with(|journal| journal.engine().identity_revision_required()),
                 )
@@ -17564,7 +17567,7 @@ impl ServerImpl {
         let handle = self.engine_handle_for(0).ok_or_else(unavailable)?;
         let command = command.clone();
         let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
-        let checked = tokio::time::timeout(
+        let checked = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 check_identity_sync_size(&journal.engine().state().identity, &command, limit)
@@ -17744,7 +17747,7 @@ impl ServerImpl {
         let handle = self
             .engine_handle_for(0)
             .ok_or_else(|| "partition 0 is not hosted here".to_string())?;
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let identity = &journal.engine().state().identity;
@@ -17959,7 +17962,7 @@ impl ServerImpl {
         if !handle.is_alive() {
             return 0;
         }
-        let open: Vec<(Key, u64)> = tokio::time::timeout(
+        let open: Vec<(Key, u64)> = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -18063,7 +18066,7 @@ impl ServerImpl {
         // closed when the writer is gone. Nothing is delivered unless it
         // does, so a remote partition never acts on a decision partition 0
         // could lose on restart.
-        let snapshot = tokio::time::timeout(
+        let snapshot = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -18096,7 +18099,7 @@ impl ServerImpl {
             }
             Some(barrier) => {
                 let durable =
-                    tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
+                    crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
                         .await
                         .unwrap_or(false);
                 if !durable {
@@ -19147,8 +19150,11 @@ impl ServerImpl {
                 if !pending.is_empty() {
                     failed_passes = failed_passes.saturating_add(1);
                     // Back off, but wake early when a newer state is owed.
-                    match tokio::time::timeout(identity_sync_backoff(failed_passes), owed.changed())
-                        .await
+                    match crate::store_read::within(
+                        identity_sync_backoff(failed_passes),
+                        owed.changed(),
+                    )
+                    .await
                     {
                         // `changed()` marked the newer generation seen:
                         // restart the round for it here.
@@ -19196,7 +19202,7 @@ impl ServerImpl {
             )
         });
         let (events, revision_required) =
-            match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
+            match crate::store_read::within(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return Err("partition 0 engine actor is not running".to_string()),
                 Err(_) => {
@@ -19250,7 +19256,7 @@ impl ServerImpl {
             }
             Ok(link)
         };
-        let link = match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+        let link = match crate::store_read::within(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
             Ok(Ok(link)) => link,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -20176,7 +20182,7 @@ impl ServerImpl {
         // Only the cheap token is computed on the engine actor unless it moved,
         // so an unchanged catalog never deep-clones the retained deployments.
         let prev = *last;
-        let Some((token, events)) = tokio::time::timeout(
+        let Some((token, events)) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 let state = journal.engine().state();
@@ -20377,13 +20383,16 @@ impl ServerImpl {
             // must not wedge the sequential reconciliation of other partitions.
             // An unfinished (joint) change is re-driven on the next tick, which
             // reads the joint voter set and re-issues the same target.
-            match tokio::time::timeout(OBSERVER_DEMOTE_TIMEOUT, part.change_voters_to(keep.clone()))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
-                        "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
-                    ))
-                }) {
+            match crate::store_read::within(
+                OBSERVER_DEMOTE_TIMEOUT,
+                part.change_voters_to(keep.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
+                ))
+            }) {
                 Ok(()) => tracing::warn!(
                     "raft: node {} demoted configured observer(s) from partition {p}'s voters \
                      {voters:?} -> {keep:?} (ADR 0072)",
@@ -22721,8 +22730,11 @@ impl ServerImpl {
                 .as_ref()
                 .is_some_and(|old| old.same_lifecycle(&current));
             if !already_held {
-                match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, current.lifecycle_exclusive())
-                    .await
+                match crate::store_read::within(
+                    ENGINE_HEALTH_PROBE_BOUND,
+                    current.lifecycle_exclusive(),
+                )
+                .await
                 {
                     Ok(guard) => guards.push(guard),
                     Err(_) => {
@@ -22780,7 +22792,7 @@ impl ServerImpl {
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
-        let fenced = match tokio::time::timeout(
+        let fenced = match crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
@@ -22892,7 +22904,7 @@ impl ServerImpl {
         // journal's writer/exporter/seg wiring is preserved by the swap because
         // only the `engine` field is replaced (see `Journal::replace_engine`).
         // BOUNDED: a wedged actor must not hang the serial recovery pass.
-        let swapped = tokio::time::timeout(
+        let swapped = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 journal.replace_engine(rebuilt);
@@ -22993,7 +23005,7 @@ impl ServerImpl {
                 "partition {p} is not locally owned; cannot rebuild it from durable state"
             ))
         })?;
-        let (seg, varstore) = match tokio::time::timeout(
+        let (seg, varstore) = match crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| (journal.seg_shared(), journal.varstore())),
         )
@@ -23014,7 +23026,7 @@ impl ServerImpl {
         };
         let _permit = match seg.as_ref() {
             Some(seg) => Some(
-                tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, seg.checkpoint_permit())
+                crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, seg.checkpoint_permit())
                     .await
                     .map_err(|_| {
                         std::io::Error::other(format!(
@@ -23610,7 +23622,7 @@ impl ServerImpl {
         if !owner.is_alive() {
             return None;
         }
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             owner.try_with(|journal| deployment_replication_events(journal)),
         )
@@ -24436,7 +24448,7 @@ impl ServerImpl {
         Arc<nano_server_runtime::deepthi::LifecycleShared>,
     )> {
         let handle = self.engine_handle_for(p)?;
-        let guard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+        let guard = crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
             .await
             .ok()?;
         let current = self
@@ -24788,7 +24800,7 @@ impl ServerImpl {
                 Some(h) => h,
                 None => continue,
             };
-            let (low_water, projected) = match tokio::time::timeout(
+            let (low_water, projected) = match crate::store_read::within(
                 std::time::Duration::from_millis(200),
                 handle.try_with(move |journal| {
                     let projected = journal
@@ -25023,7 +25035,7 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(0) else {
             return Ok(());
         };
-        let latched = tokio::time::timeout(
+        let latched = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| journal.engine().deployment_install_staging_ever_used()),
         )
@@ -25267,7 +25279,8 @@ impl ServerImpl {
             return false;
         };
         matches!(
-            tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable()).await,
+            crate::store_read::within(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
+                .await,
             Ok(Ok(_))
         )
     }
@@ -25416,7 +25429,7 @@ impl ServerImpl {
                     .try_with(move |journal| journal.install_deployment(&events).is_ok())
                     .await
             };
-            match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, install).await {
+            match crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, install).await {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
                     return Err(format!("partition {p} refused the repaired identity"));
@@ -25537,7 +25550,7 @@ impl ServerImpl {
         // review): if partition 0's writer died during `Initialize`, its live
         // state may hold identity that never persisted, and distributing it
         // would let bootstrap exit on state partition 0 can lose on restart.
-        let Some((events, barrier)) = tokio::time::timeout(
+        let Some((events, barrier)) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| (deployment_replication_events(journal), journal.barrier())),
         )
@@ -25550,7 +25563,7 @@ impl ServerImpl {
             );
         };
         if !matches!(
-            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
+            crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
             Ok(true)
         ) {
             return Err(
@@ -25582,7 +25595,7 @@ impl ServerImpl {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            let read = tokio::time::timeout(
+            let read = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     (
@@ -25638,7 +25651,7 @@ impl ServerImpl {
         if !handle.is_alive() {
             return ReconcileOutcome::BarrierFailed;
         }
-        let Some(events) = tokio::time::timeout(
+        let Some(events) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| deployment_replication_events(journal)),
         )
@@ -25784,7 +25797,7 @@ impl ServerImpl {
         // #3480: each ready cleanup with the `operationReference` persisted
         // with its deferral, so the batch and the completion carry it on
         // whichever leader runs them, across a restart or leader change.
-        let ready: Vec<(Key, Option<i64>)> = tokio::time::timeout(
+        let ready: Vec<(Key, Option<i64>)> = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -25937,7 +25950,7 @@ impl ServerImpl {
         resource_key: Key,
         operation_reference: Option<i64>,
     ) -> bool {
-        let proposal = tokio::time::timeout(
+        let proposal = crate::store_read::within(
             self.resource_deletion_proposal_limit,
             self.apply_partition_command_durable_ref(
                 nanobpmn_engine_core::compose_key(0, 0),
@@ -25991,7 +26004,7 @@ impl ServerImpl {
             if !handle.is_alive() {
                 continue;
             }
-            let drained: Vec<Key> = tokio::time::timeout(
+            let drained: Vec<Key> = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     let state = journal.engine().state();
@@ -26011,7 +26024,7 @@ impl ServerImpl {
                 // Bounded, so a lost quorum on one partition cannot stall
                 // the others; finalize is idempotent, so an unknown outcome
                 // is simply retried next tick.
-                let proposal = tokio::time::timeout(
+                let proposal = crate::store_read::within(
                     self.resource_deletion_proposal_limit,
                     self.apply_partition_command_durable_ref(
                         nanobpmn_engine_core::compose_key(p, 0),
@@ -29347,7 +29360,7 @@ impl ServerImpl {
         // The shared deadline wraps the whole fence too: the fence's own
         // per-partition timeout restarts for each owned partition, so on its
         // own it would let N slow partitions add up past the deadline.
-        tokio::time::timeout_at(
+        crate::store_read::within_at(
             deadline,
             self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT),
         )
@@ -29360,7 +29373,7 @@ impl ServerImpl {
             )
         })?
         .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
-        tokio::time::timeout_at(deadline, self.engine.usage_totals(start, end))
+        crate::store_read::within_at(deadline, self.engine.usage_totals(start, end))
             .await
             .map_err(|_| {
                 (
@@ -32777,7 +32790,7 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             // core (the stalled-replica case these gauges expose) must never
             // block the whole scrape. On timeout, an expired deadline or Fatal
             // we emit no `committed` row; applied/log rows are always kept.
-            tokio::time::timeout_at(
+            crate::store_read::within_at(
                 deadline,
                 part.raft
                     .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
@@ -32892,7 +32905,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // than being cancelled and discarding its progress (strict mode off has no
     // other refresher).
     let refresher = server.clone();
-    let _ = tokio::time::timeout(
+    let _ = crate::store_read::within(
         ENFORCEMENT_METRICS_REFRESH_BOUND,
         nano_server_storage::caller_scope::spawn(async move {
             refresher.refresh_engine_enforcement_effective().await
@@ -37957,7 +37970,7 @@ async fn async_main() {
             nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
             nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
             nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
-                tokio::time::timeout(
+                crate::store_read::within(
                     std::time::Duration::from_secs(2),
                     tokio::net::TcpStream::connect(loopback),
                 )

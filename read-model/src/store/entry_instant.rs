@@ -228,4 +228,52 @@ mod tests {
         };
         assert_eq!(digest(&a), digest(&b));
     }
+
+    /// #4791: a member that answers from its engine reports the end date the
+    /// projecting member stored, and so does a store seeded from that engine.
+    #[test]
+    fn the_engine_the_projection_and_a_seed_agree_on_the_end_date() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        let process = ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("work", "work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid process");
+        let mut engine = Engine::new();
+        let store = ReadStore::open(None).expect("opens");
+        let mut index = 0;
+        let mut run = |engine: &mut Engine, command: Command, now: u64| {
+            let mut events = engine.apply_command_at(command, now).expect("applies");
+            index += 1;
+            // The entry's instant is the latest of its commands', so it is not
+            // always the clock of the command that ended the instance.
+            engine.set_raft_applied(index, String::new(), now + 5);
+            events.push(entry(index, now + 5));
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).expect("projects");
+        };
+        run(&mut engine, Command::DeployProcess(process), 1_000);
+        run(&mut engine, Command::create_instance("p"), 2_000);
+        let key = *engine.state().instances.keys().next().expect("created");
+        run(&mut engine, Command::cancel_instance(key), 3_000);
+
+        let projected = store.process_instance(key).expect("row").end_date_ms;
+        assert_eq!(projected, Some(3_005));
+        let answered =
+            crate::store::process_instance_row_from_state(engine.state(), key).expect("row");
+        assert_eq!(answered.end_date_ms, projected);
+
+        let seeded = ReadStore::open(None).expect("opens");
+        seeded
+            .seed_from_engine_state(engine.state())
+            .expect("seeds");
+        assert_eq!(
+            seeded.process_instance(key).expect("row").end_date_ms,
+            projected
+        );
+    }
 }

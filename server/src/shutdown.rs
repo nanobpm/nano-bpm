@@ -173,7 +173,7 @@ impl Shutdown {
                 projects_stopped = true;
             });
         };
-        if tokio::time::timeout(limit, both).await.is_err() {
+        if crate::store_read::within(limit, both).await.is_err() {
             if drained.is_none() {
                 tracing::warn!(
                     "shutdown limit of {limit:?} reached, exiting with open requests: {}",

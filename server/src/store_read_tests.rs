@@ -1,0 +1,152 @@
+use std::{
+    path::Path,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use nanobpmn_read_model::ReadStore;
+use tokio::sync::Semaphore;
+
+/// Runs `f` while another thread holds the only connection of `store`, as a
+/// projection does.
+async fn while_held<T>(store: &Arc<ReadStore>, f: impl Future<Output = T>) -> T {
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let store = Arc::clone(store);
+        move || {
+            store
+                .with_read_conn(|_| {
+                    held.send(()).expect("the test waits");
+                    let _ = released.recv();
+                    Ok(())
+                })
+                .expect("reads");
+        }
+    });
+    is_held.await.expect("held");
+    let out = f.await;
+    drop(release);
+    holder.join().expect("released");
+    out
+}
+
+/// The defect of #4791: a deadline fires while the store is held, even on a
+/// runtime with one thread, and the abandoned read keeps its permit until it
+/// really ends.
+#[tokio::test]
+async fn a_deadline_fires_while_the_store_is_held() {
+    static PERMITS: Semaphore = Semaphore::const_new(1);
+    let store = Arc::new(ReadStore::open(None).expect("opens"));
+    let lookup = || {
+        let store = Arc::clone(&store);
+        crate::search::admitted_blocking(&PERMITS, "a read permit", move || {
+            store.try_process_instance(1).map(|row| row.is_none())
+        })
+    };
+    while_held(&store, async {
+        let late = super::within(Duration::from_millis(50), lookup()).await;
+        assert!(late.is_err(), "the store was held");
+        assert_eq!(PERMITS.available_permits(), 0, "the read still runs");
+    })
+    .await;
+    // Admitted only once the abandoned read has ended.
+    assert!(matches!(lookup().await, Ok(Ok(true))));
+}
+
+/// The runtime guard: a read made directly under a deadline panics in debug
+/// builds, also while nothing holds the store.
+#[tokio::test]
+async fn a_direct_store_read_under_a_deadline_is_refused() {
+    let store = Arc::new(ReadStore::open(None).expect("opens"));
+    assert!(store.process_instance(1).is_none());
+    let direct = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move {
+            super::within(Duration::from_secs(60), async {
+                tokio::task::yield_now().await;
+                store.process_instance(1).is_none()
+            })
+            .await
+        }
+    });
+    assert!(direct.await.is_err_and(|e| e.is_panic()));
+    let moved = super::within(Duration::from_secs(60), {
+        let store = Arc::clone(&store);
+        super::read(move || store.process_instance(1).is_none())
+    });
+    assert_eq!(moved.await, Ok(Ok(true)));
+}
+
+/// Lines of production code in `src` that set a Tokio timeout directly.
+fn raw_timeouts(src: &str) -> Vec<usize> {
+    let tests: Vec<_> = crate::inline_test_module_guard::inline_test_modules(src)
+        .iter()
+        .map(|m| m.line..m.line + m.len)
+        .collect();
+    src.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim_start()))
+        .filter(|(n, line)| {
+            !line.starts_with("//")
+                && !tests.iter().any(|t| t.contains(n))
+                && (line.contains("time::timeout(")
+                    || line.contains("time::timeout_at(")
+                    || (line.starts_with("use tokio::time") && line.contains("timeout")))
+        })
+        .map(|(n, _)| n)
+        .collect()
+}
+
+fn scan(dir: &Path, found: &mut Vec<String>, files: &mut usize) {
+    for entry in std::fs::read_dir(dir).expect("lists") {
+        let path = entry.expect("entry").path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            // `bin/nano-exporter` has no read store.
+            if name != "bin" && !name.ends_with("tests") {
+                scan(&path, found, files);
+            }
+        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") && name != "store_read.rs" {
+            *files += 1;
+            let src = std::fs::read_to_string(&path).expect("reads");
+            for line in raw_timeouts(&src) {
+                found.push(format!("{}:{line}", path.display()));
+            }
+        }
+    }
+}
+
+/// The source guard: a raw timeout would hide a store read from the runtime
+/// guard.
+#[test]
+fn production_deadlines_go_through_store_read() {
+    let (mut found, mut files) = (Vec::new(), 0);
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    scan(&src, &mut found, &mut files);
+    assert!(files > 50, "the scan saw only {files} files");
+    assert!(
+        found.is_empty(),
+        "use `store_read::within` / `within_at` instead of a raw Tokio timeout, and \
+         `store_read::read` for a store read under it (#4791): {found:#?}"
+    );
+}
+
+#[test]
+fn the_source_guard_sees_production_code_only() {
+    let src = "\
+// tokio::time::timeout(a, b)
+fn f() {
+    tokio::time::timeout(a, b);
+    tokio::time::timeout_at(a, b);
+}
+#[cfg(test)]
+mod tests {
+    fn g() {
+        tokio::time::timeout(a, b);
+    }
+}
+";
+    assert_eq!(raw_timeouts(src), [3, 4]);
+    assert_eq!(raw_timeouts("use tokio::time::{sleep, timeout};\n"), [1]);
+}
