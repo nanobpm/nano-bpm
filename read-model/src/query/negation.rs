@@ -684,6 +684,58 @@ mod tests {
         }
     }
 
+    /// An equality whose index continues into the floor's column keeps its
+    /// seek (#5108): few dated rows in a large group are found without walking
+    /// the group. The probe cannot stand in for that seek: an equality on a
+    /// key field is never probed, and it counts the dated rows of every group.
+    #[test]
+    fn a_floor_behind_an_equality_is_sought_in_its_index() {
+        let run = |n: i64, eq: &Predicate| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    // Group 1 / `a` has five dated jobs, at the end of its keys;
+                    // the other one is dated throughout.
+                    seed(c, n + 2_000, |k| {
+                        ((if k <= n { "a" } else { "b" }).into(), 4)
+                    });
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = CASE WHEN key > ?1 - 5 THEN key \
+                         ELSE 0 END, instance_key = CASE WHEN key > ?1 THEN 2 ELSE 1 END",
+                        [n],
+                    )?;
+                    let p = vec![
+                        eq.clone(),
+                        Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]),
+                    ];
+                    let mut costs = Vec::new();
+                    for limit in [5, 10, 50] {
+                        let (keys, stats) = page(
+                            c,
+                            &QuerySpec {
+                                predicates: p.clone(),
+                                limit,
+                                ..QuerySpec::default()
+                            },
+                        );
+                        assert_eq!(keys, (n - 4..=n).collect::<Vec<_>>());
+                        costs.push(stats.vm_steps);
+                    }
+                    let (count, _, cost) = count_matching_capped_stats(c, &JOBS, &p, 1_000)?;
+                    assert_eq!(count, 5);
+                    costs.push(cost.vm_steps);
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        for eq in [
+            Predicate::new("type", Op::Eq, vec![Value::Text("a".into())]),
+            Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(1)]),
+        ] {
+            assert_eq!(run(2_000, &eq), run(8_000, &eq), "{}", eq.field);
+        }
+    }
+
     /// A floor the ordinary plan already seeks is not probed (#5072): a
     /// tighter filter on its field, a count of nothing else, or a page sorted
     /// by it. None of these reads costs more as the dated rows grow, and each
