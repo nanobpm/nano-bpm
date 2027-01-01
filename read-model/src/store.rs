@@ -2013,7 +2013,7 @@ fn copy_correlations_to_archive(
 
 /// The columns of `correlated_message_subscriptions` that
 /// [`ReadStore::attribute_correlations`] fills together (#4692).
-const CORRELATION_DEFINITION_COLS: [&str; 3] = [
+pub(crate) const CORRELATION_DEFINITION_COLS: [&str; 3] = [
     "process_definition_id",
     "process_definition_key",
     "process_definition_version",
@@ -7744,6 +7744,8 @@ pub struct UnattributedCorrelation {
     pub message_key: Key,
     pub subscription_key: Key,
     pub instance_key: Key,
+    /// The history segment of a split store it was read from; `None`: hot.
+    pub segment: Option<u64>,
 }
 
 /// How far [`ReadStore::unattributed_correlations_since`] has read (#4692).
@@ -7758,7 +7760,27 @@ pub struct FreshCorrelations {
     /// The newest batch in the history when every row up to `after` was read.
     /// A segment without a later one has no newer row. `0` without a split.
     seq: u64,
+    /// The `rowid` up to which rows were read in the history too.
+    moved_after: i64,
+    /// The unfinished read of the history, which spans pages.
+    files: Option<FreshFiles>,
 }
+
+/// A read of the new rows a split store already moved (#4692), one segment
+/// after another, so that a page opens few files and keeps few rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreshFiles {
+    /// The `rowid` of the last row to read.
+    end: i64,
+    /// The newest batch when it began; later ones are for the next read.
+    seq: u64,
+    /// The next segment, and the `rowid` its rows were read up to.
+    segment: u64,
+    after: i64,
+}
+
+/// The most history files one page of new correlations reads.
+const FRESH_FILES: usize = 8;
 
 impl FreshCorrelations {
     /// Leaves the rest of a second read of older rows to the sweep.
@@ -13960,11 +13982,14 @@ impl ReadStore {
                 .filter(|_| segment == at.segment)
                 .map_or((i64::MIN, i64::MIN), |(m, s)| (m as i64, s as i64));
             let max = i64::try_from(limit).unwrap_or(i64::MAX);
-            let rows: Vec<UnattributedCorrelation> = request.on_segment(segment, |file| {
+            let mut rows: Vec<UnattributedCorrelation> = request.on_segment(segment, |file| {
                 file.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?
                     .query_map(params![m, s, max], map_unattributed_correlation)?
                     .collect()
             })?;
+            for row in &mut rows {
+                row.segment = Some(segment);
+            }
             if let Some(last) = rows.last().filter(|_| rows.len() >= limit) {
                 *position = Some(HistorySweep {
                     segment,
@@ -13989,7 +14014,10 @@ impl ReadStore {
     ///
     /// A new row of a split store may be in the history already. Only segments
     /// that took a batch since `position` can hold one. A `rowid` moves with
-    /// its row and is not used again after that.
+    /// its row and is not used again after that. They are read after the hot
+    /// rows, so a row that moves in between is not missed, and share the
+    /// page's `limit`. A page also reads at most [`FRESH_FILES`] of them, so it
+    /// can be empty although there is more.
     pub fn unattributed_correlations_since(
         &self,
         position: &mut Option<FreshCorrelations>,
@@ -14025,6 +14053,8 @@ impl ReadStore {
                     newest,
                     again_below: None,
                     seq,
+                    moved_after: end,
+                    files: None,
                 };
                 return Ok((Vec::new(), now, false));
             };
@@ -14037,43 +14067,39 @@ impl ReadStore {
                 if !same {
                     at.after = end;
                     at.again_below = Some(i64::MAX);
+                    at.moved_after = end;
                 }
             }
             at.newest = newest;
-            if at.after < end {
-                let mut rows = read(FRESH_UNATTRIBUTED_CORRELATIONS_SQL, &[at.after, end, max])?;
-                if let Some(request) = request.filter(|_| at.after < moved) {
-                    for id in request
-                        .segments_since(at.seq)
-                        .map_err(rusqlite::Error::from)?
-                    {
-                        let found = request.on_segment(id, |file| {
-                            file.prepare_cached(FRESH_UNATTRIBUTED_CORRELATIONS_SQL)?
-                                .query_map([at.after, end, max], map_fresh_correlation)?
-                                .collect::<rusqlite::Result<Vec<_>>>()
-                        });
-                        match found {
-                            Ok(found) => rows.extend(found),
-                            // The sweep reads it again.
-                            Err(e) => tracing::warn!(
-                                segment = id,
-                                error = %e,
-                                "new correlations in a history file could not be read (#4692)"
-                            ),
-                        }
+            if at.after < end || at.files.is_some() {
+                let mut rows = Vec::new();
+                // Files that are begun come first; what is hot can wait.
+                if at.files.is_none() {
+                    rows = read(FRESH_UNATTRIBUTED_CORRELATIONS_SQL, &[at.after, end, max])?;
+                    if let Some(last) = rows.last().filter(|_| rows.len() >= limit) {
+                        at.after = last.rowid;
+                        return Ok((rows, at, true));
                     }
-                    rows.sort_by_key(|r| r.rowid);
-                    // A file can still hold a void copy of a hot row.
-                    rows.dedup_by_key(|r| r.rowid);
-                    rows.truncate(limit);
+                    at.after = end;
+                    at.files =
+                        (request.is_some() && at.moved_after < moved).then_some(FreshFiles {
+                            end,
+                            seq,
+                            segment: 0,
+                            after: at.moved_after,
+                        });
+                    if at.files.is_none() {
+                        at.moved_after = end;
+                        at.seq = seq;
+                    }
                 }
-                let full = rows.len() >= limit;
-                at.after = rows.last().filter(|_| full).map_or(end, |r| r.rowid);
-                if at.after >= end {
-                    at.seq = seq;
+                if let Some(request) = &request {
+                    read_fresh_files(request, &mut at, &mut rows, limit)?;
                 }
-                return Ok((rows, at, full || at.again_below.is_some()));
+                let more = at.files.is_some() || at.after < end || at.again_below.is_some();
+                return Ok((rows, at, more));
             }
+            at.moved_after = end;
             at.seq = seq;
             let Some(below) = at.again_below else {
                 return Ok((Vec::new(), at, false));
@@ -14096,7 +14122,9 @@ impl ReadStore {
     /// The archived copies are filled in the same transaction: once the
     /// definition is deleted, a row restored from the archive could not be
     /// attributed again. A row a split store moved to its history is filled
-    /// there.
+    /// there, in the segment it was read from. One that moved after it was read
+    /// as a hot row is filled if the newest segment has it, and is left to the
+    /// next sweep otherwise.
     pub fn attribute_correlations(
         &self,
         attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
@@ -14113,7 +14141,8 @@ impl ReadStore {
         if let Some(archive) = archive {
             attach_archive(&conn, archive)?;
         }
-        let filled = attribute_correlations_in(&mut conn, attributed, archive.is_some());
+        let filled =
+            attribute_correlations_in(&mut conn, attributed, archive.is_some(), &mut |_| {});
         if archive.is_some() {
             detach_archive(&conn);
         }
@@ -15973,6 +16002,75 @@ const NEWEST_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, ins
 const CORRELATION_AT_SQL: &str = "SELECT message_key, subscription_key, instance_key \
      FROM main.correlated_message_subscriptions WHERE rowid = ?1";
 
+/// Goes on with the read of the history in `at.files` (#4692): adds to `rows`
+/// until they are `limit`, from at most [`FRESH_FILES`] files.
+fn read_fresh_files(
+    request: &history::sources::Request,
+    at: &mut FreshCorrelations,
+    rows: &mut Vec<FreshRow>,
+    limit: usize,
+) -> rusqlite::Result<()> {
+    let Some(mut files) = at.files else {
+        return Ok(());
+    };
+    // A file can still hold a void copy of a hot row.
+    let hot: std::collections::BTreeSet<i64> = rows.iter().map(|r| r.rowid).collect();
+    let mut ids = request.segments_since(at.seq)?;
+    ids.retain(|id| *id >= files.segment);
+    ids.sort_unstable();
+    for (read, id) in ids.into_iter().enumerate() {
+        let left = limit.saturating_sub(rows.len());
+        if id != files.segment {
+            (files.segment, files.after) = (id, at.moved_after);
+        }
+        at.files = Some(files);
+        if left == 0 || read >= FRESH_FILES {
+            return Ok(());
+        }
+        let found = request.on_segment(id, |file| {
+            file.prepare_cached(FRESH_UNATTRIBUTED_CORRELATIONS_SQL)?
+                .query_map(
+                    params![
+                        files.after,
+                        files.end,
+                        i64::try_from(left).unwrap_or(i64::MAX)
+                    ],
+                    map_fresh_correlation,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        match found {
+            Ok(mut found) => {
+                let last = found
+                    .last()
+                    .map(|r| r.rowid)
+                    .filter(|_| found.len() >= left);
+                found.retain(|r| !hot.contains(&r.rowid));
+                for r in &mut found {
+                    r.row.segment = Some(id);
+                }
+                rows.extend(found);
+                if let Some(last) = last {
+                    files.after = last;
+                    at.files = Some(files);
+                    return Ok(());
+                }
+            }
+            // The sweep reads it again.
+            Err(e) => tracing::warn!(
+                segment = id,
+                error = %e,
+                "new correlations in a history file could not be read (#4692)"
+            ),
+        }
+        (files.segment, files.after) = (id.saturating_add(1), at.moved_after);
+    }
+    at.files = None;
+    at.moved_after = files.end;
+    at.seq = files.seq;
+    Ok(())
+}
+
 fn map_fresh_correlation(r: &rusqlite::Row) -> rusqlite::Result<FreshRow> {
     Ok(FreshRow {
         row: map_unattributed_correlation(r)?,
@@ -15986,6 +16084,7 @@ fn map_unattributed_correlation(r: &rusqlite::Row) -> rusqlite::Result<Unattribu
         message_key: r.get::<_, i64>(0)? as Key,
         subscription_key: r.get::<_, i64>(1)? as Key,
         instance_key: r.get::<_, i64>(2)? as Key,
+        segment: None,
     })
 }
 
@@ -16001,23 +16100,25 @@ fn correlation_attribution_sql(schema: &str, values: &str, source: &str, key: &s
 }
 
 /// The transaction of [`ReadStore::attribute_correlations`], over the attached
-/// archive too when `archived`. Returns the live rows filled.
+/// archive too when `archived`. Returns the live rows filled, which
+/// `before_commit` is told while no reader sees them yet.
 pub(crate) fn attribute_correlations_in(
     conn: &mut Connection,
     attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
     archived: bool,
+    before_commit: &mut dyn FnMut(&[UnattributedCorrelation]),
 ) -> rusqlite::Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let fill = |schema: &str| -> rusqlite::Result<usize> {
+    let fill = |schema: &str| -> rusqlite::Result<Vec<UnattributedCorrelation>> {
         let mut stmt = tx.prepare(&correlation_attribution_sql(
             schema,
             "?4, ?5, ?6",
             "",
             "?1 AND c.subscription_key = ?2 AND c.instance_key = ?3",
         ))?;
-        let mut filled = 0;
+        let mut filled = Vec::new();
         for (row, definition) in attributed {
-            filled += stmt.execute(params![
+            let n = stmt.execute(params![
                 row.message_key as i64,
                 row.subscription_key as i64,
                 row.instance_key as i64,
@@ -16025,6 +16126,9 @@ pub(crate) fn attribute_correlations_in(
                 definition.key as i64,
                 definition.version,
             ])?;
+            if n > 0 {
+                filled.push(*row);
+            }
         }
         Ok(filled)
     };
@@ -16032,8 +16136,9 @@ pub(crate) fn attribute_correlations_in(
         fill("terminal_archive")?;
     }
     let filled = fill("main")?;
+    before_commit(&filled);
     tx.commit()?;
-    Ok(filled)
+    Ok(filled.len())
 }
 
 /// Column list for `correlated_message_subscriptions` selects.

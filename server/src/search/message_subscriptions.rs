@@ -1147,7 +1147,7 @@ impl ServerImpl {
                     &sort,
                     body.as_ref().and_then(|q| q.page.as_ref()),
                     visible_ids.as_deref(),
-                    Some(&mut Allowance::for_rows(SCAN_WORK)),
+                    Some(&mut Allowance::for_rows(SCAN_WORK).over_every_store()),
                 )
             })
             .await?;
@@ -1636,7 +1636,7 @@ impl ServerImpl {
         mut scan: Option<&mut Allowance>,
     ) -> Result<CorrPage, CorrPageError> {
         // One snapshot for both plans, off the indexed readers.
-        let _snapshot = scan.is_some().then(|| self.store.pin_scan());
+        let _snapshot = scan.is_some().then(|| self.store.pin_scan_snapshot());
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
@@ -1770,8 +1770,8 @@ impl ServerImpl {
             };
             let read = shard.with_read_conn(|c| {
                 let from = pos.as_ref();
-                let rows = if walk.by_row {
-                    layer::correlations_by_row(c, walk.predicates, from, n, walk.visible, split)?
+                if walk.by_row {
+                    layer::correlations_by_row(c, walk.predicates, from, n, walk.visible, split)
                 } else {
                     layer::correlations_in_order_visible(
                         c,
@@ -1781,12 +1781,8 @@ impl ServerImpl {
                         (n, walk.budget),
                         walk.visible,
                         split,
-                    )?
-                };
-                if walk.scan && !shard.is_split() {
-                    split.charge_rows(rows.len())?;
+                    )
                 }
-                Ok(rows)
             });
             #[cfg(test)]
             super::agent_wait::interleave::reach(
@@ -3943,15 +3939,18 @@ mod tests {
         assert!(!format!("{p:?}").contains("InvalidQuery"));
     }
 
-    /// Two split partitions in `dir`: the second has `instances` completed
-    /// instances, each of which consumed a message of the first.
-    fn split_correlations(dir: &std::path::Path, instances: u64) -> ServerImpl {
+    /// Two partitions in `dir`, `split` or each one file: the second has
+    /// `instances` completed instances, each of which consumed a message of
+    /// the first.
+    fn stored_correlations(dir: &std::path::Path, instances: u64, split: bool) -> ServerImpl {
         use nanobpmn_engine_core::{Event, MessageSubscriptionKind, compose_key};
         std::fs::create_dir_all(dir).expect("dir");
         let store = |pid| {
-            std::sync::Arc::new(super::super::agent_wait::agent_layer_tests::split_store(
-                dir, pid,
-            ))
+            std::sync::Arc::new(if split {
+                super::super::agent_wait::agent_layer_tests::split_store(dir, pid)
+            } else {
+                readstore::ReadStore::open(Some(&dir.join(format!("{pid}.db")))).expect("store")
+            })
         };
         let (messages, owner) = (store(1), store(2));
         for i in 0..instances {
@@ -4026,14 +4025,21 @@ mod tests {
     /// #4692: the second attempt of a restricted search reads the correlations
     /// and their instances in one snapshot, in both of its plans.
     #[test]
-    fn a_removal_during_the_second_attempt_drops_no_row_of_a_split_store() {
+    fn a_removal_during_the_second_attempt_drops_no_row() {
         use super::super::agent_wait::interleave::{self, Point};
         let visible = ["p".to_string()];
-        for field in ["messageKey", "elementId"] {
-            let dir =
-                std::env::temp_dir().join(format!("nano-4692-pin-{field}-{}", std::process::id()));
+        for (field, split) in [
+            ("messageKey", true),
+            ("elementId", true),
+            ("messageKey", false),
+            ("elementId", false),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4692-pin-{field}-{split}-{}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&dir);
-            let server = split_correlations(&dir, 1);
+            let server = stored_correlations(&dir, 1, split);
             let search = || {
                 let mut work = Allowance::for_rows(1_000);
                 server
@@ -4057,9 +4063,9 @@ mod tests {
                 },
                 search,
             );
-            assert!(reached.get(), "{field}");
-            assert_eq!(found, 1, "{field}");
-            assert_eq!(search(), 0, "{field}: removed for the next search");
+            assert!(reached.get(), "{field} {split}");
+            assert_eq!(found, 1, "{field} {split}");
+            assert_eq!(search(), 0, "{field} {split}: removed for the next search");
             drop(server);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -4071,14 +4077,14 @@ mod tests {
     fn the_second_attempt_of_a_restricted_search_is_bounded() {
         let dir = std::env::temp_dir().join(format!("nano-4692-work-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let split = split_correlations(&dir, 20);
+        let split = stored_correlations(&dir, 20, true);
         let one = ServerImpl::default();
         seed_correlations(&one);
         let visible = ["p".to_string(), "proc0".to_string()];
         for server in [&split, &one] {
             for field in ["messageKey", "elementId"] {
                 let search = |rows| {
-                    let mut work = Allowance::for_rows(rows);
+                    let mut work = Allowance::for_rows(rows).over_every_store();
                     let page = server.correlated_page(
                         None,
                         &sorted(field),

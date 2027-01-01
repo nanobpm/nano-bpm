@@ -1712,7 +1712,7 @@ fn first_of_all_stores<T>(
     split: &mut Allowance,
 ) -> Result<Vec<T>, ReadModelError> {
     if sources::placed(conn, resource).is_none() {
-        return read(conn, resource.table, &mut QueryStats::default());
+        return split.pay_unsplit(|cost| read(conn, resource.table, cost));
     }
     let merged = std::cell::RefCell::new(Vec::new());
     over_stores(
@@ -1769,7 +1769,7 @@ fn over_stores<T>(
     split: &mut Allowance,
 ) -> Result<(), ReadModelError> {
     let Some(request) = sources::placed(conn, resource) else {
-        each(read(conn, resource.table, &mut QueryStats::default())?);
+        each(split.pay_unsplit(|cost| read(conn, resource.table, cost))?);
         return Ok(());
     };
     if stores == Stores::AsOne {

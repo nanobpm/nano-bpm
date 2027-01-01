@@ -95,20 +95,33 @@ impl Pins {
     /// Pins each of `stores` for point and index-bounded reads.
     #[track_caller]
     pub fn over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
-        Self::each(stores, false)
+        Self::each(stores, false, false)
     }
 
     /// Pins each of `stores` for a request that may read a whole table.
     #[track_caller]
     pub fn scan_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
-        Self::each(stores, true)
+        Self::each(stores, true, false)
+    }
+
+    /// [`Self::scan_over`] that also pins each store that is not split, for a
+    /// request that joins rows of several stores and must not lose one to a
+    /// removal in between. Every snapshot is taken now. An in-memory store has
+    /// no second connection and so no snapshot.
+    #[track_caller]
+    pub fn scan_snapshot_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
+        Self::each(stores, true, true)
     }
 
     #[track_caller]
-    fn each<'a>(stores: impl IntoIterator<Item = &'a ReadStore>, scan: bool) -> Self {
+    fn each<'a>(
+        stores: impl IntoIterator<Item = &'a ReadStore>,
+        scan: bool,
+        unsplit: bool,
+    ) -> Self {
         let mut held = Vec::new();
         for store in stores {
-            held.extend(Pin::of(store, scan));
+            held.extend(Pin::of(store, scan, unsplit));
         }
         Self { _held: held }
     }
@@ -123,17 +136,22 @@ struct Pin {
 }
 
 impl Pin {
-    /// `None` where there is nothing to do: one file, or pinned already.
+    /// `None` where there is nothing to do: one file unless `unsplit`, or
+    /// pinned already.
     #[track_caller]
-    fn of(store: &ReadStore, scan: bool) -> Option<Self> {
+    fn of(store: &ReadStore, scan: bool, unsplit: bool) -> Option<Self> {
         let pool = store.read_pool.as_ref()?;
-        if pool.history.is_none() || store.pinned_conn().is_some() {
+        if (pool.history.is_none() && !unsplit) || store.pinned_conn().is_some() {
             return None;
         }
         let from = |pool: &Arc<ReadPool>| -> rusqlite::Result<_> {
             let mut c = pool.acquire()?;
             let conn = c.conn.clone().ok_or(rusqlite::Error::InvalidQuery)?;
             c.request = pool.begin(&conn)?;
+            if pool.history.is_none() {
+                // `BEGIN` alone takes no snapshot; the first read does.
+                conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))?;
+            }
             Ok((conn, c))
         };
         // As in [`ReadStore::scan_conn`], a scan borrows a reader when it must.

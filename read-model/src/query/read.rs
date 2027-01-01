@@ -66,6 +66,8 @@ pub struct Allowance {
     budget: usize,
     rows: usize,
     steps: u64,
+    /// Whether reads of a store that is not split are paid from it too.
+    every_store: bool,
 }
 
 impl Allowance {
@@ -74,6 +76,28 @@ impl Allowance {
             budget: rows,
             rows,
             steps: steps_for_rows(u64::try_from(rows).unwrap_or(u64::MAX)),
+            every_store: false,
+        }
+    }
+
+    /// The same allowance, from which reads of a store that is not split are
+    /// paid as well: for a request that has no other bound on its work there.
+    #[must_use]
+    pub fn over_every_store(mut self) -> Self {
+        self.every_store = true;
+        self
+    }
+
+    /// Runs a `read` of a store that is not split, paid only by an allowance
+    /// [`Self::over_every_store`].
+    pub(crate) fn pay_unsplit<T>(
+        &mut self,
+        read: impl FnOnce(&mut QueryStats) -> Result<T, ReadModelError>,
+    ) -> Result<T, ReadModelError> {
+        if self.every_store {
+            self.pay(read)
+        } else {
+            read(&mut QueryStats::default())
         }
     }
 
@@ -93,19 +117,6 @@ impl Allowance {
         let rows = usize::try_from(cost.rows_scanned).unwrap_or(usize::MAX);
         self.rows = self.rows.saturating_sub(rows);
         self.steps = self.steps.saturating_sub(cost.vm_steps);
-    }
-
-    /// Takes off `rows` rows that were read from a store of one table. Running
-    /// out ends it as in [`Self::pay`].
-    pub fn charge_rows(&mut self, rows: usize) -> Result<(), ReadModelError> {
-        if let Some(left) = self.rows.checked_sub(rows).filter(|_| !self.is_spent()) {
-            self.rows = left;
-            return Ok(());
-        }
-        (self.rows, self.steps) = (0, 0);
-        Err(ReadModelError::RowBudgetExceeded {
-            budget: self.budget,
-        })
     }
 
     /// The rows that are left.
@@ -378,6 +389,7 @@ fn select_page_in_batches<T>(
         budget: whole,
         rows: budget,
         steps: at_first,
+        ..
     } = allowed;
     let overrun = || ReadModelError::RowBudgetExceeded { budget: whole };
     let order = resolved_order(resource, spec);
@@ -813,6 +825,7 @@ fn capped_count(
         budget: usize::MAX,
         rows: usize::MAX,
         steps,
+        every_store: false,
     };
     let visited = request.visit(
         conn,

@@ -184,9 +184,10 @@ impl ReadStore {
         })
     }
 
-    /// [`ReadStore::attribute_correlations`] of the rows that are not hot, in
-    /// the segments that may hold them. An unreadable segment holds up no other:
-    /// its rows stay listed.
+    /// [`ReadStore::attribute_correlations`] of the rows that are not hot, each
+    /// in the segment it was read from. A row read as a hot one went to the
+    /// newest segment if it moved just now; another is the next sweep's. An
+    /// unreadable segment holds up no other: its rows stay listed.
     pub(in crate::store) fn attribute_moved_correlations(
         &self,
         attributed: &[(
@@ -197,39 +198,47 @@ impl ReadStore {
         let Ok((split, _)) = self.split_on() else {
             return Ok(0);
         };
-        let mut moved = Vec::new();
-        {
+        let moved = || -> rusqlite::Result<(Vec<_>, Vec<Segment>)> {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let mut hot = conn.prepare_cached(&format!(
                 "SELECT 1 FROM main.{} WHERE message_key = ?1 AND subscription_key = ?2",
                 codec::CORRELATIONS
             ))?;
+            let mut moved = Vec::new();
             for a in attributed {
                 if !hot.exists(params![a.0.message_key as i64, a.0.subscription_key as i64])? {
                     moved.push(a.clone());
                 }
             }
-        }
-        if moved.is_empty() {
+            Ok((moved, hot::segments(&conn)?))
+        };
+        if moved()?.0.is_empty() {
             return Ok(0);
         }
-        // No segment is dropped, archived or copied meanwhile.
+        // No segment is dropped, archived or copied meanwhile, and no row moves:
+        // what was read before this is checked again.
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
-        let segments = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::segments(&conn)?
-        };
+        let (moved, segments) = moved()?;
+        let newest = segments.last().map(|s| s.id);
+        let mut by_segment: BTreeMap<u64, Vec<_>> = BTreeMap::new();
+        for a in moved {
+            if let Some(id) = a.0.segment.or(newest) {
+                by_segment.entry(id).or_default().push(a);
+            }
+        }
         let mut filled = 0usize;
         for s in segments {
-            let here: Vec<_> = moved
-                .iter()
-                .filter(|(row, _)| (s.min_key..=s.max_key).contains(&(row.instance_key as i64)))
-                .cloned()
-                .collect();
+            let Some(mut here) = by_segment.remove(&s.id) else {
+                continue;
+            };
+            here.retain(|(row, _)| (s.min_key..=s.max_key).contains(&(row.instance_key as i64)));
             if here.is_empty() {
                 continue;
             }
-            match split.store.attribute(s.id, &here) {
+            let result = split.sources.fill(s.id, |before_commit| {
+                split.store.attribute(s.id, &here, before_commit)
+            });
+            match result {
                 Ok(n) => filled = filled.saturating_add(n),
                 Err(e) => tracing::warn!(
                     segment = s.id,

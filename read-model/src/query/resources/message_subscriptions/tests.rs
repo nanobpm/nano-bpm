@@ -1752,3 +1752,64 @@ fn a_folded_list_keeps_the_latest_correlation_seek() {
         Ok(())
     });
 }
+
+/// #4692: an allowance over every store pays for the work on one that is not
+/// split, also when the read finds no row; another does not.
+#[test]
+fn an_allowance_over_every_store_pays_for_a_read_without_rows() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for i in 0..3_000 {
+                c.execute(
+                    "INSERT INTO correlated_message_subscriptions (message_key, \
+                     subscription_key, instance_key, element_instance_key, element_id, \
+                     message_name, correlation_key, correlation_time_ms, partition_id) \
+                     VALUES (?1, ?1, 10, 11, 'e', 'm', 'k', 0, 1)",
+                    [i],
+                )?;
+            }
+            let every = [Predicate::new(
+                "elementId",
+                Op::Eq,
+                vec![Value::Text("e".into())],
+            )];
+            let hidden = ["no".to_string()];
+            let few = || {
+                let mut left = Allowance::for_rows(10);
+                left.charge(&QueryStats {
+                    vm_steps: left.steps() - 2_000,
+                    ..QueryStats::default()
+                });
+                left
+            };
+            let order = (CorrelationOrder::MessageKey, false, false);
+            let both = |left: &mut Allowance| {
+                let mut again = *left;
+                let by_row = correlations_by_row(c, &every, None, 5, Some(&hidden), left);
+                let sorted = correlations_in_order_visible(
+                    c,
+                    &every,
+                    order,
+                    None,
+                    (5, 100),
+                    Some(&hidden),
+                    &mut again,
+                );
+                [(by_row, *left), (sorted, again)]
+            };
+            for (read, left) in both(&mut few()) {
+                assert!(read.unwrap().is_empty());
+                assert_eq!(left, few());
+            }
+            for (read, left) in both(&mut few().over_every_store()) {
+                assert!(matches!(
+                    read,
+                    Err(ReadModelError::RowBudgetExceeded { budget: 10 })
+                ));
+                assert!(left.is_spent());
+            }
+            Ok(())
+        })
+        .unwrap();
+}

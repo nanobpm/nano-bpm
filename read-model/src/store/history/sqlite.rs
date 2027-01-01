@@ -783,11 +783,15 @@ impl HistoryStore for SqliteHistory {
             crate::store::UnattributedCorrelation,
             crate::store::CorrelationDefinition,
         )],
+        before_commit: &mut dyn FnMut(&[crate::store::UnattributedCorrelation]),
     ) -> Result<usize, HistoryError> {
         let _w = self.lock();
         let mut conn = self.open_segment(id)?;
         Ok(crate::store::attribute_correlations_in(
-            &mut conn, attributed, false,
+            &mut conn,
+            attributed,
+            false,
+            before_commit,
         )?)
     }
 

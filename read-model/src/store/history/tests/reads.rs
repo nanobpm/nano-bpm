@@ -2231,3 +2231,115 @@ fn rig_since(s: &ReadStore, at: &mut Option<crate::store::FreshCorrelations>) ->
         .0
         .len()
 }
+
+/// `n` completed instances, each in its own history file with one correlation
+/// without its process. Returns the position from before them too.
+fn moved_correlations(n: u64) -> (Rig, Option<crate::store::FreshCorrelations>) {
+    let mut rig = narrow();
+    let mut position = None;
+    assert_eq!(rig_since(rig.store(), &mut position), 0);
+    for k in (1..=n).map(|i| i * 10) {
+        let [waits, correlated] = consumed(k, compose_key(0, 500 + k));
+        rig.push([created(k, None), waits, correlated, completed(k)]);
+    }
+    rig.drain();
+    assert_eq!(rig.files("segment").len() as u64, n);
+    (rig, position)
+}
+
+fn swept(s: &ReadStore) -> Vec<crate::store::UnattributedCorrelation> {
+    let (mut at, mut found) = (None, Vec::new());
+    loop {
+        found.extend(
+            s.unattributed_correlations_in_history(&mut at, 100)
+                .unwrap(),
+        );
+        if at.is_none() {
+            return found;
+        }
+    }
+}
+
+/// #4692: an attribution between two reads of one request is not seen by the
+/// second, also where its files were closed and are opened again.
+#[test]
+fn a_pinned_reader_does_not_see_a_later_attribution() {
+    // More files than a request keeps open.
+    let (rig, _) = moved_correlations(20);
+    let store = rig.store();
+    let recorded = || {
+        let rows = store.correlated_message_subscriptions();
+        assert_eq!(rows.len(), 20, "no row is lost or read twice");
+        rows.iter().filter(|r| r.definition.is_some()).count()
+    };
+    let rows = attributed(&swept(store));
+    let pins = store.pin();
+    assert_eq!(recorded(), 0);
+    assert_eq!(store.attribute_correlations(&rows[..12]).unwrap(), 12);
+    assert_eq!(recorded(), 0, "its first view stays");
+    drop(pins);
+    // The next request sees those, and not what comes after it began.
+    let pins = store.pin();
+    assert_eq!(store.attribute_correlations(&rows[12..]).unwrap(), 8);
+    assert_eq!(recorded(), 12);
+    let split = store.split.as_ref().unwrap();
+    assert!(split.sources.kept_fills() > 0);
+    drop(pins);
+    assert_eq!(recorded(), 20);
+    assert_eq!(split.sources.kept_fills(), 0, "nothing is kept for no one");
+}
+
+/// #4692: one page of new correlations has one limit for its rows and for its
+/// files, and the pages together list every row once.
+#[test]
+fn new_correlations_in_many_files_are_listed_in_bounded_pages() {
+    let (rig, start) = moved_correlations(20);
+    for limit in [3, 8, 1_000] {
+        let (mut at, mut found) = (start, Vec::new());
+        loop {
+            let (rows, more) = rig
+                .store()
+                .unattributed_correlations_since(&mut at, limit)
+                .unwrap();
+            assert!(rows.len() <= limit.min(8), "{limit}: {} rows", rows.len());
+            found.extend(rows.iter().map(|r| r.instance_key));
+            if !more {
+                break;
+            }
+        }
+        found.sort_unstable();
+        let every: Vec<Key> = (1..=20).map(|i| i * 10).collect();
+        assert_eq!(found, every, "{limit}");
+        assert_eq!(rig_since(rig.store(), &mut at), 0, "{limit}");
+    }
+}
+
+/// #4692: a row is filled only in the file it was read from, and one that was
+/// hot when it was read in the file it went to.
+#[test]
+fn an_attribution_writes_only_to_the_file_of_its_row() {
+    let (mut rig, _) = moved_correlations(3);
+    let rows = swept(rig.store());
+    let segments: std::collections::BTreeSet<_> = rows.iter().map(|r| r.segment).collect();
+    assert_eq!(segments.len(), 3);
+    assert!(!segments.contains(&None));
+    let elsewhere = crate::store::UnattributedCorrelation {
+        segment: rows[1].segment,
+        ..rows[0]
+    };
+    let fill = |rig: &Rig, row| {
+        rig.store()
+            .attribute_correlations(&attributed(&[row]))
+            .unwrap()
+    };
+    assert_eq!(fill(&rig, elsewhere), 0);
+    assert_eq!(fill(&rig, rows[0]), 1);
+
+    let [waits, correlated] = consumed(40, compose_key(0, 540));
+    rig.push([created(40, None), waits, correlated, completed(40)]);
+    let hot = rig.store().unattributed_correlations(None, 10).unwrap();
+    assert_eq!((hot.len(), hot[0].segment), (1, None));
+    rig.drain();
+    assert_eq!(fill(&rig, hot[0]), 1);
+    assert_eq!(swept(rig.store()).len(), 2);
+}
