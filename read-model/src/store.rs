@@ -6752,6 +6752,22 @@ fn terminal_captures_pending(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+/// The captures with work left now, and the live epoch that says so.
+#[cfg(feature = "native")]
+fn pending_capture_keys(conn: &Connection) -> rusqlite::Result<(Option<i64>, Vec<i64>)> {
+    let epoch = live_capture_epoch(conn)?;
+    let mut keys = Vec::new();
+    for sql in pending_capture_key_sqls() {
+        keys.extend(rowids_page(
+            conn,
+            &sql,
+            params![epoch.unwrap_or(0)],
+            usize::MAX,
+        )?);
+    }
+    Ok((epoch, keys))
+}
+
 /// How many captures have work left, counted up to `limit` (#4534): at most
 /// that many index entries are visited. Stepped rather than cut by a bound
 /// `LIMIT ?`, which SQLite re-prepares on every run (#4515).
@@ -11224,6 +11240,54 @@ impl ReadStore {
                 .store(0, std::sync::atomic::Ordering::Relaxed);
             Ok(held)
         })
+    }
+
+    /// Returns once the archive durably has every terminal instance that waited
+    /// for its capture when this was called (#4520). Until then the live store
+    /// has the only copy of an instance that the engine dropped after its
+    /// export, so a journal snapshot without that instance must wait for this.
+    /// Captures queued meanwhile are not waited for. An error means that some
+    /// may be missing. Takes and releases the locks like
+    /// [`Self::drain_terminal_captures`], and may run next to a capture worker.
+    #[cfg(feature = "native")]
+    pub fn archive_pending_captures(&self) -> rusqlite::Result<()> {
+        if self.archive_path.is_none() {
+            return Ok(());
+        }
+        let (mut epoch, mut keys) = {
+            let conn = lock_for_capture(&self.conn);
+            if !table_exists(&conn, "terminal_capture")? {
+                return Ok(());
+            }
+            pending_capture_keys(&conn)?
+        };
+        let mut archived = 0usize;
+        loop {
+            {
+                let conn = lock_for_capture(&self.conn);
+                let now = live_capture_epoch(&conn)?;
+                if now != epoch {
+                    // Another archive file (#4507): it lacks the captures that
+                    // were finished before, too.
+                    (epoch, keys) = pending_capture_keys(&conn)?;
+                    archived = 0;
+                }
+                let mut pending = conn.prepare_cached(&format!(
+                    "SELECT 1 FROM main.terminal_capture \
+                     WHERE key = ?1 AND (stage < {TERMINAL_CAPTURE_DONE} OR epoch <> ?2)"
+                ))?;
+                while let Some(key) = keys.get(archived) {
+                    if pending.exists(params![key, epoch.unwrap_or(0)])? {
+                        break;
+                    }
+                    archived = archived.saturating_add(1);
+                }
+                if archived >= keys.len() {
+                    return Ok(());
+                }
+            }
+            self.drain_terminal_captures(1)?;
+        }
     }
 
     /// Where the last projected batch spent its time (#4571).
@@ -51626,6 +51690,109 @@ mod terminal_capture_tests {
             }
             assert!(holds < 1000, "capture does not converge");
         }
+    }
+
+    /// #4520: a snapshot without an exported instance may be written only once
+    /// the archive has the instance, however many holds that takes.
+    #[test]
+    fn waiting_for_pending_captures_archives_them_completely() {
+        let d = dir("await-captures");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        store
+            .export(&[
+                &created(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        assert_eq!(stage(&store, 10), Some(0), "queued, not started");
+
+        store.archive_pending_captures().unwrap();
+        assert_eq!(archived_parent(&store), 1);
+        assert_eq!(archived_vars(&store), VARS);
+        assert_eq!(stage(&store, 11), Some(TERMINAL_CAPTURE_DONE));
+        // Nothing left to wait for.
+        store.archive_pending_captures().unwrap();
+    }
+
+    /// #4520: an archive that cannot be written is an error, never success.
+    #[test]
+    fn waiting_for_pending_captures_fails_without_a_usable_archive() {
+        let d = dir("await-captures-fail");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        let archive = store.archive_path.clone().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        std::fs::create_dir(&archive).unwrap();
+        assert!(store.archive_pending_captures().is_err());
+        std::fs::remove_dir(&archive).unwrap();
+    }
+
+    /// #4520: a rejection must not take its instance from rows that a capture
+    /// copied before its history was discarded, neither when it is recorded
+    /// nor in a later backfill.
+    #[test]
+    fn a_rejection_ignores_the_owner_rows_of_an_unpublished_capture() {
+        use nanobpmn_engine_core::{CallerClaims, Command};
+
+        const TASK: u64 = 77;
+        let d = dir("audit-unpublished");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        hold(&store);
+        assert_eq!(archived_parent(&store), 0, "the capture is unfinished");
+        let archive = rusqlite::Connection::open(store.archive_path.as_ref().unwrap()).unwrap();
+        let task_row = |instance: i64| {
+            // Fills whatever else the table requires.
+            let required: Vec<String> = archive
+                .prepare(
+                    "SELECT name FROM pragma_table_info('user_tasks') \
+                     WHERE \"notnull\" = 1 AND dflt_value IS NULL \
+                     AND name NOT IN ('key', 'instance_key', 'element_instance_key')",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let names: String = required.iter().map(|n| format!(", {n}")).collect();
+            archive
+                .execute(
+                    &format!(
+                        "INSERT OR REPLACE INTO user_tasks \
+                         (key, instance_key, element_instance_key{names}) \
+                         VALUES (?1, ?2, 5{})",
+                        ", 1".repeat(required.len())
+                    ),
+                    [TASK as i64, instance],
+                )
+                .unwrap();
+        };
+        task_row(10);
+        let reject = || {
+            let cmd = Command::complete_user_task(TASK);
+            assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), None, 9));
+        };
+        let owners = || -> Vec<(Option<u64>, Option<u64>)> {
+            store
+                .audit_logs()
+                .iter()
+                .filter(|r| r.result == "FAIL")
+                .map(|r| (r.facts.process_instance_key, r.facts.element_instance_key))
+                .collect()
+        };
+        reject();
+        assert_eq!(owners(), [(None, None)]);
+
+        // Published, the same row is the task's owner.
+        finish(&store);
+        task_row(10);
+        reject();
+        assert!(owners().contains(&(Some(10), Some(5))), "{:?}", owners());
     }
 
     /// Prunes with keep-1 and a second, small completed instance, so 10 is

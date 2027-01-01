@@ -3204,6 +3204,19 @@ impl ReadModel {
         Ok(v)
     }
 
+    /// [`ReadStore::archive_pending_captures`] of every owned partition
+    /// (#4520). On an error the caller must not write a journal snapshot.
+    /// Blocking file I/O: call it on the blocking pool.
+    pub fn archive_pending_captures(&self) -> std::io::Result<()> {
+        let topo = self.topo();
+        for &idx in topo.slot_by_partition.values() {
+            topo.shards[idx]
+                .archive_pending_captures()
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Each owned partition's current projected position, indexed by global
     /// partition id (#4575), for diagnostics: uncapped by any exporting-pause
     /// hold, never waiting for a shard's lock (`None` while it is busy or the

@@ -1,12 +1,43 @@
-//! Compaction of the journal by the periodic snapshot loops (#4694).
+//! Snapshots and compaction of the journal by the periodic snapshot loops
+//! (#4694, #4520).
 //!
-//! The read model commits without a sync, so a power loss can rewind it. These
-//! are the loops' only way to compact: they make its position durable first,
-//! and when that fails they keep the whole journal. Both do blocking file I/O:
-//! call them on the blocking pool.
+//! The engine drops a completed instance once the read model has it, so a
+//! snapshot lacks it. If the read model's file is lost, only its terminal
+//! archive can bring the instance back, and the archive gets it later than the
+//! read model. [`write_snapshot`] is the loops' only way to publish a snapshot:
+//! it waits for the archive first, and when that fails it writes nothing.
+//!
+//! The read model commits without a sync, so a power loss can rewind it.
+//! [`compact`] and [`compact_multi`] are the loops' only way to compact: they
+//! make its position durable first, and when that fails they keep the whole
+//! journal. All do blocking file I/O: call them on the blocking pool.
+
+use std::io;
 
 use crate::readstore::ReadModel;
 use crate::seglog::{self, SegShared};
+
+/// Waits until the terminal archives have every completed instance the read
+/// model has now. Call it before a snapshot's capture, too: what is left for
+/// [`write_snapshot`] is then small, which waits under the checkpoint permit.
+pub(crate) fn archive_completed(store: &ReadModel) -> io::Result<()> {
+    store.archive_pending_captures().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("archiving the completed instances it leaves out failed: {e}"),
+        )
+    })
+}
+
+/// Runs `write`, which publishes a snapshot captured before this call, once the
+/// archives have the instances it may lack.
+pub(crate) fn write_snapshot(
+    store: &ReadModel,
+    write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    archive_completed(store)?;
+    write()
+}
 
 /// Compacts a single-partition journal up to `bound`, but never past what the
 /// read model has durably projected. Returns the number of segments removed.
@@ -62,6 +93,62 @@ mod tests {
 
     use super::*;
     use crate::readstore::ReadStore;
+
+    /// #4520: a snapshot is written only once the archive has every exported
+    /// completion, and not at all while the archive cannot take them. So the
+    /// history survives the loss of the read model's file.
+    #[test]
+    fn a_snapshot_waits_for_the_archive() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p0.sqlite");
+        let shard = Arc::new(ReadStore::open(Some(&path)).unwrap());
+        // Its first step waits for a quiet projection, so captures stay queued.
+        shard.set_projection_behind(true);
+        let _worker = shard.start_capture_worker(Box::new(|_| {})).unwrap();
+        let mut engine = Engine::new();
+        let process = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let mut events = engine
+            .apply_command(Command::DeployProcess(process))
+            .unwrap();
+        let run = engine.apply_command(Command::create_instance("p")).unwrap();
+        let key = run.iter().find_map(|e| e.instance_key()).unwrap();
+        events.extend(run);
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let store = ReadModel::from_shards([(0, Arc::clone(&shard))].into_iter().collect());
+
+        let archive = path.with_extension("terminal-archive.sqlite");
+        assert!(archive.is_file());
+        let aside = dir.path().join("aside");
+        std::fs::rename(&archive, &aside).unwrap();
+        std::fs::create_dir(&archive).unwrap();
+        let refused = write_snapshot(&store, || panic!("written without the archive"));
+        assert!(refused.is_err());
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::rename(&aside, &archive).unwrap();
+
+        write_snapshot(&store, || Ok(())).unwrap();
+
+        // The engine dropped the instance, and the journal is compacted.
+        assert!(engine.evict_instance(key));
+        drop((_worker, store, shard));
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        let rebuilt = ReadStore::open(Some(&path)).unwrap();
+        let end = events.len() as u64;
+        let route = seglog::TailRoute::Local;
+        seglog::catch_up_shard(&rebuilt, end, &[], Some(engine.state()), route).unwrap();
+        assert!(rebuilt.process_instance(key).is_some(), "history lost");
+    }
 
     /// One shard that cannot be synced keeps the journal for every partition.
     #[test]

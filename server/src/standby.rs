@@ -2015,6 +2015,9 @@ fn follow_blocking(
                 // Durable first: compaction drops the events that would
                 // rebuild it after a power loss.
                 let projected = store.sync_exported_position().map_err(|e| other(&e))? as u64;
+                // The snapshot lacks the completed instances that the engine
+                // dropped, so the archive must have them first (#4520).
+                store.archive_pending_captures().map_err(|e| other(&e))?;
                 standby_tail::checkpoint(&mut seg, &engine, projected).map_err(|e| other(&e))?;
                 continue;
             }

@@ -561,6 +561,14 @@ wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues
 and logs how many were not archived.
 
+The engine drops a completed instance once the read model has it, so a journal
+snapshot does not contain it. Each periodic snapshot (and each checkpoint of a
+standby) therefore waits until the terminal archive has every instance that was
+queued. Then the history survives the loss of the read model's file, even when
+the journal was compacted. If the archive cannot be written, no snapshot is
+written and the journal is not compacted. The journal then grows, and snapshot
+health reports the failure.
+
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the capture is deferred and best-effort, so
 the pruner keeps live any terminal instance the archive still does not hold (or

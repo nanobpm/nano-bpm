@@ -384,7 +384,15 @@ fn enrich_from_owner_table(
     selector: &str,
     arg: i64,
 ) -> rusqlite::Result<()> {
-    let row = format!("FROM {schema}.{table} o WHERE o.key = main.audit_logs.{col}");
+    // #4520: a first capture copies an instance's rows before the instance, so
+    // until then the archive may hold rows of a history that was discarded.
+    // Only an archive has such rows, and `main` is asked on every job event.
+    let published = if schema == "main" {
+        String::new()
+    } else {
+        super::capture_incomplete_filter(conn, schema, "o.instance_key")?
+    };
+    let row = format!("FROM {schema}.{table} o WHERE o.key = main.audit_logs.{col}{published}");
     // Instance and element-instance keys survive a migration unchanged, so
     // they are filled regardless of definition agreement: a rejection
     // recorded after a migration whose export still trails names the target

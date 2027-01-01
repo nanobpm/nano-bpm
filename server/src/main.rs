@@ -32337,6 +32337,24 @@ async fn async_main() {
                     let mut prev_covered: u64 = 0;
                     loop {
                         ticker.tick().await;
+                        // Most of the wait for the terminal archive (#4520), before
+                        // the permit and the capture.
+                        let archive_store = store.clone();
+                        let archived = tokio::task::spawn_blocking(move || {
+                            journal_compaction::archive_completed(&archive_store)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                        if let Err(e) = archived {
+                            record_snapshot_health_tick(
+                                health,
+                                std::slice::from_ref(&handle),
+                                &shared,
+                                Err(format!("journal snapshot skipped: {e}")),
+                            )
+                            .await;
+                            continue;
+                        }
                         // Serialize this capture -> publish cycle with a Raft
                         // snapshot adoption's base checkpoint (#1405): taken off
                         // the engine actor, held until the tick ends.
@@ -32359,10 +32377,13 @@ async fn async_main() {
                             continue;
                         };
                         let write_dir = shared.dir.clone();
+                        let write_store = store.clone();
                         let write_result = tokio::task::spawn_blocking(move || {
-                            seglog::write_snapshot_streaming(
-                                &write_dir, capture, &cold_keys, stores, covered,
-                            )
+                            journal_compaction::write_snapshot(&write_store, || {
+                                seglog::write_snapshot_streaming(
+                                    &write_dir, capture, &cold_keys, stores, covered,
+                                )
+                            })
                         })
                         .await
                         .unwrap_or_else(|e| {
@@ -32489,6 +32510,24 @@ async fn async_main() {
                                 }
                             } => Some(reply),
                         };
+                        // Most of the wait for the terminal archive (#4520), before
+                        // the permit and the capture.
+                        let archive_store = store.clone();
+                        let archived = tokio::task::spawn_blocking(move || {
+                            journal_compaction::archive_completed(&archive_store)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                        if let Err(e) = archived {
+                            record_snapshot_health_tick(
+                                health,
+                                &handles,
+                                &shared,
+                                Err(format!("journal snapshot skipped: {e}")),
+                            )
+                            .await;
+                            continue;
+                        }
                         // Serialize this capture -> publish cycle with a Raft
                         // snapshot adoption's base checkpoint (#1405): taken off
                         // the engine actor, held until the tick ends.
@@ -32606,25 +32645,33 @@ async fn async_main() {
                             stream_entries.iter().map(|e| (e.0, e.1)).collect()
                         };
                         let owned_covered: Vec<u64> = owned_pairs.iter().map(|e| e.1).collect();
-                        // Lean path: control-only snapshots written inline (the
-                        // authoritative var store holds the payloads, so a spilled
-                        // placeholder is serialized as-is). Non-lean path (#1463):
-                        // stream the combined snapshot off the engine thread so no
-                        // partition's cold set is held in RAM.
-                        let write_result = if let Some(vs) = &varstore {
-                            seglog::write_multi_snapshot_lean(&shared.dir, entries, vs)
-                        } else {
-                            let write_dir = shared.dir.clone();
-                            tokio::task::spawn_blocking(move || {
-                                seglog::write_multi_snapshot_streaming(&write_dir, stream_entries)
+                        // Lean path: control-only snapshots (the authoritative
+                        // var store holds the payloads, so a spilled placeholder is
+                        // serialized as-is). Non-lean path (#1463): stream the
+                        // combined snapshot, so no partition's cold set is held in
+                        // RAM. Both off the async runtime: they wait for the
+                        // terminal archive first (#4520).
+                        let write_dir = shared.dir.clone();
+                        let write_store = store.clone();
+                        let write_vars = varstore.clone();
+                        let write_result = tokio::task::spawn_blocking(move || {
+                            journal_compaction::write_snapshot(&write_store, || {
+                                if let Some(vs) = &write_vars {
+                                    seglog::write_multi_snapshot_lean(&write_dir, entries, vs)
+                                } else {
+                                    seglog::write_multi_snapshot_streaming(
+                                        &write_dir,
+                                        stream_entries,
+                                    )
+                                }
                             })
-                            .await
-                            .unwrap_or_else(|e| {
-                                Err(std::io::Error::other(format!(
-                                    "multi snapshot writer task panicked: {e}"
-                                )))
-                            })
-                        };
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(std::io::Error::other(format!(
+                                "multi snapshot writer task panicked: {e}"
+                            )))
+                        });
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
