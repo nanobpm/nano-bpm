@@ -462,6 +462,13 @@ An instance that is already archived and changes is archived again. If that take
 several steps, its new rows are staged beside the archived ones and replace them
 only once all are there, so a rebuild at any point restores the older or the
 newer version whole, never a mix (#4494).
+
+Back up and restore the archive together with its read model. If only the
+archive is restored from an older backup, the shard finds it behind the read
+model, evicts nothing against it, and archives every completed instance that
+the read model still holds again (#4507). What the backup lacks of instances
+that were already evicted is lost: the archive was their only copy.
+
 Queued instances stay in the read model and remain searchable. A rebuild that
 wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues
