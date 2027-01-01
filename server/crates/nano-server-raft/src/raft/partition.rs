@@ -365,7 +365,9 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id, LogBacking::Memory).validate()?);
+        let retention = partition_log_retention(partition_id, LogBacking::Memory);
+        let level_purge = retention.level_purge;
+        let config = Arc::new(partition_raft_config(retention).validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -393,8 +395,11 @@ impl RaftPartition {
         );
         let failed_targets = network.failed_targets();
         let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
-        let snapshot_cadence =
-            spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
+        let snapshot_cadence = spawn_snapshot_cadence(
+            &raft,
+            snapshot_logs_for_partition(partition_id),
+            level_purge,
+        );
 
         let mut members = BTreeMap::new();
         members.insert(node_id, BasicNode::new(addr));
@@ -473,7 +478,9 @@ impl RaftPartition {
         )
         .await?;
         // Config validation is fallible too, so it also runs after the gate.
-        let config = Arc::new(partition_raft_config(partition_id, LogBacking::Disk).validate()?);
+        let retention = partition_log_retention(partition_id, LogBacking::Disk);
+        let level_purge = retention.level_purge;
+        let config = Arc::new(partition_raft_config(retention).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
         refuse_unreplicable_retained_log(&log_store)?;
         log_store.gate_purge_on_snapshot(snapshot_dir.clone())?;
@@ -515,8 +522,11 @@ impl RaftPartition {
         );
         let failed_targets = network.failed_targets();
         let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
-        let snapshot_cadence =
-            spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
+        let snapshot_cadence = spawn_snapshot_cadence(
+            &raft,
+            snapshot_logs_for_partition(partition_id),
+            level_purge,
+        );
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
         // already carries it, so initializing again would be an error.
@@ -804,7 +814,9 @@ impl RaftPartition {
         } else {
             LogBacking::Memory
         };
-        let config = Arc::new(partition_raft_config(partition_id, backing).validate()?);
+        let retention = partition_log_retention(partition_id, backing);
+        let level_purge = retention.level_purge;
+        let config = Arc::new(partition_raft_config(retention).validate()?);
         let state_machine = Arc::new(PartitionStateMachine::new(
             engine,
             partition_id,
@@ -876,15 +888,21 @@ impl RaftPartition {
                     crate::log_io_watch::hung_after(config.election_timeout_max),
                 );
                 let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
-                let snapshot_cadence =
-                    spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
+                let snapshot_cadence = spawn_snapshot_cadence(
+                    &raft,
+                    snapshot_logs_for_partition(partition_id),
+                    level_purge,
+                );
                 (raft, log_bytes, log_probe, log_flusher, snapshot_cadence)
             }
             None => {
                 let log_store = MemLogStore::default();
                 let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
-                let snapshot_cadence =
-                    spawn_snapshot_cadence(&raft, snapshot_logs_for_partition(partition_id));
+                let snapshot_cadence = spawn_snapshot_cadence(
+                    &raft,
+                    snapshot_logs_for_partition(partition_id),
+                    level_purge,
+                );
                 (
                     raft,
                     Arc::new(AtomicI64::new(0)),
@@ -2211,16 +2229,20 @@ pub(super) fn vote_covering_applied(vote: Option<Vote>, applied: Option<LogId>) 
     (!covered).then(|| Vote::new(leader.term, leader.node_id))
 }
 
+/// The partition's log retention: [`log_retention_for`], or the test override.
+fn partition_log_retention(partition_id: u64, backing: LogBacking) -> LogRetention {
+    #[cfg(test)]
+    if let Some(retention) = test_log_retention(partition_id) {
+        return retention;
+    }
+    #[cfg(not(test))]
+    let _ = partition_id;
+    log_retention_for(backing)
+}
+
 /// The partition's openraft config: [`raft_config`], plus the test-only
 /// election switch.
-fn partition_raft_config(partition_id: u64, backing: LogBacking) -> openraft::Config {
-    #[cfg(test)]
-    let retention = test_log_retention(partition_id).unwrap_or_else(|| log_retention_for(backing));
-    #[cfg(not(test))]
-    let retention = {
-        let _ = partition_id;
-        log_retention_for(backing)
-    };
+fn partition_raft_config(retention: LogRetention) -> openraft::Config {
     #[allow(unused_mut, reason = "mutated only by the test-only election switch")]
     let mut config = raft_config(retention);
     #[cfg(test)]

@@ -15113,7 +15113,7 @@ async fn snapshot_cadence_driver_snapshots_at_normal_and_multiplied_thresholds()
     );
     // The partition's own driver runs on the env threshold (thousands of
     // entries), so it never fires here; this one runs on a tiny threshold.
-    let _driver = spawn_snapshot_cadence(&leader.raft, THRESHOLD);
+    let _driver = spawn_snapshot_cadence(&leader.raft, THRESHOLD, None);
     let snapshot_index = |p: &RaftPartition| {
         p.raft
             .metrics()

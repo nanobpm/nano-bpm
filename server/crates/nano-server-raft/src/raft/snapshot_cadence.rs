@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use openraft::async_runtime::WatchReceiver;
 
+use super::level_purge::{self, LevelPurge, Targets, purge_upto};
+
 /// Multiplier floor (permille): 1.0x. The multiplier only ever stretches the
 /// cadence, never snapshots more often than the configured threshold.
 pub const SNAPSHOT_LOGS_MULTIPLIER_FLOOR: u64 = 1000;
@@ -102,25 +104,31 @@ impl Drop for SnapshotCadenceGuard {
     }
 }
 
-/// Spawns the per-partition cadence driver. It runs until the returned guard
+/// Spawns the per-partition cadence driver. After each new snapshot it also
+/// purges the log down to `level` (see [`super::level_purge`]). It runs until the returned guard
 /// is dropped (or the Raft instance shuts down).
 pub(super) fn spawn_snapshot_cadence(
     raft: &crate::oraft::Raft,
     threshold: u64,
+    level: Option<LevelPurge>,
 ) -> SnapshotCadenceGuard {
     let raft = raft.clone();
     let threshold = threshold.max(1);
     let task = tokio::spawn(async move {
         let mut metrics = raft.metrics();
         let mut last_trigger: Option<(u64, u64)> = None;
+        // The snapshot the purge below was last decided for.
+        let mut purge_decided_at = 0;
         loop {
-            let (applied_next, snapshot_next) = {
+            let (applied_next, snapshot_next, purged_next, targets) = {
                 let m = metrics.borrow_watched();
                 (
                     m.last_applied
                         .as_ref()
                         .map_or(0, |l| l.index.saturating_add(1)),
                     m.snapshot.as_ref().map_or(0, |l| l.index.saturating_add(1)),
+                    m.purged.as_ref().map_or(0, |l| l.index.saturating_add(1)),
+                    level_purge::targets(&m),
                 )
             };
             if let Some((trig_snap, _)) = last_trigger
@@ -136,6 +144,20 @@ pub(super) fn spawn_snapshot_cadence(
                     break; // Raft is shutting down.
                 }
                 last_trigger = Some((snapshot_next, applied_next));
+            }
+            if let Some(level) = level
+                && snapshot_next > purge_decided_at
+                && targets != Targets::Unknown
+            {
+                // Decided once per snapshot, as openraft does. Metrics may be
+                // stale: openraft ignores an index it already purged and never
+                // purges past its snapshot.
+                purge_decided_at = snapshot_next;
+                if let Some(upto) = purge_upto(snapshot_next, purged_next, targets, level)
+                    && raft.trigger().purge_log(upto).await.is_err()
+                {
+                    break; // Raft is shutting down.
+                }
             }
             if metrics.changed().await.is_err() {
                 break; // Raft dropped: the driver's job is done.

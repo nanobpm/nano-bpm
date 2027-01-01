@@ -1,4 +1,4 @@
-//! #3404: the P3 interim log-retention window, end to end on an in-process
+//! #3404: the log-retention windows, end to end on an in-process
 //! openraft group. The pure `log_retention` tests check the formula; these
 //! check what openraft actually does with the config the partition builds:
 //! no purge below the batch threshold, the real purge point, a follower whose
@@ -19,11 +19,11 @@ const WINDOW: u64 = KEEP + RETAIN;
 const BATCH: u64 = 8;
 
 /// Clears the override even when the test panics.
-struct RetentionOverride;
+struct RetentionOverride(u64);
 
 impl Drop for RetentionOverride {
     fn drop(&mut self) {
-        set_test_log_retention(PID, None);
+        set_test_log_retention(self.0, None);
     }
 }
 
@@ -45,16 +45,26 @@ async fn boot(
     transport: &Arc<dyn RaftTransport>,
     cluster: &LocalCluster,
 ) -> RaftPartition {
+    boot_as(PID, node, dir, transport, cluster).await
+}
+
+async fn boot_as(
+    pid: u64,
+    node: NodeId,
+    dir: &std::path::Path,
+    transport: &Arc<dyn RaftTransport>,
+    cluster: &LocalCluster,
+) -> RaftPartition {
     let part = RaftPartition::bootstrap_member(
         node,
-        PID,
-        DeepthiHandle::spawn(Journal::in_memory_partition(PID), PID, None),
+        pid,
+        DeepthiHandle::spawn(Journal::in_memory_partition(pid), pid, None),
         transport.clone(),
         Some(dir.to_path_buf()),
     )
     .await
     .expect("boot member");
-    cluster.register(PID, node, part.raft.clone());
+    cluster.register(pid, node, part.raft.clone());
     part
 }
 
@@ -107,8 +117,8 @@ async fn snapshot_at(leader: &RaftPartition, at: u64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_boundary() {
-    set_test_log_retention(PID, Some(log_retention(KEEP, RETAIN, Some(BATCH))));
-    let _reset = RetentionOverride;
+    set_test_log_retention(PID, Some(log_retention(WINDOW, 0, Some(BATCH))));
+    let _reset = RetentionOverride(PID);
     let dirs: Vec<_> = (0..3)
         .map(|n| unique_log_dir(&format!("3404-retention-{n}")))
         .collect();
@@ -211,6 +221,119 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
     for p in [leader, caught_up, behind] {
         p.raft.shutdown().await.ok();
     }
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Its own partition id, so its override cannot reach the test above.
+const CONDITIONAL_PID: u64 = 3_405;
+
+/// The long tail is kept only while a replication target needs it (#3404): with
+/// every target level, a snapshot purges down to `keep`, far below the lagging
+/// window. While a target is down the tail stays, so the target streams it on
+/// return, and the next snapshot releases it. The config-only interim kept the
+/// whole window at all times, about 3 GB per partition replica under load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lagging_tail_is_kept_only_while_a_target_is_behind() {
+    const LONG: u64 = 30;
+    set_test_log_retention(CONDITIONAL_PID, Some(log_retention(KEEP, LONG, None)));
+    let _reset = RetentionOverride(CONDITIONAL_PID);
+    let dirs: Vec<_> = (0..2)
+        .map(|n| unique_log_dir(&format!("3404-conditional-{n}")))
+        .collect();
+    let cluster = LocalCluster::default();
+    let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let leader = boot_as(CONDITIONAL_PID, 0, &dirs[0], &transport, &cluster).await;
+    let mut members = BTreeMap::new();
+    members.insert(0, BasicNode::new("local-0"));
+    leader.initialize(members).await.expect("form group");
+    assert!(
+        wait_until(3_000, || metrics(&leader).current_leader == Some(0)).await,
+        "leader elected"
+    );
+    let learner = boot_as(CONDITIONAL_PID, 1, &dirs[1], &transport, &cluster).await;
+    leader
+        .add_learner(1, BasicNode::new("local-1"))
+        .await
+        .expect("add learner");
+
+    let level_at = |p: &RaftPartition, at: u64| {
+        metrics(p)
+            .replication
+            .is_some_and(|r| r.values().all(|m| m.as_ref().map(|l| l.index) == Some(at)))
+    };
+
+    // 1. Every target is level: only `keep` entries stay below the snapshot.
+    grow_to(&leader, 20).await;
+    assert!(
+        wait_until(10_000, || level_at(&leader, 20)).await,
+        "learner level"
+    );
+    snapshot_at(&leader, 20).await;
+    assert!(
+        wait_until(5_000, || purged(&leader) == Some(20 - KEEP)).await,
+        "a level group keeps only {KEEP} entries: purged {:?}",
+        purged(&leader)
+    );
+
+    // 2. A follower or learner has no targets: it keeps only `keep` too.
+    snapshot_at(&learner, 20).await;
+    assert!(
+        wait_until(5_000, || purged(&learner) == Some(20 - KEEP)).await,
+        "a learner keeps only {KEEP} entries: purged {:?}",
+        purged(&learner)
+    );
+
+    // 3. The target is down: nothing it still needs is purged.
+    learner.raft.shutdown().await.ok();
+    grow_to(&leader, 40).await;
+    snapshot_at(&leader, 40).await;
+    assert!(
+        wait_until(5_000, || purged(&leader) == Some(20)).await,
+        "purged up to what the target holds: {:?}",
+        purged(&leader)
+    );
+    assert!(
+        !wait_until(1_000, || purged(&leader) > Some(20)).await,
+        "the tail the target needs stays"
+    );
+
+    // 4. It returns, streams the tail, and the next snapshot releases it.
+    let back = boot_as(CONDITIONAL_PID, 1, &dirs[1], &transport, &cluster).await;
+    assert!(
+        wait_until(15_000, || level_at(&leader, 40)).await,
+        "caught up"
+    );
+    assert_eq!(
+        metrics(&back).snapshot.map(|s| s.index),
+        Some(20),
+        "it caught up by log, without installing the snapshot at 40"
+    );
+    grow_to(&leader, 41).await;
+    assert!(
+        wait_until(10_000, || level_at(&leader, 41)).await,
+        "level again"
+    );
+    snapshot_at(&leader, 41).await;
+    assert!(
+        wait_until(5_000, || purged(&leader) == Some(41 - KEEP)).await,
+        "the tail is released once the target is level: {:?}",
+        purged(&leader)
+    );
+
+    // 5. A target that stays down pins the tail only up to the hard cap.
+    back.raft.shutdown().await.ok();
+    grow_to(&leader, 81).await;
+    snapshot_at(&leader, 81).await;
+    let capped = 81 - (KEEP + LONG);
+    assert!(
+        wait_until(5_000, || purged(&leader) == Some(capped)).await,
+        "the cap bounds the tail of a dead target: {:?}",
+        purged(&leader)
+    );
+
+    leader.raft.shutdown().await.ok();
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
     }
