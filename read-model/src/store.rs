@@ -11175,25 +11175,40 @@ impl ReadStore {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
-        let hold = || {
-            let _write = lock_for_capture(&self.write_lock);
-            // A `file:` URI may name a database only `conn` can see
-            // ([`search_file_for`]): capture on `conn` itself then.
-            let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
+        // A `file:` URI may name a database only `conn` can see
+        // ([`search_file_for`]): capture on `conn` itself then.
+        let own_path = self.path.as_deref().filter(|_| self.search_file.is_some());
+        let slot = || {
+            self.capture_conn
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let hold = || loop {
+            let Some(path) = own_path else {
+                let _write = lock_for_capture(&self.write_lock);
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
             };
-            let mut slot = self
-                .capture_conn
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let current = slot.take().filter(|c| c.is_current(archive));
-            let capture = match current {
-                Some(c) => c,
-                None => CaptureConnection::open(path, archive)?,
+            // Opening the archive's first connection reads its whole WAL to
+            // rebuild the WAL index: never under the write lock (#4532).
+            let reusable = slot().as_ref().is_some_and(|c| c.is_current(archive));
+            let opened = if reusable {
+                None
+            } else {
+                Some(CaptureConnection::open(path, archive)?)
             };
             // Lock order: write lock, capture connection, shared connection.
+            let _write = lock_for_capture(&self.write_lock);
+            let mut slot = slot();
+            let current = slot.take().filter(|c| c.is_current(archive)).or_else(|| {
+                // Not `is_current`: a file whose identity cannot be read would
+                // never pass, and this would loop forever.
+                opened.filter(|c| c.archive == file_identity(archive))
+            });
+            // `None` if, during the wait for the lock, another pass discarded
+            // the connection or the archive was replaced: open it again.
+            let Some(capture) = current else { continue };
             let held =
                 capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
             // Keep the connection only while it is known good: after an error
@@ -11201,7 +11216,7 @@ impl ReadStore {
             if held.is_ok() {
                 *slot = Some(capture);
             }
-            held
+            return held;
         };
         drain_terminal_captures_with(archive, max_holds, || {
             let held = hold()?;
@@ -53646,6 +53661,107 @@ mod terminal_capture_tests {
             .unwrap();
         while store.drain_terminal_captures(8).unwrap() {}
         assert_eq!(archived_vars(&store), VARS);
+        assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
+    }
+
+    /// Starts one capture hold on another thread while this one holds the write
+    /// lock. Runs `meanwhile` once the hold waits for the lock, and returns
+    /// after the hold finished.
+    fn hold_behind_the_write_lock(store: &ReadStore, meanwhile: impl FnOnce()) {
+        std::thread::scope(|s| {
+            let held = store.write_lock.lock().unwrap();
+            let before = store.write_lock.blocked();
+            let hold = s.spawn(|| store.drain_terminal_captures(1).unwrap());
+            while store.write_lock.blocked() == before {
+                assert!(!hold.is_finished(), "the hold did not take the write lock");
+                std::thread::yield_now();
+            }
+            meanwhile();
+            drop(held);
+            hold.join().unwrap();
+        });
+    }
+
+    /// A store with archived frames in the archive's WAL, a further capture (of
+    /// 30) queued, and the path of the archive's WAL index.
+    fn archived_with_a_wal(path: &Path) -> (ReadStore, PathBuf) {
+        let store = completed_large(path);
+        while store.drain_terminal_captures(8).unwrap() {}
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        let sibling = |suffix: &str| {
+            let mut f = store.archive_path.clone().unwrap().into_os_string();
+            f.push(suffix);
+            PathBuf::from(f)
+        };
+        assert!(std::fs::metadata(sibling("-wal")).unwrap().len() > 0);
+        let index = sibling("-shm");
+        (store, index)
+    }
+
+    /// Discards the capture connection as a failed hold does, and removes the
+    /// WAL index the next connection has to rebuild anyway, so a test sees when
+    /// that happens.
+    fn discard_capture_connection(store: &ReadStore, index: &Path) {
+        assert!(store.capture_conn.0.lock().unwrap().take().is_some());
+        std::fs::remove_file(index).unwrap();
+    }
+
+    /// #4532: after a failed hold the archive has no connection left, so the
+    /// next one reads its whole WAL. It is opened before the write lock is
+    /// taken, so the projection never waits for that.
+    #[test]
+    fn a_replacement_capture_connection_opens_before_the_write_lock() {
+        let d = dir("reopen");
+        let _no_auto = NoAutoHolds::new();
+        let (store, index) = archived_with_a_wal(&d.0.join("read-model.sqlite"));
+        discard_capture_connection(&store, &index);
+        hold_behind_the_write_lock(&store, || {
+            assert!(
+                index.exists(),
+                "the archive's WAL is left to be read under the write lock"
+            );
+        });
+        assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
+        assert!(store.capture_conn.0.lock().unwrap().is_some(), "not kept");
+    }
+
+    /// #4532: nor is it opened under the write lock when the connection was
+    /// still there before the hold waited for the lock, and is gone after.
+    #[test]
+    fn a_capture_connection_lost_while_waiting_reopens_without_the_write_lock() {
+        let d = dir("reopen-raced");
+        let _no_auto = NoAutoHolds::new();
+        let (store, index) = archived_with_a_wal(&d.0.join("read-model.sqlite"));
+        std::thread::scope(|s| {
+            let (store, index) = (&store, &index);
+            hold_behind_the_write_lock(store, || {
+                discard_capture_connection(store, index);
+                // Next in line: gets the lock when the hold gives it up, and
+                // keeps it until the hold waits for it again.
+                let before = store.write_lock.blocked();
+                s.spawn(move || {
+                    let _held = store.write_lock.lock().unwrap();
+                    let blocked = store.write_lock.blocked();
+                    assert_eq!(
+                        stage(store, 30),
+                        Some(0),
+                        "the hold reopened the connection under the write lock"
+                    );
+                    while store.write_lock.blocked() == blocked {
+                        std::thread::yield_now();
+                    }
+                    assert!(index.exists(), "reopened only under the write lock");
+                });
+                while store.write_lock.blocked() == before {
+                    std::thread::yield_now();
+                }
+            });
+        });
         assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
     }
 
