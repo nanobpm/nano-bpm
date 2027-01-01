@@ -81,6 +81,19 @@ impl Aged {
         self.rig.log.push(e);
     }
 
+    /// `key` ended at `end`, and is known only now.
+    fn late(&mut self, key: Key, end: u64) {
+        let now = std::mem::replace(&mut self.wall, end);
+        self.export(created(key, None));
+        self.export(completed(key));
+        self.wall = now;
+    }
+
+    fn sql(&self, sql: &str) {
+        let conn = self.rig.store().conn.lock().unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
     fn retain(&self) -> RetentionSummary {
         self.rig.store().enforce_retention(None).unwrap()
     }
@@ -796,4 +809,120 @@ fn a_pass_looks_once_at_each_file() {
     a.rig.no_hook();
     assert_eq!(looked.load(Ordering::Relaxed), 8);
     assert_eq!(a.keys(), [1, 2, 3]);
+}
+
+/// How often `body` did each kind of work.
+fn work(body: impl FnOnce()) -> BTreeMap<&'static str, usize> {
+    crate::store::history::split::WORK.take();
+    body();
+    crate::store::history::split::WORK.take()
+}
+
+/// A release without the age limit does not know the record of the window, so
+/// it leaves that as it was when it adds to the file.
+#[test]
+fn a_file_an_older_release_added_to_takes_no_more_units() {
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    a.complete(1..=1);
+    a.sql("CREATE TEMP TABLE kept AS SELECT k, v FROM split_control WHERE k LIKE 'opened_%'");
+    let kept: Vec<(String, i64)> = {
+        let conn = a.rig.store().conn.lock().unwrap();
+        let mut rows = conn.prepare("SELECT k, v FROM kept").unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    a.rig.config.max_age_ms = 0;
+    a.restart(0);
+    // Like a correlation of another partition, it never gets too old.
+    a.export(created(2, None));
+    a.export(completed(2));
+    a.sql("UPDATE process_instances SET end_date_ms = NULL WHERE key = 2");
+    a.rig.drain();
+    assert_eq!(a.rig.files("segment").len(), 1);
+    for (k, v) in kept {
+        a.sql(&format!(
+            "INSERT OR REPLACE INTO split_control (k, v) VALUES ('{k}', {v})"
+        ));
+    }
+    a.rig.config.max_age_ms = LIMIT;
+    a.restart(0);
+    a.complete(3..=3);
+    assert_eq!(a.rig.files("segment").len(), 2);
+    a.run_for(2 * LIMIT);
+    assert_eq!(a.retain().aged_instances, 1);
+    assert_eq!(a.keys(), [1, 2]);
+}
+
+/// Each window waits for itself: what keeps arriving for one does not keep
+/// another in the hot store.
+#[test]
+fn a_steady_stream_into_one_window_does_not_starve_another() {
+    let minute = HOUR / 60;
+    // The stream is for an older window than the one that waits, and the open
+    // file is of a newer one than both, or of the stream's.
+    for newest_is_open in [true, false] {
+        let mut a = Aged::new(config(RetentionMode::Drop));
+        let (older, newer) = (START - 5 * SPAN, START - 3 * SPAN);
+        if newest_is_open {
+            a.complete(1..=1);
+        } else {
+            a.late(1, older);
+            a.rig.drain();
+        }
+        a.late(2, newer);
+        for pass in 0..130 {
+            a.late(1_000 + pass, older);
+            a.rig.store().move_completed().unwrap();
+            a.run_for(minute);
+            if pass > 62 {
+                assert_eq!(a.rig.places()[&2], Place::History, "pass {pass}");
+            }
+        }
+        // They take turns by the hour, not by the pass.
+        let files = a.rig.files("segment").len();
+        assert!(files <= 6, "{files}");
+    }
+}
+
+/// A backlog of many windows reads each instance to copy it and to check it,
+/// not once more for every window before its own.
+#[test]
+fn a_backlog_of_many_windows_reads_only_what_moves() {
+    const N: u64 = 30;
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    for k in 1..=N {
+        a.late(k, START - (N - k) * SPAN);
+    }
+    let done = work(|| while a.rig.store().move_completed().unwrap().moved > 0 {});
+    assert_eq!(a.rig.files("segment").len() as u64, N);
+    assert_eq!(done["unit read from hot"] as u64, 2 * N);
+    // Nor does a new file look at the sizes of all others.
+    assert!(done["file size read"] as u64 <= 3 * N, "{done:?}");
+}
+
+/// Many files that get too old together: the mover and queued changes get their
+/// turn in between, and no file is looked at again for each one that goes.
+#[test]
+fn files_that_expire_together_go_in_bounded_passes() {
+    let most = crate::store::history::retention::MAX_DROPS;
+    let files = most + 5;
+    let mut a = Aged::new(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..config(RetentionMode::Drop)
+    });
+    a.complete(1..=files as u64);
+    a.run_for(LIMIT);
+    let mut gone = 0;
+    for expected in [most, 5, 0] {
+        let done = work(|| assert_eq!(a.retain().segments, expected));
+        assert_eq!(done["directory listed"], 1);
+        let sizes = done.get("file size read").copied().unwrap_or(0);
+        // The last one is still open, and its size is recorded when it closes.
+        assert!(sizes <= files - gone + 1, "{sizes} sizes read");
+        gone += expected;
+        assert_eq!(a.rig.files("segment").len(), files - gone);
+    }
 }

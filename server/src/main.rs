@@ -5218,12 +5218,11 @@ fn build_server(
             ));
             let raft = server.raft.clone();
             let me = server.engine.topology().node_id as u64;
-            let owner_check: nano_server_storage::history_archive::OwnerCheck =
-                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
-            let archive = archive_target.as_ref().and_then(|target| {
-                split_history_tasks::open_history_archive(&shard, pid, target, owner_check)
+            let leads = move || !raft_enabled() || raft_leads(&raft, me, pid);
+            let open = archive_target.clone().map(|target| {
+                split_history_tasks::archive_opener(&shard, pid, target, Arc::new(leads))
             });
-            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
+            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, open) {
                 refuse_to_start(&format!("cannot start the history thread: {e}"));
             }
         } else if let ShardRetention::Adaptive { high_bytes } = shard_retention {
@@ -6233,10 +6232,10 @@ fn record_deletion_coverage_boundary_with(
 /// boundary of an exporter archive; an exporter without the handshake leaves
 /// coverage pending.
 fn exporter_deletion_coverage_sink(
-    store: &Arc<ReadStore>,
+    store: &std::sync::Weak<ReadStore>,
     partition: u64,
 ) -> nano_server_storage::history_archive::BoundarySink {
-    let store = Arc::downgrade(store);
+    let store = store.clone();
     Box::new(move |entries| {
         record_deletion_coverage_boundary_with(&store, partition, || Ok(entries))
     })
@@ -6383,8 +6382,7 @@ fn spawn_adaptive_pruner(
         // Fail closed: no archive, no pruning. Disk-pressure degradation
         // bounds growth instead.
         Some(target) => {
-            match split_history_tasks::open_history_archive(&store, partition, target, owner_check)
-            {
+            match split_history_tasks::open_or_log(&store, partition, target, owner_check) {
                 Some(a) => Some(a),
                 None => return,
             }

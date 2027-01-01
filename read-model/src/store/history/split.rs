@@ -435,8 +435,26 @@ impl SplitView {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread did each kind of work, see [`count`].
+    pub(super) static WORK: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Counts work whose amount a test bounds.
+#[cfg(test)]
+pub(super) fn count(work: &'static str) {
+    WORK.with_borrow_mut(|w| *w.entry(work).or_default() += 1);
+}
+
+/// See the test version.
+#[cfg(not(test))]
+pub(super) fn count(_work: &'static str) {}
+
 /// Reads a unit from the hot store; `None` when it is not there.
 pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, HistoryError> {
+    count("unit read from hot");
     let epoch = hot::control(conn, "epoch")? as u64;
     match id {
         UnitId::Instance(k) => {

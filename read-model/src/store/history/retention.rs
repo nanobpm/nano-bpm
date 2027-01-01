@@ -17,6 +17,10 @@ pub type ArchiveSink<'a> = &'a mut dyn FnMut(&[String]) -> std::io::Result<()>;
 /// Units per call of the [`ArchiveSink`].
 const ARCHIVE_BATCH: usize = 100;
 
+/// Files that one pass drops at most. The next pass goes on: in between, what
+/// waits for the mover gets its turn.
+pub(super) const MAX_DROPS: usize = 50;
+
 /// What one retention pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetentionSummary {
@@ -63,6 +67,18 @@ pub(super) struct Live {
 }
 
 impl Split {
+    /// Deletes the file of segment `id`, which `version` of the record does not
+    /// list. `false` when a running request may still read it, so that it stays
+    /// for the next pass.
+    pub(super) fn delete_unlisted(&self, id: u64, version: u64) -> Result<bool, HistoryError> {
+        if self.sources.readers_before(version) {
+            return Ok(false);
+        }
+        self.sources.retire(id);
+        self.store.drop_segment(id)?;
+        Ok(true)
+    }
+
     /// How many process instances the history holds a unit of, without those
     /// only the oldest segment holds when `newer`. An instance counts once,
     /// however many correlations or replaced copies it has. Removals must have
@@ -132,7 +148,8 @@ impl ReadStore {
     /// the history exceeds its limits, and every segment past the age limit. In
     /// `Archive` mode a segment is dropped only once every unit in it was
     /// acknowledged; without a `sink` nothing is archived, and so nothing is
-    /// dropped.
+    /// dropped. One call drops a bounded number of files, so call it again for
+    /// the rest.
     pub fn enforce_retention(
         &self,
         sink: Option<ArchiveSink<'_>>,
@@ -167,7 +184,10 @@ impl ReadStore {
         // is looked at again.
         let mut stay: BTreeSet<SegmentState> = BTreeSet::new();
         let mut pruned = false;
-        loop {
+        // The sizes of the files, read again only when one changes.
+        let mut sizes: BTreeMap<SegmentState, u64> = BTreeMap::new();
+        let mut drops = 0;
+        while drops < MAX_DROPS {
             if self.split_rebuilding()? {
                 return Ok(());
             }
@@ -187,7 +207,10 @@ impl ReadStore {
             let mut bytes = hot_bytes;
             for s in &segments {
                 // A missing file is an error to repair, not space that is free.
-                bytes += split.store.segment_bytes(s.id)?;
+                bytes += match sizes.entry(state(s)) {
+                    Entry::Occupied(known) => *known.get(),
+                    Entry::Vacant(new) => *new.insert(split.store.segment_bytes(s.id)?),
+                };
             }
             // Where history may be deleted without an archive, the incomplete
             // records count and go first. In the other modes nothing but a
@@ -275,14 +298,13 @@ impl ReadStore {
                 };
                 self.archive_segment(split, path, segment, sink, &mut out.archived)?;
             }
+            // Until a running request ends, the file stays and takes space.
             if !self.drop_segment(split, segment, aged, out)? {
                 return Ok(());
             }
-            // Until a running request ends, the file stays and takes space.
-            if !self.sweep_unlisted(split)? {
-                return Ok(());
-            }
+            drops += 1;
         }
+        Ok(())
     }
 
     /// Whether everything in `segment` is past the age limit.
@@ -427,8 +449,9 @@ impl ReadStore {
 
     /// Unlists a segment in both records, then deletes its file. A reader that
     /// started before keeps the file until it ends.
-    /// Adds what expired to `out`. Returns `false` when a late change or a
-    /// deletion came first and the segment stays.
+    /// Adds what expired to `out`. Returns `false` when the file is still there:
+    /// for such a reader, or because a late change or a deletion came first and
+    /// the segment stays.
     fn drop_segment(
         &self,
         split: &Split,
@@ -444,7 +467,7 @@ impl ReadStore {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
                 if hot::removals_pending(tx)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 tx.execute(
                     "DELETE FROM split_segments WHERE id = ?1",
@@ -457,10 +480,10 @@ impl ReadStore {
                 for e in &expired {
                     hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;
                 }
-                Ok(true)
+                Ok(Some(version))
             })?
         };
-        if dropped {
+        if dropped.is_some() {
             // From here on no later pass sees the segment.
             let instances = expired
                 .iter()
@@ -476,12 +499,13 @@ impl ReadStore {
         split.step("segment unlisted, file left")?;
         // Also takes the announcement back when the segment stays.
         self.confirm_split(split)?;
-        if !dropped {
+        let Some(version) = dropped else {
             return Ok(false);
-        }
-        if self.sweep_unlisted(split)? {
+        };
+        let gone = split.delete_unlisted(segment.id, version)?;
+        if gone {
             split.step("segment file deleted")?;
         }
-        Ok(true)
+        Ok(gone)
     }
 }

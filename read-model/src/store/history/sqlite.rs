@@ -591,6 +591,7 @@ impl HistoryStore for SqliteHistory {
     }
 
     fn segment_bytes(&self, id: u64) -> Result<u64, HistoryError> {
+        super::split::count("file size read");
         let path = self.segment_path(id);
         let main = std::fs::metadata(&path).map_err(|e| self.unreadable(id, e))?;
         let mut wal = path.into_os_string();
@@ -808,6 +809,7 @@ impl HistoryStore for SqliteHistory {
     }
 
     fn existing_segments(&self) -> Result<Vec<u64>, HistoryError> {
+        super::split::count("directory listed");
         let dir = if self.dir.as_os_str().is_empty() {
             Path::new(".")
         } else {

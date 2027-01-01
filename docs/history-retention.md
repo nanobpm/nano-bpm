@@ -241,7 +241,14 @@ late, and with `12h` at most 1 hour late. It can take longer in these cases:
 - An instance without an end date never gets too old.
 - An instance that moves to the history files late, for example because of an open
   audit entry, can wait one more hour before it moves. So can any instance while
-  history without an end date moves. A restart starts that hour again.
+  history of another period, or without an end date, moves. A restart starts
+  that hour again.
+- Files that get too old together go in steps of at most 50, with a short pause
+  between them, so that other work on the history gets its turn.
+
+The archive does not have to be reachable when the node starts. The node keeps
+trying to open it, at most 30 seconds apart, and removes history once it is open
+and has acknowledged that history. No restart is needed.
 
 Running instances are never affected. Each instance is measured by its own end:
 a called instance that ended can go while its parent still runs. The node does
