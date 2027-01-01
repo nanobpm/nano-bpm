@@ -24,10 +24,18 @@ struct Cluster {
 impl Cluster {
     /// Node 0 leads partition 0 from its disk, both others caught up.
     async fn boot() -> Self {
+        Self::boot_at(1).await
+    }
+
+    /// The same, with node 0 leading at `epoch`: 0 is the original lineage,
+    /// which no promotion announced.
+    async fn boot_at(epoch: u64) -> Self {
         let (node0, node1, node2, handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
         let roots = gate_lineages([&node0, &node1, &node2]).await;
         // The members of this fixture are in memory; a promoted one is durable.
-        node0.promote_partition(0, 1).await;
+        if epoch > 0 {
+            node0.promote_partition(0, epoch).await;
+        }
         let keys = vec![create(&node0).await];
         let mut c = Self {
             nodes: [node0, node1, node2],
@@ -73,7 +81,14 @@ impl Cluster {
             }
             tokio::time::sleep(WAIT).await;
         }
-        panic!("nodes {followers:?} did not catch up with node {leader}");
+        let mut each = Vec::new();
+        for &n in &all {
+            let node = &self.nodes[n];
+            let whole = holds_all(node, &self.keys).await;
+            let report = node.replica_lineage_report(None).await;
+            each.push((n, progress(node), whole, report["partitions"]["0"].clone()));
+        }
+        panic!("nodes {followers:?} did not catch up with node {leader}: {each:?}");
     }
 
     /// What node `n` tells its peers about its copy of partition 0.
@@ -210,11 +225,40 @@ async fn leader_lost_during_the_first_copy() -> (Cluster, u64) {
     for said in [
         format!("({part} of {all} log entries)"),
         "node 0, which may".to_string(),
+        "node 0 does not answer".to_string(),
+        format!("node 2 holds {part} log entries of the same lineage, maybe only a part"),
         "NANOBPMN_LEAD_FROM_EMPTY=1".to_string(),
     ] {
         assert!(line.contains(&said), "no {said:?} in {line}");
     }
     (c, part)
+}
+
+/// A restarted follower says when it knows whose lineage it copies, also when
+/// that is an original one, which no promotion announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_restarted_follower_reports_the_lineage_it_follows() {
+    for epoch in [0, 1] {
+        let mut c = Cluster::boot_at(epoch).await;
+        let node = &c.nodes[1];
+        node.promotion_epoch.lock().expect("register").remove(&0);
+        node.restart_lineage_gate();
+        c.restart_empty(1).await;
+        // Boot, as in `gate_lineages`.
+        c.nodes[1].read_lineages_at_boot(|_| true).await;
+        c.nodes[1].settle_lineage_peers();
+        assert_eq!(c.nodes[1].lineage_epoch(0), None);
+        c.catch_up(0, &[1, 2]).await;
+        for _ in 0..500 {
+            if c.nodes[1].lineage_epoch(0).is_some() {
+                break;
+            }
+            c.tick(&[0, 1, 2]).await;
+            tokio::time::sleep(WAIT).await;
+        }
+        assert_eq!(c.nodes[1].lineage_epoch(0), Some(epoch));
+        c.end().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -384,6 +428,96 @@ async fn a_new_leader_starts_the_first_copy_over() {
     c.cut(1, None);
     c.wait_leads(2, &[1, 2]).await;
     c.catch_up(2, &[1]).await;
+    c.end().await;
+}
+
+/// While its copy is stopped, a follower still tells a stale leader about the
+/// newer vote: that leader steps down on this answer, but retries an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
+    use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, SnapshotMeta, Vote};
+
+    use crate::raft_net::{RaftRpcRequest, RaftRpcResponse};
+
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    let metrics = node
+        .raft_registry()
+        .get(0)
+        .expect("a member")
+        .raft
+        .metrics();
+    let (vote, last) = {
+        let m = metrics.borrow();
+        (m.vote, m.last_log_index.expect("entries"))
+    };
+    c.cut(1, Some(last + 1));
+    let append = |vote: Vote<u64>, prev_log_id| {
+        let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+            vote,
+            prev_log_id,
+            entries: vec![Entry {
+                log_id: LogId::new(
+                    CommittedLeaderId::new(vote.leader_id.term, vote.leader_id.node_id),
+                    last + 1,
+                ),
+                payload: EntryPayload::Blank,
+            }],
+            leader_commit: None,
+        });
+        serde_json::to_string(&req).expect("a request")
+    };
+
+    let stale = append(Vote::new_committed(0, 0), None);
+    let answer = node
+        .dispatch_raft_rpc(0, &stale, false)
+        .await
+        .expect("a rejection, not an error");
+    match serde_json::from_value(answer).expect("a raft answer") {
+        RaftRpcResponse::AppendEntries(AppendEntriesResponse::HigherVote(newer)) => {
+            assert_eq!(newer, vote);
+        }
+        other => panic!("not a rejection: {other:?}"),
+    }
+
+    // What the current leader sent past the limit is not acknowledged.
+    let current = append(vote, None);
+    let (status, why) = node
+        .dispatch_raft_rpc(0, &current, false)
+        .await
+        .expect_err("no acknowledgement");
+    assert_eq!((status, why.as_str()), (500, "the first copy is cut off"));
+
+    // The same for a snapshot past the limit, none of which is received.
+    let snapshot = |vote: Vote<u64>| {
+        let leader = CommittedLeaderId::new(vote.leader_id.term, vote.leader_id.node_id);
+        let req = RaftRpcRequest::InstallSnapshot(InstallSnapshotRequest {
+            vote,
+            meta: SnapshotMeta {
+                last_log_id: Some(LogId::new(leader, last + 1)),
+                ..SnapshotMeta::default()
+            },
+            offset: 0,
+            data: vec![0; 8],
+            done: true,
+        });
+        serde_json::to_string(&req).expect("a request")
+    };
+    let answer = node
+        .dispatch_raft_rpc(0, &snapshot(Vote::new_committed(0, 0)), false)
+        .await
+        .expect("a rejection, not an error");
+    match serde_json::from_value(answer).expect("a raft answer") {
+        RaftRpcResponse::InstallSnapshot(newer) => assert_eq!(newer.vote, vote),
+        other => panic!("not a rejection: {other:?}"),
+    }
+    let (status, why) = node
+        .dispatch_raft_rpc(0, &snapshot(vote), false)
+        .await
+        .expect_err("no acknowledgement");
+    assert_eq!((status, why.as_str()), (500, "the first copy is cut off"));
+    assert_eq!(progress(node).0, Some(last), "nothing was received");
     c.end().await;
 }
 

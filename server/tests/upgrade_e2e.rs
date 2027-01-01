@@ -70,6 +70,11 @@
 //! leader's snapshot from before the hand-off, never leads beside it, and
 //! rejoins once that leader takes a new snapshot or is upgraded.
 //!
+//! `a_follower_completes_its_first_copy_from_an_older_leader_before_it_leads` and
+//! `an_older_peer_does_not_vouch_for_its_copy` (#4995) stop a restarted
+//! follower's first copy in `leader-durable` mode: beside a release that does not
+//! track first copies, an upgraded follower does not lead from part of one.
+//!
 //! `a_cluster_adopts_its_layout_across_a_real_rolling_upgrade` (#4715) covers the
 //! stored cluster layout. Three more scenarios interrupt the adoption (#4848): an
 //! upgraded member is killed while others run the old release, one goes back to
@@ -112,9 +117,9 @@ use nano_server_raft::layout_group::{
     DEBUG_LAYOUT_PARKED_LINE, DEBUG_PARK_LAYOUT_ENV, LAYOUT_MILESTONES,
 };
 use nano_server_raft::raft::{
-    DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_INSTALL_PARKED_LINE,
-    DEBUG_PARK_INSTALL_ENV, DEBUG_STALL_CORE_ENV, FIRST_REGISTRATION_LOG, FIRST_TICK_LOG,
-    HOLD_REGISTRATION_ENV,
+    DEBUG_CORE_RELEASED_LINE, DEBUG_CORE_STALLED_LINE, DEBUG_CUT_COPY_ENV,
+    DEBUG_INSTALL_PARKED_LINE, DEBUG_PARK_INSTALL_ENV, DEBUG_STALL_CORE_ENV,
+    FIRST_REGISTRATION_LOG, FIRST_TICK_LOG, HOLD_REGISTRATION_ENV,
 };
 
 /// The voting members of every cluster (also its RF). Observers, when a
@@ -159,13 +164,14 @@ fn envelope_field() -> &'static str {
 
 /// `NANO_UPGRADE_FEATURE` values that select a scenario but name no capability
 /// latch, so the generic latch test skips them.
-const NOT_A_LATCH: [&str; 13] = [
+const NOT_A_LATCH: [&str; 14] = [
     ENFORCEMENT_FEATURE,
     DELEGATION_FEATURE,
     SEQUENCE_FLOW_IDS_FEATURE,
     STANDBY_ATTACH_FEATURE,
     LAYOUT_ADOPTION_FEATURE,
     HAND_OFF_REJOIN_FEATURE,
+    FIRST_COPY_FEATURE,
     FENCED_READ_FEATURE,
     SLOW_BROADCAST_FEATURE,
     // Capabilities that gate a deployment ([`GatedModel`]), not latches: their
@@ -365,6 +371,10 @@ impl Cluster {
         // A knob set in the runner's shell must not change what is tested.
         server_env::scrub_inherited_server_env(&mut cmd);
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
+            .env(
+                DEBUG_CUT_COPY_ENV,
+                self.root.join(format!("node{id}-copy-limits")),
+            )
             .env("NANOBPMN_NODES", &self.nodes)
             .env("NANOBPMN_OBSERVERS", &self.observers)
             // #2302: a multi-node topology refuses to start without a secret.
@@ -9277,6 +9287,12 @@ fn leads_handed_off(c: &Cluster, id: usize) -> bool {
     handed_off_row(c, id, "state").as_deref() == Some("Leader")
 }
 
+/// Whether member `id` answers that it does not lead [`HANDED_OFF`]. No answer
+/// is not enough: it could hide a leader.
+fn says_it_does_not_lead_handed_off(c: &Cluster, id: usize) -> bool {
+    handed_off_row(c, id, "state").is_some_and(|state| state != "Leader")
+}
+
 /// Waits until all members agree on every partition's leader and applied index.
 ///
 /// In `leader-durable` mode a member that lags can take a partition over when
@@ -9394,7 +9410,7 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
     wait_for(
         "the owner to get the partition back",
         Duration::from_secs(90),
-        || leads_handed_off(&c, HANDED_OFF) && !leads_handed_off(&c, former),
+        || leads_handed_off(&c, HANDED_OFF) && says_it_does_not_lead_handed_off(&c, former),
         &c,
     );
     let logged = c.log_of_boot(HANDED_OFF, c.last_boot(HANDED_OFF));
@@ -9423,8 +9439,8 @@ fn refused_rejoin(name: &str) -> Option<RefusedRejoin> {
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         assert!(
-            !leads_handed_off(&c, former),
-            "the former leader leads beside node {HANDED_OFF}\n{}",
+            says_it_does_not_lead_handed_off(&c, former),
+            "the former leader does not answer, or leads beside node {HANDED_OFF}\n{}",
             tail(&c.all_logs())
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -9502,6 +9518,253 @@ fn a_former_leader_rejoins_once_the_leader_without_the_refresh_is_upgraded() {
         assert_same_engine_states(&c, &format!("after upgrading node {id}"));
         assert_all_active(&c, &keys);
     }
+    c.assert_no_divergence("at the end");
+}
+
+// ---------------------------------------------------------------------------
+// #4995: a follower's first copy after a restart (#4878), beside members of a
+// release that does not track it, in `leader-durable` mode.
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` of the #4995 scenarios. Not a capability: the CI
+/// matrix pins the last release that does not track first copies.
+const FIRST_COPY_FEATURE: &str = "leader-durable-first-copy";
+/// Part of the reason only a build that tracks first copies gives.
+const FIRST_COPY_MARK: &str = "first copy of it is not complete";
+/// How a build names the lineage reports the gate decides on. Both must.
+const LINEAGE_REPORTS: &str = "replica-lineage-v1";
+/// The partition whose first copy is stopped, and the node that owns it.
+const COPIED: usize = HANDED_OFF;
+/// The follower that runs this build, and the one on the old release.
+const COPYING: usize = 2;
+const OLD_PEER: usize = 0;
+
+/// Log entries member `id` holds of [`COPIED`].
+fn copied_entries(c: &Cluster, id: usize) -> Option<u64> {
+    let last: i64 = handed_off_row(c, id, "last_log")?.parse().ok()?;
+    u64::try_from(last + 1).ok()
+}
+
+/// Entries of [`COPIED`] that member `id` has applied: all of them are committed.
+fn applied_entries(c: &Cluster, id: usize) -> Option<u64> {
+    let applied: i64 = handed_off_row(c, id, "applied")?.parse().ok()?;
+    u64::try_from(applied + 1).ok()
+}
+
+/// The file with the limits of member `id`'s debug hook.
+fn copy_limits(c: &Cluster, id: usize) -> PathBuf {
+    c.root.join(format!("node{id}-copy-limits"))
+}
+
+/// A `leader-durable` cluster with the owner of [`COPIED`] on `owner` and the
+/// others on the old release. `None` when another scenario is selected.
+fn first_copy_cluster(name: &str, owner: Bin) -> Option<(Cluster, Vec<String>)> {
+    if feature() != FIRST_COPY_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={FIRST_COPY_FEATURE})",
+            feature()
+        );
+        return None;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    let new = std::fs::read(Bin::New.path()).expect("read the new binary");
+    assert!(
+        !binary_carries_feature(&old, FIRST_COPY_MARK)
+            && binary_carries_feature(&new, FIRST_COPY_MARK)
+            && binary_carries_feature(&old, LINEAGE_REPORTS),
+        "harness precondition: both report what they hold, only the new one tracks first copies"
+    );
+    let mut c = Cluster::new(name);
+    c.env.extend([
+        ("NANOBPMN_REPLICATION", "leader-durable"),
+        // Keeps the whole log, so a first copy is made of entries.
+        ("NANOBPMN_RAFT_COMPACT_TICK_MS", "0"),
+    ]);
+    for id in 0..NODES {
+        c.start(id, if id == COPIED { owner } else { Bin::Old });
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, COPIED);
+    let keys = create_on_every_partition(&c, COPIED, "demo");
+    await_caught_up(&c, "after the first creates");
+    assert!(leads_handed_off(&c, COPIED));
+    Some((c, keys))
+}
+
+/// Restarts [`COPYING`] on this build with its copy of [`COPIED`] stopped after
+/// `part` entries.
+fn restart_with_part(c: &mut Cluster, part: u64) {
+    c.kill(COPYING);
+    std::fs::write(copy_limits(c, COPYING), format!("{COPIED}:{part}")).unwrap();
+    c.start(COPYING, Bin::New);
+    wait_for(
+        &format!("node {COPYING} to follow the leader's lineage with {part} entries"),
+        Duration::from_secs(90),
+        // Until it knows whose lineage it copies, it ranks its copy below every
+        // other, and the old release then leads from less. Its log may not
+        // say so: the leader announces itself only to a member it finds unmatched.
+        || {
+            handed_off_row(c, COPYING, "lineage_epoch").is_some_and(|epoch| epoch != "-1")
+                && copied_entries(c, COPYING) == Some(part)
+        },
+        c,
+    );
+}
+
+/// Kills `also` and the owner. Waits until [`COPYING`] says that it does not lead
+/// [`COPIED`] because it holds `part` entries of at least `all` and the owner is
+/// silent, and that [`OLD_PEER`] told it `old_peer_said`, and checks that nobody
+/// leads it, then and well past the takeover grace.
+fn assert_waits_for_the_owner(
+    c: &mut Cluster,
+    also: Option<usize>,
+    part: u64,
+    all: u64,
+    old_peer_said: &str,
+) {
+    // What it announced to the restarted node is its commit position, which lies
+    // between `all`, applied before the restart, and the end of its log now.
+    let at_most = copied_entries(c, COPIED).expect("the leader's log");
+    for id in also.into_iter().chain([COPIED]) {
+        c.kill(id);
+    }
+    let c = &*c;
+    let no_leader = || {
+        for id in (0..NODES).filter(|&id| c.members[id].child.is_some()) {
+            assert!(
+                says_it_does_not_lead_handed_off(c, id),
+                "node {id} does not answer, or leads partition {COPIED}\n{}",
+                tail(&c.all_logs())
+            );
+        }
+    };
+    let row = format!("partition={COPIED} node={COPYING} ");
+    let held = format!("{FIRST_COPY_MARK} ({part} of ");
+    let missing = format!(" log entries) and node {COPIED}, ");
+    let told = format!("node {OLD_PEER} {old_peer_said}");
+    let gives_reason = |l: &str| {
+        let others = l.split_once("; the other replicas: ").map(|(_, said)| said);
+        l.starts_with("lineage_gate=")
+            && l.contains(&row)
+            && others.is_some_and(|said| said.contains(&told))
+            && l.split_once(&held)
+                .and_then(|(_, rest)| rest.split_once(&missing))
+                .and_then(|(of, _)| of.parse().ok())
+                .is_some_and(|of: u64| (all..=at_most).contains(&of))
+    };
+    let says_why = || {
+        request(c.port(COPYING), "GET", "/debug/raft", None)
+            .is_some_and(|(_, body)| body.lines().any(gives_reason))
+    };
+    wait_for(
+        "the reason why the partial copy does not lead",
+        Duration::from_secs(90),
+        || {
+            no_leader();
+            says_why()
+        },
+        c,
+    );
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        no_leader();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(says_why());
+    assert_eq!(copied_entries(c, COPYING), Some(part));
+}
+
+/// The leader and the other follower run the old release. The upgraded
+/// follower does not lead from part of its first copy; the old leader's
+/// messages are enough for it to complete the copy, and then it may lead.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn a_follower_completes_its_first_copy_from_an_older_leader_before_it_leads() {
+    let Some((mut c, mut keys)) = first_copy_cluster("first-copy-old-leader", Bin::Old) else {
+        return;
+    };
+    let part = copied_entries(&c, COPIED).unwrap();
+    keys.extend(create_on_every_partition(&c, COPIED, "demo"));
+    await_caught_up(&c, "before the restart");
+    let all = applied_entries(&c, COPIED).unwrap();
+    assert!(part < all);
+
+    restart_with_part(&mut c, part);
+    // The old release takes over from any copy, so its follower is stopped too.
+    assert_waits_for_the_owner(&mut c, Some(OLD_PEER), part, all, "does not answer");
+
+    std::fs::remove_file(copy_limits(&c, COPYING)).unwrap();
+    for id in [COPIED, OLD_PEER] {
+        c.start(id, Bin::Old);
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    await_caught_up(&c, "after the older leader returned");
+    assert!(leads_handed_off(&c, COPIED));
+    assert_same_engine_states(&c, "after the first copy");
+
+    c.kill(OLD_PEER);
+    c.kill(COPIED);
+    wait_for(
+        "the follower with the complete copy to lead",
+        Duration::from_secs(90),
+        || leads_handed_off(&c, COPYING),
+        &c,
+    );
+    for id in [COPIED, OLD_PEER] {
+        c.start(id, Bin::Old);
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    await_caught_up(&c, "at the end");
+    assert_same_engine_states(&c, "at the end");
+    assert_all_active(&c, &keys);
+    c.assert_no_divergence("at the end");
+}
+
+/// The old follower holds less than the upgraded one and does not say whether
+/// it was ever complete. That is no reason to lead past the silent leader.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn an_older_peer_does_not_vouch_for_its_copy() {
+    let Some((mut c, mut keys)) = first_copy_cluster("first-copy-old-peer", Bin::New) else {
+        return;
+    };
+    // The old release has no hook, so the leader holds the entries back.
+    let shorter = copied_entries(&c, COPIED).unwrap();
+    std::fs::write(
+        copy_limits(&c, COPIED),
+        format!("{COPIED}/{OLD_PEER}:{shorter}"),
+    )
+    .unwrap();
+    keys.extend(create_on_every_partition(&c, COPIED, "demo"));
+    let part = copied_entries(&c, COPIED).unwrap();
+    keys.extend(create_on_every_partition(&c, COPIED, "demo"));
+    let all = applied_entries(&c, COPIED).unwrap();
+    assert!(shorter < part && part < all);
+
+    restart_with_part(&mut c, part);
+    assert_eq!(copied_entries(&c, OLD_PEER), Some(shorter));
+    // It decoded the old peer's report, so it is not only the silent owner that
+    // makes it wait.
+    let said = format!("holds {shorter} log entries of the same lineage, maybe only a part");
+    assert_waits_for_the_owner(&mut c, None, part, all, &said);
+    assert_eq!(copied_entries(&c, OLD_PEER), Some(shorter));
+
+    for id in [COPIED, COPYING] {
+        std::fs::remove_file(copy_limits(&c, id)).unwrap();
+    }
+    c.start(COPIED, Bin::New);
+    wait_ready(&c, COPIED);
+    wait_all_partitions_led(&c);
+    await_caught_up(&c, "after the leader returned");
+    assert!(leads_handed_off(&c, COPIED));
+    assert_same_engine_states(&c, "at the end");
+    assert_all_active(&c, &keys);
     c.assert_no_divergence("at the end");
 }
 

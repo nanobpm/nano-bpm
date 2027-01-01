@@ -46,7 +46,7 @@ const LEADER_SHIP_POLL_ITERS: usize = 1500;
 
 /// Deploys the demo process and creates one parked instance on `journal`,
 /// returning the new instance's key. Mirrors the storage crate's helper.
-fn deploy_and_create(journal: &mut Journal) -> Key {
+pub(crate) fn deploy_and_create(journal: &mut Journal) -> Key {
     let demo = ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
