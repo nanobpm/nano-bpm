@@ -855,6 +855,7 @@ impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
             size_checks: self.size_checks.of(self.partition, target),
             failed_targets: self.failed_targets.clone(),
             log_io: self.log_io.clone(),
+            copy_limit: crate::raft::debug_copy_limit,
         }
     }
 }
@@ -877,6 +878,9 @@ pub struct PartitionConnection {
     size_checks: CodecGate,
     failed_targets: Arc<FailedTargets>,
     log_io: Option<HungLog>,
+    /// Debug hook (#4995): how much of the partition the target may be sent.
+    /// Never limited in production.
+    copy_limit: fn(u64, Option<u64>) -> Option<u64>,
 }
 
 impl PartitionConnection {
@@ -903,6 +907,9 @@ impl PartitionConnection {
     /// The reply waits on the gate too (#4312): a member suspended while an
     /// RPC was in flight must not count that vote or acknowledgement towards
     /// a quorum.
+    ///
+    /// The debug limit of the target (#4995) is applied in [`Self::send_within`],
+    /// so no RPC kind can carry more past it.
     async fn send(
         &self,
         req: RaftRpcRequest,
@@ -916,12 +923,16 @@ impl PartitionConnection {
     /// deadline is not capped by the peer link's fixed request timeout.
     async fn send_within(
         &self,
-        req: RaftRpcRequest,
+        mut req: RaftRpcRequest,
         option: &RPCOption,
         timeout: Option<std::time::Duration>,
     ) -> Result<RaftRpcResponse, SendFailure> {
         let ttl = option.hard_ttl();
         self.outbound_opened(ttl).await?;
+        let cut = match (self.copy_limit)(self.partition, Some(self.target)) {
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
+        };
         let sent = match timeout {
             Some(t) => {
                 self.transport
@@ -932,7 +943,8 @@ impl PartitionConnection {
         };
         self.failed_targets.record(self.target, sent.is_err());
         self.outbound_opened(ttl).await?;
-        sent.map_err(SendFailure::Transport)
+        sent.and_then(|resp| cut.answer(resp).map_err(|e| TransportError(e.into())))
+            .map_err(SendFailure::Transport)
     }
 
     /// Resolves once the outbound gate is open, or fails after `ttl`.
@@ -4194,6 +4206,7 @@ mod codec_tests {
             snapshot_progress: Arc::new(SnapshotSendProgress::default()),
             outbound_open: Arc::new(AtomicBool::new(true)),
             log_io: None,
+            copy_limit: |_, _| None,
             size_checks: SenderCodecGates::default().of(0, 2),
             failed_targets: Arc::default(),
         };
@@ -4465,6 +4478,7 @@ mod codec_tests {
             snapshot_progress: Arc::new(SnapshotSendProgress::default()),
             outbound_open: Arc::new(AtomicBool::new(true)),
             log_io: None,
+            copy_limit: |_, _| None,
             size_checks: SenderCodecGates::default().of(0, 2),
             failed_targets: Arc::default(),
         };
@@ -4594,6 +4608,7 @@ mod codec_tests {
             snapshot_progress: progress.clone(),
             outbound_open: Arc::new(AtomicBool::new(true)),
             log_io: None,
+            copy_limit: |_, _| None,
             size_checks: SenderCodecGates::default().of(0, 2),
             failed_targets: Arc::default(),
         };
@@ -4708,6 +4723,7 @@ mod codec_tests {
                 snapshot_progress: Arc::new(SnapshotSendProgress::default()),
                 outbound_open: Arc::new(AtomicBool::new(true)),
                 log_io: None,
+                copy_limit: |_, _| None,
                 size_checks: SenderCodecGates::default().of(0, 2),
                 failed_targets: Arc::default(),
             };
@@ -4964,5 +4980,123 @@ mod codec_tests {
                 codec_gate::MAX_SENDER_CODEC_JOBS
             );
         });
+    }
+
+    /// Acknowledges everything, or rejects each append with the newer vote, and
+    /// keeps what it was asked to carry.
+    #[derive(Default)]
+    struct Carried(
+        Mutex<Vec<RaftRpcRequest>>,
+        Mutex<Option<crate::oraft::Vote>>,
+    );
+
+    impl RaftTransport for Carried {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: RaftRpcRequest,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            let resp = match &req {
+                RaftRpcRequest::AppendEntries(_) => {
+                    let newer = *self.1.lock().unwrap();
+                    RaftRpcResponse::AppendEntries(newer.map_or(
+                        AppendEntriesResponse::Success,
+                        AppendEntriesResponse::HigherVote,
+                    ))
+                }
+                RaftRpcRequest::Vote(v) | RaftRpcRequest::PreVote(v) => {
+                    RaftRpcResponse::Vote(VoteResponse::new(v.vote, None, true))
+                }
+                RaftRpcRequest::InstallSnapshot(s) => {
+                    RaftRpcResponse::InstallSnapshot(InstallSnapshotResponse { vote: s.vote })
+                }
+            };
+            self.0.lock().unwrap().push(req);
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    /// #4995: a target on a release without the debug hook gets no state past
+    /// its limit, neither as entries nor in a snapshot of a compacted log.
+    #[tokio::test]
+    async fn a_limited_target_is_sent_nothing_past_its_limit() {
+        use crate::oraft::{Entry, EntryPayload, LogId, Vote, leader_id};
+
+        let at = |index| LogId::new(leader_id(1, 0), index);
+        let vote = Vote::new_committed(1, 0);
+        let snapshot = |last| InstallSnapshotRequest {
+            vote,
+            meta: TransferMeta {
+                last_log_id: Some(at(last)),
+                last_membership: crate::oraft::StoredMembership::default(),
+                snapshot_id: String::new(),
+            },
+            offset: 0,
+            data: vec![0; 8],
+            done: false,
+        };
+        let append = |entries: std::ops::Range<u64>| AppendEntriesRequest {
+            vote,
+            prev_log_id: None,
+            entries: entries
+                .map(|i| Entry {
+                    log_id: at(i),
+                    payload: EntryPayload::Blank,
+                })
+                .collect(),
+            leader_commit: None,
+        };
+        let wait = std::time::Duration::from_secs(1);
+        let option = RPCOption::new(wait);
+        let carried = Arc::new(Carried::default());
+        let mut network = PartitionNetwork::new(carried.clone(), 1, Arc::default());
+        let mut to = network.new_client(2, &BasicNode::default()).await;
+        to.copy_limit = |partition, to| (partition == 1 && to == Some(2)).then_some(3);
+
+        let refused = to.install_snapshot_chunk(snapshot(3), wait).await;
+        // Retryable: the transfer goes on once the limit is removed.
+        assert!(
+            matches!(refused, Err(StreamingError::Unreachable(_))),
+            "{refused:?}"
+        );
+        let sent = std::mem::take(&mut *carried.0.lock().unwrap());
+        assert!(
+            matches!(&sent[..], [RaftRpcRequest::AppendEntries(a)]
+                if a.vote == vote && a.entries.is_empty() && a.leader_commit.is_none()),
+            "only the vote is sent: {sent:?}"
+        );
+        assert_eq!(to.snapshot_progress.bytes_sent(2), None);
+
+        // A stale leader steps down on the newer vote, but retries an error.
+        let newer = Vote::new_committed(2, 1);
+        *carried.1.lock().unwrap() = Some(newer);
+        let rejected = to.install_snapshot_chunk(snapshot(3), wait).await;
+        assert_eq!(rejected.expect("a rejection, not an error").vote, newer);
+        *carried.1.lock().unwrap() = None;
+        carried.0.lock().unwrap().clear();
+
+        let cut = to.append_entries_answered(append(0..5), &option).await;
+        assert!(matches!(cut, Err(RPCError::Unreachable(_))), "{cut:?}");
+        let sent = std::mem::take(&mut *carried.0.lock().unwrap());
+        assert!(
+            matches!(&sent[..], [RaftRpcRequest::AppendEntries(a)] if a.entries.len() == 3),
+            "{sent:?}"
+        );
+
+        assert!(
+            to.append_entries_answered(append(0..3), &option)
+                .await
+                .is_ok()
+        );
+        assert!(to.install_snapshot_chunk(snapshot(2), wait).await.is_ok());
+        to.copy_limit = |_, _| None;
+        assert!(
+            to.append_entries_answered(append(0..5), &option)
+                .await
+                .is_ok()
+        );
+        assert!(to.install_snapshot_chunk(snapshot(3), wait).await.is_ok());
+        assert_eq!(carried.0.lock().unwrap().len(), 4);
     }
 }

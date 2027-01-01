@@ -46,6 +46,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod instances_debug;
 mod journal_compaction;
 mod json_size;
 mod keep_alive;
@@ -4321,28 +4322,19 @@ impl ServerImpl {
         self.raft_transport()
     }
 
-    /// Applies [`RebuildDepthProbe::cut_first_copy`]; `true`: entries are gone.
-    #[cfg(test)]
-    fn cut_first_copy_for_test(
-        &self,
-        partition: u64,
-        mut req: crate::raft_net::RaftRpcRequest,
-    ) -> (crate::raft_net::RaftRpcRequest, bool) {
-        let limit = *self
+    /// How many log entries of `partition` a debug hook lets this node receive.
+    fn copy_limit(&self, partition: u64) -> Option<u64> {
+        #[cfg(test)]
+        if let Some((p, entries)) = *self
             .rebuild_depth_probe
             .cut_first_copy
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut cut = false;
-        if let (Some((p, entries)), crate::raft_net::RaftRpcRequest::AppendEntries(r)) =
-            (limit, &mut req)
+            .unwrap_or_else(|e| e.into_inner())
             && p == partition
         {
-            let sent = r.entries.len();
-            r.entries.retain(|e| e.log_id.index < entries);
-            cut = r.entries.len() < sent;
+            return Some(entries);
         }
-        (req, cut)
+        crate::raft::debug_copy_limit(partition, None)
     }
 
     /// Peer-side of the Raft network: decode an inbound RPC, feed it to the local
@@ -4369,7 +4361,7 @@ impl ServerImpl {
             )
         })?;
         let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let (req, _large_slot) =
+        let (mut req, _large_slot) =
             decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
                 crate::raft_net::DecodeError::Refused => (
                     503u16,
@@ -4398,8 +4390,11 @@ impl ServerImpl {
         self.refuse_unadopted_raft_sender(partition, &part, &req)
             .await
             .map_err(|e| (500u16, e))?;
-        #[cfg(test)]
-        let (req, cut) = self.cut_first_copy_for_test(partition, req);
+        // Debug hook (#4995): never limited in production.
+        let cut = match self.copy_limit(partition) {
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
+        };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -4424,17 +4419,7 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        #[cfg(test)]
-        if cut
-            && !matches!(
-                resp,
-                crate::raft_net::RaftRpcResponse::AppendEntries(
-                    crate::raft_net::AppendEntriesResponse::Conflict(_)
-                )
-            )
-        {
-            return Err((500u16, "the first copy is cut off".to_string()));
-        }
+        let resp = cut.answer(resp).map_err(|e| (500u16, e.to_string()))?;
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -33270,7 +33255,6 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
 /// covers resident state only; `cold_instances` says how many are not in it.
 fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     use std::collections::BTreeMap;
-    use std::fmt::Write as _;
 
     let s = journal.engine().state();
     let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -33286,8 +33270,6 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     }
     let mut active_no_job = 0usize; // Active instance, no owning job at all
     let mut active_with_incident = 0usize;
-    let mut sample = String::new();
-    let mut sampled = 0usize;
     for inst in s.instances.values() {
         if !matches!(inst.state, ProcessInstanceState::Active) {
             continue;
@@ -33301,36 +33283,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         if !has_job {
             active_no_job += 1;
         }
-        if sampled < 20 {
-            sampled += 1;
-            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
-            let jobs: Vec<String> = job_keys
-                .map(|js| {
-                    js.iter()
-                        .filter_map(|k| s.jobs.get(k))
-                        .map(|j| {
-                            let due = j
-                                .deadline
-                                .map(|d| if d <= now { "DUE" } else { "future" })
-                                .unwrap_or("none");
-                            format!(
-                                "{:?}(act={} dl={:?} due={} worker={:?})",
-                                j.state, j.activated, j.deadline, due, j.worker
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = writeln!(
-                sample,
-                "    inst={} elems={:?} incidents={} jobs={:?}",
-                inst.key,
-                elems,
-                inst.incidents.len(),
-                jobs
-            );
-        }
     }
+    let sample = instances_debug::sample(journal, now);
     let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for state in journal.held_job_states() {
         let label = match state {
@@ -33379,10 +33333,7 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// and a sample of `Active` instances with their parked element ids and each
 /// owning job's state / activation / lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
+/// A partition whose engine does not answer is `unavailable`, and the answer a 503.
 async fn instances_debug_body(server: &ServerImpl) -> Response {
     use std::fmt::Write as _;
 
@@ -33390,31 +33341,40 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
     let node_id = server.engine.topology().node_id as u64;
     let num_parts = server.engine.topology().num_partitions;
 
-    let mut body = String::new();
-    let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let mut answer = instances_debug::Answer::default();
+    let _ = writeln!(
+        answer.body,
+        "node={node_id} now={now} partitions={num_parts}"
+    );
     let projected = server
         .store
         .projected_positions_nonblocking(num_parts as usize);
 
-    for p in 0..num_parts {
+    let asked = (0..num_parts).filter_map(|p| {
+        let engine = server.engine_handle_for(p)?;
         let owned = server.engine.local_for_partition(p).is_some();
         let led = server
             .raft_registry()
             .get(p)
             .is_some_and(|part| part.current_leader() == Some(node_id));
-        let Some(handle) = server.engine_handle_for(p) else {
+        let read = move |journal: &mut Journal| {
+            let journaled = journal.seg_shared().and_then(|shared| {
+                let total = shared.per_partition_total.get(p as usize)?;
+                Some(total.load(Ordering::Acquire))
+            });
+            (instances_debug_summary(journal, now), journaled)
+        };
+        Some(((p, owned, led), engine, read))
+    });
+    for ((p, owned, led), read) in instances_debug::ask_all(asked).await {
+        let Some((summary, journaled)) = read else {
+            answer.unavailable(p);
             continue;
         };
-        let (summary, journaled) = handle
-            .with(move |journal| {
-                let journaled = journal.seg_shared().and_then(|shared| {
-                    let total = shared.per_partition_total.get(p as usize)?;
-                    Some(total.load(Ordering::Acquire))
-                });
-                (instances_debug_summary(journal, now), journaled)
-            })
-            .await;
-        let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        let _ = writeln!(
+            answer.body,
+            "partition={p} owned={owned} led={led}\n{summary}"
+        );
         // Only an owned partition is projected here (#4575).
         if let Some(position) = projected.get(p as usize).filter(|_| owned) {
             // -1: this journal keeps no per-partition event count, or the
@@ -33422,17 +33382,13 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             let position = position.map_or(-1, i128::from);
             let journaled = journaled.map_or(-1, i128::from);
             let _ = writeln!(
-                body,
+                answer.body,
                 "  read_model_position={position} journal_position={journaled}"
             );
         }
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("instances debug response builds")
+    axum::response::IntoResponse::into_response(answer)
 }
 
 /// Per-node partition leadership/recovery counts. Moved to the shared
@@ -37305,6 +37261,7 @@ async fn async_main() {
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
     let dbg_server = server.clone();
+    let named_dbg = server.clone();
     // Captured for the Prometheus `/metrics` route (gated on obs_config.metrics),
     // computed on scrape from live engine + Raft state.
     let metrics_server = server.clone();
@@ -37429,8 +37386,11 @@ async fn async_main() {
         "/debug/raft",
         axum::routing::get(move || {
             let reg = raft_reg_dbg.clone();
-            let held = raft_held_dbg.held_lineage_debug();
-            async move { raft_debug::raft_debug_body(&reg, &held) }
+            let srv = raft_held_dbg.clone();
+            async move {
+                let held = srv.held_lineage_debug();
+                raft_debug::raft_debug_body(&reg, |p| srv.lineage_epoch(p), &held)
+            }
         }),
     )
     .route(
@@ -37446,6 +37406,12 @@ async fn async_main() {
         axum::routing::get(move || {
             let srv = dbg_server.clone();
             async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/instances/{keys}",
+        axum::routing::get(move |keys: axum::extract::Path<String>| {
+            instances_debug::named_route(named_dbg.clone(), keys)
         }),
     )
     .route(
