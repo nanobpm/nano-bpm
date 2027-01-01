@@ -100,31 +100,70 @@ impl ChainDigest {
         I: IntoIterator<Item = &'a Event>,
         I::IntoIter: ExactSizeIterator,
     {
-        let events = events.into_iter();
+        self.sized_fold(index, start_dispatch_rr, events).0
+    }
+
+    /// [`fold`](Self::fold), plus the serialized size of `events` in bytes.
+    fn sized_fold<'a, I>(&self, index: u64, start_dispatch_rr: u64, events: I) -> (Self, u64)
+    where
+        I: IntoIterator<Item = &'a Event>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        self.fold_with(
+            index,
+            start_dispatch_rr,
+            events.into_iter(),
+            |sink, event| {
+                // Streams the canonical (slice 3) JSON straight into the hasher:
+                // no intermediate buffer. Serializing an in-memory `Event` into an
+                // infallible sink cannot fail; a hypothetical error still folds a
+                // distinct marker so it can never silently alias another encoding.
+                if serde_json::to_writer(&mut *sink, event).is_err() {
+                    sink.0.update(b"\xffunencodable");
+                }
+            },
+        )
+    }
+
+    /// [`fold`](Self::fold) over records that are already serialized: the
+    /// chain a build with another stored form of the same events recorded.
+    #[cfg(test)]
+    pub(crate) fn fold_lines(&self, index: u64, start_dispatch_rr: u64, lines: &[String]) -> Self {
+        self.fold_with(index, start_dispatch_rr, lines.iter(), |sink, line| {
+            sink.0.update(line.as_bytes());
+        })
+        .0
+    }
+
+    /// The one definition of the chain hash; `write` hashes a record's JSON.
+    /// Also returns how many bytes `write` wrote through the sink.
+    fn fold_with<R>(
+        &self,
+        index: u64,
+        start_dispatch_rr: u64,
+        records: impl ExactSizeIterator<Item = R>,
+        write: impl Fn(&mut HashSink<'_>, R),
+    ) -> (Self, u64) {
         let mut hasher = Sha256::new();
         hasher.update(DOMAIN_V1);
         hasher.update(self.hash);
         hasher.update(index.to_le_bytes());
         hasher.update(start_dispatch_rr.to_le_bytes());
-        hasher.update((events.len() as u64).to_le_bytes());
-        let mut sink = HashSink(&mut hasher);
-        for event in events {
-            // Streams the canonical (slice 3) JSON straight into the hasher:
-            // no intermediate buffer. Compact JSON never contains a raw '\n',
-            // so the newline terminator is an unambiguous record separator.
-            // Serializing an in-memory `Event` into an infallible sink cannot
-            // fail; a hypothetical error still folds a distinct marker so it
-            // can never silently alias another encoding.
-            if serde_json::to_writer(&mut sink, event).is_err() {
-                sink.0.update(b"\xffunencodable");
-            }
+        hasher.update((records.len() as u64).to_le_bytes());
+        let mut sink = HashSink(&mut hasher, 0);
+        for record in records {
+            write(&mut sink, record);
+            // Compact JSON never contains a raw '\n', so the terminator is an
+            // unambiguous record separator.
             sink.0.update(b"\n");
         }
-        Self {
+        let bytes = sink.1;
+        let chain = Self {
             version: self.version,
             base: self.base,
             hash: hasher.finalize().into(),
-        }
+        };
+        (chain, bytes)
     }
 
     /// The hex form of [`hash`](Self::hash) (operator-facing logs).
@@ -187,6 +226,22 @@ pub fn entry_digest_of(raft_state: &str) -> Option<EntryDigest> {
     try_entry_digest_of(raft_state).ok().flatten()
 }
 
+/// The index of the last entry that reached the journal, for an applied record
+/// `(index, raft_state)`. A blank entry never does, so a snapshot can cover
+/// more than that: the record of an adopted one names the entry in
+/// `journaled_index`. Without it `index` itself is the entry, which is also
+/// the safe reading of a record that does not say (#4603).
+pub fn journaled_index(index: u64, raft_state: &str) -> u64 {
+    #[derive(Deserialize)]
+    struct Record {
+        journaled_index: Option<u64>,
+    }
+    serde_json::from_str::<Record>(raft_state)
+        .ok()
+        .and_then(|r| r.journaled_index)
+        .map_or(index, |journaled| journaled.min(index))
+}
+
 /// The chain value a replica continues from after its last applied record.
 /// `None` when that record predates the digest (or there is none), in which
 /// case the next folded entry re-bases the chain.
@@ -207,15 +262,30 @@ pub fn next_entry_digest(
     start_dispatch_rr: u64,
     events: &[Event],
 ) -> EntryDigest {
+    sized_entry_digest(prev_raft_state, index, start_dispatch_rr, events, false).0
+}
+
+/// The digest of entry `index`, a cutover entry or not, plus the serialized
+/// size of its `events` in bytes.
+pub(crate) fn sized_entry_digest(
+    prev_raft_state: Option<&str>,
+    index: u64,
+    start_dispatch_rr: u64,
+    events: &[Event],
+    cutover: bool,
+) -> (EntryDigest, u64) {
     let prev = prev_raft_state
+        .filter(|_| !cutover)
         .and_then(chain_of_raft_state)
         .filter(|c| c.version == CHAIN_VERSION)
         .unwrap_or_else(|| ChainDigest::genesis(index));
-    EntryDigest {
-        chain: prev.fold(index, start_dispatch_rr, events),
+    let (chain, bytes) = prev.sized_fold(index, start_dispatch_rr, events);
+    let digest = EntryDigest {
+        chain,
         events: events.len() as u64,
-        cutover: false,
-    }
+        cutover,
+    };
+    (digest, bytes)
 }
 
 /// The chain digest of a replicated **cutover** entry (#1692): entry `index`
@@ -225,11 +295,7 @@ pub fn next_entry_digest(
 /// resumes for replicas whose chains started at different indices (a rolling
 /// upgrade of in-place replicas) without forcing a snapshot resync.
 pub fn cutover_entry_digest(index: u64, start_dispatch_rr: u64, events: &[Event]) -> EntryDigest {
-    EntryDigest {
-        chain: ChainDigest::genesis(index).fold(index, start_dispatch_rr, events),
-        events: events.len() as u64,
-        cutover: true,
-    }
+    sized_entry_digest(None, index, start_dispatch_rr, events, true).0
 }
 
 /// A journal whose recorded chain digests do not re-derive (#1664): either the
@@ -303,6 +369,7 @@ pub fn verify_journal_chain(
             index,
             raft_state,
             start_dispatch_rr,
+            ..
         } = event
         else {
             continue;
@@ -389,12 +456,14 @@ pub fn verify_journal_chain(
     Ok((verified, prev))
 }
 
-/// An infallible `io::Write` adapter feeding a SHA-256 hasher.
-struct HashSink<'a>(&'a mut Sha256);
+/// An infallible `io::Write` adapter feeding a SHA-256 hasher: the hasher, and
+/// how many bytes were written to it through this adapter.
+struct HashSink<'a>(&'a mut Sha256, u64);
 
 impl std::io::Write for HashSink<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.update(buf);
+        self.1 += buf.len() as u64;
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -459,6 +528,17 @@ mod tests {
             index,
             raft_state: state.to_string(),
             start_dispatch_rr: rr(index),
+            at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn an_applied_record_names_its_last_journaled_entry() {
+        assert_eq!(journaled_index(11, r#"{"journaled_index":10}"#), 10);
+        assert_eq!(journaled_index(11, r#"{"journaled_index":12}"#), 11);
+        // A record that does not say, or says it unreadably, is that entry.
+        for state in ["", "opaque", "{}", r#"{"journaled_index":"x"}"#] {
+            assert_eq!(journaled_index(11, state), 11, "{state}");
         }
     }
 
@@ -581,6 +661,7 @@ mod tests {
             index: 2,
             raft_state: malformed(&"z".repeat(64)),
             start_dispatch_rr: rr(2),
+            at_ms: 0,
         };
         let err = verify_journal_chain(None, &j, Coverage::Complete).unwrap_err();
         assert_eq!(err.index, 2);
@@ -622,6 +703,7 @@ mod tests {
                 raft_state: r#"{"log_id":3,"digest":{"v":1,"base":3,"hash":"89f55a23e7edcde77955e5cd0824e48c3c6ada2e9c9b90e9b60ca5adabd9d06b","events":2}}"#
                     .into(),
                 start_dispatch_rr: 7,
+                at_ms: 0,
             },
         ];
         assert_eq!(

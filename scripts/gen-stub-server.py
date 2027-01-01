@@ -279,6 +279,17 @@ use crate::ServerImpl;
 """
 
 
+def observed_search(name: str, body: str) -> str:
+    """Wraps every hand-written search route in `search::observe_route`, which
+    logs a slow one with its wait time apart from its query time (#4392). Done
+    here so a new search route cannot be left out."""
+    if not name.startswith("search_") or not body.startswith("self.") or not body.endswith(".await"):
+        return body
+    head, *rest = name.split("_")
+    route = head + "".join(w.capitalize() for w in rest)
+    return f'crate::search::observe_route("{route}", {body.removesuffix(".await")}).await'
+
+
 def render_trait_impl(module: str, source: str) -> str | None:
     trait_match = TRAIT_RE.search(source)
     if not trait_match:
@@ -292,6 +303,7 @@ def render_trait_impl(module: str, source: str) -> str | None:
         params = m.group("params").rstrip()
         resp = m.group("resp")
         body = OVERRIDES.get((module, name)) or identity_override(module, name, params) or "Err(())"
+        body = observed_search(name, body)
         methods.append(
             f"    async fn {name}({params}\n"
             f"    ) -> Result<apis::{module}::{resp}, ()> {{\n"

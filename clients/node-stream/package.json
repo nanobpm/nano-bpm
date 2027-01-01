@@ -28,7 +28,7 @@
     "node": ">=18"
   },
   "dependencies": {
-    "ws": "^8.23.3"
+    "ws": "^8.23.4"
   },
   "peerDependencies": {
     "@camunda8/orchestration-cluster-api": ">=10.0.0-alpha.0"
@@ -42,7 +42,7 @@
     "@types/node": "^18.19.130",
     "@types/ws": "^8.18.2",
     "tsup": "^9.0.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "keywords": [

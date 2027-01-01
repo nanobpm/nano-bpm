@@ -44,6 +44,25 @@ const AUDIT_COLS: &str = "key, operation_type, entity_type, category, result, ac
      decision_definition_id, decision_evaluation_key, deployment_key, resource_key, \
      entity_description";
 
+/// The audit entries of the shard-local `keys` on `conn`, in `keys` order; a
+/// key without an entry is skipped (#4311). Phase 2 of a query-layer read of
+/// [`crate::query::resources::remaining::AUDIT_LOGS`].
+pub fn fetch_audit_logs(
+    conn: &rusqlite::Connection,
+    keys: &[i64],
+) -> rusqlite::Result<Vec<AuditLogRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {AUDIT_COLS} FROM audit_logs WHERE key = ?1"
+    ))?;
+    let mut out = Vec::with_capacity(keys.len());
+    for &k in keys {
+        if let Some(row) = stmt.query_row([k], map_audit).optional()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 fn opt_key(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<Key>> {
     Ok(r.get::<_, Option<i64>>(i)?.map(|k| k as Key))
 }
@@ -102,7 +121,8 @@ fn k(key: Option<Key>) -> Option<i64> {
     key.map(|k| k as i64)
 }
 
-/// Inserts a whole entry (`remaining` records still to merge).
+/// Inserts a whole entry (`remaining` records still to merge). Returns whether
+/// it is new: a record projected again keeps its entry.
 #[allow(clippy::too_many_arguments)]
 fn insert_entry(
     conn: &rusqlite::Connection,
@@ -113,9 +133,9 @@ fn insert_entry(
     now_ms: u64,
     facts: &AuditFacts,
     remaining: u64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let (actor_type, actor_id) = actor_of(caller);
-    conn.cexecute(
+    let inserted = conn.cexecute(
         "INSERT OR IGNORE INTO audit_logs (key, operation_type, entity_type, category, result, \
          actor_type, actor_id, tenant_id, timestamp_ms, process_instance_key, \
          element_instance_key, process_definition_key, process_definition_id, job_key, \
@@ -152,25 +172,23 @@ fn insert_entry(
             remaining as i64,
         ],
     )?;
-    Ok(())
+    Ok(inserted > 0)
 }
 
-/// Drops the oldest entries beyond `cap` ([`AUDIT_LOG_MAX_ROWS`]).
-fn enforce_cap(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
-    conn.cexecute(
-        "DELETE FROM audit_logs WHERE timestamp_ms < (SELECT timestamp_ms FROM audit_logs \
-         ORDER BY timestamp_ms DESC, key DESC LIMIT 1 OFFSET ?1) \
-         OR (timestamp_ms = (SELECT timestamp_ms FROM audit_logs \
-         ORDER BY timestamp_ms DESC, key DESC LIMIT 1 OFFSET ?1) \
-         AND key <= (SELECT key FROM audit_logs \
-         ORDER BY timestamp_ms DESC, key DESC LIMIT 1 OFFSET ?1))",
-        params![cap],
-    )?;
-    Ok(())
-}
-
-/// How often (in opened entries) the cap is enforced: amortises its cost.
+/// How often (in recorded entries, for journaled ones on average) a cap is
+/// enforced: amortises its cost.
 const CAP_EVERY: i64 = 256;
+
+/// `meta` key: how many journaled entries this store recorded. Only
+/// differences of it are used, so where a store started to count is irrelevant.
+const JOURNALED_KEY: &str = "audit_journaled";
+/// `meta` key: the count of older releases, which included rejected commands.
+const LEGACY_COUNT_KEY: &str = "audit_inserts";
+/// The `meta` key prefix of the marks [`cap_journaled`] leaves, followed by
+/// the position; the value is the [`JOURNALED_KEY`] count there.
+const MARK_PREFIX: &str = "audit_mark_";
+/// Selects the marks; `` ` `` is the character after `_`.
+const IS_MARK: &str = "k >= 'audit_mark_' AND k < 'audit_mark`'";
 
 /// Increments the persisted, monotonic `meta` counter `name` and returns its
 /// new value (1 on first use).
@@ -183,12 +201,116 @@ fn bump_counter(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<i64
     )
 }
 
-/// Records one inserted entry and enforces `cap` every [`CAP_EVERY`]
-/// insertions. Driven by an insertion count, not the journal position, so
-/// the cap fires whatever positions the audited commands land on.
-fn note_insert(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
-    if bump_counter(conn, "audit_inserts")? % CAP_EVERY == 0 {
-        enforce_cap(conn, cap)?;
+/// Whether the entry at `position` gets a mark: one in [`CAP_EVERY`] does,
+/// chosen by the position alone (the SplitMix64 finalizer), so that every node
+/// marks the same entries wherever it started to count. Two nodes may run
+/// different releases, so this function must not change.
+fn is_marked(position: u64) -> bool {
+    let mut z = position;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)).is_multiple_of(CAP_EVERY as u64)
+}
+
+fn set_mark(conn: &rusqlite::Connection, position: u64, count: i64) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+        params![format!("{MARK_PREFIX}{position}"), count],
+    )?;
+    Ok(())
+}
+
+/// Counts and marks the journaled entries below `before` that a store from an
+/// older release already has, as a replay of the journal would have. Does
+/// nothing in a store that counts them already. What such a store no longer
+/// has it cannot count, so until it has recorded [`AUDIT_LOG_MAX_ROWS`] more
+/// entries it may keep more of the old ones than a replay.
+pub(super) fn adopt_journaled(conn: &rusqlite::Connection, before: u64) -> rusqlite::Result<()> {
+    let adopted: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE k = ?1) \
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE k = ?2)",
+        )?
+        .query_row(params![JOURNALED_KEY, LEGACY_COUNT_KEY], |r| r.get(0))?;
+    if adopted {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("DELETE FROM meta WHERE k = ?1 OR ({IS_MARK})"),
+        params![LEGACY_COUNT_KEY],
+    )?;
+    let before = before.min(AUDIT_FAIL_KEY_BASE) as i64;
+    let mut count = 0;
+    let mut stmt = conn.prepare("SELECT key FROM audit_logs WHERE key < ?1 ORDER BY key")?;
+    let mut rows = stmt.query(params![before])?;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        let position = row.get::<_, i64>(0)? as u64;
+        if is_marked(position) {
+            set_mark(conn, position, count)?;
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+        params![JOURNALED_KEY, count],
+    )?;
+    Ok(())
+}
+
+/// [`adopt_journaled`] for the whole store, when it is opened: before a base
+/// copy of it is taken, and before retention removes more of its entries.
+pub(super) fn adopt_journaled_at_open(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    adopt_journaled(&tx, AUDIT_FAIL_KEY_BASE)?;
+    tx.commit()
+}
+
+/// Counts the journaled entry just inserted at `position`, and at every marked
+/// one ([`is_marked`]) drops the entries up to the latest mark that has at
+/// least `cap` entries after it.
+///
+/// What it drops follows from the journal alone, so a standby that follows the
+/// journal, or a store rebuilt from it, drops the same entries at the same
+/// position (#4542). It must therefore not depend on the rows present: only the
+/// serving node has the `FAIL` entries of rejected commands, and retention
+/// removes entries on that node only. Nor may it depend on where a store
+/// started to count, so the marks are chosen by position and only the
+/// difference between two counts is used.
+fn cap_journaled(conn: &rusqlite::Connection, position: u64, cap: i64) -> rusqlite::Result<()> {
+    // Not the entry just inserted, which is counted below.
+    adopt_journaled(conn, position)?;
+    let n = bump_counter(conn, JOURNALED_KEY)?;
+    if !is_marked(position) {
+        return Ok(());
+    }
+    set_mark(conn, position, n)?;
+    let old: Option<i64> = conn.query_row(
+        &format!(
+            "SELECT MAX(CAST(substr(k, {}) AS INTEGER)) FROM meta WHERE {IS_MARK} AND v <= ?1",
+            MARK_PREFIX.len() + 1
+        ),
+        params![n - cap],
+        |r| r.get(0),
+    )?;
+    if let Some(old) = old {
+        conn.cexecute("DELETE FROM audit_logs WHERE key <= ?1", params![old])?;
+        conn.cexecute(
+            &format!("DELETE FROM meta WHERE {IS_MARK} AND v <= ?1"),
+            params![n - cap],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every [`CAP_EVERY`] rejections, drops the entries of those older than the
+/// last `cap`; `seq` counts them. Never touches a journaled entry.
+fn cap_rejected(conn: &rusqlite::Connection, seq: i64, cap: i64) -> rusqlite::Result<()> {
+    if seq % CAP_EVERY == 0 {
+        let base = AUDIT_FAIL_KEY_BASE as i64;
+        conn.cexecute(
+            "DELETE FROM audit_logs WHERE key >= ?1 AND key < ?2",
+            params![base, base.saturating_add(seq.saturating_sub(cap))],
+        )?;
     }
     Ok(())
 }
@@ -426,7 +548,9 @@ pub(super) fn backfill_all_fail_entries_from(
 /// audit entries are facts no engine snapshot carries, so a rebuild that is
 /// not followed by a full journal replay (`keep_success`) keeps every entry,
 /// and any rebuild keeps the `FAIL` entries, which no journal records. The
-/// insert / FAIL-key counters ride along so a FAIL key is never reused.
+/// FAIL-key counter always rides along so a FAIL key is never reused. The
+/// journaled-entry counter and the cap marks ride along only with their
+/// entries (`keep_success`): a full replay counts and marks them itself.
 /// Copied into a TEMP table, which the user-table drop does not touch.
 pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -441,10 +565,16 @@ pub(super) fn stash_audit(conn: &rusqlite::Connection, keep_success: bool) -> ru
             params![AUDIT_FAIL_KEY_BASE as i64]
         },
     )?;
-    conn.execute_batch(
+    // An old mark would make a replay drop entries too early.
+    let journaled = if keep_success {
+        format!(" OR k IN ('{JOURNALED_KEY}', '{LEGACY_COUNT_KEY}') OR ({IS_MARK})")
+    } else {
+        String::new()
+    };
+    conn.execute_batch(&format!(
         "CREATE TEMP TABLE audit_meta_keep AS SELECT k, v FROM main.meta \
-         WHERE k IN ('audit_inserts', 'audit_fail_seq')",
-    )?;
+         WHERE k = 'audit_fail_seq'{journaled}"
+    ))?;
     Ok(())
 }
 
@@ -546,7 +676,7 @@ pub(super) fn project_audit(
         if let Some(d) = audit_descriptor(command)
             && *records > 0
         {
-            insert_entry(
+            let inserted = insert_entry(
                 tx,
                 position,
                 d,
@@ -556,7 +686,9 @@ pub(super) fn project_audit(
                 &AuditFacts::default(),
                 *records,
             )?;
-            note_insert(tx, AUDIT_LOG_MAX_ROWS)?;
+            if inserted {
+                cap_journaled(tx, position, AUDIT_LOG_MAX_ROWS)?;
+            }
         }
         return Ok(());
     }
@@ -746,6 +878,11 @@ impl ReadStore {
                 facts.process_definition_id = Some(id);
             }
         }
+        if self.is_split()
+            && let Err(e) = self.fill_from_history(&mut facts)
+        {
+            tracing::warn!(error = %e, "a rejected command's owner could not be read");
+        }
         // Same lock order as `export`: the shard write lock serialises this
         // write against the pruner's separate connection.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -760,7 +897,7 @@ impl ReadStore {
                 Some(a) if a.exists() => super::attach_archive(&conn, a).is_ok(),
                 _ => false,
             };
-        let res = (|| -> rusqlite::Result<()> {
+        let res = (|| -> rusqlite::Result<i64> {
             // A persisted counter that only goes up: a FAIL key is never
             // reused, even after the cap or a history deletion drops every
             // FAIL row.
@@ -784,17 +921,79 @@ impl ReadStore {
             if archived {
                 enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
             }
-            note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
-            Ok(())
+            Ok(seq)
         })();
         if archived {
-            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            super::detach_archive(&conn);
         }
+        // #4467 review: after the detach, so this last main-store write runs
+        // with the configured auto-checkpoint threshold restored.
+        let res = res.and_then(|seq| cap_rejected(&conn, seq, AUDIT_LOG_MAX_ROWS));
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
             return false;
         }
         true
+    }
+
+    /// What [`enrich_from_owner_rows`] and [`enrich_from_process_instance`] fill
+    /// in, by the same rules, from an owner that may have moved to the history
+    /// of a split store (ADR 0075).
+    fn fill_from_history(&self, facts: &mut AuditFacts) -> rusqlite::Result<()> {
+        use rusqlite::OptionalExtension;
+        let conn = self.read_conn();
+        let key = |v: Option<i64>| v.map(|k| k as Key);
+        for (table, owner) in [
+            ("user_tasks", facts.user_task_key),
+            ("jobs", facts.job_key),
+            ("jobs_cold", facts.job_key),
+            ("process_instances", None),
+        ] {
+            let instance = table == "process_instances";
+            let Some(owner) = (if instance {
+                facts.process_instance_key
+            } else {
+                owner
+            }) else {
+                continue;
+            };
+            let (own, element) = if instance {
+                ("key", "NULL")
+            } else {
+                ("instance_key", "element_instance_key")
+            };
+            let row = conn
+                .prepare_cached(&format!(
+                    "SELECT {own}, {element}, CAST(process_definition_key AS INTEGER), \
+                     process_definition_id FROM {table} WHERE key = ?1"
+                ))?
+                .query_row([owner as i64], |r| {
+                    Ok((
+                        key(r.get(0)?),
+                        key(r.get(1)?),
+                        key(r.get(2)?),
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .optional()?;
+            let Some((instance_key, element_key, definition_key, definition_id)) = row else {
+                continue;
+            };
+            if facts.process_instance_key.is_some() && facts.process_instance_key != instance_key {
+                continue;
+            }
+            facts.process_instance_key = instance_key;
+            facts.element_instance_key = facts.element_instance_key.or(element_key);
+            if facts.process_definition_key.is_none()
+                || facts.process_definition_key == definition_key
+            {
+                facts.process_definition_key = definition_key;
+                if facts.process_definition_id.is_none() {
+                    facts.process_definition_id = definition_id;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every audit-log entry in this shard.
@@ -814,8 +1013,37 @@ impl ReadStore {
             .next()
     }
 
+    /// The audit entries of `keys` (shard-local), in no particular order; a
+    /// key without an entry is skipped. The query layer's fetch phase
+    /// (#4138): only the page's rows are read.
+    pub fn audit_logs_by_keys(&self, keys: &[u64]) -> Vec<AuditLogRow> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // The WAL read pool on a file-backed store: the fetch never waits
+        // behind (or blocks) an export holding the writer connection.
+        self.with_read_conn(|conn| {
+            let mut out = Vec::with_capacity(keys.len());
+            // Chunked under SQLite's bound-parameter limit.
+            for chunk in keys.chunks(500) {
+                let marks = vec!["?"; chunk.len()].join(", ");
+                let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs WHERE key IN ({marks})");
+                let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                        map_audit,
+                    )
+                    .or_corrupt("query audit_logs");
+                out.extend(rows.map(|r| r.or_corrupt("decode row")));
+            }
+            Ok(out)
+        })
+        .or_corrupt("read audit_logs")
+    }
+
     fn query_audit(&self, filter: &str, arg: Option<i64>) -> Vec<AuditLogRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.read_or_scan_conn(arg.is_some());
         let sql = format!("SELECT {AUDIT_COLS} FROM audit_logs {filter}");
         let mut stmt = conn.prepare(&sql).or_corrupt("prepare audit_logs");
         let rows = match arg {
@@ -1573,6 +1801,7 @@ mod tests {
                         ids = Some((job_key, element_instance_key));
                         if task_listener {
                             Event::TaskListenerJobCreated {
+                                priority: 0,
                                 job_key,
                                 instance_key,
                                 element_instance_key,
@@ -1586,6 +1815,7 @@ mod tests {
                             }
                         } else {
                             Event::ExecutionListenerJobCreated {
+                                priority: 0,
                                 job_key,
                                 instance_key,
                                 element_instance_key,
@@ -1740,9 +1970,32 @@ mod tests {
         }
     }
 
+    fn set_meta(conn: &rusqlite::Connection, k: &str, v: i64) {
+        conn.execute("INSERT OR REPLACE INTO meta VALUES (?1, ?2)", (k, v))
+            .unwrap();
+    }
+
+    fn journaled(conn: &rusqlite::Connection, position: u64, cap: i64) {
+        let d = super::audit_descriptor("create_instance").unwrap();
+        let (caller, facts) = (CallerClaims::user("u"), super::AuditFacts::default());
+        assert!(super::insert_entry(conn, position, d, "SUCCESS", &caller, 1, &facts, 0).unwrap());
+        super::cap_journaled(conn, position, cap).unwrap();
+    }
+
+    fn keys(conn: &rusqlite::Connection) -> std::collections::BTreeSet<i64> {
+        let mut stmt = conn.prepare("SELECT key FROM audit_logs").unwrap();
+        let keys = stmt.query_map([], |r| r.get(0)).unwrap();
+        keys.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
     #[test]
-    fn the_cap_drops_the_oldest_entries() {
+    fn the_cap_drops_the_oldest_rejections_only() {
         let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            journaled(&conn, 7, 512);
+            set_meta(&conn, "audit_fail_seq", super::CAP_EVERY - 5);
+        }
         for t in 0..5 {
             store.record_audit_rejection(
                 &Command::cancel_instance(1),
@@ -1752,11 +2005,176 @@ mod tests {
             );
         }
         let conn = store.conn.lock().unwrap();
-        super::enforce_cap(&conn, 2).unwrap();
-        drop(conn);
-        let mut times: Vec<u64> = store.audit_logs().iter().map(|r| r.timestamp_ms).collect();
-        times.sort_unstable();
-        assert_eq!(times, vec![3, 4]);
+        super::cap_rejected(&conn, super::CAP_EVERY - 1, 2).unwrap();
+        assert_eq!(keys(&conn).len(), 6, "only every CAP_EVERY rejections");
+        super::cap_rejected(&conn, super::CAP_EVERY, 2).unwrap();
+        let last = super::AUDIT_FAIL_KEY_BASE as i64 + super::CAP_EVERY - 1;
+        assert_eq!(keys(&conn), [7, last - 1, last].into());
+    }
+
+    /// Which journaled entries the cap drops depends on the journal only, not
+    /// on what else a node removed or recorded (#4542).
+    #[test]
+    fn the_cap_drops_the_same_journaled_entries_on_every_node() {
+        const CAP: i64 = 512;
+        let (a, b) = (
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        );
+        let (ca, cb) = (a.conn.lock().unwrap(), b.conn.lock().unwrap());
+        // Marks are CAP_EVERY entries apart on average only.
+        const SLACK: i64 = 8 * super::CAP_EVERY;
+        for n in 1..=6_000 {
+            let position = n * 3 + 1;
+            journaled(&ca, position, CAP);
+            journaled(&cb, position, CAP);
+            // Retention removes entries on one node.
+            if n % 5 == 0 {
+                ca.execute("DELETE FROM audit_logs WHERE key = ?1", [position as i64])
+                    .unwrap();
+            }
+            let mut expected = keys(&cb);
+            assert!(expected.len() as i64 >= CAP.min(n as i64));
+            assert!((expected.len() as i64) < CAP + SLACK);
+            expected.retain(|k| (k - 1) / 3 % 5 != 0);
+            assert_eq!(keys(&ca), expected, "after {n} entries");
+        }
+        let marks: i64 = ca
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE k LIKE 'audit_mark_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(keys(&cb).len() < 6_000, "the cap was passed");
+        assert!(
+            marks < (CAP + SLACK) / super::CAP_EVERY,
+            "used marks are removed"
+        );
+    }
+
+    /// A reseed keeps the marks with the entries. A replay projects the
+    /// entries again, so an old mark would drop them too early.
+    #[test]
+    fn a_rebuild_keeps_the_marks_only_with_their_entries() {
+        for keep in [true, false] {
+            let store = ReadStore::open(None).unwrap();
+            let conn = store.conn.lock().unwrap();
+            set_meta(&conn, "audit_mark_256", 9);
+            super::stash_audit(&conn, keep).unwrap();
+            conn.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
+                .unwrap();
+            super::restore_audit(&conn).unwrap();
+            let mark: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'audit_mark_256')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(mark, keep);
+        }
+    }
+
+    /// A replay counts the journaled entries from zero, so the cap drops the
+    /// same entries as on a node that never rebuilt (#4542). A reseed projects
+    /// nothing again, so it keeps the count.
+    #[test]
+    fn a_replay_after_a_rebuild_drops_the_same_entries_as_no_rebuild() {
+        const CAP: i64 = 512;
+        const BEFORE: u64 = 300;
+        for keep in [true, false] {
+            let (rebuilt, fresh) = (
+                ReadStore::open(None).unwrap(),
+                ReadStore::open(None).unwrap(),
+            );
+            let (cr, cf) = (rebuilt.conn.lock().unwrap(), fresh.conn.lock().unwrap());
+            for position in 1..=BEFORE {
+                journaled(&cr, position, CAP);
+                journaled(&cf, position, CAP);
+            }
+            set_meta(&cr, "audit_fail_seq", 7);
+            super::stash_audit(&cr, keep).unwrap();
+            cr.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
+                .unwrap();
+            super::restore_audit(&cr).unwrap();
+            assert_eq!(super::bump_counter(&cr, "audit_fail_seq").unwrap(), 8);
+            if !keep {
+                for position in 1..=BEFORE {
+                    journaled(&cr, position, CAP);
+                }
+            }
+            for position in BEFORE + 1..=4_000 {
+                journaled(&cr, position, CAP);
+                journaled(&cf, position, CAP);
+                assert_eq!(keys(&cr), keys(&cf), "keep {keep}, at {position}");
+            }
+            assert!(keys(&cf).len() < 4_000, "the cap was passed");
+        }
+    }
+
+    /// A store from an older release, whose count included rejections, drops
+    /// the same journaled entries as a replay of the same journal (#4542
+    /// review), also when it is rebuilt around its entries first.
+    #[test]
+    fn an_upgraded_store_drops_the_same_entries_as_a_replay() {
+        const CAP: i64 = 512;
+        for reseeded in [false, true] {
+            let (upgraded, replayed) = (
+                ReadStore::open(None).unwrap(),
+                ReadStore::open(None).unwrap(),
+            );
+            let (cu, cr) = (upgraded.conn.lock().unwrap(), replayed.conn.lock().unwrap());
+            for position in 1..=300 {
+                journaled(&cu, position, CAP);
+                journaled(&cr, position, CAP);
+            }
+            // What the older release left: one count, 100 rejections in it.
+            cu.execute("DELETE FROM meta WHERE k LIKE 'audit_%'", [])
+                .unwrap();
+            set_meta(&cu, "audit_inserts", 400);
+            if reseeded {
+                super::stash_audit(&cu, true).unwrap();
+                cu.execute_batch("DELETE FROM meta; DELETE FROM audit_logs;")
+                    .unwrap();
+                super::restore_audit(&cu).unwrap();
+            }
+            for position in 301..=4_000 {
+                journaled(&cu, position, CAP);
+                journaled(&cr, position, CAP);
+                assert_eq!(keys(&cu), keys(&cr), "at {position}");
+            }
+            assert!(keys(&cr).len() < 4_000, "the cap was passed");
+        }
+    }
+
+    /// An older release may have dropped entries that a replay still has. The
+    /// two agree once enough entries were recorded after the upgrade.
+    #[test]
+    fn an_upgraded_store_with_gaps_converges_to_a_replay() {
+        const CAP: i64 = 512;
+        let (upgraded, replayed) = (
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        );
+        let (cu, cr) = (upgraded.conn.lock().unwrap(), replayed.conn.lock().unwrap());
+        for position in 1..=1_000 {
+            if position > 700 {
+                journaled(&cu, position, CAP);
+            }
+            journaled(&cr, position, CAP);
+        }
+        cu.execute("DELETE FROM meta WHERE k LIKE 'audit_%'", [])
+            .unwrap();
+        set_meta(&cu, "audit_inserts", 1_234);
+        super::adopt_journaled_at_open(&cu).unwrap();
+        for position in 1_001..=6_000 {
+            journaled(&cu, position, CAP);
+            journaled(&cr, position, CAP);
+            if position > 4_000 {
+                assert_eq!(keys(&cu), keys(&cr), "at {position}");
+            }
+        }
     }
 
     #[test]
@@ -1773,27 +2191,6 @@ mod tests {
             .unwrap();
         assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), None, 2));
         assert!(store.audit_logs()[0].key > first);
-    }
-
-    #[test]
-    fn the_cap_fires_by_insert_count_not_position() {
-        let store = ReadStore::open(None).unwrap();
-        // Five entries; their keys are not multiples of CAP_EVERY.
-        for t in 0..5 {
-            store.record_audit_rejection(
-                &Command::cancel_instance(1),
-                &CallerClaims::user("u"),
-                None,
-                t,
-            );
-        }
-        assert_eq!(store.audit_logs().len(), 5);
-        let conn = store.conn.lock().unwrap();
-        for _ in 5..super::CAP_EVERY {
-            super::note_insert(&conn, 2).unwrap();
-        }
-        drop(conn);
-        assert_eq!(store.audit_logs().len(), 2);
     }
 
     /// A UNIQUE table whose two rules both match `"xx"`: evaluating it with

@@ -42,14 +42,14 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_observer_learner_reconcile",
     "ServerImpl::spawn_promoted_observer_fence",
     "ServerImpl::spawn_observer_reconcile_loop",
-    "ServerImpl::spawn_observer_definition_mirror",
+    "ServerImpl::spawn_definition_mirror",
     "ServerImpl::spawn_pressure_gossip",
     "ServerImpl::spawn_background_reconcilers",
     "ServerImpl::spawn_background_reconcilers_with",
     "ServerImpl::spawn_release_retry_loop",
     "ServerImpl::signal_jobs_available_in",
     "spawn_storage_usage_sampler",
-    "main",
+    "async_main",
     // A test inside a nested `#[cfg(test)]` module the scan does not skip.
     "second_pending_request_is_refused_not_parked",
 ];
@@ -65,6 +65,7 @@ fn request_owned_tasks_spawn_through_the_caller_scope() {
         for (_, src) in crate::search::FAMILY_SOURCES
             .iter()
             .chain(crate::rest::AREA_SOURCES)
+            .chain(&[("signal_broadcast.rs", include_str!("signal_broadcast.rs"))])
         {
             offenders.extend(offending_sites(src, is_bare_spawn, ALLOWED));
         }

@@ -207,6 +207,20 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// The read-model projection backing every list/detail view.
     fn store(&self) -> &Arc<ReadModel>;
 
+    /// The store whose progress tells the live feed that data changed. It can
+    /// cover more partitions than [`store`](Self::store), and never answers a
+    /// read.
+    fn change_signal(&self) -> &Arc<ReadModel> {
+        self.store()
+    }
+
+    /// The partitions whose archived history this node can read, when they are
+    /// fewer than those of [`store`](Self::store). An archive never claims to
+    /// be complete for any other partition.
+    fn archive_partitions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        None
+    }
+
     /// The in-memory instance-trace store (studio "Traces" tab).
     fn trace_store(&self) -> &trace::TraceStore;
 
@@ -221,6 +235,10 @@ pub trait ConsoleServer: Send + Sync + 'static {
 
     /// Whether Raft replication is enabled on this node.
     fn raft_enabled(&self) -> bool;
+
+    /// This node's live active-instance backlog, the count its `/metrics`
+    /// reports as `nanobpm_active_backlog`.
+    fn active_backlog(&self) -> i64;
 
     /// Per-node recovery counters for the topology dashboard.
     fn recovery_counts(&self) -> RecoveryCounts;
@@ -2566,7 +2584,7 @@ pub fn build_local_metrics(server: &dyn ConsoleServer) -> MetricsDto {
         exporter_fill_permille: s.exporter_fill_permille,
         sla_mode: server.sla_mode().as_str().to_string(),
         pending_create_queue: s.pending_create_queue,
-        active_backlog: s.active_backlog,
+        active_backlog: server.active_backlog(),
         admission_backlog_limit: s.admission_backlog_limit,
         admission_create_queue_limit: s.admission_create_queue_limit,
         admission_shed_total: s.admission_shed_total,
@@ -3482,6 +3500,88 @@ pub struct InstanceDetailDto {
     /// (parent -> child navigation, #1115). Empty when it has no call activities
     /// (or none have spawned a child yet).
     called_instances: Vec<CalledInstanceDto>,
+    /// What maps a variable's `scope_key` to its element and run (#4583).
+    /// Absent only for an archived record that carries none or whose rows do
+    /// not decode.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    element_instances: Option<ElementInstancesDto>,
+}
+
+/// The instance's element instances, bounded by [`MAX_ELEMENT_INSTANCES`]
+/// (#4583). `total` counts all of them, so a truncated list is never silent.
+#[derive(Serialize)]
+struct ElementInstancesDto {
+    #[serde(rename = "element_instances")]
+    items: Vec<ElementInstanceDto>,
+    #[serde(rename = "element_instances_total")]
+    total: usize,
+}
+
+/// One run of an element: the scope a local variable belongs to.
+#[derive(Serialize)]
+struct ElementInstanceDto {
+    /// Element instance key, the `scope_key` of the run's local variables.
+    key: String,
+    element_id: String,
+    element_name: Option<String>,
+    element_type: String,
+    /// `Active` | `Completed` | `Terminated`.
+    state: String,
+    start_date_ms: u64,
+    /// The enclosing element instance (sub-process, multi-instance body);
+    /// `None` at process level.
+    parent_scope_key: Option<String>,
+}
+
+/// How many element instances without local variables the instance detail
+/// lists. Runs that own variables are always listed: the detail already
+/// carries those variables, and each must resolve to its element.
+const MAX_ELEMENT_INSTANCES: usize = 1000;
+
+/// Bounds an instance's element instances to those owning a variable plus, up
+/// to `max` rows in all, the active ones and then the newest. Listed in start
+/// order, so the runs of one element number stably.
+fn build_element_instances(
+    mut rows: Vec<nano_server_storage::readstore::ElementInstanceRow>,
+    variables: &[VariableDto],
+    max: usize,
+) -> ElementInstancesDto {
+    use nano_server_storage::readstore::ElementInstanceState;
+
+    let total = rows.len();
+    if total > max {
+        let scopes: std::collections::HashSet<&str> =
+            variables.iter().map(|v| v.scope_key.as_str()).collect();
+        let (mut kept, mut rest): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|e| scopes.contains(e.element_instance_key.to_string().as_str()));
+        rest.sort_by_key(|e| {
+            (
+                e.state != ElementInstanceState::Active,
+                std::cmp::Reverse((e.start_date_ms, e.element_instance_key)),
+            )
+        });
+        rest.truncate(max.saturating_sub(kept.len()));
+        kept.append(&mut rest);
+        rows = kept;
+    }
+    rows.sort_by_key(|e| (e.start_date_ms, e.element_instance_key));
+    ElementInstancesDto {
+        items: rows
+            .into_iter()
+            .map(|e| ElementInstanceDto {
+                key: e.element_instance_key.to_string(),
+                parent_scope_key: (e.scope_key != 0 && e.scope_key != e.instance_key)
+                    .then(|| e.scope_key.to_string()),
+                element_id: e.element_id,
+                element_name: e.element_name,
+                element_type: e.element_type,
+                state: format!("{:?}", e.state),
+                start_date_ms: e.start_date_ms,
+            })
+            .collect(),
+        total,
+    }
 }
 
 /// One child process instance spawned by a call activity in this (parent)
@@ -3568,26 +3668,29 @@ pub struct ActiveElementDto {
 /// (`nanobpmn_search::process_instance::process_instance_rows_page`, #2169),
 /// so the console filters with exactly the `searchProcessInstances` algebra and
 /// the pager total always tracks the filtered set.
-pub fn instances(
+pub fn instances<E>(
     page: i64,
     page_size: i64,
     fetch: impl FnOnce(
         usize,
         usize,
-    ) -> (
-        Vec<nano_server_storage::readstore::ProcessInstanceRow>,
-        usize,
-    ),
-) -> InstancePage {
+    ) -> Result<
+        (
+            Vec<nano_server_storage::readstore::ProcessInstanceRow>,
+            usize,
+        ),
+        E,
+    >,
+) -> Result<InstancePage, E> {
     let (page, page_size, offset, limit) = page_window(page, page_size);
-    let (rows, total) = fetch(offset, limit);
-    InstancePage {
+    let (rows, total) = fetch(offset, limit)?;
+    Ok(InstancePage {
         items: rows.iter().map(InstanceDto::from).collect(),
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
         archive: None,
-    }
+    })
 }
 
 /// One deployed BPMN process summarised over its versions (#2874).
@@ -3642,41 +3745,28 @@ pub(crate) fn page_window(page: i64, page_size: i64) -> (i64, i64, usize, usize)
     (page, page_size, offset, limit)
 }
 
-/// Groups deployed definitions by BPMN process id (ordered by id), filters by a
-/// case-insensitive substring of the id or latest name, and returns one page.
-/// `total` counts process ids. Pure, for unit tests.
+/// One page of process groups from the per-id summaries the read model
+/// aggregates in SQL (ordered by id), filtered by a case-insensitive substring
+/// of the id or latest name. `total` counts process ids. Pure, for unit tests.
 pub fn process_definition_groups(
-    rows: &[nano_server_storage::readstore::ProcessDefinitionRow],
+    groups: &[nano_server_storage::readstore::query::resources::process::ProcessDefinitionGroupRow],
     page: i64,
     page_size: i64,
     search: Option<&str>,
 ) -> ProcessDefinitionGroupPage {
     let (page, page_size, offset, limit) = page_window(page, page_size);
-    let mut groups: std::collections::BTreeMap<&str, ProcessDefinitionGroupDto> =
-        std::collections::BTreeMap::new();
-    for r in rows {
-        let g = groups
-            .entry(r.process_id.as_str())
-            .or_insert_with(|| ProcessDefinitionGroupDto {
-                process_definition_id: r.process_id.clone(),
-                name: r.name.clone(),
-                latest_version: r.version,
-                latest_key: r.key.to_string(),
-                version_count: 0,
-            });
-        g.version_count = g.version_count.saturating_add(1);
-        if r.version > g.latest_version {
-            g.latest_version = r.version;
-            g.latest_key = r.key.to_string();
-            g.name = r.name.clone();
-        }
-    }
+    let groups = groups.iter().map(|g| ProcessDefinitionGroupDto {
+        process_definition_id: g.process_id.clone(),
+        name: g.latest_name.clone(),
+        latest_version: g.latest_version,
+        latest_key: g.latest_key.to_string(),
+        version_count: i32::try_from(g.version_count).unwrap_or(i32::MAX),
+    });
     let needle = search
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
     let matched: Vec<ProcessDefinitionGroupDto> = groups
-        .into_values()
         .filter(|g| match &needle {
             None => true,
             Some(n) => {
@@ -3731,6 +3821,7 @@ pub fn process_definition_versions(
 #[cfg(test)]
 mod process_definition_list_tests {
     use nano_server_storage::readstore::ProcessDefinitionRow;
+    use nano_server_storage::readstore::query::resources::process::ProcessDefinitionGroupRow;
 
     use super::*;
 
@@ -3743,6 +3834,32 @@ mod process_definition_list_tests {
             is_latest: false,
             suspended: false,
         }
+    }
+
+    /// The per-id summaries the read model aggregates in SQL, folded here
+    /// from version rows (latest version's key and name, version count).
+    fn summarise(rows: &[ProcessDefinitionRow]) -> Vec<ProcessDefinitionGroupRow> {
+        let mut groups: std::collections::BTreeMap<&str, ProcessDefinitionGroupRow> =
+            std::collections::BTreeMap::new();
+        for r in rows {
+            let g =
+                groups
+                    .entry(r.process_id.as_str())
+                    .or_insert_with(|| ProcessDefinitionGroupRow {
+                        process_id: r.process_id.clone(),
+                        latest_key: r.key,
+                        latest_version: r.version,
+                        latest_name: r.name.clone(),
+                        version_count: 0,
+                    });
+            g.version_count += 1;
+            if r.version > g.latest_version {
+                g.latest_version = r.version;
+                g.latest_key = r.key;
+                g.latest_name = r.name.clone();
+            }
+        }
+        groups.into_values().collect()
     }
 
     /// 7 processes, `p0`..`p6`, where `pN` has N+1 versions.
@@ -3765,7 +3882,7 @@ mod process_definition_list_tests {
 
     #[test]
     fn groups_by_process_id_with_latest_version_and_count() {
-        let page = process_definition_groups(&corpus(), 0, 50, None);
+        let page = process_definition_groups(&summarise(&corpus()), 0, 50, None);
         assert_eq!(page.total, 7);
         let p3 = &page.items[3];
         assert_eq!(p3.process_definition_id, "p3");
@@ -3776,7 +3893,7 @@ mod process_definition_list_tests {
 
     #[test]
     fn pages_over_more_than_one_page_of_processes() {
-        let rows = corpus();
+        let rows = summarise(&corpus());
         let ids = |p: &ProcessDefinitionGroupPage| -> Vec<String> {
             p.items
                 .iter()
@@ -3804,6 +3921,7 @@ mod process_definition_list_tests {
             def(2, "order-flow", 2, Some("Checkout")),
             def(3, "invoice", 1, None),
         ];
+        let rows = summarise(&rows);
         let ids = |q: &str| -> Vec<String> {
             process_definition_groups(&rows, 0, 50, Some(q))
                 .items
@@ -3935,9 +4053,8 @@ pub async fn instance_detail(
 
     let mut jobs: Vec<JobDto> = server
         .store()
-        .jobs()
+        .jobs_of_instance(key)
         .iter()
-        .filter(|j| j.instance_key == key)
         .map(|j| JobDto {
             key: j.key.to_string(),
             element_id: j.element_id.clone(),
@@ -3976,9 +4093,11 @@ pub async fn instance_detail(
 
     let incidents: Vec<IncidentDto> = server
         .store()
-        .incidents()
+        .incidents_matching(&nano_server_storage::readstore::RowPushdown {
+            instance_keys: Some(vec![key]),
+            ..Default::default()
+        })
         .iter()
-        .filter(|i| i.instance_key == key)
         .map(IncidentDto::from)
         .collect();
 
@@ -3995,18 +4114,25 @@ pub async fn instance_detail(
 
     // Parent -> child call-activity navigation (#1115): the child instances this
     // instance spawned via call activities, each tagged with the calling
-    // call-activity cell. Children are found by the same parent-linkage scan the
-    // v2 API uses (`parent_process_instance_key == key`); the calling element id
+    // call-activity cell. Children are found through the parent-key index
+    // (`parent_process_instance_key == key`); the calling element id
     // is resolved from the child's `parent_element_instance_key` via a point
     // lookup that ignores element state, so a COMPLETED call activity still
     // resolves. Empty when this instance spawned no children.
     let store = server.store();
-    let children: Vec<nano_server_storage::readstore::ProcessInstanceRow> = store
-        .process_instances()
+    let mut child_keys = store.child_process_instance_keys(key);
+    child_keys.sort_unstable();
+    let children: Vec<nano_server_storage::readstore::ProcessInstanceRow> = child_keys
         .into_iter()
-        .filter(|r| r.parent_process_instance_key == Some(key))
+        .filter_map(|k| store.process_instance(k))
         .collect();
     let called_instances = build_called_instances(&children, |eik| store.element_instance(eik));
+
+    let element_instances = build_element_instances(
+        store.element_instances_of_instance(key),
+        &variables,
+        MAX_ELEMENT_INSTANCES,
+    );
 
     Ok(Some(InstanceDetailDto {
         instance: InstanceDto::from(&row),
@@ -4015,7 +4141,84 @@ pub async fn instance_detail(
         incidents,
         active_elements,
         called_instances,
+        element_instances: Some(element_instances),
     }))
+}
+
+#[cfg(test)]
+mod element_instances_tests {
+    use nano_server_storage::readstore::{ElementInstanceRow, ElementInstanceState};
+    use nanobpmn_engine_core::Key;
+
+    use super::*;
+
+    fn run(key: Key, state: ElementInstanceState, scope_key: Key) -> ElementInstanceRow {
+        ElementInstanceRow {
+            element_instance_key: key,
+            instance_key: 1,
+            process_definition_id: "p".to_string(),
+            process_definition_key: "7".to_string(),
+            element_id: "Task".to_string(),
+            element_name: None,
+            element_type: "SERVICE_TASK".to_string(),
+            state,
+            start_date_ms: key,
+            end_date_ms: None,
+            scope_key,
+            incident_key: None,
+            has_incident: false,
+            tenant_id: "<default>".to_string(),
+        }
+    }
+
+    fn keys(dto: &ElementInstancesDto) -> Vec<&str> {
+        dto.items.iter().map(|e| e.key.as_str()).collect()
+    }
+
+    #[test]
+    fn lists_every_run_in_start_order_with_its_parent_scope() {
+        use ElementInstanceState::{Active, Completed};
+        let dto = build_element_instances(
+            vec![
+                run(12, Active, 10),
+                run(11, Completed, 0),
+                run(10, Active, 1),
+            ],
+            &[],
+            10,
+        );
+        assert_eq!(keys(&dto), ["10", "11", "12"]);
+        assert_eq!(dto.total, 3);
+        // The process itself is not a parent element.
+        assert_eq!(dto.items[0].parent_scope_key, None);
+        assert_eq!(dto.items[1].parent_scope_key, None);
+        assert_eq!(dto.items[1].state, "Completed");
+        assert_eq!(dto.items[2].parent_scope_key.as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn a_bounded_list_keeps_variable_scopes_then_active_then_newest_and_the_total() {
+        use ElementInstanceState::{Active, Completed};
+        let local = |scope: &str| VariableDto {
+            name: "x".to_string(),
+            value: "1".to_string(),
+            scope_key: scope.to_string(),
+        };
+        let rows = || {
+            (10..20)
+                .map(|k| run(k, if k == 12 { Active } else { Completed }, 0))
+                .collect::<Vec<_>>()
+        };
+        let dto = build_element_instances(rows(), &[local("10"), local("1")], 3);
+        assert_eq!(keys(&dto), ["10", "12", "19"]);
+        assert_eq!(dto.total, 10);
+
+        // Scopes that own variables are listed even past the bound.
+        let vars: Vec<_> = ["10", "11", "13"].map(local).into();
+        let dto = build_element_instances(rows(), &vars, 2);
+        assert_eq!(keys(&dto), ["10", "11", "13"]);
+        assert_eq!(dto.total, 10);
+    }
 }
 
 #[cfg(test)]
@@ -4387,7 +4590,7 @@ async fn stream(
     State(server): State<ConsoleServerRef>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let store = server.store().clone();
+    let store = server.change_signal().clone();
     // `usize::MAX` as the seed guarantees the first poll differs, emitting an
     // immediate snapshot on connect.
     let s = unfold((store, usize::MAX), |(store, last)| async move {
@@ -4434,37 +4637,44 @@ fn session_bound<S: Stream>(
 /// `not_deployed` (no deployed definition for the model's primary process id),
 /// `in_sync` (deployed XML is byte-for-byte the file), `modified` (a definition
 /// is deployed but differs), or `unparsable` (the file is not valid BPMN).
-fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
+///
+/// A failed definition read is an error (500), never `not_deployed`: the
+/// status must not assert that no deployment exists when it could not look.
+fn deploy_status_of(store: &ReadModel, xml: &str) -> Result<ModelStatus, (StatusCode, String)> {
     let process_ids: Vec<String> = match parse_bpmn(xml) {
         Ok(defs) => defs.iter().map(|d| d.id.clone()).collect(),
         Err(_) => {
-            return ModelStatus {
+            return Ok(ModelStatus {
                 process_ids: Vec::new(),
                 deploy_status: "unparsable".into(),
                 deployed_version: None,
                 deployed_key: None,
-            };
+            });
         }
     };
     // Status is reported against the file's primary (first) process id; a
     // multi-process resource is rare in the modeler.
     let primary = process_ids.first().cloned();
-    let deployed = primary.as_ref().and_then(|id| {
-        server
-            .store()
-            .process_definitions()
+    let deployed = match primary.as_ref() {
+        None => None,
+        Some(id) => store
+            .process_definitions_by_process_ids(std::slice::from_ref(id))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "deploy status: definition read failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("could not read deployed definitions: {e}"),
+                )
+            })?
             .into_iter()
             // Deploy status compares against the current (latest) version, so
             // ignore superseded versions now that every version is surfaced.
-            .find(|d| &d.process_id == id && d.is_latest)
-    });
+            .find(|d| d.is_latest),
+    };
     let (deploy_status, deployed_version, deployed_key) = match deployed {
         None => ("not_deployed", None, None),
         Some(row) => {
-            let deployed_xml = server
-                .store()
-                .process_definition_xml(row.key)
-                .unwrap_or_default();
+            let deployed_xml = store.process_definition_xml(row.key).unwrap_or_default();
             let status = if deployed_xml == xml {
                 "in_sync"
             } else {
@@ -4473,11 +4683,68 @@ fn deploy_status_of(server: &dyn ConsoleServer, xml: &str) -> ModelStatus {
             (status, Some(row.version), Some(row.key.to_string()))
         }
     };
-    ModelStatus {
+    Ok(ModelStatus {
         process_ids,
         deploy_status: deploy_status.into(),
         deployed_version,
         deployed_key,
+    })
+}
+
+#[cfg(test)]
+mod deploy_status_tests {
+    use super::*;
+
+    fn model(id: &str, name: &str) -> String {
+        format!(
+            r#"<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="{id}" name="{name}" isExecutable="true"><startEvent id="s"/><endEvent id="e"/><sequenceFlow id="f" sourceRef="s" targetRef="e"/></process></definitions>"#
+        )
+    }
+
+    /// The status compares the file with the LATEST version of its own
+    /// process id only (#4311: read by id, not from every definition).
+    #[test]
+    fn compares_with_the_latest_version_of_its_own_process() {
+        let store = ReadModel::in_memory_partitions(&[1]);
+        for (key, id, version) in [(1, "a", 1), (2, "a", 2), (3, "b", 7)] {
+            let xml = model(id, &format!("v{version}"));
+            store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute_batch(&format!(
+                        "INSERT INTO process_definitions (key, process_id, version, xml) \
+                         VALUES ({key}, '{id}', {version}, '{xml}')"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let status = |id: &str, name: &str| {
+            let s = deploy_status_of(&store, &model(id, name)).unwrap();
+            (s.deploy_status, s.deployed_version, s.deployed_key)
+        };
+        let row = |s: &str, v, k: &str| (s.to_string(), Some(v), Some(k.to_string()));
+        assert_eq!(status("a", "v2"), row("in_sync", 2, "2"));
+        assert_eq!(status("a", "v1"), row("modified", 2, "2"));
+        assert_eq!(status("b", "v7"), row("in_sync", 7, "3"));
+        assert_eq!(status("c", "v1"), ("not_deployed".into(), None, None));
+    }
+
+    /// A failed definition read is a 500, never `not_deployed` (#4388).
+    #[test]
+    fn a_failed_definition_read_is_an_error_not_not_deployed() {
+        let store = ReadModel::in_memory_partitions(&[1]);
+        store.shards()[0]
+            .1
+            .with_read_conn(|c| {
+                c.execute_batch("DROP TABLE process_definitions")?;
+                Ok(())
+            })
+            .unwrap();
+        let err = deploy_status_of(&store, &model("a", "v1"))
+            .err()
+            .expect("a failed read must not report a status");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
 
@@ -4525,7 +4792,7 @@ pub fn models(server: &dyn ConsoleServer) -> ApiResult {
         };
         let xml = std::fs::read_to_string(&path).unwrap_or_default();
         let (updated_at_ms, size) = workspace::file_meta(&path);
-        let status = deploy_status_of(server, &xml);
+        let status = deploy_status_of(server.store(), &xml)?;
         out.push(ModelSummaryDto {
             name,
             process_ids: status.process_ids,
@@ -4546,7 +4813,7 @@ pub fn model_get(server: &dyn ConsoleServer, name: &str) -> ApiResult {
     };
     let xml = std::fs::read_to_string(&path)
         .map_err(|_| (StatusCode::NOT_FOUND, "no such model".to_string()))?;
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml)?;
     json_response(ModelDto {
         name: name.to_string(),
         xml,
@@ -4575,7 +4842,7 @@ pub fn model_save(server: &dyn ConsoleServer, name: &str, xml: String) -> ApiRes
             format!("could not save model: {e}"),
         ));
     }
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml)?;
     json_response(ModelDto {
         name: name.to_string(),
         xml,
@@ -4610,7 +4877,7 @@ pub fn model_create(server: &dyn ConsoleServer, name: String, xml: String) -> Ap
             format!("could not create model: {e}"),
         ));
     }
-    let status = deploy_status_of(server, &xml);
+    let status = deploy_status_of(server.store(), &xml)?;
     json_response(ModelDto {
         name,
         xml,
@@ -5668,6 +5935,9 @@ pub fn project_files(name: &str) -> ApiResult {
 /// streamed back (the editor cannot render them): instead the body is a small
 /// JSON descriptor `{ absPath, size }` so the UI can show a placeholder. Every
 /// response carries `X-File-Binary` (`true`/`false`) and `X-File-Size` (bytes).
+///
+/// `404` means the file does not exist. A file that exists but cannot be read
+/// is a `500`, so a client never mistakes it for an absent one.
 async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuery>) -> Response {
     let path = match projects::file_api_path(&name, &q.path) {
         Ok(p) => p,
@@ -5675,7 +5945,21 @@ async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuer
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(_) => return (StatusCode::NOT_FOUND, "no such file").into_response(),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return (StatusCode::NOT_FOUND, "no such file").into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not read file: {e}"),
+            )
+                .into_response();
+        }
     };
     let size = bytes.len();
     // A file is treated as binary if it contains a NUL byte or is not valid
@@ -7837,6 +8121,36 @@ mod inbox_memo_invalidation_tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A client reads 404 as "the project has no such file" (the console then
+    /// skips its OpenAPI check), so a file that exists but cannot be read must
+    /// answer with another status. A directory stands in for the unreadable
+    /// file: opening it for reading fails even for root.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn file_api_read_answers_404_only_for_an_absent_file() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        projects::create_project("fread", "", "starter").unwrap();
+        let dir = projects::project_dir("fread").unwrap();
+        std::fs::write(dir.join("plain.txt"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("unreadable.json")).unwrap();
+        for (path, expected) in [
+            ("plain.txt", StatusCode::OK),
+            ("missing.json", StatusCode::NOT_FOUND),
+            ("plain.txt/child.json", StatusCode::NOT_FOUND),
+            ("unreadable.json", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let resp = project_file_get(
+                Path("fread".to_string()),
+                Query(FilePathQuery {
+                    path: path.to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "{path}");
+        }
     }
 
     // Holds the std env-lock across `.await` (`project_rename` reads the

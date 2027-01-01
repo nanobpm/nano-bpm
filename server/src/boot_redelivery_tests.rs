@@ -1,4 +1,5 @@
 use super::*;
+use crate::boot_redelivery::*;
 
 /// A sink that, like the HTTP transport's `blocking_send`, panics when
 /// called from inside a Tokio runtime context, and reports a fixed delta.
@@ -293,4 +294,488 @@ fn export_batch_base_derives_the_run_start() {
     assert_eq!(export_batch_base([(3, Some(13)), (2, Some(30))]), None);
     // A stamp smaller than the events before it.
     assert_eq!(export_batch_base([(5, Some(2))]), None);
+}
+
+/// A sink recording the order of exports and what it is told after them.
+struct StepSink {
+    steps: mpsc::Sender<&'static str>,
+}
+
+impl ProjectionSink for StepSink {
+    fn export_at(&self, _base: Option<u64>, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.steps.send("export").unwrap();
+        Ok(ExportOutcome {
+            terminal_keys: Vec::new(),
+            inflight_delta: 0,
+        })
+    }
+    fn set_projection_behind(&self, behind: bool) {
+        self.steps
+            .send(if behind { "behind" } else { "idle" })
+            .unwrap();
+    }
+}
+
+/// #4495: the exporter thread tells its sink after each exported batch, and
+/// when it goes idle, that nothing waits, so the sink's own thread may archive.
+#[tokio::test]
+async fn the_exporter_tells_the_sink_whether_batches_wait() {
+    let server = ServerImpl::default();
+    let (steps, seen) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    tx.send(ExportBatch::events(Arc::new(tail()), 0)).unwrap();
+    spawn_exporter(
+        0,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        Arc::new(StepSink { steps }),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Off,
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    let next = || {
+        seen.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the exporter takes a step")
+    };
+    assert_eq!([next(), next(), next()], ["export", "idle", "idle"]);
+    drop(tx);
+}
+
+/// Runs an exporter for `partition` into `sink` until it has projected every
+/// batch in `batches`, and returns the metrics it left. `seen` receives the
+/// steps of the sink's [`StepSink`].
+fn metrics_after_exporting(
+    partition: u64,
+    sink: Arc<dyn ProjectionSink>,
+    seen: &mpsc::Receiver<&'static str>,
+    batches: Vec<ExportBatch>,
+) -> String {
+    let server = ServerImpl::default();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    for batch in batches {
+        tx.send(batch).unwrap();
+    }
+    spawn_exporter(
+        partition,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        sink,
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Off,
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    // Idle once after the last queued batch, then when it waits for the next:
+    // by then everything about the last one is recorded.
+    let mut idle = 0;
+    while idle < 2 {
+        let step = seen
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the exporter takes a step");
+        idle += usize::from(step == "idle");
+    }
+    crate::metrics::gather()
+}
+
+/// The value of the metric line `name` (with its labels), if there is one.
+fn metric(metrics: &str, name: &str) -> Option<f64> {
+    metrics
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+}
+
+/// A batch the exporter finds after it waited 3 s in the queue.
+fn batch_queued_3s_ago() -> ExportBatch {
+    let mut batch = ExportBatch::events(Arc::new(tail()), 0);
+    batch.queued_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3));
+    assert!(batch.queued_at.is_some());
+    batch
+}
+
+/// #4571: the exporter reports how long each batch took from being queued to
+/// being searchable, per partition, so one lagging partition is visible. A
+/// marker without events is not a projection and is not counted.
+#[tokio::test]
+async fn the_exporter_reports_projection_latency_per_partition() {
+    let (steps, seen) = mpsc::channel();
+    let mut unqueued = ExportBatch::events(Arc::new(tail()), 0);
+    unqueued.queued_at = None;
+    let metrics = metrics_after_exporting(
+        4571,
+        Arc::new(StepSink { steps }),
+        &seen,
+        vec![batch_queued_3s_ago(), unqueued],
+    );
+    let series = |suffix: &str| {
+        let name = format!("nanobpm_projection_latency_seconds_{suffix}{{partition=\"4571\"}}");
+        metric(&metrics, &name).unwrap_or_else(|| panic!("no {name}"))
+    };
+    assert_eq!(series("count"), 1.0);
+    assert!(series("sum") >= 3.0);
+}
+
+/// A [`StepSink`] whose target acknowledges exports later, like a remote sink.
+struct UnacknowledgedSink {
+    steps: StepSink,
+}
+
+impl ProjectionSink for UnacknowledgedSink {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.steps.export_at(base, events)
+    }
+    fn set_projection_behind(&self, behind: bool) {
+        self.steps.set_projection_behind(behind);
+    }
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        Some(0)
+    }
+}
+
+/// #4619 review: a remote sink's export only queues the batch, so its return
+/// does not make the events searchable and is no projection latency. An
+/// unreachable target would otherwise look fast.
+#[tokio::test]
+async fn an_unacknowledged_export_is_not_reported_as_searchable() {
+    let (steps, seen) = mpsc::channel();
+    let metrics = metrics_after_exporting(
+        4573,
+        Arc::new(UnacknowledgedSink {
+            steps: StepSink { steps },
+        }),
+        &seen,
+        vec![batch_queued_3s_ago()],
+    );
+    let count = |name: &str| metric(&metrics, &format!("{name}_count{{partition=\"4573\"}}"));
+    assert_eq!(count("nanobpm_projection_batch_events"), Some(1.0));
+    assert_eq!(count("nanobpm_projection_latency_seconds"), None);
+}
+
+/// A [`StepSink`] that reports fixed export stages and WAL sizes (#4571).
+struct StagedSink {
+    steps: StepSink,
+}
+
+impl ProjectionSink for StagedSink {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.steps.export_at(base, events)
+    }
+    fn set_projection_behind(&self, behind: bool) {
+        self.steps.set_projection_behind(behind);
+    }
+    fn last_export_stages(&self) -> Option<nanobpmn_read_model::ExportStages> {
+        Some(nanobpmn_read_model::ExportStages {
+            lock_wait: std::time::Duration::from_secs(2),
+            apply: std::time::Duration::from_millis(3),
+            commit: std::time::Duration::from_millis(5),
+            after: std::time::Duration::from_millis(1),
+            events: 1,
+        })
+    }
+    fn wal_bytes(&self) -> Option<nanobpmn_read_model::WalBytes> {
+        Some(nanobpmn_read_model::WalBytes {
+            read_model: 4096,
+            archive: 8192,
+        })
+    }
+}
+
+/// #4571: the exporter splits each batch's projection time by stage, so one
+/// failing run names the stage a lagging partition waits in: here the
+/// sink's lock wait and the time the batch waited in the queue. It also
+/// reports the batch size and the WAL sizes.
+#[tokio::test]
+async fn the_exporter_reports_projection_stages_per_partition() {
+    let (steps, seen) = mpsc::channel();
+    let metrics = metrics_after_exporting(
+        4572,
+        Arc::new(StagedSink {
+            steps: StepSink { steps },
+        }),
+        &seen,
+        vec![batch_queued_3s_ago()],
+    );
+    let value = |name: &str| metric(&metrics, name).unwrap_or_else(|| panic!("no {name}"));
+    let stage = |stage: &str, suffix: &str| {
+        value(&format!(
+            "nanobpm_projection_stage_seconds_{suffix}{{partition=\"4572\",stage=\"{stage}\"}}"
+        ))
+    };
+    for s in crate::metrics::ProjectionStage::ALL {
+        use crate::metrics::ProjectionStage::{Capture, Prune};
+        if matches!(s, Capture | Prune) {
+            // Retention is off, and archiving is not the exporter's (#4495).
+            continue;
+        }
+        assert_eq!(stage(s.label(), "count"), 1.0, "stage {}", s.label());
+    }
+    assert!(stage("queue", "sum") >= 3.0);
+    assert!(stage("lock_wait", "sum") >= 2.0);
+    assert_eq!(
+        value("nanobpm_projection_batch_events_count{partition=\"4572\"}"),
+        1.0
+    );
+    assert_eq!(
+        value("nanobpm_read_model_wal_bytes{file=\"archive\",partition=\"4572\"}"),
+        8192.0
+    );
+}
+
+/// A real read model whose first retention step finds one more batch arriving,
+/// recording how many instances are stored when each batch is projected.
+struct ArrivalDuringPrune {
+    store: ReadStore,
+    arrives: std::sync::Mutex<Option<(mpsc::Sender<ExportBatch>, ExportBatch)>>,
+    stored_at_export: mpsc::Sender<usize>,
+}
+
+impl ProjectionSink for ArrivalDuringPrune {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.stored_at_export
+            .send(self.store.instance_count())
+            .unwrap();
+        ProjectionSink::export_at(&self.store, base, events)
+    }
+    fn prune_terminal_step(
+        &self,
+        max_keep: usize,
+        sweep: &mut nanobpmn_read_model::RetentionSweep,
+    ) -> anyhow::Result<Option<nanobpmn_read_model::EvictionSummary>> {
+        if let Some((tx, batch)) = self.arrives.lock().unwrap().take() {
+            tx.send(batch).unwrap();
+        }
+        ProjectionSink::prune_terminal_step(&self.store, max_keep, sweep)
+    }
+}
+
+/// #4618: a batch that arrives during a fixed-count retention sweep is
+/// projected after at most one bounded chunk, not after the whole sweep, and
+/// the sweep still finishes.
+#[tokio::test]
+async fn a_fixed_count_sweep_projects_between_its_chunks() {
+    const CHUNK: usize = nanobpmn_read_model::EVICT_HOLD_INSTANCES;
+    const INSTANCES: usize = 5 * CHUNK;
+    const KEEP: usize = 10;
+    let created = |instance_key| Event::ProcessInstanceCreated {
+        instance_key,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 1,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 1,
+        version: 1,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    };
+    let history: Vec<Event> = (1..=INSTANCES as u64)
+        .flat_map(|k| {
+            [
+                created(k),
+                Event::ProcessInstanceCompleted { instance_key: k },
+            ]
+        })
+        .collect();
+    let server = ServerImpl::default();
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    let (stored_at_export, seen) = mpsc::channel();
+    let late = ExportBatch::events(Arc::new(vec![created(1_000_000)]), 0);
+    let sink = Arc::new(ArrivalDuringPrune {
+        store: ReadStore::open(None).unwrap(),
+        arrives: std::sync::Mutex::new(Some((tx.clone(), late))),
+        stored_at_export,
+    });
+    tx.send(ExportBatch::events(Arc::new(history), 0)).unwrap();
+    spawn_exporter(
+        4618,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        sink.clone(),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Fixed(KEEP),
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        None,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    let deadline = std::time::Duration::from_secs(60);
+    assert_eq!(seen.recv_timeout(deadline).unwrap(), 0);
+    let left = seen.recv_timeout(deadline).unwrap();
+    assert!(
+        left >= INSTANCES - CHUNK,
+        "the arriving batch waited until only {left} of {INSTANCES} were left"
+    );
+    // The sweep goes on after the batch, down to the cap plus the new instance.
+    let started = std::time::Instant::now();
+    while sink.store.instance_count() != KEEP + 1 {
+        assert!(started.elapsed() < deadline, "the sweep did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(tx);
+}
+
+/// #4495: a fixed-count sweep never archives. It keeps the instances the
+/// capture worker has not archived yet, and the idle exporter evicts them once
+/// they are, without another batch. The capture stage reports the worker's
+/// holds.
+#[tokio::test]
+async fn an_idle_exporter_prunes_again_once_the_worker_archived() {
+    const INSTANCES: usize = 5 * nanobpmn_read_model::EVICT_HOLD_INSTANCES;
+    const KEEP: usize = 10;
+    let dir = std::env::temp_dir().join(format!("nanobpm-4495-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let history: Vec<Event> = (1..=INSTANCES as u64)
+        .flat_map(|instance_key| {
+            [
+                Event::ProcessInstanceCreated {
+                    instance_key,
+                    process_id: "p".to_string(),
+                    variables: std::collections::BTreeMap::new(),
+                    created_at: 1,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: 1,
+                    version: 1,
+                    parent_process_instance_key: None,
+                    parent_element_instance_key: None,
+                },
+                Event::ProcessInstanceCompleted { instance_key },
+            ]
+        })
+        .collect();
+    let server = ServerImpl::default();
+    let store = Arc::new(ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap());
+    let worker = crate::start_capture_worker(4495, &store).unwrap();
+    assert!(worker.is_some());
+    let (tx, rx) = mpsc::channel::<ExportBatch>();
+    tx.send(ExportBatch::events(Arc::new(history), 0)).unwrap();
+    spawn_exporter(
+        4495,
+        Vec::new(),
+        Default::default(),
+        false,
+        rx,
+        store.clone(),
+        Arc::new(AtomicU64::new(0)),
+        ShardRetention::Fixed(KEEP),
+        server.engine.clone(),
+        server.instances_changed.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        None,
+        server.activity.clone(),
+        None,
+        Default::default(),
+        0,
+        None,
+        None,
+        worker,
+        #[cfg(feature = "console")]
+        server.trace_store.clone(),
+    );
+    let started = std::time::Instant::now();
+    while store.exported_position() == 0 || store.instance_count() != KEEP {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "{} instances stay without another batch",
+            store.instance_count()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // The exporter thread stops its worker and releases the store.
+    drop(tx);
+    while Arc::strong_count(&store) > 1 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Every hold is reported once the worker has stopped.
+    let holds = "nanobpm_projection_stage_seconds_count{partition=\"4495\",stage=\"capture\"}";
+    assert!(metric(&crate::metrics::gather(), holds).is_some_and(|n| n >= 1.0));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4603: the record that closes a Raft entry dates its events, so a window
+/// that ended inside an entry would date them with this node's clock.
+#[test]
+fn boot_redelivery_windows_never_split_a_raft_entry() {
+    #[derive(Default)]
+    struct Windows(std::sync::Mutex<Vec<(Option<u64>, Vec<Event>)>>);
+    impl ProjectionSink for Windows {
+        fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((base, events.iter().map(|e| (*e).clone()).collect()));
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+    }
+    let event = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+    let end = |index| Event::RaftEntryApplied {
+        index,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+        at_ms: 1_000 * index,
+    };
+    // One entry longer than a window, one ending on a boundary, and
+    // leader-local records behind the last entry.
+    let tail = vec![
+        event(1),
+        event(2),
+        event(3),
+        event(4),
+        end(1),
+        event(5),
+        end(2),
+        event(6),
+        event(7),
+        event(8),
+    ];
+    let sink = Windows::default();
+    redeliver_boot_tail_windowed(0, Some(100), tail.clone(), &sink, 2);
+    let windows = sink.0.into_inner().unwrap();
+    let shape: Vec<_> = windows.iter().map(|(b, w)| (b.unwrap(), w.len())).collect();
+    assert_eq!(shape, [(100, 5), (105, 2), (107, 2), (109, 1)]);
+    let all: Vec<Event> = windows.into_iter().flat_map(|(_, w)| w).collect();
+    assert_eq!(all, tail);
 }

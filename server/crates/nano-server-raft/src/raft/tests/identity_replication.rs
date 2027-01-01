@@ -32,7 +32,7 @@ impl ProposeOk for RaftPartition {
             Some((status, message)) => {
                 anyhow::bail!("engine rejected the proposal: {status} {message}")
             }
-            None => Ok(item.events),
+            None => Ok(Arc::unwrap_or_clone(item.events)),
         }
     }
 }
@@ -48,16 +48,10 @@ async fn boot_group(
     let (mut parts, mut engines) = (Vec::new(), Vec::new());
     for id in 0..voters {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(partition), 0, None);
-        let p = RaftPartition::bootstrap_member(
-            id,
-            partition,
-            engine.clone(),
-            transport.clone(),
-            None,
-            false,
-        )
-        .await
-        .expect("boot member");
+        let p =
+            RaftPartition::bootstrap_member(id, partition, engine.clone(), transport.clone(), None)
+                .await
+                .expect("boot member");
         cluster.register(partition, id, p.raft.clone());
         parts.push(p);
         engines.push(engine);
@@ -322,7 +316,7 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
     // before flushing metrics), so reading it here would race.
     let applied = target.compact_to_applied(5_000).await.expect("compact");
     let fresh_engine = DeepthiHandle::spawn(Journal::in_memory_partition(1), 0, None);
-    let fresh = RaftPartition::bootstrap_member(1, 1, fresh_engine.clone(), transport, None, true)
+    let fresh = RaftPartition::bootstrap_member(1, 1, fresh_engine.clone(), transport, None)
         .await
         .expect("boot replica");
     cluster.register(1, 1, fresh.raft.clone());

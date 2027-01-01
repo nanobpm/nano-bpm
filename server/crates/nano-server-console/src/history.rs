@@ -23,7 +23,8 @@ use nano_server_storage::readstore::ProcessInstanceRow;
 use serde::Serialize;
 
 use super::{
-    ConsoleServer, IncidentDto, InstanceDetailDto, InstanceDto, InstancePage, VariableDto,
+    ConsoleServer, ElementInstancesDto, IncidentDto, InstanceDetailDto, InstanceDto, InstancePage,
+    MAX_ELEMENT_INSTANCES, VariableDto, build_element_instances,
 };
 
 /// Renders epoch milliseconds as an ISO-8601 datetime. An out-of-range value
@@ -288,6 +289,33 @@ async fn run_cold_in<T: Send + 'static>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveLookupIncomplete(pub String);
 
+/// Whether this node can tell what partition `p`'s archive holds: it has the
+/// deletion tombstones (#2717), and the segments are where it reads them
+/// ([`ConsoleServer::archive_partitions`]).
+fn owns_archive(
+    store: &nano_server_storage::readstore::ReadModel,
+    readable: Option<&std::collections::BTreeSet<u64>>,
+    p: u64,
+) -> bool {
+    store.owns_partition(p) && readable.is_none_or(|r| r.contains(&p))
+}
+
+/// Reports in `coverage` every partition of `partitions` that `store` covers
+/// and whose archive this node cannot read (#4808). The archive itself does
+/// not tell: a directory without another owner's files just lists none.
+fn mark_unreadable(
+    store: &nano_server_storage::readstore::ReadModel,
+    readable: Option<&std::collections::BTreeSet<u64>>,
+    partitions: impl IntoIterator<Item = u64>,
+    coverage: &mut Coverage,
+) {
+    for p in partitions {
+        if store.owns_partition(p) && !owns_archive(store, readable, p) {
+            coverage.mark_not_owned(p);
+        }
+    }
+}
+
 /// Get-by-key fallback: `key` is not in the hot read model, so look it up in
 /// the archive. `Ok(None)` (404) when there is no archive or a complete read
 /// shows it does not hold the key; `Err` (503) when the read was incomplete,
@@ -315,12 +343,15 @@ pub(crate) async fn archived_instance_detail(
         return Ok(None);
     }
     let store = server.store().clone();
+    let readable = server.archive_partitions();
     // Decoding the archived child rows (per-row binding) runs on the admitted
     // blocking task under the read's deadline too, not on the async worker
     // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
-        let (found, coverage) =
-            history_cold::find_instance_in(&archive, &|p| store.owns_partition(p), key, b);
+        let owned = |p| owns_archive(&store, readable.as_ref(), p);
+        let (found, mut coverage) = history_cold::find_instance_in(&archive, &owned, key, b);
+        let partition = nanobpmn_engine_core::partition_of(key);
+        mark_unreadable(&store, readable.as_ref(), [partition], &mut coverage);
         store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
         (
             found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
@@ -340,7 +371,7 @@ pub(crate) async fn archived_instance_detail(
     if instance_history_deleted(server.store(), key, &at).map_err(ArchiveLookupIncomplete)? {
         return Ok(None);
     }
-    let (row, variables, incidents) = decoded?;
+    let (row, variables, incidents, element_instances) = decoded?;
     let mut instance = InstanceDto::from(&row);
     instance.archived = Some(ArchiveLocationDto::from(&at));
     Ok(Some(InstanceDetailDto {
@@ -351,12 +382,20 @@ pub(crate) async fn archived_instance_detail(
         incidents,
         active_elements: Vec::new(),
         called_instances: Vec::new(),
+        element_instances,
     }))
 }
 
 /// An archived record decoded for the detail view: its instance row,
-/// variables and incidents. Runs inside the admitted cold read.
-type DecodedArchived = (ProcessInstanceRow, Vec<VariableDto>, Vec<IncidentDto>);
+/// variables, incidents and element instances. Runs inside the admitted cold
+/// read. Element instances only label variable scopes, so rows that do not
+/// decode leave them out (`None`) instead of failing the lookup.
+type DecodedArchived = (
+    ProcessInstanceRow,
+    Vec<VariableDto>,
+    Vec<IncidentDto>,
+    Option<ElementInstancesDto>,
+);
 
 fn decode_archived(
     key: u64,
@@ -375,7 +414,7 @@ fn decode_archived(
             at.segment, e.skipped, e.table
         ))
     };
-    let variables = rec
+    let variables: Vec<VariableDto> = rec
         .variable_rows()
         .map_err(undecodable)?
         .into_iter()
@@ -391,7 +430,25 @@ fn decode_archived(
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
-    Ok((row, variables, incidents))
+    // A record without the table predates it or never had runs; either way
+    // there is no map to offer, which is not the same as "no element ran".
+    let element_instances = match rec.element_instance_rows() {
+        Ok(rows) if rows.is_empty() => None,
+        Ok(rows) => Some(build_element_instances(
+            rows,
+            &variables,
+            MAX_ELEMENT_INSTANCES,
+        )),
+        Err(e) => {
+            tracing::warn!(
+                key,
+                skipped = e.skipped,
+                "archived element instances unreadable"
+            );
+            None
+        }
+    };
+    Ok((row, variables, incidents, element_instances))
 }
 
 /// Whether the archived record of `key`, archived `at`, is explicitly
@@ -623,15 +680,15 @@ fn archive_moved(before: Option<&Vec<(String, u64)>>, after: Option<&Vec<(String
 /// passes the same matcher the hot side's search uses
 /// (`nanobpmn_search::process_instance::match_process_instance_definition`),
 /// so a definition filter is never silently ignored on the cold side.
-pub async fn instances_with_archive(
+pub async fn instances_with_archive<E>(
     server: &dyn ConsoleServer,
     page: i64,
     page_size: i64,
     state: Option<String>,
     has_incident: Option<bool>,
     definition: impl Fn(&ProcessInstanceRow) -> bool + Send + 'static,
-    fetch: impl FnOnce(usize, usize) -> (Vec<ProcessInstanceRow>, usize),
-) -> InstancePage {
+    fetch: impl FnOnce(usize, usize) -> Result<(Vec<ProcessInstanceRow>, usize), E>,
+) -> Result<InstancePage, E> {
     let (page, page_size, offset, limit) = crate::page_window(page, page_size);
     // Cold first: its (budget-bounded) size bounds the hot window.
     let cold = match server.history_cold() {
@@ -664,12 +721,13 @@ pub async fn instances_with_archive(
             ),
             Some(dir) => {
                 let store = server.store().clone();
+                let readable = server.archive_partitions();
                 let gen_dir = dir.clone();
                 let read = run_cold(ColdBudget::default(), move |b| {
                     let mut rows = Vec::new();
                     let mut deferred = Vec::new();
                     let mut undecodable = 0u64;
-                    let owned = |p| store.owns_partition(p);
+                    let owned = |p| owns_archive(&store, readable.as_ref(), p);
                     // The generation is taken before the scan, under the scan's
                     // own deadline (one listing for an exporter): compared after
                     // the hot fetch below.
@@ -706,6 +764,8 @@ pub async fn instances_with_archive(
                             }
                             ControlFlow::Continue(())
                         });
+                    let partitions = store.shards().into_iter().map(|(p, _)| p);
+                    mark_unreadable(&store, readable.as_ref(), partitions, &mut coverage);
                     coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
                     store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
                     (rows, deferred, coverage, generation)
@@ -726,7 +786,7 @@ pub async fn instances_with_archive(
     // The window is sized for every cold row that may join the page (deferred
     // ones included); a wider window is safe, merge positions are exact.
     let (hot_start, hot_len) = hot_window(offset, limit, cold.len().saturating_add(deferred.len()));
-    let (hot, hot_total) = fetch(hot_start, hot_len);
+    let (hot, hot_total) = fetch(hot_start, hot_len)?;
     // Re-check deferred rows after the hot read: one pruned in between is in
     // neither the scan's rows nor `hot_total`, so it rejoins the cold side.
     let store = server.store();
@@ -789,13 +849,13 @@ pub async fn instances_with_archive(
         .filter(|(r, _)| !hot_keys.contains(&r.key))
         .collect();
     let (items, total) = merge_page(offset, limit, hot_start, hot, hot_total, cold);
-    InstancePage {
+    Ok(InstancePage {
         items,
         total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
         archive: Some(notice),
-    }
+    })
 }
 
 /// Drops rows whose history was deleted. A row whose tombstone lookup fails
@@ -840,6 +900,17 @@ mod tests {
             suspended_date_ms: None,
             end_date_ms: None,
         }
+    }
+
+    /// A read of every partition's store must not call an archive complete for
+    /// partitions whose segments another node holds (#4808).
+    #[test]
+    fn an_archive_is_owned_only_where_its_segments_are_readable() {
+        let store = nano_server_storage::readstore::ReadModel::in_memory_partitions(&[0, 1]);
+        let own = std::collections::BTreeSet::from([1, 2]);
+        let owned = |readable| [0, 1, 2].map(|p| owns_archive(&store, readable, p));
+        assert_eq!(owned(None), [true, true, false]);
+        assert_eq!(owned(Some(&own)), [false, true, false]);
     }
 
     fn at(ms: u64) -> ArchivedAt {

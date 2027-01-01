@@ -266,6 +266,7 @@ fn boot_segmented(
         recovery.first_index,
         &surviving,
         route,
+        Some(journal.engine_state()),
     )
     .expect("restore pending reseeds");
     store.stage_boot_phases(pid, phases);
@@ -350,7 +351,7 @@ async fn hard_pause_restart_child_phase() {
             .await,
         Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
     ));
-    let hold = server.store.compaction_watermark();
+    let hold = shard.sync_compaction_watermark().expect("sync");
     let mut keys = Vec::new();
     create_some(&server, 10, &mut keys).await;
     await_fresh_pause_ack(&server).await;
@@ -431,10 +432,10 @@ async fn hard_pause_survives_a_restart_and_resume_exports_everything() {
             .all(|k| server.store.process_instance(*k).is_none()),
         "nothing created during the pause projected across the restart"
     );
+    let watermark = shard.sync_compaction_watermark().expect("sync");
     assert!(
-        server.store.compaction_watermark() <= hold,
-        "compaction watermark {} outran the hold {hold}",
-        server.store.compaction_watermark()
+        watermark <= hold,
+        "compaction watermark {watermark} outran the hold {hold}"
     );
     assert!(matches!(
         server.resume_exporting_impl().await,

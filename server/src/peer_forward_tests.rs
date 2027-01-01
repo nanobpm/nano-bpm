@@ -85,7 +85,7 @@ async fn peer_link_correlates_concurrent_requests() {
 async fn peer_set_dials_lazily_and_forwards() {
     let peer_base = serve_peer().await;
     // Node 0 of a 2-node cluster; node 1 is the served peer.
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://self-unused".to_string(), peer_base],
         // Must match the served peer's partition count: a mismatch is refused
@@ -93,7 +93,7 @@ async fn peer_set_dials_lazily_and_forwards() {
         num_partitions: 1,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let peers = PeerSet::new(topology);
     assert!(peers.has_peers());
 
@@ -114,13 +114,13 @@ async fn peer_set_dials_lazily_and_forwards() {
 /// publish handler therefore leads every target partition, which is exactly
 /// what a scoped-vs-unscoped `PublishMessage` is asserted against.
 async fn serve_multi_partition_peer(num_partitions: u64) -> String {
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<crate::Journal> = topology
         .local_partitions()
         .iter()
@@ -256,13 +256,13 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
     let (writer, recovery) =
@@ -422,13 +422,13 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
     let (writer, recovery) =
@@ -559,7 +559,7 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
 
 /// Serves a real cluster node `node_id` of `topology` and returns its base URL
 /// plus a handle on its server (for asserting its partition state).
-async fn serve_cluster_node(
+pub(crate) async fn serve_cluster_node(
     mut topology: crate::cluster::Topology,
     node_id: u32,
 ) -> (String, crate::ServerImpl) {
@@ -593,15 +593,15 @@ async fn unreachable_peer() -> String {
     crate::test_peer_url::peer_url(port)
 }
 
-fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
+pub(crate) fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
     let n = peers.len() as u64;
-    crate::cluster::Topology {
+    crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers,
         num_partitions: n,
         replication_factor: 1,
         observers: Vec::new(),
-    }
+    })
 }
 
 fn create_var(name: &str) -> nanobpmn_engine_core::Command {
@@ -714,13 +714,13 @@ async fn cluster_variable_write_rejected_for_unreachable_peer() {
 async fn serve_peer_lenient(lenient: bool) -> String {
     let server = crate::build_server_in_memory(
         vec![crate::Journal::in_memory()],
-        crate::cluster::Topology {
+        crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
             node_id: 0,
             peers: vec!["http://self-unused".into(), "http://other-unused".into()],
             num_partitions: 1,
             replication_factor: 1,
             observers: Vec::new(),
-        },
+        }),
     );
     for handle in server.engine.all() {
         handle
@@ -996,11 +996,24 @@ async fn a_mixed_version_join_across_an_upgrade_boundary_is_refused() {
 /// answers partition count 1, this build's features and `version` (none when
 /// `None`) — a member running another release, without depending on the
 /// process-global version override. Returns its `http://` base URL.
+async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
+    let features = nano_falcon_protocol::cluster_join::local_features_header();
+    let (frames, _) = tokio::sync::mpsc::unbounded_channel();
+    silent_cluster_member(1, version, features, frames).await
+}
+
+/// A `/cluster` acceptor that answers the handshake as given and no frame after
+/// it. Every frame it gets goes to `frames`. Returns its `http://` base URL.
 #[allow(
     clippy::result_large_err,
     reason = "tungstenite's accept_hdr callback signature fixes the Err type"
 )]
-async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
+pub(crate) async fn silent_cluster_member(
+    partitions: u16,
+    version: Option<&'static str>,
+    features: String,
+    frames: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> String {
     use nano_falcon_protocol::cluster_join as cj;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -1010,11 +1023,12 @@ async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let (features, frames) = (features.clone(), frames.clone());
             tokio::spawn(async move {
                 let callback = move |_req: &Request, mut resp: Response| {
                     let headers = resp.headers_mut();
-                    headers.insert(cj::CLUSTER_PARTITIONS_HEADER, HeaderValue::from(1));
-                    if let Ok(v) = HeaderValue::from_str(&cj::local_features_header()) {
+                    headers.insert(cj::CLUSTER_PARTITIONS_HEADER, HeaderValue::from(partitions));
+                    if let Ok(v) = HeaderValue::from_str(&features) {
                         headers.insert(cj::CLUSTER_FEATURES_HEADER, v);
                     }
                     if let Some(v) = version {
@@ -1024,7 +1038,9 @@ async fn raw_cluster_acceptor(version: Option<&'static str>) -> String {
                 };
                 if let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await {
                     use futures_util::StreamExt as _;
-                    while let Some(Ok(_)) = ws.next().await {}
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let _ = frames.send(frame.into_data().to_vec());
+                    }
                 }
             });
         }
@@ -1068,13 +1084,13 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
     // it can deploy and place instances without dialling anyone); the gateway
     // still addresses node 0 for partition 0 and node 1 for partition 1, and
     // each peer applies only the partitions that send scopes it to.
-    let standalone = crate::cluster::Topology {
+    let standalone = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://self".into()],
         num_partitions: 3,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let (n0_base, _n0) = serve_cluster_node(standalone.clone(), 0).await;
     let (n1_base, n1) = serve_cluster_node(standalone, 0).await;
 
@@ -1116,13 +1132,11 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
     assert_eq!(res.status, 200, "{res:?}");
 
     // The gateway owns only partition 2: neither target partition.
-    let gateway = crate::build_server_in_memory(
-        vec![crate::Journal::in_memory_partition(2)],
-        crate::cluster::Topology {
-            node_id: 2,
-            ..cluster_topology(vec![n0_base, n1_base, "http://self-unused".into()])
-        },
-    );
+    let gateway = crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(2)], {
+        let mut topology = cluster_topology(vec![n0_base, n1_base, "http://self-unused".into()]);
+        topology.node_id = 2;
+        topology
+    });
     let mut request = crate::models::MessagePublicationRequest::new("order-placed".to_string());
     request.correlation_key = Some(order_id);
     let resp = gateway
@@ -1171,13 +1185,13 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = crate::cluster::Topology {
+    let topology = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
     let (writer, recovery) =
@@ -1332,13 +1346,13 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
 /// and returns its base URL, its server and the definition key (#2179).
 async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, u64) {
     use nanobpmn_engine_core::ProcessBuilder;
-    let standalone = crate::cluster::Topology {
+    let standalone = crate::cluster::Topology::genesis(crate::cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://self".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let (base, owner) = serve_cluster_node(standalone, 0).await;
     owner
         .advertise_cluster_features
@@ -1381,13 +1395,11 @@ async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, 
 
 /// A gateway (node 1) that does not own partition 0, wired to `owner_base`.
 fn non_owner_gateway(owner_base: String) -> crate::ServerImpl {
-    crate::build_server_in_memory(
-        vec![crate::Journal::in_memory_partition(1)],
-        crate::cluster::Topology {
-            node_id: 1,
-            ..cluster_topology(vec![owner_base, "http://self-unused".into()])
-        },
-    )
+    crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], {
+        let mut topology = cluster_topology(vec![owner_base, "http://self-unused".into()]);
+        topology.node_id = 1;
+        topology
+    })
 }
 
 async fn owner_revision(owner: &crate::ServerImpl, key: u64) -> u64 {
@@ -1617,7 +1629,7 @@ async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
         .expect_err("refused while a peer lacks the shape");
     assert!(err.contains(CAP), "{err}");
     assert_eq!(
-        crate::deploy_error_status(crate::DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
+        crate::rest::deploy_error_status(crate::rest::DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
         503
     );
     owner
@@ -1640,6 +1652,244 @@ async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
         .model_capabilities_ready(&[def(true)], fake)
         .await
         .expect("admitted once every peer supports the shape");
+}
+
+/// #4717: while a peer is on the release before it (cluster version 26, job
+/// priority), a deployment with an event sub-process directly inside an ad-hoc
+/// container is refused, and one with a prioritized ad-hoc tool is admitted.
+#[tokio::test]
+async fn adhoc_event_subprocess_stays_off_while_a_peer_only_has_job_priority() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_ADHOC_EVENT_SUBPROCESS, FEATURE_JOB_PRIORITY, LOCAL_CLUSTER_FEATURES,
+    };
+    use nanobpmn_engine_core::model_capability::element_kind_capability;
+    let def = |tool: &str, rest: &str| {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:adHocSubProcess id="host">
+            <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" />{tool}</bpmn:extensionElements></bpmn:serviceTask>{rest}
+            </bpmn:adHocSubProcess>
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="host" /></bpmn:process></bpmn:definitions>"#
+        );
+        nanobpmn_engine_core::bpmn::parse_bpmn(&xml)
+            .expect("valid")
+            .remove(0)
+    };
+    let prioritized = def(r#"<zeebe:jobPriorityDefinition priority="70" />"#, "");
+    let hosting = def(
+        "",
+        r#"<bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es" isInterrupting="false"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>"#,
+    );
+    assert_eq!(
+        prioritized.required_model_capabilities(),
+        [FEATURE_JOB_PRIORITY]
+    );
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    let at_26: Vec<&str> = LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != FEATURE_ADHOC_EVENT_SUBPROCESS)
+        .collect();
+    owner.peers.seed_link_with_features(1, &at_26).await;
+    owner
+        .model_capabilities_ready(std::slice::from_ref(&prioritized), element_kind_capability)
+        .await
+        .expect("job priority is active at 26");
+    let err = owner
+        .model_capabilities_ready(&[prioritized, hosting.clone()], element_kind_capability)
+        .await
+        .expect_err("refused while a peer is at 26");
+    assert!(err.contains(FEATURE_ADHOC_EVENT_SUBPROCESS), "{err}");
+
+    owner
+        .peers
+        .seed_link_with_features(1, LOCAL_CLUSTER_FEATURES)
+        .await;
+    owner
+        .model_capabilities_ready(&[hosting], element_kind_capability)
+        .await
+        .expect("admitted once every peer supports it");
+}
+
+/// #4850: a gateway that is not the deploy owner forwards the raw resources,
+/// and an owner on an older release would deploy a shape it does not know as
+/// something else instead of refusing it. So the gateway refuses before it
+/// forwards to such an owner, for every gated shape. It forwards everything
+/// else.
+#[tokio::test]
+async fn a_deployment_is_not_forwarded_to_an_owner_lacking_its_model_capability() {
+    use nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES;
+    use nanobpmn_engine_core::model_capability::{
+        ADHOC_EVENT_SUBPROCESS_CAPABILITY, MODEL_CAPABILITIES,
+        NESTED_ADHOC_END_LISTENERS_CAPABILITY, RECEIVE_TASK_CAPABILITY,
+    };
+    let process = |body: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" />{body}
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="n" /></bpmn:process></bpmn:definitions>"#
+        )
+    };
+    let hosting = process(
+        r#"<bpmn:adHocSubProcess id="n"><bpmn:task id="t" />
+        <bpmn:subProcess id="esp" triggeredByEvent="true">
+        <bpmn:startEvent id="es"><bpmn:signalEventDefinition signalRef="Sig" /></bpmn:startEvent>
+        <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+        </bpmn:adHocSubProcess>"#,
+    );
+    let nested_listener = process(
+        r#"<bpmn:adHocSubProcess id="n"><bpmn:adHocSubProcess id="in">
+        <bpmn:extensionElements><zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners></bpmn:extensionElements>
+        <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements></bpmn:serviceTask></bpmn:adHocSubProcess></bpmn:adHocSubProcess>"#,
+    );
+    let receiving = process(r#"<bpmn:receiveTask id="n" messageRef="M" />"#);
+    let baseline = process(r#"<bpmn:endEvent id="n" />"#);
+    let mut topology = cluster_topology(vec!["http://n0".into(), "http://n1".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    // The seeded link has no socket: whatever is forwarded fails without
+    // naming a capability.
+    let forward = async |lacks: &str, xml: &str| {
+        let features: Vec<&str> = LOCAL_CLUSTER_FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != lacks)
+            .collect();
+        gateway.peers.seed_link_with_features(0, &features).await;
+        gateway
+            .forward_deploy(0, vec![("p.bpmn".into(), xml.into())], "<default>".into())
+            .await
+            .expect_err("refused, or the link has no socket")
+    };
+    for (cap, xml) in [
+        (ADHOC_EVENT_SUBPROCESS_CAPABILITY, &hosting),
+        (NESTED_ADHOC_END_LISTENERS_CAPABILITY, &nested_listener),
+        (RECEIVE_TASK_CAPABILITY, &receiving),
+    ] {
+        let (status, detail) = forward(cap, xml).await;
+        assert_eq!(status, 503, "{detail}");
+        assert!(detail.contains(cap), "{detail}");
+        for (lacks, xml) in [("", xml.as_str()), (cap, baseline.as_str())] {
+            let (_, detail) = forward(lacks, xml).await;
+            assert!(
+                !MODEL_CAPABILITIES.iter().any(|c| detail.contains(c)),
+                "forwarded: {detail}"
+            );
+        }
+    }
+}
+
+/// #4850 review: an older owner may accept what this release's parser rejects.
+/// The previous release prunes an event sub-process inside an ad-hoc
+/// sub-process before it validates the trigger, so it would deploy the
+/// definition without the handler. So the gateway answers a parse failure
+/// itself with a `400` and audits it, also in a bundle that needs a missing
+/// capability. An `.xml` that is rejected as a process model is a generic
+/// resource here but may be a process there: `503` until the owner is upgraded.
+#[tokio::test]
+async fn what_does_not_parse_here_is_not_forwarded_to_an_older_owner() {
+    use nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES;
+    use nanobpm_gateway_rest::{apis, models, types};
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::model_capability::ADHOC_EVENT_SUBPROCESS_CAPABILITY;
+    let hosting = |trigger: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:signal id="Sig" name="sig" />
+            <bpmn:process id="p"><bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="n"><bpmn:task id="t" />
+            <bpmn:subProcess id="esp" triggeredByEvent="true">
+            <bpmn:startEvent id="es">{trigger}</bpmn:startEvent>
+            <bpmn:endEvent id="ee" /><bpmn:sequenceFlow id="ef" sourceRef="es" targetRef="ee" /></bpmn:subProcess>
+            </bpmn:adHocSubProcess>
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="n" /></bpmn:process></bpmn:definitions>"#
+        )
+    };
+    let valid = hosting(r#"<bpmn:signalEventDefinition signalRef="Sig" />"#);
+    let untyped = hosting("");
+    let mut topology = cluster_topology(vec!["http://n0".into(), "http://n1".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    let old: Vec<&str> = LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != ADHOC_EVENT_SUBPROCESS_CAPABILITY)
+        .collect();
+    let forward = async |features: &[&str], resources: &[(&str, &str)]| {
+        gateway.peers.seed_link_with_features(0, features).await;
+        let resources = resources
+            .iter()
+            .map(|(name, xml)| (name.to_string(), xml.to_string()))
+            .collect();
+        nano_server_storage::caller_scope::scope(
+            Some(CallerClaims::user("alice")),
+            gateway.forward_deploy(0, resources, "<default>".into()),
+        )
+        .await
+        .expect_err("refused, or the link has no socket")
+    };
+    let refused: [(&str, &[(&str, &str)]); 4] = [
+        ("untyped.bpmn", &[("untyped.bpmn", &untyped)]),
+        ("broken.bpmn", &[("broken.bpmn", "<not-bpmn")]),
+        (
+            "broken.bpmn",
+            &[("valid.bpmn", &valid), ("broken.bpmn", "<not-bpmn")],
+        ),
+        (
+            "broken.dmn",
+            &[("broken.dmn", "<not-dmn"), ("valid.bpmn", &valid)],
+        ),
+    ];
+    for (name, resources) in refused {
+        let (status, detail) = forward(&old, resources).await;
+        assert_eq!(status, 400, "{name}: {detail}");
+        assert!(detail.contains(name), "{detail}");
+    }
+    let (status, detail) = forward(&old, &[("untyped.xml", &untyped)]).await;
+    assert_eq!(status, 503, "{detail}");
+    assert!(detail.contains("untyped.xml"), "{detail}");
+    // An up-to-date owner decides for itself, and an XML document without a
+    // process is a generic resource on every release: both are forwarded.
+    let forwarded: [(&[&str], (&str, &str)); 3] = [
+        (LOCAL_CLUSTER_FEATURES, ("untyped.bpmn", &untyped)),
+        (LOCAL_CLUSTER_FEATURES, ("untyped.xml", &untyped)),
+        (&old, ("data.xml", "<data />")),
+    ];
+    for (features, resource) in forwarded {
+        let (_, detail) = forward(features, &[resource]).await;
+        assert!(!detail.contains(resource.0), "forwarded: {detail}");
+    }
+    // Only the refusals decided here are audited, each once.
+    let search = async || {
+        let resp = gateway.search_audit_logs_impl(&None).await.expect("search");
+        let apis::audit_log::SearchAuditLogsResponse::Status200_TheAuditLogsSearchResult(r) = resp
+        else {
+            panic!("search must succeed: {resp:?}");
+        };
+        r.items
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut items = search().await;
+    while items.len() < refused.len() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        items = search().await;
+    }
+    assert_eq!(items.len(), refused.len(), "{items:?}");
+    for item in &items {
+        assert_eq!(item.result, models::AuditLogResultEnum::Fail);
+        assert_eq!(item.actor_id, types::Nullable::Present("alice".to_string()));
+    }
 }
 
 /// #2803 review: the non-Raft startup seed restores the sticky

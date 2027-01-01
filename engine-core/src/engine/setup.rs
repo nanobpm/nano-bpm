@@ -86,6 +86,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: BTreeSet::new(),
             forgotten_vars: BTreeSet::new(),
@@ -127,12 +129,23 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
+            adhoc_completion_waits: true,
+            adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
+            element_lifecycle_instants: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,
@@ -142,6 +155,9 @@ impl Engine {
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: Default::default(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied: None,
         }
     }
@@ -265,6 +281,7 @@ impl Engine {
         // Arbitrary direct mutation: the spill index cannot attribute it.
         self.spill_index.invalidate();
         self.drain_watch.forget_counts();
+        self.forget_scope_plans();
         &mut self.state
     }
 
@@ -405,6 +422,71 @@ impl Engine {
         self.scope_teardown_stages = enabled;
     }
 
+    /// Sets whether a scope teardown clears its spent announcement stages
+    /// incrementally (#4055) without the partition having activated
+    /// [`super::SCOPE_TEARDOWN_STAGE_CLEANUP_CAPABILITY`]. On by default: a
+    /// host no other binary replicates has nobody to agree with, and its
+    /// journal holds only records the previous release replays. A replicated
+    /// host turns it off, so every replica switches on the activation latch.
+    pub fn set_scope_teardown_stage_cleanup(&mut self, enabled: bool) {
+        self.scope_teardown_stage_cleanup = enabled;
+    }
+
+    /// Sets whether every ad-hoc container waits for its running tools
+    /// (#4779) without the partition having activated
+    /// [`super::ADHOC_COMPLETION_WAIT_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_adhoc_completion_waits(&mut self, enabled: bool) {
+        self.adhoc_completion_waits = enabled;
+    }
+
+    /// Sets whether a modification releases the ad-hoc tools it terminates
+    /// (#4761) without the partition having activated
+    /// [`super::ADHOC_TERMINATED_TOOL_RELEASE_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_adhoc_terminated_tool_release(&mut self, enabled: bool) {
+        self.adhoc_terminated_tool_release = enabled;
+    }
+
+    /// Sets whether a compensation throw without an `activityRef` in an event
+    /// sub-process also compensates the enclosing scope (#4798) without the
+    /// partition having activated
+    /// [`super::EVENT_SUBPROCESS_ENCLOSING_COMPENSATION_CAPABILITY`]. On by
+    /// default; a replicated host turns it off, so every replica switches on
+    /// the activation latch.
+    pub fn set_event_subprocess_enclosing_compensation(&mut self, enabled: bool) {
+        self.event_subprocess_enclosing_compensation = enabled;
+    }
+
+    /// Sets whether a BPMN error thrown from a listener job is rejected
+    /// (#4839) without the partition having activated
+    /// [`super::LISTENER_JOB_ERROR_REJECTION_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_listener_job_error_rejection(&mut self, enabled: bool) {
+        self.listener_job_error_rejection = enabled;
+    }
+
+    /// Sets whether an ad-hoc container that cancels its remaining instances
+    /// runs its `end` listeners (#4853) without the partition having activated
+    /// [`super::ADHOC_CANCELLED_END_LISTENERS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_adhoc_cancelled_end_listeners(&mut self, enabled: bool) {
+        self.adhoc_cancelled_end_listeners = enabled;
+    }
+
+    /// Sets whether element lifecycle records carry their instant (#4906)
+    /// without the partition having activated
+    /// [`super::ELEMENT_LIFECYCLE_INSTANTS_CAPABILITY`]. On by default; a
+    /// replicated host turns it off, so every replica switches on the
+    /// activation latch.
+    pub fn set_element_lifecycle_instants(&mut self, enabled: bool) {
+        self.element_lifecycle_instants = enabled;
+    }
+
     /// Sets whether a byte-bounded broadcast may stage an oversized signal
     /// recipient's output across commands (#3611, #4052). On by default; a
     /// replicated host sets it per command from the entry's mark, decided
@@ -527,6 +609,112 @@ impl Engine {
         self.deployment_reused_definition
     }
 
+    /// Sets whether the NEXT commands apply an ad-hoc sub-process's own
+    /// `zeebe:output` mappings when it completes (#4222, `CLUSTER_VERSION`
+    /// 22). The Raft apply loop sets it from each replicated entry's mark, so
+    /// an entry written before every member supports it journals exactly as
+    /// the previous release did on every replica. Defaults to `true` (the
+    /// current semantics).
+    ///
+    /// A local (non-replicated) setting: it never records the partition's
+    /// activation latch. The Raft apply loop uses
+    /// [`Self::set_adhoc_container_outputs_envelope`] instead.
+    pub fn set_adhoc_container_outputs(&mut self, enabled: bool) {
+        self.adhoc_container_outputs = enabled;
+        self.adhoc_container_outputs_envelope = false;
+    }
+
+    /// Sets, for the NEXT applied command, the replicated envelope's
+    /// `adhoc_container_outputs` mark (#4222, `CLUSTER_VERSION` 22): `true`
+    /// only once the leader confirmed that EVERY member applies ad-hoc
+    /// container output mappings. One-way latch, committed through the Raft
+    /// log: the first command applied under a marked envelope records
+    /// [`Event::AdhocContainerOutputsActivated`], and from then on every
+    /// completing ad-hoc sub-process applies its mappings even when a later
+    /// entry is unmarked (the leader saw a member restart or go unreachable,
+    /// or a new leader has not yet learnt its peers' capabilities). Before
+    /// the latch an unmarked entry completes the container exactly as the
+    /// previous release did, so a mixed-version cluster agrees.
+    pub fn set_adhoc_container_outputs_envelope(&mut self, marked: bool) {
+        self.adhoc_container_outputs = marked;
+        self.adhoc_container_outputs_envelope = marked;
+    }
+
+    /// Whether commands currently apply ad-hoc container output mappings:
+    /// the per-command setting ([`Self::set_adhoc_container_outputs`],
+    /// [`Self::set_adhoc_container_outputs_envelope`]) or the partition's
+    /// durable activation latch (#4222).
+    pub fn adhoc_container_outputs(&self) -> bool {
+        self.adhoc_container_outputs || self.state.adhoc_container_outputs_latched
+    }
+
+    /// Whether this partition recorded the one-way
+    /// `adhoc-container-outputs-v1` activation latch (#4222): its log and
+    /// snapshots then depend on the capability, so every peer must have it.
+    pub fn adhoc_container_outputs_latched(&self) -> bool {
+        self.state.adhoc_container_outputs_latched
+    }
+
+    /// Records the one-time `adhoc-container-outputs-v1` activation latch
+    /// (#4222) on the first command applied under a marked envelope.
+    pub(super) fn emit_adhoc_container_outputs_activation(&mut self, log: &mut Vec<Event>) {
+        if self.adhoc_container_outputs_envelope && !self.state.adhoc_container_outputs_latched {
+            let partition = self.partition_id;
+            self.emit(log, Event::AdhocContainerOutputsActivated { partition });
+        }
+    }
+
+    /// Sets, for the NEXT applied command, the capabilities its replicated
+    /// envelope activates (#4237, `CLUSTER_VERSION` 23): non-empty only once
+    /// the leader confirmed that EVERY member advertises each of them and
+    /// the generic activation latch. The first command applied under it
+    /// records [`Event::CapabilitiesActivated`] for the names not yet
+    /// activated; from then on [`Self::capability_activated`] answers `true`
+    /// for them whatever a later envelope says. The engine treats the names
+    /// as opaque: the host validates them.
+    pub fn set_capability_activation_envelope(&mut self, features: Vec<String>) {
+        self.capability_activation_envelope = features;
+    }
+
+    /// Whether this partition durably activated `feature` through the
+    /// generic one-way latch (#4237).
+    pub fn capability_activated(&self, feature: &str) -> bool {
+        self.state.activated_capabilities.contains(feature)
+    }
+
+    /// Every capability this partition durably activated (#4237): its log
+    /// and snapshots then depend on them, so every peer must have them.
+    pub fn activated_capabilities(&self) -> &crate::shared_map::SharedSet<String> {
+        &self.state.activated_capabilities
+    }
+
+    /// Records the generic activation latch (#4237) for the envelope's
+    /// capabilities that are not yet activated, once, on the first command
+    /// applied under it. Sorted and deduplicated, so every replica journals
+    /// the same record.
+    pub(super) fn emit_capability_activation(&mut self, log: &mut Vec<Event>) {
+        let mut features: Vec<String> = Vec::new();
+        for feature in &self.capability_activation_envelope {
+            if !self.state.activated_capabilities.contains(feature) && !features.contains(feature) {
+                features.push(feature.clone());
+            }
+        }
+        self.capability_activation_envelope.clear();
+        if features.is_empty() {
+            return;
+        }
+        features.sort();
+        let partition = self.partition_id;
+        self.emit(
+            log,
+            Event::CapabilitiesActivated {
+                partition,
+                features,
+                activated_at: Some(self.now),
+            },
+        );
+    }
+
     /// Sets whether the NEXT cluster-variable / global-task-listener
     /// commands run the ordered configuration-distribution semantics (#3606,
     /// #3733): an authoritative write is stamped with a revision and records
@@ -555,6 +743,14 @@ impl Engine {
     /// `true`.
     pub fn set_usage_assigned_at(&mut self, enabled: bool) {
         self.usage_assigned_at = enabled;
+    }
+
+    /// Allows Camunda job-priority resolution (#4663) without the partition's
+    /// `job-priority-v1` activation latch. The Raft apply loop passes `false`,
+    /// so replicas on different releases mint the same jobs until every member
+    /// supports it; the latch then turns it on for good.
+    pub fn set_camunda_job_priority(&mut self, enabled: bool) {
+        self.camunda_job_priority = enabled;
     }
 
     /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
@@ -1194,26 +1390,21 @@ impl Engine {
             "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
             state::MAX_PARTITION_ID
         );
-        let mut state = State::new();
-        let mut next_local: u64 = 0;
-        let mut raft_applied: Option<(u64, String)> = None;
-        let mut start_dispatch_rr: u64 = 0;
+        let mut acc = Replay::new(partition_id);
         for event in events {
-            // A Raft applied-entry record (#1405) carries no keys and mutates no
-            // state; it only reseeds `raft_applied`.
-            if let Event::RaftEntryApplied {
-                index,
-                raft_state,
-                start_dispatch_rr: rr,
-            } = event
-            {
-                raft_applied = Some((index, raft_state));
-                start_dispatch_rr = rr;
-                continue;
-            }
-            event.advance_allocator(partition_id, &mut next_local);
-            state::apply(&mut state, &event);
+            acc.push(&event);
         }
+        acc.into_engine()
+    }
+
+    /// Builds the engine a replay produced (see [`Replay`]).
+    fn from_replay(
+        partition_id: u64,
+        state: State,
+        next_local: u64,
+        raft_applied: Option<(u64, String)>,
+        start_dispatch_rr: u64,
+    ) -> Self {
         Self {
             state,
             spill_index: Default::default(),
@@ -1242,6 +1433,8 @@ impl Engine {
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
             track_dirty_vars: false,
+            track_ended_vars: false,
+            ended_vars: Vec::new(),
             retire_cursor: 0,
             dirty_vars: BTreeSet::new(),
             forgotten_vars: BTreeSet::new(),
@@ -1283,12 +1476,23 @@ impl Engine {
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             scope_teardown_stages: true,
+            scope_teardown_stage_cleanup: true,
+            adhoc_completion_waits: true,
+            adhoc_terminated_tool_release: true,
+            event_subprocess_enclosing_compensation: true,
+            listener_job_error_rejection: true,
+            adhoc_cancelled_end_listeners: true,
+            element_lifecycle_instants: true,
             signal_output_staging: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            adhoc_container_outputs: true,
+            adhoc_container_outputs_envelope: false,
+            capability_activation_envelope: Vec::new(),
             legacy_config_distribution: false,
             usage_assigned_at: true,
+            camunda_job_priority: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             subscription_process_id_envelope: false,
@@ -1298,6 +1502,9 @@ impl Engine {
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             drain_watch: Default::default(),
+            scope_plans: Default::default(),
+            #[cfg(test)]
+            scope_plans_disabled: false,
             raft_applied,
         }
     }
@@ -1319,7 +1526,33 @@ impl Engine {
     /// atomic frame, so the in-memory value tracks the durable one without a
     /// replay.
     pub fn set_raft_applied(&mut self, index: u64, raft_state: String) {
+        let entry = state::RaftEntryId::new(index, &raft_state);
         self.raft_applied = Some((index, raft_state));
+        self.state.ended_elements.applied(entry);
+    }
+
+    /// Drops the ended element instances (#4957) of the Raft entries up to
+    /// `index`: the read model holds them.
+    pub fn ended_elements_projected_through(&mut self, index: u64) {
+        self.state.ended_elements.projected_through(index);
+    }
+
+    /// The read model holds the ended element instances of `entry` and of every
+    /// entry applied before it: drops them, unless `keep`. Ignored for an entry
+    /// of another log.
+    pub fn ended_elements_projected_entry(&mut self, entry: state::RaftEntryId, keep: bool) {
+        self.state.ended_elements.projected_entry(entry, keep);
+    }
+
+    /// The read model holds every ended element instance, but in memory only:
+    /// keeps them, awaiting nothing.
+    pub fn ended_elements_backfilled(&mut self) {
+        self.state.ended_elements.all_projected();
+    }
+
+    /// Drops every ended element instance: the read model holds them all.
+    pub fn ended_elements_projected(&mut self) {
+        self.state.ended_elements.clear();
     }
 
     pub(super) fn mint_key(&mut self) -> Key {
@@ -1388,5 +1621,74 @@ impl PendingDistribution {
             target: self.target.clone(),
             revision: self.revision,
         }
+    }
+}
+
+/// An incremental [`Engine::replay`]: applies events one at a time, so a
+/// caller can inspect the rebuilt engine after any prefix without
+/// re-applying the prefix. [`Engine::replay_partition`] is this accumulator
+/// run over the whole log, so the two cannot drift.
+#[derive(Clone, Debug)]
+pub struct Replay {
+    partition_id: u64,
+    state: State,
+    next_local: u64,
+    raft_applied: Option<(u64, String)>,
+    start_dispatch_rr: u64,
+}
+
+impl Replay {
+    /// An empty replay of partition `partition_id`.
+    pub fn new(partition_id: u64) -> Self {
+        assert!(
+            partition_id <= state::MAX_PARTITION_ID,
+            "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
+            state::MAX_PARTITION_ID
+        );
+        Self {
+            partition_id,
+            state: State::new(),
+            next_local: 0,
+            raft_applied: None,
+            start_dispatch_rr: 0,
+        }
+    }
+
+    /// Applies one recorded event.
+    pub fn push(&mut self, event: &Event) {
+        // A Raft applied-entry record (#1405) carries no keys and mutates no
+        // state; it only reseeds `raft_applied`.
+        if let Event::RaftEntryApplied {
+            index,
+            raft_state,
+            start_dispatch_rr,
+            ..
+        } = event
+        {
+            self.raft_applied = Some((*index, raft_state.clone()));
+            self.state
+                .ended_elements
+                .applied(state::RaftEntryId::new(*index, raft_state));
+            self.start_dispatch_rr = *start_dispatch_rr;
+            return;
+        }
+        event.advance_allocator(self.partition_id, &mut self.next_local);
+        state::apply(&mut self.state, event);
+    }
+
+    /// The engine the events pushed so far rebuild (clones the state).
+    pub fn engine(&self) -> Engine {
+        self.clone().into_engine()
+    }
+
+    /// The engine the events pushed so far rebuild.
+    pub fn into_engine(self) -> Engine {
+        Engine::from_replay(
+            self.partition_id,
+            self.state,
+            self.next_local,
+            self.raft_applied,
+            self.start_dispatch_rr,
+        )
     }
 }

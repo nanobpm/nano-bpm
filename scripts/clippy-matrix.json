@@ -1,5 +1,5 @@
 {
-  "$comment": "THE single source of truth for every Clippy (-D warnings) permutation that gates the #1357 unwrap_used/expect_used denies (#1368). Run locally with `make clippy-matrix` (or `node scripts/clippy-matrix.mjs run --job <job>|--id <id>`); ci.yml invokes the SAME runner per required job and contains no `cargo clippy` of its own. scripts/clippy-matrix.test.mjs (run in the required engine-wasm-ffi-dist job) fails when a production crate, a declared cargo feature, or a #[cfg]/#[cfg_attr] predicate (feature x target_arch x target_os, incl. not(...)) exists that no entry compiles, or when an entry's job is not a required check. `job` = the ci.yml job key; `target` = `host` (the ubuntu x86_64 CI runner) or a rustc triple; `scope` = `lib` (--lib) or `all-targets`; `xwin` = run via `cargo xwin clippy` (cross-checks an MSVC target from the Linux runner; cargo-xwin supplies the Windows CRT/SDK headers C build scripts need, #1372); `wasmCc` = needs the LLVM wasm32 C toolchain env from scripts/wasm-cc-env.sh; `env` = extra env vars for the run. `unlintedCfg` is the explicit, count-ratcheted list of #[cfg] sites no permutation can compile (each with a reason / tracking issue); the guard fails on new sites, higher counts, or stale entries.",
+  "$comment": "THE single source of truth for every Clippy (-D warnings) permutation that gates the #1357 unwrap_used/expect_used denies (#1368). Run locally with `make clippy-matrix` (or `node scripts/clippy-matrix.mjs run --job <job>|--id <id>`); ci.yml invokes the SAME runner per required job and contains no `cargo clippy` of its own. scripts/clippy-matrix.test.mjs (run in the required engine-wasm-ffi-dist job) fails when a production crate, a declared cargo feature, or a #[cfg]/#[cfg_attr] predicate (feature x target_arch x target_os, incl. not(...)) exists that no entry compiles, when a feature that gates code is off in no entry (#4807: Cargo feature unification can force it on even in a default-features workspace run), or when an entry's job is not a required check. `job` = the ci.yml job key; `target` = `host` (the ubuntu x86_64 CI runner) or a rustc triple; `scope` = `lib` (--lib) or `all-targets`; `xwin` = run via `cargo xwin clippy` (cross-checks an MSVC target from the Linux runner; cargo-xwin supplies the Windows CRT/SDK headers C build scripts need, #1372); `wasmCc` = needs the LLVM wasm32 C toolchain env from scripts/wasm-cc-env.sh; `env` = extra env vars for the run. `unlintedCfg` is the explicit, count-ratcheted list of #[cfg] sites no permutation can compile (each with a reason / tracking issue); the guard fails on new sites, higher counts, or stale entries.",
   "hostTriple": "x86_64-unknown-linux-gnu",
   "hostCfg": {
     "target_arch": "x86_64",
@@ -54,6 +54,15 @@
       "why": "test-hooks lints the test-only engine knobs (#2370). serde is REQUIRED (the golden_serde_drift guard #1069 only exists under it); ffi lints src/ffi.rs, which no other crate selects."
     },
     {
+      "id": "engine-core-default",
+      "job": "engine-core",
+      "dir": "engine-core",
+      "target": "host",
+      "scope": "lib",
+      "features": [],
+      "why": "the library with serde, ffi and test-hooks off (#4807): every other entry turns them on, so a lint that fires only when gated code is compiled out would go unseen. --lib: the test suites need serde (Engine::snapshot)."
+    },
+    {
       "id": "engine-wasm-wasm32",
       "job": "engine-wasm-ffi-dist",
       "dir": "engine-wasm",
@@ -104,6 +113,17 @@
         "test-clock"
       ],
       "why": "all(feature = \"test-clock\", not(target_arch = \"wasm32\")) — the opt-in per-thread projection clock override engine-wasm's search parity tests pin (#3708)."
+    },
+    {
+      "id": "read-model-native-test-hooks",
+      "job": "engine-wasm-ffi-dist",
+      "dir": "read-model",
+      "target": "host",
+      "scope": "lib",
+      "features": [
+        "test-hooks"
+      ],
+      "why": "feature = \"test-hooks\" outside cfg(test): the sync watch and the history split's step hook that nano-server-storage's power-loss tests use (#4847). --lib: under cfg(test) the step hook is on anyway."
     },
     {
       "id": "read-model-wasm",
@@ -171,6 +191,16 @@
       "why": "the headless (not(feature = \"console\")) build on Windows (#1372), cross-checked via cargo-xwin."
     },
     {
+      "id": "read-model-windows",
+      "job": "server-clippy",
+      "dir": "read-model",
+      "target": "x86_64-pc-windows-msvc",
+      "xwin": true,
+      "scope": "all-targets",
+      "features": [],
+      "why": "the cfg(windows) directory barrier (src/dir_sync.rs, #4593). Clippy never lints path deps, so the server Windows entries do not cover read-model. In server-clippy, the job with cargo-xwin."
+    },
+    {
       "id": "server-runtime-isolated",
       "job": "server-clippy",
       "dir": "server/crates/nano-server-runtime",
@@ -196,10 +226,35 @@
       "scope": "all-targets",
       "features": [],
       "why": "not(feature = \"test-hooks\") code in nano-falcon-protocol: the gateway binary's dev-dependencies force `test-hooks` on (Cargo feature unification) in every workspace run, so only an isolated package run compiles the production (test-hooks-off) path."
+    },
+    {
+      "id": "server-raft-isolated",
+      "job": "server-clippy",
+      "dir": "server/crates/nano-server-raft",
+      "target": "host",
+      "scope": "all-targets",
+      "features": [],
+      "why": "nano-server-raft with test-hooks off, as production builds it (#4807): the gateway binary's dev-dependencies force `test-hooks` on (Cargo feature unification) in every workspace run, server-default included, so only an isolated package run lints the production path."
+    },
+    {
+      "id": "server-tls-isolated",
+      "job": "server-clippy",
+      "dir": "server/crates/nano-tls",
+      "target": "host",
+      "scope": "all-targets",
+      "features": [],
+      "why": "nano-tls with its optional `reqwest` feature off (#4807): every workspace crate that depends on nano-tls requests `reqwest`, so only an isolated package run compiles it off."
+    },
+    {
+      "id": "rust-worker",
+      "job": "rust-worker-test",
+      "dir": "load-testing/rust-worker",
+      "target": "host",
+      "scope": "all-targets",
+      "why": "load-testing/rust-worker is its own Cargo workspace; linted in the rust-worker job, which runs only when it changes (#4460)."
     }
   ],
   "excludedCrates": {
-    "load-testing/rust-worker": "load-test harness, not shipped; not in any production build.",
     "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
   },
   "exemptFeatures": {},
@@ -247,6 +302,13 @@
       "trackedIn": 3971
     },
     {
+      "file": "engine-core/src/engine/adhoc_completion.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the ad-hoc container completion decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4779
+    },
+    {
       "file": "engine-core/src/engine/adhoc_tool_boundary.rs",
       "pred": "kani",
       "count": 1,
@@ -268,11 +330,39 @@
       "trackedIn": 2674
     },
     {
+      "file": "server/crates/nano-server-runtime/src/takeover.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the takeover (go-live) kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4328
+    },
+    {
+      "file": "server/crates/nano-server-runtime/src/cluster_layout.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the cluster-layout kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4712
+    },
+    {
+      "file": "server/crates/nano-server-runtime/src/node_identity.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the data-directory identity kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4713
+    },
+    {
       "file": "server/crates/nano-server-storage/src/offheap_validation.rs",
       "pred": "kani",
       "count": 1,
       "reason": "gates the off-heap validation-cache kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 2575
+    },
+    {
+      "file": "server/crates/nano-server-storage/src/standby_tail.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the standby-tail hold and batch-split kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 4331
     },
     {
       "file": "server/crates/nano-server-net/src/cluster_tls_kernel.rs",
@@ -342,6 +432,13 @@
       "pred": "kani",
       "count": 1,
       "reason": "gates the authorizer decision kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/engine/listener_error.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the listener-job BPMN error decision Kani harnesses (engine/listener_error/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
     },
     {

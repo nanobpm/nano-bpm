@@ -13,6 +13,13 @@ pub(super) struct SmMeta {
     last_membership: StoredMembership,
 }
 
+impl SmMeta {
+    /// The membership of the last applied membership entry.
+    pub(super) fn last_membership(&self) -> &StoredMembership {
+        &self.last_membership
+    }
+}
+
 #[cfg(test)]
 impl SmMeta {
     /// Test hook: the last applied entry.
@@ -31,6 +38,10 @@ impl SmMeta {
     }
 }
 
+/// A one-shot test hook.
+#[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
 /// The Raft state machine for one partition. Committed commands are applied to
 /// the partition's [`DeepthiHandle`] — the *same* single-writer engine actor the
 /// rest of the server reads, dispatches jobs from, and runs timers on — so the
@@ -41,7 +52,7 @@ pub struct PartitionStateMachine {
     /// it. Held outside the metadata `Mutex` so `apply` can `.await` the engine
     /// round-trip without holding a std lock across the await point.
     engine: DeepthiHandle,
-    inner: Mutex<SmMeta>,
+    inner: Arc<Mutex<SmMeta>>,
     snapshot_idx: AtomicU64,
     /// Monotonic sequence for uniquely naming in-flight received snapshot files
     /// (one partition can receive successive snapshots over its lifetime).
@@ -50,6 +61,12 @@ pub struct PartitionStateMachine {
     /// Bumped each time a locally BUILT snapshot is published as current
     /// (#2241, read by `RaftPartition::compact_to_applied`).
     published_builds: Arc<AtomicU64>,
+    /// The halt seam shared with this member's partition handle (#4497): once
+    /// halted, an install that has not published refuses to publish.
+    halt: Arc<super::halt::SmHalt>,
+    /// Records the log purge an install deferred once it has published
+    /// (#4497). Unset for a member whose log is in memory.
+    deferred_purge: std::sync::OnceLock<crate::raft_logstore::DeferredPurge>,
     /// Snapshot files a build or install is still writing / promoting and has
     /// not yet published (#1488). [`reap_superseded_snapshots`] never removes a
     /// path in this set, so an install's prompt reap cannot delete the file a
@@ -75,31 +92,20 @@ pub struct PartitionStateMachine {
     /// base AND the crash-durable marker is cleared — after which the member
     /// continues as a normal replica.
     recovering: Arc<AtomicBool>,
-    /// This node's id, compared against [`leader`](Self::leader) so `apply` can
-    /// tell whether it is currently the leader of this partition.
+    /// This node's id, for metrics and logs.
     node_id: NodeId,
-    /// Whether this member is *eligible* to evict terminal instances in `apply`:
-    /// `true` only for a partition this node REPLICATES but does not statically
-    /// own (a follower under RF>1), which has no read-model exporter to drive
-    /// eviction. Combined with the dynamic leadership check below.
-    evict_eligible: bool,
-    /// The partition's current Raft leader node id (`u64::MAX` = none), kept live
-    /// by a metrics watcher spawned in [`bootstrap_member`](RaftPartition::bootstrap_member).
-    ///
-    /// Eviction is gated on `evict_eligible && leader != node_id`: a follower
-    /// reclaims each instance's hot-state shell the moment it turns terminal
-    /// (it has no exporter, so otherwise terminal shells accumulate without
-    /// bound — the RF>1 leak). But the instant this member *becomes* the leader
-    /// (elected or promoted after a failover) it STOPS evicting, because it now
-    /// serves reads/status straight from its engine — exactly the ADR-0012
-    /// reason a statically-owned leader keeps the shell resident (its exporter
-    /// drives eviction there instead).
-    leader: Arc<AtomicU64>,
     /// Test-only barrier (#1405): signalled by an adoption the instant it is
     /// about to wait on the checkpoint permit, so a test can deterministically
     /// observe that adoption reached the wait BEFORE touching the engine.
     #[cfg(test)]
     adoption_permit_waiting: Arc<tokio::sync::Notify>,
+    /// Test-only: runs once, between choosing the current snapshot and opening
+    /// its body.
+    #[cfg(test)]
+    before_snapshot_open: Mutex<Option<TestHook>>,
+    /// Test-only: runs once, just before the current snapshot is replaced.
+    #[cfg(test)]
+    before_snapshot_replaced: Mutex<Option<TestHook>>,
     /// The engine lifecycle epoch this member was constructed in (#1473). Every
     /// engine-touching operation (apply, snapshot capture/build/install) enters
     /// the engine's single lifecycle lock SHARED with this epoch
@@ -126,8 +132,6 @@ impl PartitionStateMachine {
         snapshot_dir: PathBuf,
         journal_durable_dir: Option<PathBuf>,
         node_id: NodeId,
-        evict_eligible: bool,
-        leader: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&snapshot_dir)?;
         // Restore from the durable current-snapshot pointer if one is present.
@@ -193,15 +197,17 @@ impl PartitionStateMachine {
             .unwrap_or(1);
         Ok(Self {
             engine,
-            inner: Mutex::new(SmMeta {
+            inner: Arc::new(Mutex::new(SmMeta {
                 partition_id,
                 last_applied,
                 last_membership,
-            }),
+            })),
             snapshot_idx: AtomicU64::new(0),
             recv_idx: AtomicU64::new(0),
             current_snapshot: Mutex::new(restored),
             published_builds: Arc::default(),
+            halt: Arc::default(),
+            deferred_purge: std::sync::OnceLock::new(),
             in_flight_snapshots: Arc::default(),
             marker: divergence_marker_path(
                 journal_durable_dir.as_deref(),
@@ -212,10 +218,12 @@ impl PartitionStateMachine {
             recovering: Arc::default(),
             snapshot_dir,
             node_id,
-            evict_eligible,
-            leader,
             #[cfg(test)]
             adoption_permit_waiting: Arc::default(),
+            #[cfg(test)]
+            before_snapshot_open: Mutex::default(),
+            #[cfg(test)]
+            before_snapshot_replaced: Mutex::default(),
             epoch,
             generation,
             digest: DigestLedger::default(),
@@ -313,10 +321,46 @@ impl PartitionStateMachine {
         &self.adoption_permit_waiting
     }
 
+    /// Test hook: runs `hook` once, just before the current snapshot's body is
+    /// next opened.
+    #[cfg(test)]
+    pub(crate) fn before_next_snapshot_open(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_snapshot_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Test hook: runs `hook` once, just before the current snapshot is next
+    /// replaced.
+    #[cfg(test)]
+    pub(crate) fn before_next_snapshot_replacement(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_snapshot_replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
     /// Test hook: whether the member is in recovery mode.
     #[cfg(test)]
     pub(crate) fn is_recovering(&self) -> bool {
         self.recovering.load(Ordering::SeqCst)
+    }
+
+    /// Binds the durable log store whose install-time purge waits for this
+    /// member's snapshot publication (#4497).
+    pub(super) fn bind_log_store(&self, log: &crate::raft_logstore::RaftLogStore) {
+        let _ = self.deferred_purge.set(log.deferred_purge());
+    }
+
+    /// The applied metadata, shared with the partition handle.
+    pub(super) fn meta_handle(&self) -> Arc<Mutex<SmMeta>> {
+        Arc::clone(&self.inner)
+    }
+
+    /// The halt seam shared with the partition handle (#4497).
+    pub(super) fn halt_handle(&self) -> Arc<super::halt::SmHalt> {
+        Arc::clone(&self.halt)
     }
 
     /// What [`RaftPartition`] needs to retire this member (#1473): the engine
@@ -358,8 +402,7 @@ impl PartitionStateMachine {
     }
 
     /// [`new`](Self::new) with a fresh temp snapshot directory. Used by the
-    /// in-memory (volatile-log) bootstraps and the unit tests. Never eligible to
-    /// evict (owned/serving semantics), so the leader flag is inert.
+    /// in-memory (volatile-log) bootstraps and the unit tests.
     #[cfg(test)]
     pub(super) fn new_temp(engine: DeepthiHandle, partition_id: u64) -> std::io::Result<Self> {
         Self::new(
@@ -368,8 +411,6 @@ impl PartitionStateMachine {
             Self::temp_snapshot_dir(partition_id),
             None,
             0,
-            false,
-            Arc::new(AtomicU64::new(u64::MAX)),
         )
     }
 
@@ -388,8 +429,6 @@ impl PartitionStateMachine {
             self.snapshot_dir.clone(),
             self.journal_durable_dir.clone(),
             self.node_id,
-            false,
-            Arc::clone(&self.leader),
         )?;
         member.recv_idx = AtomicU64::new(self.recv_idx.load(Ordering::Relaxed));
         member.in_flight_snapshots = Arc::clone(&self.in_flight_snapshots);
@@ -432,6 +471,50 @@ impl PartitionStateMachine {
         self.adopt_engine_snapshot(captured, &meta).await
     }
 
+    /// Makes `stored` the current snapshot, then unlinks the body it replaces.
+    /// Never unlink the current body before this: a reader opens the body the
+    /// slot names (see [`Self::open_current_snapshot`]).
+    fn replace_current_snapshot(&self, stored: StoredSnapshot) {
+        #[cfg(test)]
+        Self::run_hook(&self.before_snapshot_replaced);
+        let path = stored.path().to_path_buf();
+        let previous = self
+            .current_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(stored);
+        if let Some(previous) = previous.filter(|p| p.path() != path) {
+            let _ = std::fs::remove_file(previous.path());
+        }
+    }
+
+    /// Runs a one-shot test hook, if one is set.
+    #[cfg(test)]
+    fn run_hook(hook: &Mutex<Option<TestHook>>) {
+        let hook = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The current snapshot and its opened body. The slot stays locked across
+    /// the open, and a publisher unlinks a body only after it has replaced it
+    /// in the slot, so the body is always there to open (#4943): openraft
+    /// stops the partition's core on a failed snapshot read. Once open, the
+    /// body stays readable after an unlink.
+    fn open_current_snapshot(&self) -> Option<(StoredSnapshot, std::io::Result<std::fs::File>)> {
+        let slot = self
+            .current_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stored = slot.as_ref()?.clone();
+        #[cfg(test)]
+        Self::run_hook(&self.before_snapshot_open);
+        let file = std::fs::File::open(stored.path());
+        drop(slot);
+        Some((stored, file))
+    }
+
     /// The ONE snapshot-adoption routine (#1405), shared by boot-time adoption
     /// ([`restore_from_current_snapshot`](Self::restore_from_current_snapshot))
     /// and runtime `install_snapshot`: rebuilds the engine from `captured` IN
@@ -458,15 +541,19 @@ impl PartitionStateMachine {
         // index (only Blank entries, which leave the chain unchanged, can lie
         // between that record and `meta`), so the installed replica resumes
         // the SAME chain — base included — as the replica that built it.
-        let carried_digest = captured
+        let body = captured
             .raft_applied
             .as_ref()
-            .filter(|(index, _)| meta.last_log_id.is_some_and(|l| *index <= l.index))
-            .and_then(|(_, state)| entry_digest_of(state));
+            .filter(|(index, _)| meta.last_log_id.is_some_and(|l| *index <= l.index));
+        let carried_digest = body.and_then(|(_, state)| entry_digest_of(state));
+        // For the same reason the body tells which entry was the last with
+        // anything to project (#4603). A legacy body does not: the snapshot's
+        // own index then stands for it, so a gap is never overlooked.
+        let journaled = body.map(|(index, state)| journaled_index(*index, state));
         captured.raft_applied = match meta.last_log_id {
             Some(log_id) => Some((
                 log_id.index,
-                journaled_raft_state(log_id, &meta.last_membership, carried_digest)?,
+                adopted_raft_state(log_id, &meta.last_membership, carried_digest, journaled)?,
             )),
             None => None,
         };
@@ -477,10 +564,30 @@ impl PartitionStateMachine {
         // the base publication, which a crash would leave as an old snapshot
         // paired with adopted variables.
         let permit = self.adoption_checkpoint_permit().await;
-        self.engine
-            .with(move |journal| journal.adopt_snapshot_as_base(captured, permit.as_ref()))
-            .await
-            .map_err(|e| anyhow::anyhow!("checkpointing the adopted Raft snapshot failed: {e}"))
+        // The adoption folds the journal's retained history, which can be
+        // hundreds of MiB: read it under the permit but off the engine
+        // thread, so the partition keeps answering meanwhile (#4569).
+        let source = self
+            .engine
+            .with(|journal| journal.loss_history_source())
+            .await;
+        let adopted = match (source, permit) {
+            (Some(source), Some(permit)) => {
+                let history = tokio::task::spawn_blocking(move || {
+                    nano_server_storage::seglog::AdoptionHistory::read(source, permit)
+                })
+                .await??;
+                self.engine
+                    .with(move |journal| journal.adopt_snapshot_with_history(captured, history))
+                    .await
+            }
+            (_, permit) => {
+                self.engine
+                    .with(move |journal| journal.adopt_snapshot_as_base(captured, permit.as_ref()))
+                    .await
+            }
+        };
+        adopted.map_err(|e| anyhow::anyhow!("checkpointing the adopted Raft snapshot failed: {e}"))
     }
 
     /// Re-seeds the digest ledger (#1664) from the journal's last applied
@@ -728,7 +835,10 @@ impl PartitionStateMachine {
                 "install a Raft snapshot",
             )
         })?;
-        let (file, path, in_flight) = snapshot.into_parts();
+        let (std_file, path, in_flight) = snapshot
+            .into_parts()
+            .await
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // Register the received `incoming-*.tmp` file in flight from here until
         // its promotion rename below (#1488 review): a concurrent build's reap
         // matches every `snap-`/`incoming-` artifact, so an unregistered
@@ -741,15 +851,12 @@ impl PartitionStateMachine {
         // chunk-by-chunk, so the receive side never holds more than one chunk in
         // flight before it is folded into the rebuilt state. openraft leaves the
         // write cursor at the end, so rewind first.
-        let std_file = file.into_std().await;
         // Bind the handle to the path (#3925 review): the body is read through
         // `std_file` but promoted by renaming `path`, so record the handle's
         // on-disk identity now and refuse the rename below if `path` no longer
         // names that same file (a swap between open and promotion would
         // otherwise publish a body that was never deserialized).
-        let mut handle_identity = std_file
-            .metadata()
-            .map(|m| FileIdentity::of(&m))
+        let mut handle_identity = FileIdentity::of(&std_file)
             .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         // The handle is returned (not dropped) and held through the rename, so
         // its inode cannot be freed and reused by a replacement file while the
@@ -766,13 +873,46 @@ impl PartitionStateMachine {
                     // review): syncing by reopening the promoted path could flush
                     // a different file swapped in at that path, leaving the body
                     // the engine adopts unsynced.
-                    f.sync_all()?;
+                    nano_server_storage::durable_fs::sync_file(&f)?;
                     Ok((snap, f))
                 },
             )
         .await
         .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?
         .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
+        // #4237 review: a snapshot whose partition activated a capability
+        // this build cannot run is refused before adoption (fail closed), the
+        // snapshot-side twin of the entry decoder's `first_unknown` check: once
+        // the activating entry is compacted the snapshot is its only record.
+        if let Some(unknown) = super::capability_activation::first_unknown(
+            captured
+                .state
+                .activated_capabilities
+                .iter()
+                .map(String::as_str),
+        ) {
+            return Err(StorageError::read_snapshot(
+                Some(meta.signature()),
+                err_source(&std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("snapshot activated unknown capability {unknown:?}"),
+                )),
+            ));
+        }
+
+        // #4497: the install barrier (test-only; a no-op in production) sits
+        // here, after deserialization and before anything is published. A
+        // member halted by a crash refuses to publish from here on, so a
+        // crashed member's install can never write a recovery point into a
+        // durable directory its recovered successor has reopened.
+        self.halt.install_checkpoint().await;
+        if self.halt.is_halted() {
+            return Err(PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                "publish a Raft snapshot install (the member crashed mid-install)",
+            ));
+        }
 
         // Promote the received file to the current snapshot (a rename within the
         // same dir — cheap, no re-serialize, no extra copy) and drop the old one.
@@ -877,8 +1017,8 @@ impl PartitionStateMachine {
             // swap could win), and retain it through publication, so the
             // final check names exactly the latch-carrying bytes the engine
             // adopts (#3925 x #3927).
-            handle_identity = match rewritten_handle.metadata() {
-                Ok(m) => FileIdentity::of(&m),
+            handle_identity = match FileIdentity::of(&rewritten_handle) {
+                Ok(id) => id,
                 Err(e) => {
                     let _ = std::fs::remove_file(&current_path);
                     return Err(StorageError::write_snapshot(
@@ -890,6 +1030,17 @@ impl PartitionStateMachine {
             _rewritten_handle = Some(rewritten_handle);
         }
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
+        // #4497: `crash` halts under this lock, so an install that passed the
+        // earlier halt check while the member was live, then waited here,
+        // refuses to publish once the member is halted.
+        if self.halt.is_halted() {
+            let _ = std::fs::remove_file(&current_path);
+            return Err(PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Write,
+                "publish a Raft snapshot install (the member crashed mid-install)",
+            ));
+        }
         // A latched divergence (#1664 review) refuses publication under the
         // lock the latch is set under: never publish onto a diverged member.
         if let Some(d) = self.digest.divergence() {
@@ -919,6 +1070,14 @@ impl PartitionStateMachine {
         let stored = StoredSnapshot::new(meta.clone(), current_path);
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
+        // #4497: openraft purged the log this install covers before it was
+        // published, so the store deferred the durable marker. Record it now;
+        // a purge that runs after this point is recorded at once.
+        if let Some(deferred) = self.deferred_purge.get() {
+            deferred.complete().map_err(|e| {
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e))
+            })?;
+        }
         // #1488: publish the installed snapshot's per-partition/per-replica size
         // (+ the oversize alert) and promptly reap every OTHER superseded
         // snapshot artifact on this follower — under a catch-up retry loop the
@@ -929,21 +1088,16 @@ impl PartitionStateMachine {
             .map(|m| m.len())
             .unwrap_or(0);
         observe_snapshot_file_size(partition_id, self.node_id, installed_bytes);
+        // Before the reap: it unlinks the replaced body too.
+        let installed = stored.path().to_path_buf();
+        self.replace_current_snapshot(stored);
         reap_superseded_snapshots(
             &self.snapshot_dir,
-            stored.path(),
+            &installed,
             &self.in_flight_snapshots,
             partition_id,
             self.node_id,
         );
-        let previous = self
-            .current_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(stored);
-        if let Some(previous) = previous {
-            let _ = std::fs::remove_file(previous.path());
-        }
         // Publication + reap are complete: release the publication lock BEFORE
         // the adoption below enters the journal's checkpoint-permit domain.
         drop(publish_guard);
@@ -1052,10 +1206,50 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
 /// a soak node, tripping the deploy disk preflight). Swept once at raft bootstrap:
 /// a dir is removed only when its embedded pid is neither this process nor a live
 /// one, so a co-located nano instance is never disturbed.
+///
+/// Logs one line for the whole sweep, whatever the number of dirs: a line for
+/// each pushed everything else out of a log's tail (#5134).
 pub fn sweep_orphaned_snapshot_dirs() {
+    let swept = sweep_orphaned_snapshot_dirs_in(&std::env::temp_dir(), |path| {
+        std::fs::remove_dir_all(path)
+    });
+    if swept.removed > 0 {
+        tracing::info!(
+            target: super::LOG_TARGET,
+            removed = swept.removed,
+            "reclaimed orphaned raft snapshot staging dirs"
+        );
+    }
+    if let Some((path, error)) = &swept.first_failure {
+        tracing::warn!(
+            target: super::LOG_TARGET,
+            failed = swept.failed,
+            ?path,
+            %error,
+            "could not reclaim every orphaned raft snapshot staging dir; \
+             path and error are those of the first"
+        );
+    }
+}
+
+/// What one [`sweep_orphaned_snapshot_dirs_in`] did.
+#[derive(Debug, Default)]
+pub(super) struct SnapshotDirSweep {
+    pub(super) removed: usize,
+    pub(super) failed: usize,
+    pub(super) first_failure: Option<(PathBuf, std::io::Error)>,
+}
+
+/// [`sweep_orphaned_snapshot_dirs`] over the directory `temp`, without logging.
+/// `remove` deletes one dir; a test injects its failures.
+pub(super) fn sweep_orphaned_snapshot_dirs_in(
+    temp: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> SnapshotDirSweep {
+    let mut swept = SnapshotDirSweep::default();
     let me = std::process::id();
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return swept;
     };
     for entry in entries.flatten() {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -1074,14 +1268,17 @@ pub fn sweep_orphaned_snapshot_dirs() {
             continue;
         }
         let path = entry.path();
-        tracing::info!(
-            target: super::LOG_TARGET,
-            ?path,
-            orphaned_pid = pid,
-            "reclaiming orphaned raft snapshot staging dir"
-        );
-        let _ = std::fs::remove_dir_all(&path);
+        match remove(&path) {
+            Ok(()) => swept.removed += 1,
+            // Another process on this host swept it first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                swept.failed += 1;
+                swept.first_failure.get_or_insert((path, e));
+            }
+        }
     }
+    swept
 }
 
 /// A point-in-time snapshot builder: holds an [`EngineSnapshot`] and metadata
@@ -1137,7 +1334,7 @@ pub struct PartitionSnapshotBuilder {
     /// cache publish, before the reap — so a test can prove a competing
     /// publisher cannot publish until this one releases the lock.
     #[cfg(test)]
-    test_publish_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
+    test_publish_barrier: Option<super::halt::BuildPublishBarrier>,
 }
 
 #[cfg(test)]
@@ -1179,6 +1376,64 @@ impl PartitionSnapshotBuilder {
     /// Test hook: whether a streaming capture was taken.
     pub(crate) fn has_capture(&self) -> bool {
         self.captured.is_some()
+    }
+}
+
+/// How long log cleanup waits for a voter's slow projection.
+pub const LOG_HOLD_ENV: &str = "NANOBPMN_READ_MODEL_LOG_HOLD_MS";
+const DEFAULT_LOG_HOLD_MS: u64 = 60_000;
+
+fn log_hold() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var(LOG_HOLD_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_LOG_HOLD_MS),
+    )
+}
+
+/// Waits until `tap`'s store covers `index` on disk, at most `limit`; `false` when
+/// the limit ran out, which is recorded and logged.
+pub(crate) async fn await_log_release(
+    tap: &nano_server_storage::voter_tap::VoterTap,
+    index: u64,
+    limit: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tap.holds_log(index) {
+        if tokio::time::Instant::now() >= deadline {
+            tap.note_overrun();
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    true
+}
+
+impl PartitionStateMachine {
+    async fn await_voter_projection(&self, applied: Option<LogId>) {
+        if applied.is_none() {
+            return;
+        }
+        // The last entry that reached the journal: a blank entry past it never
+        // reaches the projection.
+        let fed = self
+            .engine
+            .try_with(|j: &mut Journal| Some((j.voter_tap()?, j.last_journaled_entry()?)))
+            .await;
+        let Some(Some((tap, index))) = fed else {
+            return;
+        };
+        let limit = log_hold();
+        if !await_log_release(&tap, index, limit).await {
+            tracing::warn!(
+                index,
+                "ALERT: this voter's read-model projection is behind, or not synced to disk, for \
+                 more than {LOG_HOLD_ENV}={} ms; its log is cleaned up without it. If the node \
+                 restarts before the projection catches up, the read model is filled from another voter",
+                limit.as_millis()
+            );
+        }
     }
 }
 
@@ -1234,6 +1489,10 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // builds serialize onto the shared disk one at a time instead of piling four
         // simultaneous large fsyncs (~7x fsync amplification). Held across the
         // serialize + `sync_all` (+ the durable-pointer fsync) until this returns.
+        // A voter's projection that is behind keeps the log it still needs,
+        // up to a limit (#4603). Before the permit: a slow projection must
+        // not hold up the other partitions' snapshots.
+        self.sm.await_voter_projection(self.last_applied).await;
         let build_permits = if snapshot_recovery_engaged() {
             snapshot_build_concurrency()
         } else {
@@ -1311,8 +1570,14 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         })?;
         // Fail closed: an unreadable off-heap row aborts the build before the
         // durable pointer is written and before openraft purges the covered log.
-        write_result
-            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
+        if let Err(e) = write_result {
+            // No pointer names this body yet, so a failed directory barrier must
+            // not leave it behind (#4610).
+            let _ = std::fs::remove_file(&path);
+            return Err(
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e)).into(),
+            );
+        }
 
         // Writable: Windows' FlushFileBuffers rejects a read-only handle.
         let file = std::fs::OpenOptions::new()
@@ -1325,7 +1590,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // Durable enough to serve to a follower even across a crash: the log is
         // still the authoritative tier, but a torn snapshot must never be shipped.
         let fsync_start = std::time::Instant::now();
-        file.sync_all()
+        nano_server_storage::durable_fs::sync_file(&file)
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // Attribute the returning-owner recovery notch to snapshot-build IO: a
         // large resident SM makes this serialize + sync_all stall the shared
@@ -1380,7 +1645,8 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             })?;
             return Ok(Snapshot {
                 meta: newer_meta,
-                snapshot: SnapshotFile::open(tokio_file, newer_path),
+                snapshot: SnapshotFile::open(tokio_file, newer_path, &self.sm.halt.snapshot_gate())
+                    .await,
             });
         }
         let stored = StoredSnapshot::new(meta.clone(), path.clone());
@@ -1388,15 +1654,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
 
         // Publish as the current snapshot and unlink the file it replaces.
-        let previous = self
-            .sm
-            .current_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(stored);
-        if let Some(previous) = previous.filter(|p| p.path() != path) {
-            let _ = std::fs::remove_file(previous.path());
-        }
+        self.sm.replace_current_snapshot(stored);
         self.sm.published_builds.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         if let Some((reached, release)) = self.test_publish_barrier.take() {
@@ -1422,7 +1680,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         Ok(Snapshot {
             meta,
-            snapshot: SnapshotFile::open(tokio_file, path),
+            snapshot: SnapshotFile::open(tokio_file, path, &self.sm.halt.snapshot_gate()).await,
         })
     }
 }
@@ -1514,7 +1772,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             #[cfg(test)]
             test_writer_barrier: None,
             #[cfg(test)]
-            test_publish_barrier: None,
+            test_publish_barrier: self.halt.take_build_publish_barrier(),
         }
     }
 
@@ -1527,23 +1785,25 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
-        // Copy the small (meta, path) pair out from under the lock so the file
-        // open can `.await` without holding the std mutex.
-        let entry = {
-            let guard = self
-                .current_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard
-                .as_ref()
-                .map(|s| (s.meta().clone(), s.path().to_path_buf()))
-        };
-        match entry {
-            Some((meta, path)) => {
-                let file = tokio::fs::File::open(&path).await?;
+        // Held across the open (#4828), so a retired member opens no file: its
+        // directory may be moved away.
+        let _lifecycle = self.enter_lifecycle().await.ok_or_else(|| {
+            PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Read,
+                "serve a Raft snapshot",
+            )
+        })?;
+        match self.open_current_snapshot() {
+            Some((stored, file)) => {
+                let (meta, path) = stored.into_parts();
+                let file = file.map_err(|e| {
+                    StorageError::read_snapshot(Some(meta.signature()), err_source(&e))
+                })?;
+                let file = tokio::fs::File::from_std(file);
                 Ok(Some(Snapshot {
                     meta,
-                    snapshot: SnapshotFile::open(file, path),
+                    snapshot: SnapshotFile::open(file, path, &self.halt.snapshot_gate()).await,
                 }))
             }
             None => Ok(None),
@@ -1643,6 +1903,7 @@ impl PartitionStateMachine {
                         (
                             Arc<Vec<Event>>,
                             Option<crate::deploy_resolution::DeploymentResolution>,
+                            Option<crate::job_error::JobErrorMeta>,
                         ),
                         nanobpmn_engine_core::EngineError,
                     >;
@@ -1677,6 +1938,7 @@ impl PartitionStateMachine {
                         EntryOutcomes,
                         crate::journal::Commit,
                         EntryDigest,
+                        u64,
                     )> = self
                         .engine
                         .with(move |journal| {
@@ -1707,6 +1969,8 @@ impl PartitionStateMachine {
                                 usage_assigned_at,
                                 scope_teardown_stages,
                                 signal_output_staging,
+                                adhoc_container_outputs,
+                                activate_capabilities,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
                                 // the replicated `FenceEnforcementPolicy`).
@@ -1716,6 +1980,7 @@ impl PartitionStateMachine {
                                 budget_semantics,
                             } in batch.items
                             {
+                                journal.note_raft_entry_instant(now);
                                 // #2370: the budget semantics the leader
                                 // stamped, applied as written. Validated at
                                 // decode; an unknown stamp that got here
@@ -1797,6 +2062,25 @@ impl PartitionStateMachine {
                                 // (unmarked: delivered whole, unless the
                                 // partition already latched it).
                                 journal.set_signal_output_staging(signal_output_staging);
+                                // #4222: the ad-hoc container output mappings
+                                // the leader marked, applied as written. The
+                                // first marked entry records the partition's
+                                // one-way latch; unmarked: the previous
+                                // release's completion, which drops them,
+                                // unless the partition already latched it (a
+                                // member restart must not lose the outputs).
+                                journal
+                                    .set_adhoc_container_outputs_envelope(adhoc_container_outputs);
+                                // #4237: the capabilities the leader activated
+                                // in this entry, journalled once as the
+                                // partition's one-way latch. Applied as
+                                // written; never re-derived from peer state.
+                                journal.set_capability_activation_envelope(activate_capabilities);
+                                // #4663: job priority as Camunda decides it
+                                // only once the partition activated
+                                // `job-priority-v1` (read from its state);
+                                // until then as the previous release did.
+                                journal.set_camunda_job_priority(false);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -1834,6 +2118,12 @@ impl PartitionStateMachine {
                                     crate::deploy_resolution::DeploymentRequestIds::of_command(
                                         &command,
                                     );
+                                // #4136: the job a thrown error settles, as
+                                // of this apply (which may drop it).
+                                let job_error = crate::job_error::JobErrorMeta::before(
+                                    journal.state(),
+                                    &command,
+                                );
                                 let outcome = journal.apply_command_attributed_at(
                                     command,
                                     now,
@@ -1860,24 +2150,27 @@ impl PartitionStateMachine {
                                             }
                                             _ => None,
                                         };
-                                        outcomes
-                                            .push((kind, outcome.map(|(ev, _)| (ev, resolution))))
+                                        outcomes.push((
+                                            kind,
+                                            outcome.map(|(ev, _)| (ev, resolution, job_error)),
+                                        ))
                                     }
                                 }
                             }
                             // Fold exactly the events this entry journals
                             // into the chain and record it in the same frame.
-                            let digest = journal.raft_entry_digest(log_id.index, cutover);
+                            let (digest, event_bytes) =
+                                journal.sized_raft_entry_digest(log_id.index, cutover);
                             let raft_state =
                                 journaled_raft_state(log_id, &membership, Some(digest))
                                     .inspect_err(|_| journal.abort_raft_entry())?;
                             let (_, commit) = journal
                                 .commit_raft_entry(log_id.index, raft_state)
                                 .inspect_err(|_| journal.abort_raft_entry())?;
-                            Ok((outcomes, commit, digest))
+                            Ok((outcomes, commit, digest, event_bytes))
                         })
                         .await;
-                    let (outcomes, commit, digest) = match applied {
+                    let (outcomes, commit, digest, event_bytes) = match applied {
                         Ok(ok) => ok,
                         Err(e) => {
                             tracing::error!(
@@ -1900,30 +2193,20 @@ impl PartitionStateMachine {
 
                     // Build the per-command responses.
                     let mut items = Vec::with_capacity(outcomes.len());
-                    // A follower replica has no read-model exporter to drive
-                    // hot-state eviction, so reclaim each instance's shell (+ its
-                    // completed job records) the moment it reaches a terminal
-                    // state. But only while this member is NOT the partition
-                    // leader: the instant it wins leadership (elected or promoted
-                    // after a failover) it serves reads/status from this engine,
-                    // so it must keep terminal shells resident — exactly the
-                    // ADR-0012 reason an owned leader defers to its exporter.
-                    let evict_terminal =
-                        self.evict_eligible && self.leader.load(Ordering::Relaxed) != self.node_id;
-                    let mut terminal: Vec<nanobpmn_engine_core::Key> = Vec::new();
+                    // An instance ending here keeps its shell on EVERY replica
+                    // (#4517): any of them may lead next and serve the snapshot
+                    // the projecting member catches up from. The journal's
+                    // projection ledger recorded it, and the retirement
+                    // broadcast reaps it once it is projected.
                     for outcome in outcomes {
                         match outcome {
-                            (_, Ok((events, deployment))) => {
-                                if evict_terminal {
-                                    terminal.extend(
-                                        events.iter().filter_map(|e| e.terminal_instance_key()),
-                                    );
-                                }
+                            (_, Ok((events, deployment, job_error))) => {
                                 items.push(ReplicatedItem {
-                                    events: events.to_vec(),
+                                    events,
                                     error: None,
                                     error_title: None,
                                     deployment,
+                                    job_error,
                                 });
                             }
                             // A rejected command produced no events; the log entry is
@@ -1936,15 +2219,18 @@ impl PartitionStateMachine {
                             }
                         }
                     }
-                    if !terminal.is_empty() {
-                        self.engine.spawn_job(move |journal| {
-                            journal.evict_instances(&terminal);
-                        });
-                    }
                     self.inner
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .last_applied = Some(log_id);
+                    // Whoever drops the response (the Raft core on a follower)
+                    // runs on an async worker, so it must not be the one that
+                    // frees an oversized command's events (#4789).
+                    if event_bytes >= event_disposal::OFF_WORKER_BYTES {
+                        event_disposal::free_off_worker(
+                            items.iter().map(|i| Arc::clone(&i.events)).collect(),
+                        );
+                    }
                     responses.push(ReplicatedResponse { items });
                 }
                 EntryPayload::Membership(mem) => {
@@ -2047,7 +2333,16 @@ impl PartitionStateMachine {
             .truncate(true)
             .open(&path)
             .await
-            .map_err(|e| StorageError::write_snapshot(None, err_source(&e)))?;
-        Ok(SnapshotFile::receiving(file, path, in_flight))
+            .map_err(|e| StorageError::write_snapshot(None, err_source(&e)))?
+            .into_std()
+            .await;
+        // The chunks are written after this lifecycle guard is gone, so the file
+        // belongs to the member's gate, which retirement closes (#4497).
+        Ok(SnapshotFile::receiving(
+            file,
+            path,
+            in_flight,
+            &self.halt.snapshot_gate(),
+        ))
     }
 }

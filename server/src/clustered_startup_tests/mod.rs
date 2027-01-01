@@ -1,20 +1,38 @@
 use super::*;
+use crate::mark_origin::MarkOrigin;
+use crate::rest::{
+    DEPLOY_RECEIVE_TASK_UNAVAILABLE, check_replication_event_sizes, deploy_error_status,
+};
+use crate::rest::{
+    EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
+    parse_host_port, parse_stale_exporting_revision, unix_millis_now,
+};
 
+mod await_completion_rf3;
+#[cfg(feature = "console")]
+mod console_incident_resolution_rf3;
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
 mod engine_enforcement_rf3;
 mod exporting_pause_rf3;
 mod exporting_replica_rf3;
+mod first_copy_rf3;
+mod inbound_raft_rf3;
 mod instance_less_forward_rf3;
+mod job_priority_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
+mod mixed_version_active_read_rf3;
 mod observer_rf3;
+mod received_progress_rf3;
 mod resource_deletion_fence_rf3;
-mod rf3_harness;
+pub(super) mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod subscription_process_id_envelope_rf3;
 mod subscription_process_id_snapshot_rf3;
+mod survivor_instance_read_rf3;
 mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
@@ -28,7 +46,7 @@ const LEADER_SHIP_POLL_ITERS: usize = 1500;
 
 /// Deploys the demo process and creates one parked instance on `journal`,
 /// returning the new instance's key. Mirrors the storage crate's helper.
-fn deploy_and_create(journal: &mut Journal) -> Key {
+pub(crate) fn deploy_and_create(journal: &mut Journal) -> Key {
     let demo = ProcessBuilder::new("demo")
         .start_event("start")
         .service_task("work", "demo-work")
@@ -833,6 +851,73 @@ async fn deployment_seed_emits_suspension_before_any_definition() {
     assert!(s <= d, "suspension batch {s} after definition batch {d}");
 }
 
+/// #4575: `/debug/instances` names the staged work a replica still has to
+/// continue, and how far this node's read model projected each owned
+/// partition, so a stalled teardown is told from a lagging projection.
+#[tokio::test]
+async fn instances_debug_reports_pending_fanouts_and_projection() {
+    let mut j = Journal::in_memory_partition(0);
+    deploy_and_create(&mut j);
+    let summary = instances_debug_summary(&j, 0);
+    assert!(
+        summary.contains("\n  pending_fanouts=0 pending_fanout_keys=[]\n"),
+        "{summary}"
+    );
+
+    let server = ServerImpl::default();
+    let body = instances_debug_body(&server).await.into_body();
+    let body = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+    let body = String::from_utf8(body.to_vec()).expect("utf-8");
+    assert!(body.contains("\n  read_model_position="), "{body}");
+}
+
+/// #4560: `/debug/instances` counts cold-spilled instances, so a replica that
+/// shed its dormant instances reports the same `instances`/`jobs` as one that
+/// did not, while a replica that really lacks an instance does not.
+#[test]
+fn instances_debug_counts_include_cold_spilled_instances() {
+    let replica = |instances: usize| {
+        let mut j = Journal::in_memory_partition(0);
+        let store = varspill::VarSpillStore::open(None).expect("in-memory store");
+        j.set_cold_spill(Arc::new(store), 1, 0);
+        for _ in 0..instances {
+            deploy_and_create(&mut j);
+        }
+        j
+    };
+    let counts = |j: &Journal| {
+        let summary = instances_debug_summary(j, 0);
+        let (counts, _) = summary.split_once(" activated_idx=").expect("summary");
+        counts.trim().to_string()
+    };
+    let resident = replica(3);
+    let mut spilled = replica(3);
+    assert_eq!(spilled.force_cold_spill_all(), 3);
+    assert!(spilled.state().instances.is_empty(), "precondition: cold");
+
+    let expected = r#"instances={"Active": 3} jobs={"Created": 3}"#;
+    assert_eq!(counts(&resident), expected);
+    assert_eq!(counts(&spilled), expected);
+    assert!(instances_debug_summary(&spilled, 0).contains(" cold_instances=3\n"));
+
+    let mut lacking = replica(2);
+    assert_ne!(counts(&lacking), expected);
+    assert_eq!(lacking.force_cold_spill_all(), 2);
+    assert_ne!(
+        counts(&lacking),
+        expected,
+        "spilling must not hide the loss"
+    );
+
+    // Paged back in: counted once, as resident.
+    let jobs = spilled.activate_jobs("demo-work", "w", 1, 1_000, 0);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        counts(&spilled),
+        r#"instances={"Active": 3} jobs={"Activated": 1, "Created": 2}"#
+    );
+}
+
 /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
 /// store, so a sweep built from only ONE partition's live set scans the
 /// whole store and deletes the OTHER partition's live rows. The GC must run
@@ -940,7 +1025,7 @@ async fn node_scoped_gc_includes_raft_replica_engines_live_sets() {
     assert_eq!(replica.force_cold_spill_all(), 1);
     assert!(store.try_get_cold(replica_live).unwrap().is_some());
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -949,7 +1034,7 @@ async fn node_scoped_gc_includes_raft_replica_engines_live_sets() {
         num_partitions: 2,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let mut server = build_server_in_memory(vec![owned], topology);
     server.spill_config = Some(SpillConfig {
         store: Arc::clone(&store),
@@ -985,7 +1070,7 @@ async fn raft_start_installs_feature_requirement_from_recovered_state() {
         .apply_command_at(Command::SetLenientCompletion { lenient: true }, 1)
         .expect("apply");
     assert!(journal.engine().replicated_lenient_completion());
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -994,7 +1079,7 @@ async fn raft_start_installs_feature_requirement_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(
         !server.peers.requires_feature(F),
@@ -1044,7 +1129,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
         .expect("delete")
         .1
         .blocking_wait();
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1053,7 +1138,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1080,15 +1165,17 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
 async fn recovered_forced_teardown_requires_the_capability_before_raft_starts() {
     use nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as F;
     use nanobpmn_engine_core::{Event, FanoutContinuation};
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let recorded = |forced: bool| {
         vec![
@@ -1167,7 +1254,7 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
         journal.engine().message_buffering_ever_used(),
         "precondition"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1176,7 +1263,7 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1204,7 +1291,7 @@ async fn raft_start_requires_exporting_control_from_recovered_state() {
         journal.engine().exporting_control_required(),
         "precondition: kept after resume"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1213,7 +1300,7 @@ async fn raft_start_requires_exporting_control_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1284,7 +1371,7 @@ async fn raft_start_requires_subscription_process_id_from_recovered_state() {
         journal.engine().subscription_process_id_required(),
         "precondition: the latch survives the snapshot"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1293,7 +1380,7 @@ async fn raft_start_requires_subscription_process_id_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1330,7 +1417,7 @@ async fn raft_start_requires_exporting_soft_pause_from_recovered_state() {
         journal.engine().exporting_soft_pause_required(),
         "precondition: kept after resume"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1339,7 +1426,7 @@ async fn raft_start_requires_exporting_soft_pause_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(SP), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1389,7 +1476,7 @@ async fn raft_start_requires_event_gateway_runtime_from_recovered_state() {
         journal.engine().event_gateway_runtime_latched(),
         "precondition"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1398,7 +1485,7 @@ async fn raft_start_requires_event_gateway_runtime_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1413,20 +1500,23 @@ fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
     let l = |bits: u8| CapabilityLatches {
         remote_buffered_delivery: bits & 1 != 0,
         message_correlation_ack_v2: bits & 2 != 0,
+        adhoc_container_outputs: bits & 4 != 0,
     };
-    for latch in 0u8..4 {
-        for gate in 0u8..4 {
+    for latch in 0u8..8 {
+        for gate in 0u8..8 {
             assert_eq!(
                 capability_activation_due(l(latch), l(gate)),
                 gate & !latch != 0,
-                "latches {latch:02b} gates {gate:02b}"
+                "latches {latch:03b} gates {gate:03b}"
             );
         }
     }
     // Already activated: never a perpetual no-op proposal.
-    assert!(!capability_activation_due(l(3), l(3)));
-    assert!(l(3).all_recorded());
-    assert!(!l(1).all_recorded());
+    assert!(!capability_activation_due(l(7), l(7)));
+    assert!(l(7).all_recorded());
+    assert!(!l(3).all_recorded());
+    // #4222: an open ad-hoc container outputs gate alone is due.
+    assert!(capability_activation_due(l(3), l(4)));
 }
 
 /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
@@ -1435,7 +1525,7 @@ fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
 /// peers unreachable, i.e. unknown — fails closed); a single node is on.
 #[tokio::test]
 async fn remote_buffered_delivery_gate_fails_closed_on_an_unknown_member() {
-    let multi = cluster::Topology {
+    let multi = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1444,17 +1534,17 @@ async fn remote_buffered_delivery_gate_fails_closed_on_an_unknown_member() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let peers = peer::PeerSet::new(multi.clone());
     assert!(!remote_buffered_delivery_gate(&multi, &peers).await);
     assert!(!event_gateway_runtime_gate(&multi, &peers).await);
-    let single = cluster::Topology {
+    let single = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let peers = peer::PeerSet::new(single.clone());
     assert!(remote_buffered_delivery_gate(&single, &peers).await);
     assert!(event_gateway_runtime_gate(&single, &peers).await);
@@ -1486,7 +1576,7 @@ async fn raft_start_requires_message_correlation_ack_from_recovered_state() {
         journal.engine().message_correlation_ack_ever_used(),
         "precondition"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1495,7 +1585,7 @@ async fn raft_start_requires_message_correlation_ack_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1517,7 +1607,7 @@ async fn raft_start_requires_message_correlation_ack_v2_from_recovered_state() {
         journal.engine().message_correlation_ack_v2_required(),
         "precondition"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1526,7 +1616,7 @@ async fn raft_start_requires_message_correlation_ack_v2_from_recovered_state() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1556,7 +1646,7 @@ async fn raft_start_requires_staged_install_from_recovered_staging_buffer() {
         journal.engine().deployment_install_staging_pending(),
         "precondition"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1565,7 +1655,7 @@ async fn raft_start_requires_staged_install_from_recovered_staging_buffer() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -1581,7 +1671,7 @@ async fn raft_start_requires_staged_install_from_recovered_staging_buffer() {
 #[tokio::test]
 async fn staged_install_stays_enabled_while_a_peer_is_unreachable() {
     use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1590,7 +1680,7 @@ async fn staged_install_stays_enabled_while_a_peer_is_unreachable() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(
         vec![Journal::in_memory_from_events(0, Vec::new())],
         topology,
@@ -1626,7 +1716,7 @@ async fn staged_install_stays_enabled_after_restart_with_drained_buffer() {
         "precondition: buffer drained"
     );
     assert!(journal.engine().deployment_install_staging_ever_used());
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1635,7 +1725,7 @@ async fn staged_install_stays_enabled_after_restart_with_drained_buffer() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     server.peers.fail_node(1).await;
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1653,7 +1743,7 @@ async fn delete_resource_local_checks_peer_support_before_latching() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
     };
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1662,7 +1752,7 @@ async fn delete_resource_local_checks_peer_support_before_latching() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
     let err = server
         .delete_resource_local(7, None, false)
@@ -1680,15 +1770,17 @@ async fn delete_resource_local_checks_peer_support_before_latching() {
 #[tokio::test]
 async fn fail_job_variables_gate_on_peer_capability() {
     use nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES as F;
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -1726,15 +1818,17 @@ async fn fail_job_variables_gate_on_peer_capability() {
 #[tokio::test]
 async fn receive_task_deployment_gate_on_peer_capability() {
     use nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK as F;
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let model = |id: &str, message_ref: &str| {
         nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
@@ -1862,13 +1956,13 @@ async fn identity_409_carries_the_engine_rejection_class() {
 /// 503) with a message that does not invite a blind retry.
 #[tokio::test]
 async fn identity_owner_timeout_is_ambiguous_not_retryable() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 1,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let mut server = build_server_in_memory(vec![Journal::in_memory()], topology);
     // Hold the owner pipeline so the owner task cannot finish before the
     // deadline, whatever the schedule.
@@ -1906,15 +2000,17 @@ async fn identity_owner_timeout_is_ambiguous_not_retryable() {
 #[tokio::test]
 async fn identity_gates_on_peer_capability() {
     use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY as F;
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -2021,7 +2117,7 @@ async fn identity_gates_on_peer_capability() {
     // policy: every peer enforces it and reads the pre-transition stamp.
     // Three members (this node plus nodes 1 and 2), so both kinds of peer
     // are in the topology.
-    let three = cluster::Topology {
+    let three = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -2031,7 +2127,7 @@ async fn identity_gates_on_peer_capability() {
         num_partitions: 1,
         replication_factor: 3,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![Journal::in_memory()], three);
     assert_eq!(server.engine.topology().num_nodes(), 3, "precondition");
     server
@@ -2413,13 +2509,13 @@ async fn release_owed(server: &ServerImpl) -> bool {
 }
 
 fn single_node(num_partitions: u64) -> cluster::Topology {
-    cluster::Topology {
+    cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    }
+    })
 }
 
 /// #2447 review: a single-partition server fences partition 0 too, so an
@@ -2707,13 +2803,13 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -2789,7 +2885,7 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
 #[tokio::test]
 async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
     // The first owner hosts partition 0 only; partition 1's node is down.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -2798,7 +2894,7 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let first = build_server_in_memory(vec![Journal::in_memory_partition(0)], topology);
     let mut log = Vec::new();
     let key = deploy_logged(&first, "orders", &mut log).await;
@@ -2926,7 +3022,7 @@ async fn outbox_delivers_owed_tombstones() {
 /// runs recovery or keeps retrying an abort it cannot log.
 #[tokio::test]
 async fn a_node_off_the_deployment_partition_does_not_drive_attempts() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -2935,7 +3031,7 @@ async fn a_node_off_the_deployment_partition_does_not_drive_attempts() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![Journal::in_memory_partition(1)], topology);
     assert!(!server.leads_deployment_partition());
     assert_eq!(server.reconcile_resource_deletion_attempts().await, 0);
@@ -2968,7 +3064,7 @@ async fn staged_install_stays_enabled_after_restart_from_partition_zero_latch() 
         vec![Event::DeploymentInstallStagingActivated { partition: 0 }],
     );
     assert!(journal.engine().deployment_install_staging_ever_used());
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -2977,7 +3073,7 @@ async fn staged_install_stays_enabled_after_restart_from_partition_zero_latch() 
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     server.peers.fail_node(1).await;
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -2995,15 +3091,17 @@ async fn staged_install_stays_enabled_after_restart_from_partition_zero_latch() 
 #[tokio::test]
 async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT as H;
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     use nano_falcon_protocol::cluster_join::{
         FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
@@ -3077,15 +3175,17 @@ async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
         FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as FDH,
         FEATURE_RESOURCE_DELETION_DRAIN as FD, FEATURE_RESOURCE_DELETION_FENCE as FF,
     };
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        })
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -3209,7 +3309,7 @@ async fn raft_start_requires_resource_deletion_from_recovered_tombstones() {
         journal.engine().resource_deletion_ever_used(),
         "precondition"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -3218,7 +3318,7 @@ async fn raft_start_requires_resource_deletion_from_recovered_tombstones() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -3263,7 +3363,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
         restarted.engine().fanout_continuations_required(),
         "precondition: the latch survives the snapshot"
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -3272,7 +3372,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![restarted], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
@@ -3316,7 +3416,7 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
             restarted.engine().enforcement_policy_required(),
             "precondition: the policy survives the snapshot"
         );
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id: 0,
             peers: vec![
                 "http://127.0.0.1:1".to_string(),
@@ -3325,7 +3425,7 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
             num_partitions: 1,
             replication_factor: 2,
             observers: Vec::new(),
-        };
+        });
         let server = build_server_in_memory(vec![restarted], topology);
         assert!(!server.peers.requires_feature(EPE), "precondition");
         let _transport = server.raft_transport_for_start().await;
@@ -3404,7 +3504,7 @@ async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
             ),
         }],
     );
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -3413,7 +3513,7 @@ async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![journal], topology);
     let _transport = server.raft_transport_for_start().await;
     let required = server
@@ -3469,7 +3569,7 @@ async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
 /// recovery supervisor via `with()`; and Raft start must not panic either.
 #[tokio::test]
 async fn required_features_probe_is_unknown_not_panic_on_a_dead_actor() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -3478,7 +3578,7 @@ async fn required_features_probe_is_unknown_not_panic_on_a_dead_actor() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
     assert_eq!(server.required_cluster_features().await, Some(Vec::new()));
     let handle = server.engine_handle_for(0).expect("partition 0 hosted");
@@ -3564,13 +3664,13 @@ async fn node_scoped_gc_skips_the_sweep_when_a_partitions_recovery_failed() {
     j1.set_cold_spill(Arc::clone(&store), 1, 0);
     let mut server = build_server_in_memory(
         vec![j0, j1],
-        cluster::Topology {
+        cluster::Topology::genesis(cluster::ClusterSettings {
             node_id: 0,
             peers: vec!["http://127.0.0.1:1".to_string()],
             num_partitions: 2,
             replication_factor: 1,
             observers: Vec::new(),
-        },
+        }),
     );
     server.spill_config = Some(SpillConfig {
         store: Arc::clone(&store),
@@ -3655,13 +3755,13 @@ async fn node_scoped_gc_skips_the_sweep_when_a_deferred_owned_partitions_hosting
     j1.set_cold_spill(Arc::clone(&store), 1, 0);
     let mut server = build_server_in_memory(
         vec![j0, j1],
-        cluster::Topology {
+        cluster::Topology::genesis(cluster::ClusterSettings {
             node_id: 0,
             peers: vec!["http://127.0.0.1:1".to_string()],
             num_partitions: 2,
             replication_factor: 1,
             observers: Vec::new(),
-        },
+        }),
     );
     server.spill_config = Some(SpillConfig {
         store: Arc::clone(&store),
@@ -3945,13 +4045,13 @@ fn active_backlog_cap_default_scales_and_clamps() {
 /// 4-partition cluster (node 0 owns partitions 0 & 2; node 1 owns 1 & 3),
 /// exactly as `main()` would on that node.
 fn clustered_node(node_id: u32) -> ServerImpl {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id,
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4050,10 +4150,12 @@ async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
         .await;
     assert_eq!(before, after, "nothing may be applied outside the Raft log");
     assert_eq!(raft_group_missing(7).0, 503);
-    assert!(!include_str!("../main.rs").contains(concat!(
-        "(500, format!(\"partition {p} has no ",
-        "Raft group"
-    )));
+    let not_retryable = concat!("(500, format!(\"partition {p} has no ", "Raft group");
+    assert!(!include_str!("../main.rs").contains(not_retryable));
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(!area.contains(not_retryable), "rest/{name}");
+    }
 }
 
 /// #1888 red/green: a Raft-mode node whose registry is still empty
@@ -4174,7 +4276,10 @@ async fn fence_all_journals(node: &ServerImpl) {
 async fn engine_fingerprint(node: &ServerImpl) -> Vec<String> {
     let mut out = Vec::new();
     for h in node.engine.all() {
-        out.push(h.with(|j| format!("{:?}", j.engine_snapshot())).await);
+        out.push(
+            h.with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+                .await,
+        );
     }
     out
 }
@@ -4252,13 +4357,17 @@ async fn fenced_sibling_refuses_replicated_deployment_install() {
             j.abort_raft_entry();
         })
         .await;
-    let before = sibling.with(|j| format!("{:?}", j.engine_snapshot())).await;
+    let before = sibling
+        .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+        .await;
     let outcome = node1
         .install_replicated_deployment(demo_deployment_events().await, None)
         .await;
     assert!(matches!(outcome, Err((503, _))), "{outcome:?}");
     assert_eq!(
-        sibling.with(|j| format!("{:?}", j.engine_snapshot())).await,
+        sibling
+            .with(|j| format!("{:?}", replicated_part(j.engine_snapshot())))
+            .await,
         before
     );
 }
@@ -4279,13 +4388,13 @@ async fn falcon_install_deployment_into_fenced_peer_is_503() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4336,7 +4445,7 @@ async fn raft_tick_with_empty_registry_journals_nothing() {
                         assert!(activated_jobs(j) > 0, "seed leased a job");
                         assert!(!j.engine().message_correlation_ack_required());
                         assert!(!j.engine().message_correlation_ack_v2_required());
-                        format!("{:?}", j.engine_snapshot())
+                        format!("{:?}", replicated_part(j.engine_snapshot()))
                     })
                     .await,
                 );
@@ -4604,13 +4713,13 @@ async fn deploy_broadcast_over_the_wire_reaches_a_peer() {
 
     // Build the deployment-partition owner (node 0) pointing at the served
     // peer. It seeds `demo` on partition 0 and broadcasts it to node 1.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4679,13 +4788,13 @@ async fn resource_deletion_fan_out_reaches_a_peer_that_was_down() {
         axum::serve(listener, app).await.ok();
     });
     let node1_url = crate::test_peer_url::peer_url(port);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4765,13 +4874,13 @@ async fn cancelled_deploy_still_broadcasts_to_peers() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -4839,13 +4948,13 @@ async fn sla_mode_switch_propagates_over_the_wire_to_a_peer() {
     let node1_url = serve_node(&node1).await;
 
     // node 0 points at the served peer and is the node an operator switches.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -5105,13 +5214,13 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
 
     // node 0 is the deployment-partition owner (seeds `demo` on partition 0),
     // the ingress the client hits, also in protect mode, pointing at node 1.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -5146,7 +5255,10 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
 /// serves both the public client `/falcon` channel and the intra-cluster
 /// `/cluster` channel (secret disabled) on one listener, so peer uplinks —
 /// which now dial `/cluster` — reach it exactly as in a real cluster.
-fn peer_facing_app(server: ServerImpl, registry: std::sync::Arc<falcon::Registry>) -> axum::Router {
+pub(crate) fn peer_facing_app(
+    server: ServerImpl,
+    registry: std::sync::Arc<falcon::Registry>,
+) -> axum::Router {
     falcon::router(server.clone(), registry.clone())
         .merge(falcon::cluster_router(server, registry, None))
 }
@@ -5168,7 +5280,7 @@ async fn serve_node(server: &ServerImpl) -> String {
 }
 
 /// Serves a router on an ephemeral port; returns `(base_url, port)`.
-async fn serve_router(app: axum::Router) -> (String, u16) {
+pub(crate) async fn serve_router(app: axum::Router) -> (String, u16) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
@@ -5179,13 +5291,19 @@ async fn serve_router(app: axum::Router) -> (String, u16) {
     (crate::test_peer_url::peer_url(port), port)
 }
 
+type PeerSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// Reads text frames from a peer socket until a `commandResult` arrives,
 /// returning its `status`. Skips the `welcome`/`submissionCredits` greeting.
-async fn next_command_status(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> u64 {
+async fn next_command_status(ws: &mut PeerSocket) -> u64 {
+    next_command_result(ws).await["status"]
+        .as_u64()
+        .expect("status")
+}
+
+/// [`next_command_status`], returning the whole `commandResult` frame.
+async fn next_command_result(ws: &mut PeerSocket) -> serde_json::Value {
     use futures_util::StreamExt;
     for _ in 0..10 {
         let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
@@ -5196,7 +5314,7 @@ async fn next_command_status(
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
             let v: serde_json::Value = serde_json::from_str(&txt).expect("json frame");
             if v["type"] == "commandResult" {
-                return v["status"].as_u64().expect("status");
+                return v;
             }
         }
     }
@@ -5231,6 +5349,160 @@ async fn update_job_distinguishes_malformed_keys_from_missing_jobs() {
         .unwrap();
         assert_eq!(next_command_status(&mut ws).await, status, "{key}");
     }
+}
+
+/// #4304: the join check's feature requirement holds for the life of an inbound
+/// `/cluster` socket. When a feature becomes required after two peers joined,
+/// the socket of the one that lacks it ends, whether it is idle or sends another
+/// command, and the other one's keeps working.
+#[tokio::test]
+async fn a_feature_required_after_the_join_ends_a_peer_socket_that_lacks_it() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let (_, port) = serve_router(peer_facing_app(server.clone(), falcon::Registry::new())).await;
+    let dial = |features: Vec<&'static str>| {
+        let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+        request.headers_mut().insert(
+            cj::CLUSTER_FEATURES_HEADER,
+            features.join(",").parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+    };
+    let command = || {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": 1, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    let all = cj::LOCAL_CLUSTER_FEATURES.to_vec();
+    let legacy: Vec<_> = all.iter().copied().filter(|f| *f != LATE).collect();
+    let (mut current, _) = dial(all).await.unwrap();
+    let (mut idle, _) = dial(legacy.clone()).await.unwrap();
+    let (mut busy, _) = dial(legacy).await.unwrap();
+    for ws in [&mut current, &mut idle, &mut busy] {
+        ws.send(command()).await.unwrap();
+        assert_eq!(next_command_status(ws).await, 404, "joined and serving");
+    }
+
+    server.peers.require_feature(LATE).await;
+    // May fail if the socket is already gone, which is the point.
+    let _ = busy.send(command()).await;
+    for (name, ws) in [("idle", &mut idle), ("busy", &mut busy)] {
+        let ended = async {
+            while let Some(Ok(message)) = ws.next().await {
+                assert!(
+                    !message.to_string().contains("commandResult"),
+                    "{name}: a command crossed the link after the requirement: {message}"
+                );
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the legacy peer's socket stayed open"));
+    }
+    current.send(command()).await.unwrap();
+    assert_eq!(next_command_status(&mut current).await, 404);
+}
+
+/// #4304 review: the fence does not wait for the peer's in-flight command. A
+/// reader awaiting an inline handler cannot act on the requirement, so the
+/// connection must be unregistered (no more frames written to the peer)
+/// independently of it. The accepted command still runs to completion, and the
+/// next frame, already buffered behind it, is not executed.
+#[tokio::test]
+async fn a_feature_required_during_an_inline_command_unregisters_the_peer_at_once() {
+    use futures_util::{SinkExt, StreamExt};
+    use nano_falcon_protocol::cluster_join as cj;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const LATE: &str = cj::FEATURE_AUTHZ_CALLER_RETENTION;
+    let wait = std::time::Duration::from_secs(5);
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let registry = falcon::Registry::new();
+    let (_, port) = serve_router(peer_facing_app(server.clone(), registry.clone())).await;
+    let mut request = versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"));
+    let legacy: Vec<_> = cj::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != LATE)
+        .collect();
+    request.headers_mut().insert(
+        cj::CLUSTER_FEATURES_HEADER,
+        legacy.join(",").parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let command = |corr: u64| {
+        let frame = serde_json::json!({ "type": "updateJob", "corr": corr, "jobKey": "42" });
+        Message::Text(frame.to_string().into())
+    };
+    ws.send(command(1)).await.unwrap();
+    assert_eq!(next_command_status(&mut ws).await, 404, "joined");
+
+    // A definition this server lacks (it boots with the demo one).
+    let donor = ServerImpl::default();
+    donor
+        .deploy_resources_locally_with_forms(
+            vec![rf3_callee()],
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            "<default>",
+        )
+        .await
+        .expect("donor deploy");
+    let events = donor
+        .engine
+        .deploy_partition()
+        .with(|journal| deployment_replication_events(journal))
+        .await;
+
+    // Block the install handler, which the reader awaits inline, on the
+    // partition's lifecycle lock.
+    let engine = server.engine.all()[0].clone();
+    let before = engine.with(|j| j.state().processes.len()).await;
+    let exclusive = engine.lifecycle_exclusive().await;
+    let install = nano_falcon_protocol::ClientFrame::InstallDeployment {
+        corr: 2,
+        events,
+        operation_reference: None,
+    };
+    let install = serde_json::to_string(&install).unwrap();
+    ws.send(Message::Text(install.into())).await.unwrap();
+    ws.send(command(3)).await.unwrap();
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        next_command_status(&mut ws),
+    );
+    assert!(blocked.await.is_err(), "the reader awaits the install");
+    assert_eq!(registry.connection_count(), 1);
+
+    server.peers.require_feature(LATE).await;
+    tokio::time::timeout(wait, async {
+        while registry.connection_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the fenced peer is unregistered while its command is still running");
+
+    drop(exclusive);
+    tokio::time::timeout(wait, async {
+        while let Some(Ok(message)) = ws.next().await {
+            assert!(
+                !message.to_string().contains("commandResult"),
+                "a reply crossed the link after the requirement: {message}"
+            );
+        }
+    })
+    .await
+    .expect("the socket ends once the in-flight command is done");
+    let installed = engine.with(|j| j.state().processes.len()).await;
+    assert_eq!(before, 1, "only the demo definition at boot");
+    assert_eq!(installed, 2, "the accepted install was abandoned");
 }
 
 /// ADR 0039: the public client `/falcon` channel must refuse intra-cluster
@@ -5331,7 +5603,7 @@ async fn cluster_channel_enforces_the_shared_secret() {
 /// joiner fails closed at every determinism boundary on a stamped release
 /// build (#1702), so every raw handshake that is meant to SUCCEED must go
 /// through here (versionless-rejection tests build their own request).
-fn versioned_cluster_request(
+pub(crate) fn versioned_cluster_request(
     url: &str,
 ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
     use nano_falcon_protocol::cluster_join;
@@ -5390,13 +5662,13 @@ async fn published_message_fans_out_to_the_owners_message_start_subscription() {
     let node0_url = serve_node(&node0).await;
 
     // node 1 is the gateway the client hits; it points at the served owner.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -5460,13 +5732,13 @@ async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effec
         .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
         .expect("a partition count placing the empty key on node 1");
 
-    let node1_topology = cluster::Topology {
+    let node1_topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec!["unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node1 = build_server_in_memory(
         node1_topology
             .local_partitions()
@@ -5477,13 +5749,13 @@ async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effec
     );
     let node1_url = serve_node(&node1).await;
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node0 = build_server_in_memory(
         topology
             .local_partitions()
@@ -5574,13 +5846,13 @@ async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_eff
         .expect("a partition count placing the empty key on node 1");
     // Node 1 owns the hash partition and advertises no buffering
     // capability (a rolling-upgrade peer), so it cannot buffer.
-    let node1_topology = cluster::Topology {
+    let node1_topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec!["unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node1 = build_server_in_memory(
         node1_topology
             .local_partitions()
@@ -5593,13 +5865,13 @@ async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_eff
         .advertise_cluster_features
         .store(false, std::sync::atomic::Ordering::Relaxed);
     let node1_url = serve_node(&node1).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node0 = build_server_in_memory(
         topology
             .local_partitions()
@@ -5674,13 +5946,13 @@ async fn buffered_publication_with_unsupported_partition_zero_writer_applies_not
         .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
         .expect("a partition count placing the empty key on node 1");
     // Node 0 owns partition 0 and advertises no buffering capability.
-    let node0_topology = cluster::Topology {
+    let node0_topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node0 = build_server_in_memory(
         node0_topology
             .local_partitions()
@@ -5693,13 +5965,13 @@ async fn buffered_publication_with_unsupported_partition_zero_writer_applies_not
         .advertise_cluster_features
         .store(false, std::sync::atomic::Ordering::Relaxed);
     let node0_url = serve_node(&node0).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node1 = build_server_in_memory(
         topology
             .local_partitions()
@@ -5755,13 +6027,13 @@ fn buffered_publication_is_delivered_only_where_an_apply_landed() {
 /// would start another instance under a new key.
 #[tokio::test]
 async fn buffered_publication_on_single_node_raft_checks_local_readiness() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let mut server = build_server_in_memory(
         topology
             .local_partitions()
@@ -5818,13 +6090,13 @@ async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica
         })
         .expect("a hash partition owned by node 0");
     // Node 1 has taken over as leader of node 0's partitions.
-    let leader_topology = cluster::Topology {
+    let leader_topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let leader = build_server_in_memory(
         leader_topology
             .local_partitions()
@@ -5838,13 +6110,13 @@ async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica
     let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let dead_url = crate::test_peer_url::peer_url(dead.local_addr().expect("addr").port());
     drop(dead);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 2,
         peers: vec![dead_url, leader_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let mut gateway = build_server_in_memory(
         topology
             .local_partitions()
@@ -5920,13 +6192,13 @@ async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() 
     // The server node 1 believes writes partition 0 supports buffering but
     // does not lead partition 0 (its own view is a 3-node cluster in which
     // it is node 2): a stale/not-ready writer that no-ops with a null key.
-    let node0_topology = cluster::Topology {
+    let node0_topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 2,
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node0 = build_server_in_memory(
         node0_topology
             .local_partitions()
@@ -5936,13 +6208,13 @@ async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() 
         node0_topology,
     );
     let node0_url = serve_node(&node0).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node1 = build_server_in_memory(
         topology
             .local_partitions()
@@ -6125,23 +6397,23 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         )
     };
     // A partition-0 writer that is not ready (it leads no partition 0).
-    let unready = in_memory(cluster::Topology {
+    let unready = in_memory(cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 2,
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    });
+    }));
     let unready_url = serve_node(&unready).await;
     // Node 1 writes the hash partition; its view of partition 0's writer
     // is the unready node.
-    let node1 = in_memory(cluster::Topology {
+    let node1 = in_memory(cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![unready_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    });
+    }));
     let node1_url = serve_node(&node1).await;
     let first = node1
         .publish_message_cluster(
@@ -6198,13 +6470,13 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         .expect("valid message-start process");
     let mut names = std::collections::HashMap::new();
     names.insert("order-flow".to_string(), "order.bpmn".to_string());
-    let node0 = in_memory(cluster::Topology {
+    let node0 = in_memory(cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: partitions,
         replication_factor: 1,
         observers: Vec::new(),
-    });
+    }));
     node0
         .deploy_resources_locally(
             vec![proc],
@@ -6300,13 +6572,13 @@ async fn publish_from_a_node_owning_no_target_partition_sources_the_key_from_a_p
     names.insert("order-flow".to_string(), "order.bpmn".to_string());
 
     // Node 0 owns partition 0, where every message-start subscription lives.
-    let node0_topology = cluster::Topology {
+    let node0_topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: 3,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let node0 = build_server_in_memory(
         node0_topology
             .local_partitions()
@@ -6348,13 +6620,13 @@ async fn publish_from_a_node_owning_no_target_partition_sources_the_key_from_a_p
     // no-local-target key-sourcing path under test.
     let hp_node = (hp % 3) as u32;
     if hp_node != 0 {
-        let hp_topology = cluster::Topology {
+        let hp_topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id: hp_node,
             peers: vec!["unused".into(), "unused".into(), "unused".into()],
             num_partitions: 3,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let hp_server = build_server_in_memory(
             hp_topology
                 .local_partitions()
@@ -6365,13 +6637,13 @@ async fn publish_from_a_node_owning_no_target_partition_sources_the_key_from_a_p
         );
         peers[hp_node as usize] = serve_node(&hp_server).await;
     }
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: gateway,
         peers,
         num_partitions: 3,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     assert_eq!(
         topology.local_partitions(),
         vec![gateway as u64],
@@ -6432,13 +6704,13 @@ async fn cross_node_message_catch_routes_open_and_correlation_over_the_wire() {
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -6526,7 +6798,7 @@ async fn cross_node_message_catch_routes_open_and_correlation_over_the_wire() {
 
     // The token really advanced on node 0 (the instance owner): it completes.
     let (_vars, completed) = node0
-        .await_completion_for_stream(instance_key, None, Some(2000))
+        .await_completion_for_stream(instance_key, None, Some(2000), Default::default())
         .await;
     assert!(
         completed,
@@ -7978,13 +8250,13 @@ async fn non_owning_partition0_leader_journals_deployments_and_suspensions() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     // Node 1 of 2: owns partitions 1 and 3, never partition 0.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     assert!(!owned.contains(&0), "the node must not own partition 0");
     let (writer, recovery) = SharedWriter::open_segmented(&dir, &owned, 4, None).unwrap();
@@ -8069,13 +8341,13 @@ async fn delete_decision_instance_stamps_operation_reference() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -10169,6 +10441,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("START_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a start-only search skips the over-budget process-event reads"
@@ -10179,6 +10452,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&type_filter("PROCESS_EVENT")),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_err(),
         "a process-event search reads the over-budget source"
@@ -10194,6 +10468,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
                 Some(&correlated_only),
                 SubscriptionHistory::Include,
                 0,
+                false,
             )
             .is_ok_and(|rows| rows.is_empty()),
         "a correlated-only search skips the over-budget open read"
@@ -10274,7 +10549,7 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         ..models::MessageSubscriptionFilter::new()
     };
     let matched = server
-        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude)
+        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude, false)
         .unwrap_or_else(|_| panic!("the statistics read must not reject a 999-value filter"));
     assert_eq!(
         matched.iter().filter(|e| !e.is_start_event).count(),
@@ -10282,7 +10557,12 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         "the in-memory matcher still applies the whole filter"
     );
     assert!(matches!(
-        server.matched_message_subscriptions_within(Some(&wide), SubscriptionHistory::Exclude, 100),
+        server.matched_message_subscriptions_within(
+            Some(&wide),
+            SubscriptionHistory::Exclude,
+            100,
+            false
+        ),
         Err(crate::search::message_subscriptions::NarrowFilter::TooManyValues(_))
     ));
 
@@ -14070,13 +14350,13 @@ async fn message_start_dispatches_instances_across_the_node_boundary() {
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 1,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -14195,13 +14475,13 @@ async fn complete_job_forwards_to_the_owning_peer() {
     let node0_url = serve_node(&node0).await;
 
     // node 1 is the gateway the worker hits; it points at the served owner.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14271,13 +14551,13 @@ async fn job_command_forward_transport_failure_is_retryable_503() {
     let job_key: u64 = jobs[0].job_key.0.parse().expect("numeric job key");
 
     // node 1 points at a dead owner: every forward fails in transport.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec!["http://127.0.0.1:1".into(), "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14363,18 +14643,33 @@ async fn spawn_scripted_owner(reply: Option<u16>) -> std::net::SocketAddr {
                         let Some(status) = reply else {
                             break; // drop the link mid-request
                         };
-                        let corr = m
+                        let v = m
                             .to_text()
                             .ok()
-                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+                        let corr = v
+                            .as_ref()
                             .and_then(|v| v.get("corr").and_then(|c| c.as_u64()));
+                        // The publication-gate probe is cluster-internal
+                        // plumbing, not the scripted command: answer it
+                        // `clear` so a publish reaches the scripted reply.
+                        let gate_probe = v.as_ref().and_then(|v| v.get("type"))
+                            == Some(&serde_json::json!("awaitPendingOpens"));
                         if let Some(corr) = corr {
-                            let frame = nano_falcon_protocol::ServerFrame::CommandResult {
-                                corr,
-                                status,
-                                body: Some(serde_json::Value::String(
-                                    "downstream outcome unknown".into(),
-                                )),
+                            let frame = if gate_probe {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status: 200,
+                                    body: Some(serde_json::json!({"outcome": "clear"})),
+                                }
+                            } else {
+                                nano_falcon_protocol::ServerFrame::CommandResult {
+                                    corr,
+                                    status,
+                                    body: Some(serde_json::Value::String(
+                                        "downstream outcome unknown".into(),
+                                    )),
+                                }
                             };
                             let txt = serde_json::to_string(&frame).expect("frame");
                             if ws
@@ -14401,7 +14696,7 @@ async fn spawn_scripted_owner(reply: Option<u16>) -> std::net::SocketAddr {
 #[tokio::test]
 async fn keyed_create_forward_unknown_outcome_is_500_connect_failure_is_unreachable() {
     let addr = spawn_mute_owner().await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![
             crate::test_peer_url::peer_url(addr.port()),
@@ -14411,7 +14706,7 @@ async fn keyed_create_forward_unknown_outcome_is_500_connect_failure_is_unreacha
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14466,7 +14761,7 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
     let job_key: u64 = jobs[0].job_key.0.parse().expect("numeric job key");
 
     let addr = spawn_scripted_owner(Some(504)).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![
             crate::test_peer_url::peer_url(addr.port()),
@@ -14475,7 +14770,7 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14544,6 +14839,107 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
     }
 }
 
+/// #3440: a partition owner that DENIES a forwarded command answers `403`.
+/// The client of the forwarding gateway must see `403 FORBIDDEN` with the
+/// problem body: for job settlement (complete / fail / throwError, REST and
+/// stream) and for a message publish / correlate whose target partitions the
+/// denying peer owns — never a `500` or an `INVALID_ARGUMENT`.
+#[tokio::test]
+async fn forwarded_403_denial_reaches_the_client_as_forbidden() {
+    let node0 = clustered_node(0);
+    node0
+        .create_for_stream(Some("demo".into()), None, Default::default())
+        .await
+        .expect("owner creates the demo instance");
+    let jobs = node0
+        .activate_for_stream("demo-work", "w", 10, 60_000, None)
+        .await;
+    let job_key: u64 = jobs[0].job_key.0.parse().expect("numeric job key");
+
+    let addr = spawn_scripted_owner(Some(403)).await;
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+        node_id: 1,
+        peers: vec![
+            crate::test_peer_url::peer_url(addr.port()),
+            "http://unused".into(),
+        ],
+        num_partitions: 4,
+        replication_factor: 1,
+        observers: Vec::new(),
+    });
+    let local = topology.local_partitions();
+    let journals: Vec<Journal> = local
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let node1 = build_server_in_memory(journals, topology);
+    let owner = node1.remote_owner_of(job_key).expect("peer-owned job");
+    let forbidden = |p: &models::ProblemDetail| p.status == 403 && p.title == "FORBIDDEN";
+
+    let complete = node1
+        .forward_complete_job(owner, job_key, JobCompletion::default())
+        .await;
+    assert!(
+        matches!(&complete, apis::job::CompleteJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "complete: {complete:?}"
+    );
+    let fail = node1
+        .forward_fail_job(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert!(
+        matches!(&fail, apis::job::FailJobResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "fail: {fail:?}"
+    );
+    let throw = node1
+        .forward_throw_error(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert!(
+        matches!(&throw, apis::job::ThrowJobErrorResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) if forbidden(p)),
+        "throwError: {throw:?}"
+    );
+    let (status, _) = node1
+        .forward_complete_job_stream(owner, job_key, JobCompletion::default())
+        .await;
+    assert_eq!(status, 403, "stream complete");
+    let (status, _) = node1
+        .forward_fail_job_stream(owner, job_key, None, 0, String::new(), 0, None)
+        .await;
+    assert_eq!(status, 403, "stream fail");
+    let (status, _) = node1
+        .forward_throw_error_stream(owner, job_key, None, "E".into(), String::new(), None)
+        .await;
+    assert_eq!(status, 403, "stream throwError");
+
+    // A message whose hash partition (and partition 0) the denying peer owns,
+    // so nothing applies locally and the peer's 403 is the whole answer.
+    assert!(!local.contains(&0), "partition 0 is peer-owned");
+    let key = (0..1000)
+        .map(|i| format!("k{i}"))
+        .find(|k| !local.contains(&nanobpmn_engine_core::subscription_partition(k, 4)))
+        .expect("a peer-owned correlation key");
+    let publish: models::MessagePublicationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("publish body");
+    let published = node1.publish_message_impl(&publish).await.expect("publish");
+    assert!(
+        format!("{published:?}").contains("status: 403")
+            && format!("{published:?}").contains("title: \"FORBIDDEN\""),
+        "publish: {published:?}"
+    );
+    let correlate: models::MessageCorrelationRequest =
+        serde_json::from_value(serde_json::json!({"name": "m", "correlationKey": key}))
+            .expect("correlate body");
+    let correlated = node1
+        .correlate_message_impl(&correlate)
+        .await
+        .expect("correlate");
+    assert!(
+        format!("{correlated:?}").contains("status: 403")
+            && format!("{correlated:?}").contains("title: \"FORBIDDEN\""),
+        "correlate: {correlated:?}"
+    );
+}
+
 /// #2093 sibling: a user-task mutation (complete/assign/unassign/update)
 /// forwarded to an owner that accepts the link but drops it before
 /// replying has an unknown outcome, so it must be 504, never the
@@ -14551,7 +14947,7 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
 #[tokio::test]
 async fn user_task_forward_unknown_outcome_is_504_connect_failure_is_503() {
     let addr = spawn_mute_owner().await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![
             crate::test_peer_url::peer_url(addr.port()),
@@ -14561,7 +14957,7 @@ async fn user_task_forward_unknown_outcome_is_504_connect_failure_is_503() {
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14603,7 +14999,7 @@ async fn job_command_forward_unknown_outcome_is_gateway_timeout_504() {
 
     let addr = spawn_mute_owner().await;
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![
             crate::test_peer_url::peer_url(addr.port()),
@@ -14612,7 +15008,7 @@ async fn job_command_forward_unknown_outcome_is_gateway_timeout_504() {
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14671,13 +15067,13 @@ async fn cancel_instance_forwards_to_the_owning_peer() {
     let instance_key: u64 = instance;
 
     let node0_url = serve_node(&node0).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14714,13 +15110,13 @@ async fn modify_instance_forwards_to_the_owning_peer() {
     let (instance_key, a_key) = modify_fixture(&node0).await;
 
     let node0_url = serve_node(&node0).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14796,13 +15192,13 @@ async fn get_process_instance_forwards_to_the_owning_peer() {
         .expect("owner creates the demo instance");
 
     let node0_url = serve_node(&node0).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -14890,13 +15286,13 @@ async fn assign_user_task_forwards_to_the_owning_peer() {
     let task_key = task_key.expect("the instance parks a user task");
 
     let node0_url = serve_node(&node0).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -15226,6 +15622,7 @@ async fn topology_reports_every_node_and_its_partitions() {
     // owns partitions 0 & 2 and node 1 owns 1 & 3. The topology response must
     // surface BOTH brokers, each listing only its own partitions (1-based).
     let node0 = clustered_node(0);
+    node0.assume_peers_follow_placement();
     use apis::cluster::GetTopologyResponse as Resp;
     let t = match node0.get_topology_impl().await.unwrap() {
         Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t) => t,
@@ -15288,19 +15685,20 @@ async fn topology_reports_replication_factor_and_follower_roles() {
     // partition, leading the one it owns and following the other two. The
     // topology must surface RF=3 and a leader/follower role per partition —
     // not the old hardcoded RF=1, owner-only, all-"leader" view.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into(), "http://n1".into(), "http://n2".into()],
         num_partitions: 3,
         replication_factor: 3,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
         .map(|p| Journal::in_memory_partition(*p))
         .collect();
     let node0 = build_server_in_memory(journals, topology);
+    node0.assume_peers_follow_placement();
 
     use apis::cluster::GetTopologyResponse as Resp;
     let t = match node0.get_topology_impl().await.unwrap() {
@@ -15645,13 +16043,13 @@ async fn create_forwards_to_a_peer_partition() {
     let node1_url = serve_node(&node1).await;
 
     // node 0 is the gateway the client hits; it points at the served node 1.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -15703,13 +16101,13 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         .expect("owner creates the demo instance");
     let node0_url = serve_node(&node0).await;
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -15727,7 +16125,7 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         .activate_from_peer(0, "demo-work", "w", 10, 60_000, None, false)
         .await;
     assert_eq!(pulled.len(), 1, "node 1 pulls the peer's parked job");
-    let job_key: u64 = pulled[0].job_key.0.parse().expect("numeric job key");
+    let job_key: u64 = pulled[0].job.job_key.0.parse().expect("numeric job key");
     let p = nanobpmn_engine_core::partition_of(job_key);
     assert!(
         p == 0 || p == 2,
@@ -15763,7 +16161,7 @@ fn single_node_has_no_peers_to_aggregate() {
     // peers and the dispatcher's fan-out loop never runs (zero overhead).
     let solo = ServerImpl::default();
     assert!(
-        solo.peer_nodes().is_empty(),
+        solo.job_peers().is_empty(),
         "a single node must report no remote peers"
     );
 }
@@ -15773,7 +16171,7 @@ fn clustered_node_reports_its_peers() {
     // node 0 of a 2-node cluster owns partitions 0 & 2; node 1 owns 1 & 3, so
     // node 0 reports exactly node 1 as its job-aggregation peer.
     let node0 = clustered_node(0);
-    assert_eq!(node0.peer_nodes(), vec![1]);
+    assert_eq!(node0.job_peers(), vec![1]);
 }
 
 #[tokio::test]
@@ -15792,13 +16190,13 @@ async fn rest_activate_jobs_aggregates_a_peer_owned_job() {
         .expect("owner creates the demo instance");
     let node0_url = serve_node(&node0).await;
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 1,
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -15857,13 +16255,13 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -15897,7 +16295,6 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -15911,7 +16308,6 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node1.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 1"),
@@ -16006,13 +16402,13 @@ async fn a_shutdown_rf1_in_memory_partition_on_a_multi_node_cluster_is_not_recov
 
     use crate::raft::RaftPartition;
 
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused-0".into(), "http://unused-1".into()],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     assert!(!topology.is_single_node());
     assert_eq!(topology.effective_rf(), 1);
     let journals: Vec<Journal> = topology
@@ -16033,7 +16429,6 @@ async fn a_shutdown_rf1_in_memory_partition_on_a_multi_node_cluster_is_not_recov
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16104,13 +16499,13 @@ async fn two_node_p0_group_with(
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: if node1_observer { 1 } else { 2 },
             observers: if node1_observer { vec![1] } else { Vec::new() },
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -16140,7 +16535,6 @@ async fn two_node_p0_group_with(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node0.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 0"),
@@ -16153,7 +16547,6 @@ async fn two_node_p0_group_with(
             DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
             node1.raft_transport(),
             None,
-            false,
         )
         .await
         .expect("boot raft member on node 1"),
@@ -17032,6 +17425,25 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
     let recovered = node1.recover_shutdown_partitions_once().await;
     assert!(recovered.contains(&0), "{recovered:?}");
     assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
+    // #3774: Blank/Membership entries the replacement applies while catching
+    // up advance `last_applied` without restoring workflow state; the mark
+    // holds until it applies through a leader-confirmed commit position.
+    // This interim check is best-effort; the rule is pinned deterministically by
+    // `reseed_requires_the_bound_member_past_a_confirmed_catch_up` and
+    // `awaiting_leader_state_tests`.
+    for _ in 0..50 {
+        let cur = node1
+            .raft_registry()
+            .get(0)
+            .expect("the replacement member");
+        if cur.awaiting_leader_state() {
+            assert!(
+                node1.replica_unseeded(0),
+                "a member short of the confirmed catch-up boundary stays unseeded"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let proc2 = ProcessBuilder::new("unseeded-generation-2")
         .start_event("s")
         .end_event("e")
@@ -17088,6 +17500,44 @@ async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once(
             .load(std::sync::atomic::Ordering::SeqCst),
         after
     );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3773: a completed adoption is bound to the live receiver member. After
+/// that core shuts down, a duplicate announcement must not answer "followed"
+/// on the recorded adoption alone (red before the fix: it answered `true`
+/// with no core able to receive replication). Once the recovery supervisor
+/// installs a live receiver, the duplicate is acknowledged again.
+#[tokio::test]
+async fn a_duplicate_announcement_after_the_adopted_core_shut_down_is_refused() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    assert!(node1.handle_promotion(0, 7, 0).await);
+    assert!(node1.adopted_receiver_live(0));
+    let adopted = node1.raft_registry().get(0).expect("the adopted receiver");
+    adopted
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the adopted receiver to shutdown");
+    assert!(
+        !node1.adopted_receiver_live(0),
+        "a shut-down receiver invalidates the completed adoption"
+    );
+    assert!(
+        !node1.handle_promotion(0, 7, 0).await,
+        "no live receiver: the duplicate is refused"
+    );
+    assert_eq!(node1.receiver_adopted_for(0), Some((7, 0)), "pin kept");
+    // The recovery supervisor replaces the member with a live receiver.
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    let live = node1.raft_registry().get(0).expect("a live receiver");
+    assert!(!Arc::ptr_eq(&live, &adopted) && !live.is_shutdown());
+    assert!(node1.adopted_receiver_live(0), "the replacement is bound");
+    assert!(node1.handle_promotion(0, 7, 0).await, "acknowledged again");
     part0.raft.shutdown().await.ok();
     if let Some(p) = node1.raft_registry().get(0) {
         p.raft.shutdown().await.ok();
@@ -17497,13 +17947,13 @@ async fn exporting_fanout_remints_after_first_partition_floor() {
 #[tokio::test]
 async fn exporting_fanout_stays_fenced_after_a_later_partition_floor() {
     use nanobpmn_engine_core::ExportingPhase as P;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(
         vec![
             Journal::in_memory_partition(0),
@@ -17607,13 +18057,13 @@ async fn raft_bootstrap_forms_every_group_and_elects_leaders_across_two_nodes() 
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -17706,13 +18156,13 @@ async fn raft_routed_create_and_complete_commit_via_quorum_across_two_nodes() {
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -17911,13 +18361,13 @@ async fn raft_job_completion_converges(
     ];
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -18292,6 +18742,15 @@ async fn raft_job_completion_converges(
     }
 }
 
+/// The part of a snapshot every replica agrees on: each drops the ended
+/// elements (#4957) once it hears they are projected, on its own schedule.
+fn replicated_part(
+    mut snapshot: nanobpmn_engine_core::EngineSnapshot,
+) -> nanobpmn_engine_core::EngineSnapshot {
+    snapshot.state.ended_elements = Default::default();
+    snapshot
+}
+
 /// #1954 review: a resource deletion reaches every other partition only
 /// through that partition's own Raft log. A follower of partition 1 that
 /// is DOWN while partition 1 commits a `CreateInstance` of the definition
@@ -18318,13 +18777,13 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
         .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -18493,6 +18952,30 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
         lagging.raft_registry().get(1).and_then(|p| p.divergence())
     );
 
+    // Replicas keep the ended instance until its owner (node 1) reports it
+    // projected (#4517); the retirement round then reaps it on all of them.
+    // So it does with the ended elements they kept for a snapshot (#4957).
+    let mut resident = usize::MAX;
+    for _ in 0..500 {
+        nodes[1].run_retirement_digest().await;
+        resident = 0;
+        for node in &nodes {
+            resident += node
+                .engine_handle_for(1)
+                .expect("RF3 hosts p1 everywhere")
+                .with(|j| {
+                    let state = j.engine().state();
+                    state.instances.len() + state.ended_elements.len()
+                })
+                .await;
+        }
+        if resident == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(resident, 0, "the projected instance is reaped everywhere");
+
     // Every replica of partition 1 ends byte-identical, holding the
     // tombstone, with no divergence latched.
     let mut images = Vec::new();
@@ -18513,7 +18996,8 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
                 (
                     state.deleted_resources.contains_key(&definition)
                         && state.process_by_key(definition).is_none(),
-                    serde_json::to_vec(&j.engine().snapshot()).expect("snapshot encodes"),
+                    serde_json::to_vec(&replicated_part(j.engine().snapshot()))
+                        .expect("snapshot encodes"),
                 )
             })
             .await;
@@ -18560,13 +19044,13 @@ async fn killing_the_leader_keeps_the_partition_serving_on_the_new_leader() {
         .collect();
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -18804,7 +19288,7 @@ async fn boot_rf3_intake_cluster_cfg2(
 /// `activation` pins the activation-replication policy on every node (the
 /// env reader can't be used under parallel tests), and `extra` deploys
 /// additional processes alongside `intake`/`auto`.
-async fn boot_rf3_intake_cluster_with(
+pub(super) async fn boot_rf3_intake_cluster_with(
     digest: bool,
     leader_durable: bool,
     activation: Option<ActivationPolicy>,
@@ -18875,13 +19359,13 @@ async fn boot_rf3_intake_cluster_inner(
         .collect();
 
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
             observers: Vec::new(),
-        };
+        });
         let owned = topology.local_partitions();
         let journals: Vec<Journal> = match &journal_root {
             None => owned
@@ -19289,10 +19773,14 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // acknowledgement protocol, the #2660 sticky fan-out bounds
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
     // teardown continuations latch, the boundary canceling-listeners
-    // latch, the #3698 scope-teardown stages latch and the #4052 signal
-    // output staging latch, so all are
+    // latch, the #3698 scope-teardown stages latch, the #4052 signal
+    // output staging latch and the #4222 ad-hoc container outputs latch
+    // (listed once, though the transport latches it too), so all are
     // required too. The #3927 transport latches the subscription
     // process-id envelope for entries it replicates with the envelope bit.
+    // The #4237 capability-activation latch follows, with every latchable
+    // capability the upgraded leader activated, in `LATCHABLE_FEATURES`
+    // order (a name already required above is listed once).
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -19305,10 +19793,30 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+            nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
             nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS,
+            nano_falcon_protocol::cluster_join::FEATURE_CAPABILITY_ACTIVATION_LATCH,
+            nano_falcon_protocol::cluster_join::FEATURE_TERMINAL_DEADLINES,
+            nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS,
+            nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS_V2,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES,
+            nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+            nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS,
+            nano_falcon_protocol::cluster_join::FEATURE_CALLER_ATTRIBUTION,
+            nano_falcon_protocol::cluster_join::FEATURE_JOB_PRIORITY,
+            nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGE_CLEANUP,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_COMPLETION_WAIT,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TERMINATED_TOOL_RELEASE,
+            nano_falcon_protocol::cluster_join::FEATURE_EVENT_SUBPROCESS_ENCLOSING_COMPENSATION,
+            nano_falcon_protocol::cluster_join::FEATURE_LISTENER_JOB_ERROR_REJECTION,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CANCELLED_END_LISTENERS,
+            nano_falcon_protocol::cluster_join::FEATURE_ELEMENT_LIFECYCLE_INSTANTS,
         ])
     );
     assert!(
@@ -19339,13 +19847,13 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
 /// it would diverge replicas / bypass the peer-compatibility gate.
 #[test]
 fn local_lenient_reconcile_only_on_single_node() {
-    let multi = cluster::Topology {
+    let multi = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://a".into(), "http://b".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     for policy in [
         ActivationPolicy::LeaderLocal,
         ActivationPolicy::Digest,
@@ -20122,8 +20630,18 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
 /// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
 /// calls an election) and waits until every node agrees. The one canonical
 /// leadership-transfer helper for the RF=3 suites (#3055).
+///
+/// The target then KEEPS the role: its peers call no election of their own
+/// until the next transfer of `p` or a `rf3_harness::cut` (#4549). A test that
+/// fails the leader any other way must turn their elections back on first.
 pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
-    rf3_transfer_leadership_polling(nodes, p, to, std::time::Duration::from_millis(20)).await;
+    transfer_leadership_among(&nodes, p, to).await;
+}
+
+/// [`rf3_transfer_leadership`] for a group of any size: `members` are all the
+/// members of partition `p`, and `to` is the node id of one of them.
+pub(super) async fn transfer_leadership_among(members: &[&ServerImpl], p: u64, to: usize) {
+    transfer_leadership_polling(members, p, to, std::time::Duration::from_millis(20)).await;
 }
 
 /// Whether the transfer target should call an election now (#3055).
@@ -20183,13 +20701,17 @@ fn rf3_should_campaign_only_as_an_up_to_date_follower() {
     assert!(!rf3_should_campaign(S::Learner, Some(7), Some(7)));
 }
 
-/// [`rf3_transfer_leadership`] with an explicit poll interval.
-async fn rf3_transfer_leadership_polling(
-    nodes: [&ServerImpl; 3],
+/// [`transfer_leadership_among`] with an explicit poll interval.
+async fn transfer_leadership_polling(
+    members: &[&ServerImpl],
     p: u64,
     to: usize,
     poll: std::time::Duration,
 ) {
+    let target_at = members
+        .iter()
+        .position(|n| rf3_harness::node_id(n) as usize == to)
+        .expect("the target is a member");
     let metrics_of = |n: &ServerImpl| {
         n.raft_registry()
             .get(p)
@@ -20200,33 +20722,70 @@ async fn rf3_transfer_leadership_polling(
     // incumbent's leader lease; it still deposes the incumbent, and the
     // deposed incumbent's own election timer then races the target's. Left
     // enabled, the incumbent can win that race on every attempt (#3055).
-    let set_peer_elections = |enabled: bool| {
-        for (i, n) in nodes.iter().enumerate() {
-            if i != to
-                && let Some(part) = n.raft_registry().get(p)
-            {
-                part.raft.runtime_config().elect(enabled);
-            }
+    // They stay off once the target leads (#4549): a leader starved of CPU
+    // misses heartbeats, and a peer's timer would then depose it between two
+    // of the caller's assertions. The target itself may have been held back
+    // by an earlier transfer. `rf3_harness::cut` lifts the hold.
+    for (i, n) in members.iter().enumerate() {
+        if let Some(part) = n.raft_registry().get(p) {
+            part.raft.runtime_config().elect(i == target_at);
         }
-    };
-    set_peer_elections(false);
+    }
     // The term and time of the last unacknowledged election trigger.
     let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        let views: Vec<_> = nodes.iter().map(|n| metrics_of(n)).collect();
+        let views: Vec<_> = members.iter().map(|n| metrics_of(n)).collect();
         if views
             .iter()
             .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
         {
-            set_peer_elections(true);
-            return;
+            // The views alone do not prove a settled leader (#4766): an
+            // election triggered from a stale view may still be queued in the
+            // target's core, and running it deposes the target. The core
+            // handles its queue in order and only this loop adds elections,
+            // so its answer comes after the last of them. A peer's own timer
+            // may also have started an election just before it was held back
+            // (#5077), so each peer's core must still vote for the target too.
+            let mut led_term = None;
+            for (i, n) in members.iter().enumerate() {
+                let part = n.raft_registry().get(p).expect("every member hosts it");
+                let vote = part
+                    .raft
+                    .with_raft_state(|s| (s.server_state, *s.vote_ref()));
+                let (state, vote) = tokio::time::timeout_at(deadline.into(), vote)
+                    .await
+                    .expect("the member's core answers before the deadline")
+                    .expect("the member's core is running");
+                let term = vote.leader_id().term;
+                let for_target = vote.is_committed() && vote.leader_id().node_id == to as u64;
+                let holds = for_target
+                    && if i == target_at {
+                        state == openraft::ServerState::Leader
+                    } else {
+                        led_term.is_none_or(|led| led == term)
+                    };
+                if !holds {
+                    led_term = None;
+                    break;
+                }
+                led_term = Some(term);
+            }
+            if led_term.is_some()
+                && views
+                    .iter()
+                    .all(|m| m.as_ref().map(|m| m.current_term) == led_term)
+            {
+                return;
+            }
+            tokio::time::sleep(poll).await;
+            continue;
         }
         let max_peer_last_log = views
             .iter()
             .filter_map(|m| m.as_ref().and_then(|m| m.last_log_index))
             .max();
-        if let Some(Some(target)) = views.get(to)
+        if let Some(Some(target)) = views.get(target_at)
             && target.current_leader != Some(to as u64)
             && !rf3_trigger_outstanding(
                 pending.map(|(t, _)| t),
@@ -20234,7 +20793,7 @@ async fn rf3_transfer_leadership_polling(
                 pending.is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(2)),
             )
             && rf3_should_campaign(target.state, target.last_log_index, max_peer_last_log)
-            && let Some(part) = nodes[to].raft_registry().get(p)
+            && let Some(part) = members[target_at].raft_registry().get(p)
         {
             pending = Some((target.current_term, std::time::Instant::now()));
             part.raft.trigger().elect(false).await.ok();
@@ -20242,8 +20801,7 @@ async fn rf3_transfer_leadership_polling(
         tokio::time::sleep(poll).await;
         tokio::task::yield_now().await;
     }
-    set_peer_elections(true);
-    let views: Vec<String> = nodes
+    let views: Vec<String> = members
         .iter()
         .map(|n| match metrics_of(n) {
             Some(m) => format!(
@@ -20264,8 +20822,8 @@ async fn rf3_transfer_leadership_polling(
 async fn rf3_transfer_leadership_converges_under_a_tight_poll() {
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
     let nodes = [&node0, &node1, &node2];
-    rf3_transfer_leadership_polling(nodes, 0, 1, std::time::Duration::ZERO).await;
-    rf3_transfer_leadership_polling(nodes, 0, 2, std::time::Duration::ZERO).await;
+    transfer_leadership_polling(&nodes, 0, 1, std::time::Duration::ZERO).await;
+    transfer_leadership_polling(&nodes, 0, 2, std::time::Duration::ZERO).await;
     for node in nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -20292,8 +20850,7 @@ async fn rf3_owned_partition_fence_passes_on_a_follower_router_owner() {
     rf3_transfer_leadership(nodes, 2, 0).await;
     for (i, node) in nodes.iter().enumerate() {
         assert_eq!(
-            node.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-                .await,
+            rf3_harness::settled_owned_fence(node).await,
             Ok(()),
             "node {i} (a follower of the partition it owns) passes the fence"
         );
@@ -20356,8 +20913,7 @@ async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership
     let nodes = [&n0, &n1, &n2];
     rf3_transfer_leadership(nodes, 0, 0).await;
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "the leading owner passes"
     );
@@ -20373,8 +20929,7 @@ async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership
             .map(|l| l.index)
     });
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "the follower owner confirms the leader's position and catches up"
     );
@@ -20415,8 +20970,7 @@ async fn owned_partitions_raft_fence_fails_closed_while_follower_owner_apply_is_
     n0.owned_partitions_raft_fence_read_index_lead
         .store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "released, the owner applies through the confirmed index"
     );
@@ -20437,8 +20991,7 @@ async fn owned_partitions_raft_fence_fails_closed_on_a_rebuild_during_the_probe(
     rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
     n0.owned_partitions_raft_fence_promote_during_probe
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let rebuilt = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let rebuilt = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a lineage change during the probe must fail closed");
     assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
@@ -20463,8 +21016,7 @@ async fn owned_partitions_raft_fence_fails_closed_on_a_remote_rebuild_not_yet_ad
         let entry = map.entry(0).or_insert((0, 1));
         entry.0 = entry.0.saturating_add(1);
     }
-    let rebuilt = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let rebuilt = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a read index from a rebuilt leader log must fail closed");
     assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
@@ -20497,8 +21049,7 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(0, 42);
-    let window = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let window = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a fence on an adopted but not yet installed epoch must fail closed");
     assert_eq!(window.0, 503, "{window:?}");
@@ -20507,8 +21058,7 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
     // observe this adoption, so it must not clear the mark.
     let part = n0.raft_registry().get(0).expect("partition 0");
     n0.install_raft_group(0, part.clone(), stale_token);
-    let overlap = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let overlap = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a recovery that predates the adoption must not clear its mark");
     assert_eq!(overlap.0, 503, "{overlap:?}");
@@ -20518,8 +21068,7 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
     assert_eq!(token, 42);
     n0.install_raft_group(0, part, token);
     assert_eq!(
-        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
-            .await,
+        rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "once the group is installed the fence passes"
     );
@@ -21269,19 +21818,9 @@ async fn wait_new_leader<'a>(n1: &'a ServerImpl, n2: &'a ServerImpl, p: u64) -> 
 }
 
 /// Blocks until `node` has *observed* a peer as the leader of at least one
-/// partition (`leader_node_for_create()` is `Some`).
-///
-/// The "leads nothing" forward tests make `node0` lead nothing by shutting
-/// down its Raft groups. Once shut down those groups stop receiving
-/// AppendEntries, so `node0` can no longer learn who leads a partition — the
-/// forward path then relies entirely on the peer-leader view `node0` *already*
-/// held when it was still a live follower. `boot_rf3_intake_cluster` only
-/// guarantees "node `p` leads partition `p`"; it does NOT guarantee `node0`
-/// (a voter/follower for the partitions it doesn't lead) has yet recorded
-/// their leaders. On a contended CI runner that record can lag, leaving
-/// `node0` blind after the shutdown and shedding a spurious 503. Waiting for
-/// the view here — while the groups are still up, so heartbeats keep it
-/// converging — makes the forward deterministic without touching production.
+/// partition (`leader_node_for_create()` is `Some`). `boot_rf3_intake_cluster`
+/// only guarantees that node `p` leads partition `p`, not that `node` has
+/// recorded it yet.
 async fn wait_until_observes_peer_leader(node: &ServerImpl) {
     for _ in 0..LEADER_SHIP_POLL_ITERS {
         if node.leader_node_for_create().is_some() {
@@ -21290,6 +21829,19 @@ async fn wait_until_observes_peer_leader(node: &ServerImpl) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("node must observe a peer partition leader before it leads nothing");
+}
+
+/// Moves every partition's leadership off `node0` (which stays a live voter)
+/// and asserts it leads nothing.
+async fn make_node0_lead_nothing(node0: &ServerImpl, node1: &ServerImpl, node2: &ServerImpl) {
+    wait_until_observes_peer_leader(node0).await;
+    for p in 0..3u64 {
+        rf3_transfer_leadership([node0, node1, node2], p, 1 + (p as usize % 2)).await;
+    }
+    assert!(
+        node0.led_partitions().is_empty(),
+        "node 0 must lead no partition before the request"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -21465,11 +22017,10 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
     assert_eq!(node2.read_route(instance_key), Some(0));
 
     use apis::process_instance::GetProcessInstanceResponse as R;
-    let path = models::GetProcessInstancePathParams {
-        process_instance_key: instance_key.to_string(),
-    };
     for node in [&node0, &node1, &node2] {
-        match node.get_process_instance_impl(&path).await.unwrap() {
+        // A leader named by every node may not confirm a read index yet
+        // (#4720), so the read is retried like a client's.
+        match rf3_harness::settled_instance_read(node, instance_key).await {
             R::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
                 assert_eq!(r.process_instance_key.0, instance_key.to_string());
             }
@@ -21681,29 +22232,15 @@ async fn history_deletion_follows_leadership_to_a_non_owning_replica() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_on_a_node_that_leads_nothing_forwards_to_a_peer_leader() {
-    // s3-create-forward: when a node leads NO partition (here because its Raft
-    // groups were shut down while its gateway/peer links stay up), a stream
-    // create must FORWARD to a peer that leads a partition and commit there,
-    // instead of shedding a retryable 503. Exercises both the leads-nothing
+    // s3-create-forward: when a node leads NO partition (here because
+    // leadership moved to its peers), a stream create must FORWARD to a peer that
+    // leads a partition and commit there, instead of shedding a retryable 503. Exercises both the leads-nothing
     // forward and the Raft-aware peer-side create_forwarded path.
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
-    // Shut down node 0's Raft groups: node 0 now leads nothing, but its
-    // ServerImpl and peer uplinks remain alive. Survivors re-elect.
-    //
-    // First wait until node 0 has observed a peer leader while its groups are
-    // still up: once shut down it can no longer learn one, and the forward
-    // relies on the view it already holds (see `wait_until_observes_peer_leader`).
-    wait_until_observes_peer_leader(&node0).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
-    // Every partition must have a survivor leader before node 0 forwards.
-    for p in 0..3u64 {
-        let _ = wait_new_leader(&node1, &node2, p).await;
-    }
+    // Node 0 stays a live voter, so it knows who leads. A node whose Raft groups
+    // stopped knows no leader and sheds a retryable 503.
+    make_node0_lead_nothing(&node0, &node1, &node2).await;
 
     // The create on node 0 (which leads nothing) must succeed by forwarding to
     // a peer leader rather than returning 503/500.
@@ -21833,24 +22370,15 @@ async fn a_rest_create_replicates_through_raft_and_awaits_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rest_create_on_a_node_that_leads_nothing_forwards_to_a_peer_leader() {
-    // s3-rest-create: a REST create on a node that leads NO partition (its Raft
-    // groups shut down while its gateway stays up) must FORWARD to a peer
+    // s3-rest-create: a REST create on a node that leads NO partition (leadership
+    // moved to its peers) must FORWARD to a peer
     // leader and commit there, returning 200 — not shed a 503.
     use apis::process_instance::CreateProcessInstanceResponse as Resp;
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
-    // Wait until node 0 has observed a peer leader before its groups go down,
-    // so the leads-nothing forward has a target it can no longer learn once
-    // shut down (see `wait_until_observes_peer_leader`).
-    wait_until_observes_peer_leader(&node0).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
-    for p in 0..3u64 {
-        let _ = wait_new_leader(&node1, &node2, p).await;
-    }
+    // Node 0 stays a live voter, so it knows who leads. A node whose Raft groups
+    // stopped knows no leader and sheds a retryable 503.
+    make_node0_lead_nothing(&node0, &node1, &node2).await;
 
     let body = models::ProcessInstanceCreationInstruction::from(
         models::ProcessInstanceCreationInstructionById::new("intake".to_string()),
@@ -22666,6 +23194,83 @@ async fn raft_rest_create_persists_operation_reference_on_the_leader() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4603: a proof made for the metrics or an earlier read admits no later one,
+/// because the projection can have stalled since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_proof_admits_no_voter_read_after_the_projection_stalled() {
+    let (mut node0, _node1, _node2) = boot_rf3_intake_cluster().await;
+    // Stores that nothing fills: a projection that stalls right away.
+    let partitions = 0..node0.engine.topology().num_partitions;
+    let stores: Vec<_> = partitions
+        .map(|p| {
+            let store = readstore::ReadStore::open(None).expect("opens");
+            (p, Arc::new(store))
+        })
+        .collect();
+    let owned = readstore::ReadModel::from_shards(stores.clone());
+    let voter = voter_read::VoterReads::new(&owned, None);
+    for (p, _) in &stores {
+        let voter = voter.clone();
+        node0
+            .engine_handle_for(*p)
+            .expect("node 0 holds every partition")
+            .with(move |journal| voter.attach_owned(journal))
+            .await;
+    }
+    node0.voter_reads = Some(voter.clone());
+    // Creates rotate over the partitions: each gets an entry its store lacks
+    // (one without entries has nothing to miss).
+    for _ in &stores {
+        node0
+            .create_for_stream(Some("intake".into()), None, Default::default())
+            .await
+            .expect("the create commits");
+    }
+    voter.note_all_verified();
+    // A read is refused until every store caught up: a definition is in all of
+    // them, and a lookup can meet the one that lags.
+    for (_, store) in &stores {
+        let refused = node0.voter_stores_current().await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("did not reach entry")),
+            "{refused:?}"
+        );
+        store.cover_raft_index(u64::MAX >> 1).expect("records");
+    }
+    assert_eq!(node0.voter_stores_current().await, Ok(()));
+    // A replica that changed while the read waited: the applied position came
+    // from another engine or another log than the one the store follows. Only
+    // partition 0's own proof changes its replica: another partition's can end
+    // while partition 0 is still in its fence, which then refuses instead.
+    type Replace = Arc<dyn Fn(&ServerImpl, u64) + Send + Sync>;
+    let retired: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.raft.remove_for_test(p);
+        }
+    });
+    let promoted: Replace = Arc::new(|node: &ServerImpl, p: u64| {
+        if p == 0 {
+            node.promotion_epoch
+                .lock()
+                .expect("not poisoned")
+                .entry(p)
+                .or_insert((0, 0))
+                .0 += 1;
+        }
+    });
+    for replace in [promoted, retired] {
+        let refused = voter_read::VOTER_READ_BEFORE_RECHECK
+            .scope(replace, node0.voter_stores_current())
+            .await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("was replaced")),
+            "{refused:?}"
+        );
+    }
 }
 
 /// #2054: once its partitions are registered, a Raft node's real tick
@@ -23545,6 +24150,209 @@ async fn the_retirement_watermark_never_reaps_a_live_instance_from_a_lagging_fol
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_keeps_an_ended_instance_until_the_owner_projected_it() {
+    // #4517: the follower may lead next and serve the snapshot the owner
+    // catches up from, so it reaps only what the owner reports projected, and
+    // ignores a report from a member that follows another term or leader (its
+    // Raft indices count other entries).
+    let (node0, node1, node2) = boot_rf3_leader_durable_cluster().await;
+    let key = create_on_partition0(&node0).await;
+    let _ = node0
+        .propose_partition_command(
+            key,
+            nanobpmn_engine_core::Command::cancel_instance(key),
+            false,
+        )
+        .await
+        .expect("the owner ends it");
+    let follower = node1.engine_handle_for(0).expect("node 1 replicates p0");
+    let mut ended = false;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        ended = follower
+            .with(move |j| {
+                j.instance(key)
+                    .is_some_and(|i| i.state != nanobpmn_engine_core::ProcessInstanceState::Active)
+            })
+            .await;
+        if ended {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ended, "the follower applies the end and keeps the instance");
+
+    let origin = node1.mark_origins().read(0).expect("follows node 0");
+    let applied = follower
+        .with(|j| j.engine().raft_applied().map(|(index, _)| *index))
+        .await
+        .expect("the follower applied the end");
+    let usable = origin.mark(applied);
+    let lineage = origin.lineage;
+    let marks = |lineage| nano_falcon_protocol::ProjectedThrough { lineage, ..usable };
+    // A mark from another term, leader or promotion lineage, without a lineage,
+    // or beyond what this member applied, counts entries it cannot place
+    // (#4517 review).
+    for unusable in [
+        None,
+        Some(nano_falcon_protocol::ProjectedThrough {
+            term: usable.term + 1,
+            ..usable
+        }),
+        Some(nano_falcon_protocol::ProjectedThrough {
+            leader: usable.leader + 1,
+            ..usable
+        }),
+        Some(marks(None)),
+        Some(marks(Some(nano_falcon_protocol::PromotionLineage {
+            epoch: lineage.epoch + 1,
+            ..lineage
+        }))),
+        Some(marks(Some(nano_falcon_protocol::PromotionLineage {
+            promoter: lineage.promoter + 1,
+            ..lineage
+        }))),
+        Some(origin.mark(u64::MAX)),
+    ] {
+        node1.apply_retirement_watermark(0, u64::MAX, unusable);
+        assert!(
+            follower.with(move |j| j.instance(key).is_some()).await,
+            "kept: nothing says the owner projected it"
+        );
+    }
+    // Nor while an adopted promotion is not installed: the register then names
+    // a log this member is not on yet.
+    node1
+        .promotion_adoption_pending
+        .lock()
+        .unwrap()
+        .insert(0, 1);
+    node1.apply_retirement_watermark(0, u64::MAX, Some(usable));
+    assert!(
+        follower.with(move |j| j.instance(key).is_some()).await,
+        "kept while a promotion is being adopted"
+    );
+    node1.promotion_adoption_pending.lock().unwrap().remove(&0);
+    node1.apply_retirement_watermark(0, u64::MAX, Some(usable));
+    await_reaped(&follower, key).await;
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// Waits until `node` follows partition 0 on the lineage node 0 formed at
+/// `epoch`, and returns the log it is on.
+async fn await_partition0_lineage(node: &ServerImpl, epoch: u64) -> MarkOrigin {
+    let wanted = nano_falcon_protocol::PromotionLineage { epoch, promoter: 0 };
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        if let Some(origin) = node.mark_origins().read(0)
+            && origin.leader == 0
+            && origin.lineage == wanted
+        {
+            return origin;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the member never followed node 0's epoch-{epoch} lineage");
+}
+
+/// The last Raft index `handle`'s engine applied.
+async fn applied_index(handle: &DeepthiHandle) -> u64 {
+    handle
+        .with(|j| j.engine().raft_applied().map_or(0, |(index, _)| *index))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mark_from_before_a_repeated_self_promotion_reaps_nothing() {
+    // #4517 review: a repeated self-promotion forms a fresh log under the same
+    // term and leader, so a mark of the previous log can carry an index the new
+    // log has already passed. It must not reap an instance that ended on the new
+    // log and still awaits projection.
+    let (node0, node1, node2) = boot_rf3_leader_durable_cluster().await;
+    node0.promote_partition(0, 1).await;
+    let old = await_partition0_lineage(&node1, 1).await;
+    for _ in 0..8 {
+        create_on_partition0(&node0).await;
+    }
+    let owner = node0.engine_handle_for(0).expect("node 0 owns p0");
+    let stale = old.mark(applied_index(&owner).await);
+
+    node0.promote_partition(0, 1).await;
+    let new = await_partition0_lineage(&node1, 2).await;
+    assert_eq!(
+        (new.term, new.leader),
+        (old.term, old.leader),
+        "only the lineage tells the two logs apart"
+    );
+
+    let key = create_on_partition0(&node0).await;
+    let _ = node0
+        .propose_partition_command(
+            key,
+            nanobpmn_engine_core::Command::cancel_instance(key),
+            false,
+        )
+        .await
+        .expect("the owner ends it on the new log");
+    let ended_at = applied_index(&owner).await;
+    assert!(
+        ended_at <= stale.index,
+        "the stale mark must cover the end: ended at {ended_at}, mark {}",
+        stale.index
+    );
+    while applied_index(&owner).await < stale.index {
+        create_on_partition0(&node0).await;
+    }
+    let follower = node1.engine_handle_for(0).expect("node 1 replicates p0");
+    let mut caught_up = false;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        caught_up = applied_index(&follower).await >= stale.index
+            && follower
+                .with(move |j| {
+                    j.instance(key).is_some_and(|i| {
+                        i.state != nanobpmn_engine_core::ProcessInstanceState::Active
+                    })
+                })
+                .await;
+        if caught_up {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(caught_up, "the follower applies past the stale index");
+
+    node1.apply_retirement_watermark(0, u64::MAX, Some(stale));
+    assert!(
+        follower.with(move |j| j.instance(key).is_some()).await,
+        "a mark of the previous log must not reap an unprojected end"
+    );
+
+    // Once the owner projected it, a mark of the current log reaps it. The
+    // in-memory owner has no exporter: evict as the exporter would.
+    owner
+        .with(move |j| {
+            j.evict_instances(&[key]);
+        })
+        .await;
+    node0.pending_retirements.lock().unwrap().clear();
+    node0.run_retirement_digest().await;
+    await_reaped(&follower, key).await;
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_durable_recovery_tick_reconciles_a_dropped_learner() {
     // Leader-durable's contract is that every replica tails the leader's log as
     // a learner. The initial `raft_bootstrap` `add_learner` is best-effort (on a
@@ -24183,19 +24991,7 @@ async fn leadership_handoff_transfers_a_partition_back_to_the_returning_owner() 
         Some((2, 0)),
         "the incumbent advanced its fence to (2, owner)"
     );
-    let mut owner_fence = None;
-    for _ in 0..200 {
-        owner_fence = node0.promotion_epoch.lock().unwrap().get(&0).copied();
-        if owner_fence == Some((2, 0)) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        owner_fence,
-        Some((2, 0)),
-        "the owner adopted the (2, owner) fence from the hand-off completion"
-    );
+    assert_owner_adopts_fence(&node0, (2, 0)).await;
 
     for node in [&node0, &node1, &node2] {
         for p in 0..3u64 {
@@ -24238,6 +25034,26 @@ async fn boot_handoff_incumbent() -> (
         .expect("node 0 has an address")
         .to_string();
     (node0, node1, node2, handles, owner_addr)
+}
+
+/// Waits for `owner` to adopt `fence` for partition 0. The fence arrives in the
+/// incumbent's hand-off completion, a separate message from the replicated
+/// membership: the owner can win its election first, so leading does not imply
+/// the fence.
+async fn assert_owner_adopts_fence(owner: &ServerImpl, fence: (u64, u64)) {
+    let mut seen = None;
+    for _ in 0..200 {
+        seen = owner.promotion_epoch.lock().unwrap().get(&0).copied();
+        if seen == Some(fence) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seen,
+        Some(fence),
+        "the owner adopts the fence from the hand-off completion"
+    );
 }
 
 async fn assert_handoff_withheld_and_shutdown(
@@ -24316,11 +25132,7 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
         Some((3, 0)),
         "the incumbent fences the hand-off above the owner's formed epoch"
     );
-    assert_eq!(
-        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
-        Some((3, 0)),
-        "the owner adopts the higher hand-off epoch"
-    );
+    assert_owner_adopts_fence(&node0, (3, 0)).await;
     for node in [&node0, &node1, &node2] {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -24335,23 +25147,23 @@ async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
 
 #[test]
 fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    use crate::handoff_reservation::handoff_reservation_epoch;
     // Nothing formed, or formed below the offer: take the offer.
-    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    assert_eq!(handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(handoff_reservation_epoch(2, Some(1), None), 2);
     // Formed at or above the offer (fresh promotion, then restart): step past.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    assert_eq!(handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(5), Some(4)), 6);
     // An idempotent retry of our own reservation reuses it.
-    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
-    assert_eq!(
-        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
-        u64::MAX
-    );
+    assert_eq!(handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(handoff_reservation_epoch(2, Some(u64::MAX), None), u64::MAX);
 }
 
 #[test]
 fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
-    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    use crate::handoff_reservation::{
+        HandoffReservation as R, handoff_reservation_epoch, same_handoff_reservation as same,
+    };
     let cur = |inc| R {
         offered: 3,
         incumbent_node: inc,
@@ -24390,7 +25202,7 @@ fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
     assert_eq!(same(None, cur(Some(1))), None);
     // Successive hand-offs from different incumbents: the second steps past.
     let own = same(Some(prior), cur(Some(2)));
-    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+    assert_eq!(handoff_reservation_epoch(3, Some(3), own), 4);
 }
 
 /// #3479 review: a requester that does not advertise
@@ -25476,7 +26288,7 @@ async fn leader_durable_split_brain_reconverges_to_one_leader_via_epoch_tiebreak
 
 /// Node 0 of an in-memory 3-node RF3 cluster over 3 partitions.
 fn three_node_rf3_node0() -> ServerImpl {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".into(),
@@ -25486,7 +26298,7 @@ fn three_node_rf3_node0() -> ServerImpl {
         num_partitions: 3,
         replication_factor: 3,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -25690,7 +26502,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
 
     // A lone node 0 in an RF=3, 3-partition cluster. It replicates every
     // partition but OWNS only partition 0; partition 1's owner is node 1.
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".into(),
@@ -25700,7 +26512,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
         num_partitions: 3,
         replication_factor: 3,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -25713,7 +26525,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
     // it) but NEVER form the group — its owner (node 1) is absent, exactly as
     // in a staggered cold start. Its `current_leader` therefore stays `None`.
     let engine = node0.replica_engine_for(1).await.expect("replica engine");
-    let part = RaftPartition::bootstrap_member(0, 1, engine, node0.raft_transport(), None, false)
+    let part = RaftPartition::bootstrap_member(0, 1, engine, node0.raft_transport(), None)
         .await
         .expect("host a replica member for partition 1");
     node0.raft_registry().insert(Arc::new(part));
@@ -25759,7 +26571,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
 /// the fix that threads `SpillConfig` into `replica_engine_for`.
 #[tokio::test]
 async fn a_replica_engine_inherits_the_configured_cold_spill() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".into(),
@@ -25769,7 +26581,7 @@ async fn a_replica_engine_inherits_the_configured_cold_spill() {
         num_partitions: 3,
         replication_factor: 3,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -25863,7 +26675,7 @@ fn followed_partition_hosts_fresh_only_in_leader_durable() {
         !followed_partition_hosts_fresh(true, false),
         "quorum-mode follower is a voter — must resume its durable (quorum) log, never fresh"
     );
-    // Owned partition (evict_terminal == false): never hosted fresh here,
+    // Owned partition (follows == false): never hosted fresh here,
     // regardless of mode (it has no other snapshot source in this loop).
     assert!(
         !followed_partition_hosts_fresh(false, true),
@@ -25917,19 +26729,13 @@ async fn rest_batch_update_jobs_validates_and_mints_a_batch_key() {
         "an empty changeset must be rejected"
     );
 
-    // Out-of-range values are 400s: priority outside 0..=100, and — since the
-    // upstream schema types them as signed — negative retries/timeout.
-    let mut bad_priority = models::JobChangeset::new();
-    bad_priority.priority = Some(types::Nullable::Present(200));
+    // Out-of-range values are 400s: negative retries/timeout, which the
+    // upstream schema types as signed. Any 32-bit priority is valid (#4663).
     let mut bad_retries = models::JobChangeset::new();
     bad_retries.retries = Some(types::Nullable::Present(-1));
     let mut bad_timeout = models::JobChangeset::new();
     bad_timeout.timeout = Some(types::Nullable::Present(-1));
-    for (what, changeset) in [
-        ("priority", bad_priority),
-        ("retries", bad_retries),
-        ("timeout", bad_timeout),
-    ] {
+    for (what, changeset) in [("retries", bad_retries), ("timeout", bad_timeout)] {
         assert!(
             rejected(
                 server
@@ -25939,6 +26745,15 @@ async fn rest_batch_update_jobs_validates_and_mints_a_batch_key() {
             ),
             "an out-of-range {what} must be rejected"
         );
+    }
+    for priority in [i32::MIN, -1, 101, i32::MAX] {
+        let mut changeset = models::JobChangeset::new();
+        changeset.priority = Some(types::Nullable::Present(priority));
+        let answer = server
+            .update_jobs_batch_operation_impl(&request(changeset))
+            .await
+            .unwrap();
+        assert!(!rejected(answer), "priority {priority} is valid");
     }
 }
 
@@ -25985,7 +26800,6 @@ async fn rest_batch_update_jobs_rejects_empty_and_unevaluated_filters() {
         ("worker", serde_json::json!("w")),
         ("processDefinitionId", serde_json::json!("p")),
         ("tenantId", serde_json::json!("<default>")),
-        ("priority", serde_json::json!(0)),
         ("deniedReason", serde_json::json!("x")),
         ("isDenied", serde_json::json!(true)),
     ] {
@@ -26008,6 +26822,14 @@ async fn rest_batch_update_jobs_rejects_empty_and_unevaluated_filters() {
             Resp::Status200_TheBatchOperationWasCreated(_)
         ),
         "an evaluated dimension is accepted"
+    );
+    // So is the priority (#4663).
+    assert!(
+        matches!(
+            run(serde_json::json!({ "priority": 0 })).await,
+            Resp::Status200_TheBatchOperationWasCreated(_)
+        ),
+        "`priority` is an evaluated dimension"
     );
     // An explicit `deadline: null` is a real (evaluated) dimension.
     assert!(
@@ -26294,9 +27116,14 @@ async fn rest_job_statistics_is_incomplete_across_restart_boundary() {
 #[test]
 fn job_error_log_eviction_marks_incomplete() {
     let s = JobStatisticsState::with_limits(0, 1);
-    s.record_error("t".into(), None, "E".into(), "m".into(), 5);
+    let meta = || JobErrorMeta {
+        job_type: "t".into(),
+        worker: None,
+        process_id: None,
+    };
+    s.record_error(meta(), "E".into(), "m".into(), 5);
     assert!(!s.errors_incomplete(0));
-    s.record_error("t".into(), None, "E".into(), "m".into(), 9);
+    s.record_error(meta(), "E".into(), "m".into(), 9);
     assert!(s.errors_incomplete(5));
     assert!(!s.errors_incomplete(6));
     assert!(!s.metrics_incomplete(0), "metrics log is independent");
@@ -26916,6 +27743,7 @@ fn job_sort_processdefinitionkey_is_numeric_not_lexicographic() {
             job_type: "worker".to_string(),
             state: nanobpmn_engine_core::JobState::Created,
             retries: 3,
+            priority: Some(0),
             worker: None,
             deadline_ms: None,
             process_definition_id: "proc".to_string(),
@@ -26956,6 +27784,30 @@ fn job_sort_processdefinitionkey_is_numeric_not_lexicographic() {
             rows.iter().map(|j| j.key).collect::<Vec<_>>(),
             vec![300, 301]
         );
+    }
+
+    // A job without a stored priority sorts last in both directions (#4663,
+    // `spec/jobs.yaml`), also behind the 0 it is returned with.
+    let rows: Vec<readstore::JobRow> = [None, Some(-5), Some(0), Some(5)]
+        .into_iter()
+        .zip(400..)
+        .map(|(priority, key)| readstore::JobRow {
+            priority,
+            ..job_row_with_def_key(key, "1")
+        })
+        .collect();
+    for (descending, want) in [(false, [401, 402, 403, 400]), (true, [403, 402, 401, 400])] {
+        let mut rows: Vec<&readstore::JobRow> = rows.iter().collect();
+        query::sort_items(
+            &mut rows,
+            &[query::SortKey {
+                field: "priority".to_string(),
+                descending,
+            }],
+            |job, field| job_sort_val(job, field),
+            |job| job.key,
+        );
+        assert_eq!(rows.iter().map(|j| j.key).collect::<Vec<_>>(), want);
     }
 
     let two = job_row_with_def_key(100, "2");
@@ -27121,6 +27973,83 @@ async fn job_search_null_deadline_filter_selects_jobs_without_a_deadline() {
         has_job(models::JobFilter::new()).await,
         "omitting the deadline filter must match a job regardless of its deadline"
     );
+}
+
+/// #4839: throwing a BPMN error for a listener job is a 409 INVALID_STATE with
+/// Camunda's message, over REST and over the stream, and is not counted.
+#[tokio::test]
+async fn a_bpmn_error_thrown_for_a_listener_job_is_a_409() {
+    let server = ServerImpl::default();
+    let listener = nanobpmn_engine_core::ExecutionListener {
+        event_type: nanobpmn_engine_core::ListenerEventType::Start,
+        job_type: "listen".into(),
+        retries: None,
+    };
+    let proc = ProcessBuilder::new("listening")
+        .start_event("s")
+        .service_task("work", "listened-work")
+        .end_event("e")
+        .connect("s", "work")
+        .connect("work", "e")
+        .with_listeners("work", vec![listener], vec![])
+        .build()
+        .expect("valid process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("listening".to_string(), "listening.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    server
+        .create_for_stream(Some("listening".into()), None, Default::default())
+        .await
+        .expect("create the instance");
+    let job_key = await_job_key(&server, "listen").await;
+    server
+        .activate_for_stream("listen", "worker-l", 10, 60_000, None)
+        .await;
+
+    use apis::job::ThrowJobErrorResponse as ThResp;
+    let before = server.job_statistics.lock_errors().len();
+    let thrown = server
+        .throw_job_error_impl(
+            &models::ThrowJobErrorPathParams {
+                job_key: job_key.to_string(),
+            },
+            &models::JobErrorRequest::new("E_BOOM".into()),
+        )
+        .await
+        .expect("throw runs");
+    let ThResp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem) = thrown else {
+        panic!("expected a 409, got {thrown:?}");
+    };
+    assert_eq!(problem.title, "INVALID_STATE");
+    let message = format!(
+        "Cannot throw BPMN error from EXECUTION_LISTENER job with key '{job_key}', type 'listen' and processInstanceKey '"
+    );
+    assert!(problem.detail.contains(&message), "{}", problem.detail);
+    assert_eq!(server.job_statistics.lock_errors().len(), before);
+
+    let Err((status, detail)) = server
+        .throw_error_for_stream_with_lease(
+            job_key,
+            None,
+            "E_BOOM".into(),
+            String::new(),
+            Default::default(),
+        )
+        .await
+    else {
+        panic!("the stream rejects it too");
+    };
+    assert_eq!(status, 409);
+    assert!(detail.contains(&message), "{detail}");
 }
 
 #[tokio::test]
@@ -27790,13 +28719,13 @@ async fn status_probes_replicas_of_unhosted_partitions() {
     }
     let nodes: Vec<_> = (0..2u32)
         .map(|node_id| {
-            let topology = cluster::Topology {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: peers.clone(),
                 num_partitions: 2,
                 replication_factor: 1,
                 observers: Vec::new(),
-            };
+            });
             let journals: Vec<Journal> = topology
                 .local_partitions()
                 .iter()
@@ -27868,13 +28797,13 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
     }
     let nodes: Vec<_> = (0..N)
         .map(|node_id| {
-            let topology = cluster::Topology {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: peers.clone(),
                 num_partitions: u64::from(N),
                 replication_factor: N,
                 observers: Vec::new(),
-            };
+            });
             let journals: Vec<Journal> = topology
                 .local_partitions()
                 .iter()
@@ -27946,7 +28875,7 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
 /// `current_leader = Some(me)` while the others elect a healthy replacement.
 #[test]
 fn status_probe_targets_include_other_replicas_beside_known_leader() {
-    use crate::status_probe_targets as t;
+    use crate::rest::status_probe_targets as t;
     assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
     assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
     assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
@@ -27958,7 +28887,7 @@ fn status_probe_targets_include_other_replicas_beside_known_leader() {
 /// and a leader without a quorum never counts as healthy.
 #[test]
 fn status_decision_fails_closed_on_leaderless_raft() {
-    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    use crate::rest::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
     assert!(up(&[H::NotHosted], false));
     assert!(!up(&[], false));
     assert!(
@@ -27996,13 +28925,13 @@ async fn status_is_down_when_leader_loses_quorum() {
         crate::test_peer_url::peer_url(p1),
     ];
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology {
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
             node_id,
             peers: peers.clone(),
             num_partitions: 2,
             replication_factor: 2,
             observers: Vec::new(),
-        };
+        });
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
@@ -28053,7 +28982,10 @@ async fn status_is_down_when_leader_loses_quorum() {
     let mut settled = false;
     for _ in 0..400 {
         let followers_leaderless = (0..2u64).all(|p| match metrics(&node0, p) {
-            Some(m) if m.state != openraft::ServerState::Leader => m.current_leader.is_none(),
+            Some(m) if m.state != openraft::ServerState::Leader => node0
+                .raft_registry()
+                .get(p)
+                .is_none_or(|part| part.current_leader().is_none()),
             _ => true,
         });
         if followers_leaderless {
@@ -28112,13 +29044,13 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
     }
     let nodes: Vec<_> = (0..N)
         .map(|node_id| {
-            let topology = cluster::Topology {
+            let topology = cluster::Topology::genesis(cluster::ClusterSettings {
                 node_id,
                 peers: peers.clone(),
                 num_partitions: u64::from(N),
                 replication_factor: N,
                 observers: Vec::new(),
-            };
+            });
             let journals: Vec<Journal> = topology
                 .local_partitions()
                 .iter()
@@ -28208,18 +29140,23 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
 /// #2925 review: a shut-down (or failed) Raft core keeps its last
 /// `current_leader`, so `getStatus` must not count it as led.
 #[test]
-fn live_current_leader_ignores_shut_down_and_failed_cores() {
+fn running_leader_ignores_shut_down_and_failed_cores() {
     use openraft::{RaftMetrics, ServerState};
     let mut m = RaftMetrics::<crate::raft::RaftConfig>::new_initial(1);
+    // Only a voter counts as leader, so member 1 needs a vote.
+    let voters = vec![std::collections::BTreeSet::from([1])];
+    let nodes = std::collections::BTreeMap::from([(1, openraft::BasicNode::new("n"))]);
+    let membership = openraft::Membership::new(voters, nodes).expect("membership");
+    m.membership_config = std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     m.current_leader = Some(1);
     m.state = ServerState::Leader;
-    assert_eq!(crate::live_current_leader(&m), Some(1));
+    assert_eq!(crate::raft::running_leader(&m), Some(1));
     let mut shut = m.clone();
     shut.state = ServerState::Shutdown;
-    assert_eq!(crate::live_current_leader(&shut), None);
+    assert_eq!(crate::raft::running_leader(&shut), None);
     let mut failed = m.clone();
     failed.running_state = Err(openraft::error::Fatal::Stopped);
-    assert_eq!(crate::live_current_leader(&failed), None);
+    assert_eq!(crate::raft::running_leader(&failed), None);
 }
 
 /// #2925 review (Camunda `StatusController` parity): status is UP as soon
@@ -28233,11 +29170,11 @@ async fn status_probe_race_returns_at_first_confirmation() {
     let confirmed = std::future::ready((2, true)).boxed();
     let got = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+        crate::rest::first_confirmed_probe([unconfirmed, hang, confirmed]),
     )
     .await;
     assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
-    let none = crate::first_confirmed_probe([
+    let none = crate::rest::first_confirmed_probe([
         std::future::ready((0, false)).boxed(),
         std::future::ready((1, false)).boxed(),
     ])
@@ -28279,13 +29216,13 @@ async fn local_placed_rest_create_never_forwards_to_a_peer() {
         .await
         .expect("deployment install");
     let node1_url = serve_node(&node1).await;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -28563,6 +29500,43 @@ fn identity_sync_limit_is_capped_by_the_seed_batch() {
     assert_eq!(identity_sync_limit_bytes(0), 0);
 }
 
+/// Exact serialized size of the largest event in `state`'s whole-state sync.
+fn identity_sync_event_bytes(state: &nanobpmn_engine_core::identity::IdentityState) -> usize {
+    identity_sync_sizing_events(state)
+        .map(|event| serde_json::to_vec(&event).expect("serializes").len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// #4632: refusing growth of an oversized identity state must not serialize
+/// it. That took about half a second in a debug build on an idle machine, on
+/// the partition-0 actor, so on a loaded one the caller got a 500 "outcome
+/// unknown" instead of the 400. The unescaped walk alone decides it, down to
+/// the first byte over the limit, on a state holding stamped revisions.
+#[test]
+fn an_oversized_identity_state_is_refused_without_serializing_it() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, IdentityInitialization};
+    let mut state = nanobpmn_engine_core::identity::IdentityState::default();
+    // The default roles bring authorizations (a map with number keys).
+    for command in [
+        IdentityCommand::Initialize(IdentityInitialization::default()),
+        IdentityCommand::CreateGroup {
+            group_id: "eng".into(),
+            name: "Engineering".into(),
+            description: "d".repeat(1024),
+        },
+    ] {
+        state = state.project(&command, false).expect("accepted");
+    }
+    assert!(!state.authorizations.is_empty() && !state.entity_revisions.is_empty());
+    let size = identity_sync_event_bytes(&state);
+    assert_eq!(identity_sync_oversize(&state, size), None);
+    assert_eq!(
+        identity_sync_oversize(&state, size - 1),
+        Some(json_size::Oversize::Unescaped(size))
+    );
+}
+
 /// #3169 review: driven through `apply_identity_command_local` on a
 /// multi-partition server whose partition-0 identity state already STARTS
 /// above the sync bound (e.g. accumulated before the bound shipped) and
@@ -28602,13 +29576,15 @@ async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
     let description = "d".repeat(64 * 1024);
     let mut seeded = 0usize;
     loop {
-        let size = p0
-            .with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
-            .await
-            .expect("read");
         // Past the bound by at least two groups, so one deletion leaves
         // the state still oversized.
-        if size > limit + 3 * description.len() {
+        let past = limit + 3 * description.len();
+        let seeded_past = p0
+            .with(move |j| {
+                json_size::unescaped_bytes(&j.engine().state().identity).expect("sized") > past
+            })
+            .await;
+        if seeded_past {
             break;
         }
         let command = IdentityCommand::CreateGroup {
@@ -28767,16 +29743,18 @@ async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
 async fn exporting_control_gate_checks_every_replica_not_just_owners() {
     use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_CONTROL as F;
     use nanobpmn_engine_core::ExportingPhase as P;
-    let topology = || cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-            "http://127.0.0.1:3".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 3,
-        observers: Vec::new(),
+    let topology = || {
+        cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+                "http://127.0.0.1:3".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 3,
+            observers: Vec::new(),
+        })
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     server.peers.seed_link_with_features(1, &[F]).await;
@@ -29202,13 +30180,13 @@ async fn config_distribution_waits_for_partition_zero_durability() {
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
     let (writer, recovery) =
@@ -29613,6 +30591,17 @@ fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
     assert_eq!(recovery_install_adoption_token(true, 0), 0);
 }
 
+/// #3704 review: a stale announcement that beat boot recovery leaves an
+/// adoption mark; installing the recovered receiver clears it when the
+/// register names the recovered lineage, but never a newer adoption's mark.
+#[test]
+fn recovered_receiver_clears_only_a_mark_its_lineage_satisfies() {
+    assert!(crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 3)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((10, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(Some((9, 2)), 9, 3));
+    assert!(!crate::promoted_lineage_server::recovered_receiver_clears_mark(None, 9, 3));
+}
+
 /// #3479 review: a peer's promotion adopted while this owner still LEADS its
 /// old group must fail the local-leader fence too: `ensure_linearizable` only
 /// proves the obsolete log. Without the adoption check this returns Ok.
@@ -29630,8 +30619,7 @@ async fn owned_partitions_raft_fence_fails_closed_on_adoption_while_leading() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(0, 42);
-    let adopted = n0
-        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+    let adopted = rf3_harness::settled_owned_fence(&n0)
         .await
         .expect_err("a leader whose partition adopted a newer promotion must fail closed");
     assert_eq!(adopted.0, 503, "{adopted:?}");
@@ -29759,7 +30747,7 @@ async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile(
 #[tokio::test]
 async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
     use nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -29768,7 +30756,7 @@ async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(
         vec![Journal::in_memory_from_events(0, Vec::new())],
         topology,
@@ -29788,7 +30776,7 @@ async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
 #[tokio::test]
 async fn latched_subscription_process_id_envelope_survives_admission() {
     use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -29797,7 +30785,7 @@ async fn latched_subscription_process_id_envelope_survives_admission() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(
         vec![Journal::in_memory_from_events(0, Vec::new())],
         topology,
@@ -29818,6 +30806,47 @@ async fn latched_subscription_process_id_envelope_survives_admission() {
     assert!(
         required.contains(&SPIE),
         "latched envelope dropped: {required:?}"
+    );
+}
+
+/// #4222 review: an already-latched `adhoc-container-outputs` requirement
+/// (the transport latches it for every entry it replicates with the bit set)
+/// survives into `/cluster` admission, so an otherwise-compatible older
+/// replacement is refused on the incoming join exactly as outbound
+/// replication refuses it.
+#[tokio::test]
+async fn latched_adhoc_container_outputs_survives_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_ADHOC_CONTAINER_OUTPUTS as ACO;
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    });
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        !required.contains(&ACO),
+        "required before latch: {required:?}"
+    );
+    server.peers.require_feature(ACO).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(
+        required.contains(&ACO),
+        "latched container outputs dropped: {required:?}"
     );
 }
 
@@ -29845,4 +30874,146 @@ fn enforcement_policy_fence_proposal_gate() {
             }
         }
     }
+}
+
+/// Arms `node`'s active-backlog rail as `NANOBPMN_ADMISSION_MAX_BACKLOG=<cap>`
+/// would, with the memory signals in MiB.
+fn arm_fixed_backlog_cap(node: &mut ServerImpl, cap: usize, watermark_mib: u64, resident_mib: u64) {
+    node.sla_mode.set(crate::backpressure::SlaMode::Latency);
+    node.backlog_gov = None;
+    node.backlog_cap = Arc::new(AtomicUsize::new(cap));
+    node.backlog_cap_floor = MIN_BACKLOG_GOVERNOR_CAP.min(cap);
+    node.backlog_cap_ceiling = cap;
+    node.mem_watermark_bytes = watermark_mib << 20;
+    node.mem_pressure_bytes
+        .store(resident_mib << 20, Ordering::Relaxed);
+}
+
+/// #4353: the memory backstop added the free headroom to the *in-flight* count
+/// but was compared against the *runnable-job* count, so a large runnable
+/// backlog shed with gigabytes free. The numbers are the reported ones.
+#[test]
+fn memory_backstop_does_not_shed_a_runnable_backlog_with_memory_free() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.inflight.store(14_000, Ordering::Relaxed);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    node.refresh_effective_backlog_cap(node.active_backlog());
+    assert_eq!(
+        node.admission_shed_probe(ShedProbe::Observe),
+        None,
+        "below the fixed cap and gigabytes below the watermark: nothing may shed"
+    );
+}
+
+/// Trips the runnable-backlog rail once as a load probe and returns the message,
+/// asserting the trip is counted under `term`.
+fn backlog_shed_message(node: &ServerImpl, term: &str) -> String {
+    let count = || crate::metrics::admission_backlog_shed_count("active_backlog", term, "observe");
+    let before = count();
+    let message = node
+        .admission_shed_probe(ShedProbe::Observe)
+        .expect("the backlog rail sheds");
+    assert!(count() > before, "the shed is counted under term={term}");
+    message
+}
+
+#[test]
+fn a_shed_at_the_fixed_cap_names_the_fixed_cap() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.runnable_backlog.store(800_000, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "fixed");
+    assert!(message.contains("cap of 800000."), "{message}");
+    assert!(message.contains("This is a fixed cap"), "{message}");
+}
+
+#[test]
+fn a_shed_at_the_auto_cap_names_the_governor() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 60_000, 27_287, 15_900);
+    let (gov, cap, _obs) = BacklogGovernor::new(2_000, 60_000, 0.9, 0.05, 0.7, 1.1, 3.0);
+    node.backlog_gov = Some(gov);
+    node.backlog_cap = cap;
+    node.runnable_backlog.store(60_000, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "auto");
+    assert!(message.contains("cap of 60000."), "{message}");
+    assert!(message.contains("auto-tuned"), "{message}");
+    assert!(message.contains("ceiling 60000"), "{message}");
+    assert!(!message.contains("This is a fixed cap"), "{message}");
+}
+
+#[test]
+fn a_shed_at_the_memory_watermark_names_the_memory_backstop() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 27_300);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    let message = backlog_shed_message(&node, "memory");
+    assert!(message.contains("memory backstop"), "{message}");
+    assert!(message.contains("27300 MiB"), "resident: {message}");
+    assert!(message.contains("27287 MiB"), "watermark: {message}");
+    assert!(!message.contains("This is a fixed cap"), "{message}");
+}
+
+/// The recovery clamp paces the credit servo and never rejects a create, so it
+/// is named where it binds: on the setpoint.
+#[test]
+fn a_recovery_clamped_setpoint_names_the_recovery_clamp() {
+    use crate::backlog_cap::{BacklogCap, BacklogCapTerm};
+
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    node.recovery_backlog_cap.store(5_000, Ordering::Relaxed);
+    let clamped = Some(BacklogCap {
+        cap: 5_000,
+        term: BacklogCapTerm::Recovery,
+    });
+    assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
+    assert_eq!(node.effective_backlog_cap.load(Ordering::Relaxed), 5_000);
+    let message = node.backlog_cap_explainer(BacklogCapTerm::Recovery, 0);
+    assert!(message.contains("recovery clamp"), "{message}");
+
+    // Honoured with the general cap off, which still sheds nothing.
+    arm_fixed_backlog_cap(&mut node, 0, 27_287, 15_900);
+    node.runnable_backlog.store(748_219, Ordering::Relaxed);
+    assert_eq!(node.refresh_effective_backlog_cap(0), clamped);
+    assert_eq!(node.admission_shed_probe(ShedProbe::Observe), None);
+}
+
+/// #4353: in admission SLA mode the backlog shed rail is disarmed, so the
+/// published shed cap must be `None` rather than a threshold admission never
+/// enforces; in latency mode it is the enforced cap.
+#[test]
+fn published_shed_cap_is_none_when_the_backlog_rail_is_disarmed() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 27_287, 15_900);
+    assert!(node.published_backlog_shed_cap(10, 15_900 << 20).is_some());
+    node.sla_mode.set(crate::backpressure::SlaMode::Admission);
+    assert!(!node.backlog_rail_armed());
+    assert_eq!(node.published_backlog_shed_cap(10, 15_900 << 20), None);
+}
+
+/// #4353: the memory backstop depends on the count it bounds, so runnable jobs
+/// and queued creates are published as separate caps, each from its own count:
+/// a single gauge would name a threshold that did not reject the other backlog.
+#[test]
+fn published_shed_caps_derive_each_cap_from_its_own_count() {
+    let mut node = clustered_node(0);
+    arm_fixed_backlog_cap(&mut node, 800_000, 2_000, 15_900);
+    let resident = 4_513u64 << 20;
+    let [
+        (runnable_cap, runnable_limit, runnable),
+        (create_cap, create_limit, create),
+    ] = node.published_backlog_shed_caps(1_000, 800_000, resident);
+    assert_eq!((runnable_cap, runnable_limit), ("shed", "backlog_shed"));
+    assert_eq!(
+        (create_cap, create_limit),
+        ("create_shed", "create_backlog_shed")
+    );
+    assert_eq!(runnable, node.backlog_shed_cap(1_000, resident));
+    assert_eq!(create, node.backlog_shed_cap(800_000, resident));
+    assert_ne!(
+        runnable, create,
+        "the two counts must yield distinct caps here"
+    );
 }

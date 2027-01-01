@@ -10,9 +10,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { invalidateMarketplace } from "../lib/marketplaceQuery";
 import { Button } from "@nanobpm/process-explorer/ui";
 import {
+  conflictNotes,
+  lockfileMismatchWarning,
   planChangeCount,
   planIsClean,
   planNothingToDo,
+  postUpdateFailure,
+  takeableConflicts,
   targetTitle,
   type BatchItemResult,
   type UpdateTarget,
@@ -175,6 +179,12 @@ export function useTemplateUpdate(opts?: {
               setReviewPlan({ target, plan, takeTheirs: [] });
               break;
             }
+            // A blocking refresh failure (#4427) stops the batch like an error.
+            const refreshError = postUpdateFailure(plan);
+            if (refreshError !== null) {
+              setError(`${target.name}: ${refreshError}`);
+              break;
+            }
           } catch (e) {
             const msg = e instanceof Error ? e.message : String(e);
             results.push({ name: target.name, error: msg });
@@ -330,6 +340,8 @@ export function UpdatePlanModal({
   // Conflicts can be resolved take-upstream only before applying and only when
   // the flow wired a resolver (the batch/observe callers may not).
   const canResolve = !plan.applied && !!onTakeUpstream;
+  const takeable = takeableConflicts(plan);
+  const lockfileWarning = lockfileMismatchWarning(plan);
   // Close on Escape for keyboard users, but not while an apply is in flight.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -380,26 +392,43 @@ export function UpdatePlanModal({
             <div className="space-y-2 rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">
               <p>
                 {plan.conflicts.length} file
-                {plan.conflicts.length === 1 ? "" : "s"} changed both upstream
-                and locally. Keep them and they stay unwritten (and the version
-                stays pinned), or <strong>take upstream</strong> to discard your
-                local changes and match the pack.
+                {plan.conflicts.length === 1 ? "" : "s"} could not be updated
+                automatically. Conflicting files stay unwritten (and the version
+                stays pinned)
+                {takeable.length > 0 && (
+                  <>
+                    {" "}
+                    unless you <strong>take upstream</strong>, which discards
+                    your local changes and matches the pack
+                  </>
+                )}
+                .
               </p>
-              {!plan.applied && canResolve && (
+              {canResolve && takeable.length > 0 && (
                 <Button
                   variant="ghost"
-                  onClick={() => onTakeUpstream?.(plan.conflicts)}
+                  onClick={() => onTakeUpstream?.(takeable)}
                   disabled={busy}
                   className="!border-danger/50 !text-danger"
                 >
                   {busy
                     ? "Resolving…"
-                    : `Take upstream for all ${plan.conflicts.length} conflict${
-                        plan.conflicts.length === 1 ? "" : "s"
+                    : `Take upstream for ${
+                        takeable.length === plan.conflicts.length ? "all " : ""
+                      }${takeable.length} conflict${
+                        takeable.length === 1 ? "" : "s"
                       }`}
                 </Button>
               )}
             </div>
+          )}
+          {lockfileWarning && (
+            <p
+              className="rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn"
+              role="status"
+            >
+              ⚠ {lockfileWarning}
+            </p>
           )}
           {plan.applied && plan.checkpoint && (
             <p className="rounded-md border border-edge bg-bg-subtle px-3 py-2 text-xs text-fg-faint">
@@ -429,6 +458,8 @@ export function UpdatePlanModal({
             onTakeItem={
               canResolve ? (path) => onTakeUpstream?.([path]) : undefined
             }
+            takeable={takeable}
+            notes={conflictNotes(plan)}
             actionBusy={busy}
           />
           <PlanGroup label="Preserved" tone="muted" items={plan.preserved} />
@@ -440,18 +471,25 @@ export function UpdatePlanModal({
           {plan.postUpdate && (
             <div className="rounded-md border border-edge bg-bg-subtle px-3 py-2 text-xs">
               <p className="font-semibold text-fg">
-                {plan.postUpdate.installedDeps || plan.postUpdate.generated
-                  ? "✓ Project refreshed"
-                  : "Project refresh"}
+                {plan.postUpdate.ok === false
+                  ? "Project not runnable yet"
+                  : plan.postUpdate.installedDeps || plan.postUpdate.generated
+                    ? "✓ Project refreshed"
+                    : "Project refresh"}
               </p>
               <ul className="mt-1 space-y-0.5 text-fg-faint">
                 {plan.postUpdate.installedDeps && (
-                  <li>Reinstalled npm dependencies.</li>
+                  <li>
+                    {plan.postUpdate.cleanInstall
+                      ? "Installed npm dependencies from the pack's lockfile (npm ci)."
+                      : "Reinstalled npm dependencies."}
+                  </li>
                 )}
                 {plan.postUpdate.generated && (
                   <li>Regenerated app artifacts (urban gen).</li>
                 )}
-                {!plan.postUpdate.installedDeps &&
+                {plan.postUpdate.ok !== false &&
+                  !plan.postUpdate.installedDeps &&
                   !plan.postUpdate.generated &&
                   (plan.postUpdate.warnings?.length ?? 0) === 0 && (
                     <li>
@@ -459,6 +497,11 @@ export function UpdatePlanModal({
                     </li>
                   )}
               </ul>
+              {plan.postUpdate.ok === false && (
+                <p className="mt-1 font-semibold text-danger" role="alert">
+                  ✕ {plan.postUpdate.error ?? "Dependency install failed."}
+                </p>
+              )}
               {(plan.postUpdate.warnings?.length ?? 0) > 0 && (
                 <ul className="mt-1 space-y-0.5 text-danger">
                   {plan.postUpdate.warnings?.map((w, i) => (
@@ -495,18 +538,23 @@ export function UpdatePlanModal({
 
 /// One labelled bucket of the update plan; renders nothing when empty. When
 /// `onTakeItem` is supplied (the Conflicts bucket, pre-apply), each file gets a
-/// "Take upstream" action that resolves just that file take-upstream.
+/// "Take upstream" action that resolves just that file take-upstream, unless
+/// `takeable` excludes it. `notes` explains individual files, by path.
 function PlanGroup({
   label,
   items,
   tone,
   onTakeItem,
+  takeable,
+  notes,
   actionBusy,
 }: {
   label: string;
   items: string[];
   tone: "ok" | "accent" | "danger" | "muted";
   onTakeItem?: (path: string) => void;
+  takeable?: string[];
+  notes?: Record<string, string>;
   actionBusy?: boolean;
 }) {
   if (items.length === 0) return null;
@@ -525,22 +573,23 @@ function PlanGroup({
       </div>
       <ul className="space-y-0.5 font-mono text-xs text-fg-faint">
         {items.map((f) => (
-          <li
-            key={f}
-            className="flex items-center justify-between gap-2"
-            title={f}
-          >
-            <span className="truncate">{f}</span>
-            {onTakeItem && (
-              <button
-                type="button"
-                onClick={() => onTakeItem(f)}
-                disabled={actionBusy}
-                className="shrink-0 rounded px-1.5 py-0.5 font-sans text-[10px] font-medium text-danger hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-50"
-                title="Discard your local changes and take the upstream version"
-              >
-                Take upstream
-              </button>
+          <li key={f} title={f}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate">{f}</span>
+              {onTakeItem && (takeable?.includes(f) ?? true) && (
+                <button
+                  type="button"
+                  onClick={() => onTakeItem(f)}
+                  disabled={actionBusy}
+                  className="shrink-0 rounded px-1.5 py-0.5 font-sans text-[10px] font-medium text-danger hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-50"
+                  title="Discard your local changes and take the upstream version"
+                >
+                  Take upstream
+                </button>
+              )}
+            </div>
+            {notes?.[f] && (
+              <p className="mb-1 font-sans text-fg-muted">{notes[f]}</p>
             )}
           </li>
         ))}

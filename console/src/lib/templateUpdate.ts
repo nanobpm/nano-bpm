@@ -103,6 +103,51 @@ export function projectsNewlyUpdatable(
   });
 }
 
+/// The conflicts take-upstream can resolve. A symlinked or unreadable file is
+/// excluded: the server never writes through it, so offering the action would
+/// do nothing. A conflict without details is assumed resolvable.
+export function takeableConflicts(plan: UpdatePlan): string[] {
+  const blocked = new Set(
+    (plan.conflictDetails ?? [])
+      .filter((c) => !c.canTakeUpstream)
+      .map((c) => c.path),
+  );
+  return plan.conflicts.filter((path) => !blocked.has(path));
+}
+
+/// The explanations worth showing under a conflict, by path. A plain
+/// both-sides-changed conflict is already covered by the banner.
+export function conflictNotes(plan: UpdatePlan): Record<string, string> {
+  return Object.fromEntries(
+    (plan.conflictDetails ?? [])
+      .filter((c) => c.reason !== "diverged")
+      .map((c) => [c.path, c.message]),
+  );
+}
+
+/// The warning for a plan that takes the pack's lockfile against a
+/// `package.json` that is not the pack's (#4434), or `null`. Once the refresh
+/// has run, its own outcome replaces the warning. The refresh runs only when no
+/// conflicts remain, so otherwise the user must install by hand.
+export function lockfileMismatchWarning(plan: UpdatePlan): string | null {
+  if (!plan.lockfileMismatch || plan.postUpdate) return null;
+  const mismatch =
+    "The pack's package-lock.json may not match your package.json, which is not the pack's version.";
+  return plan.conflicts.length > 0
+    ? `${mismatch} Dependencies are not installed while conflicts remain: run npm install (not npm ci) in the project after applying.`
+    : `${mismatch} The update will run npm install instead of npm ci to reconcile them.`;
+}
+
+/// The blocking post-update refresh failure (#4427) of an applied plan, or
+/// `null` when the refresh succeeded or did not run. The overlay files are
+/// written either way, but a failed dependency install leaves the project
+/// unable to run, so every caller (batch summary, batch continuation,
+/// stop/update/restart) must treat it as a failed update — never a success.
+export function postUpdateFailure(plan: UpdatePlan): string | null {
+  if (plan.postUpdate?.ok !== false) return null;
+  return plan.postUpdate.error ?? "Dependency install failed.";
+}
+
 /// One project's outcome in an "Update all" batch: the plan the apply returned
 /// (or the error that aborted it).
 export type BatchItemResult = {
@@ -124,7 +169,7 @@ export function summarizeBatch(results: BatchItemResult[]): {
   const conflicted: string[] = [];
   const errored: string[] = [];
   for (const r of results) {
-    if (r.error) {
+    if (r.error || (r.plan && postUpdateFailure(r.plan) !== null)) {
       errored.push(r.name);
     } else if (r.plan && r.plan.conflicts.length > 0) {
       conflicted.push(r.name);

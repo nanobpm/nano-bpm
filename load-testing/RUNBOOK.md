@@ -318,6 +318,10 @@ on a node with **no** build overhead. Two things to know:
   the old high-water behaviour for an A/B). This does **not** remove the need for
   headroom — it caps the file near `live + threshold`, but the live cold backlog
   during a large soak is still tens of GB.
+- **Its `-wal` file is bounded separately.** Past
+  **`NANOBPMN_VARSPILL_WAL_LIMIT_MB`** (default 2048) the store resets the WAL.
+  The reset briefly excludes spill reads and writes, so a lower limit trades
+  drain throughput for disk; `0` disables it (#4047).
 
 ### Build on the loadbox, keep nano-data on its own disk
 

@@ -187,6 +187,15 @@ pub fn run(
                                                                          // #3464: likewise the boundary `canceling`-listener deferral runs only
                                                                          // post-latch, so pre-latch interrupts exactly as the previous release.
     engine.set_boundary_canceling_listeners(opts.event_gateway_runtime); // determinism:head-only(set_boundary_canceling_listeners)
+                                                                         // #4222: likewise an ad-hoc sub-process applies its own output mappings
+                                                                         // only post-latch.
+    engine.set_adhoc_container_outputs(opts.event_gateway_runtime); // determinism:head-only(set_adhoc_container_outputs)
+                                                                    // #4663: likewise a job that declares no priority gets the previous
+                                                                    // release's default pre-latch.
+    engine.set_camunda_job_priority(opts.event_gateway_runtime); // determinism:head-only(set_camunda_job_priority)
+                                                                 // #4906: likewise element lifecycle records carry their instant only
+                                                                 // post-latch.
+    engine.set_element_lifecycle_instants(opts.event_gateway_runtime); // determinism:head-only(set_element_lifecycle_instants)
     if opts.canary {
         canary_permute(&mut entries);
     }

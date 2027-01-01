@@ -340,10 +340,11 @@ async fn rf3_signal_broadcast_with_one_node_down_then_rejoined() {
 
 /// Two nodes down (the gateway node keeps leadership of partition 0 but has
 /// no quorum anywhere): the bounded local observation answers in bounded
-/// time without a 200, sends nothing it cannot key (partitions 1 and 2 stay
-/// untouched), and partition 0's detached proposal is applied at most once —
-/// identically on every replica — after both nodes rejoin. A broadcast after
-/// recovery then delivers exactly once more to every instance.
+/// time without a 200 and sends nothing it cannot key (partitions 1 and 2 stay
+/// untouched). After both nodes rejoin, partition 0's detached proposal either
+/// commits or is truncated by a newer term. Either way the broadcast then
+/// finishes (#4575): every instance is signalled exactly once, identically on
+/// every replica. A later broadcast delivers exactly once more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rf3_signal_broadcast_under_quorum_loss_fails_closed_then_converges() {
     let (n0, n1, n2, handles, probes) = boot().await;
@@ -371,21 +372,12 @@ async fn rf3_signal_broadcast_under_quorum_loss_fails_closed_then_converges() {
     rejoin(nodes, 1).await;
     rejoin(nodes, 2).await;
     await_agreed_leaders(&nodes).await;
-    applied_barrier(&nodes).await;
-    // Partition 0's indeterminate proposal either committed once the quorum
-    // returned or was truncated by a newer term: at most once, and its routed
-    // follow-up must land too (never stranded behind the barrier).
-    let p0 = deliveries(&n0, &probes).await[0].0;
-    assert!(
-        p0 <= 1,
-        "partition 0 applied the broadcast at most once: {p0}"
-    );
-    await_deliveries(&nodes, &probes, &[p0, 0, 0]).await;
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
     assert_replicas_identical(nodes).await;
 
     assert_broadcast_200(&broadcast(&n0).await);
-    assert_routed_at_reply(&nodes, &probes, &[p0 + 1, 1, 1]).await;
-    await_deliveries(&nodes, &probes, &[p0 + 1, 1, 1]).await;
+    assert_routed_at_reply(&nodes, &probes, &[2, 2, 2]).await;
+    await_deliveries(&nodes, &probes, &[2, 2, 2]).await;
     assert_replicas_identical(nodes).await;
 
     shutdown(nodes, handles).await;
@@ -417,6 +409,269 @@ async fn rf3_signal_broadcast_across_a_leader_change_during_fanout() {
     await_agreed_leaders(&nodes).await;
     await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
     assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// Holds `node`'s next local broadcast proposal back, as a slow quorum does,
+/// until the returned sender fires. The receiver tells when it is held, and
+/// whether it runs as a client command (subject to admission control).
+fn hold_next_proposal(
+    node: &ServerImpl,
+) -> (
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *node
+        .broadcast_proposal_gate_for_test
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((reached_tx, release_rx));
+    (reached_rx, release_tx)
+}
+
+/// #4575: partition 0's commit outlasts the observation bound on an otherwise
+/// healthy cluster, before any signal key is known. The client is told the
+/// outcome is unknown, and once partition 0 commits the broadcast must still
+/// reach partitions 1 and 2, exactly once and under the same key. It used to
+/// be dropped there, leaving their instances waiting forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_signal_broadcast_finishes_after_a_slow_first_partition() {
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+
+    let (held, release) = hold_next_proposal(&n0);
+    let resp = broadcast(&n0).await;
+    held.await.expect("partition 0's proposal was held back");
+    assert!(
+        matches!(
+            resp,
+            apis::signal::BroadcastSignalResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+        ),
+        "no partition is known to have applied it: {resp:?}"
+    );
+    await_deliveries(&nodes, &probes, &[0, 0, 0]).await;
+
+    release.send(()).expect("the proposal is still held back");
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
+    assert_replicas_identical(nodes).await;
+
+    assert_broadcast_200(&broadcast(&n0).await);
+    await_deliveries(&nodes, &probes, &[2, 2, 2]).await;
+    assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4575, through a peer: an ingress leading no partition sends the unkeyed
+/// broadcast to partition 0's leader, whose commit is slow. The ingress stops
+/// at the unknown outcome, so that leader must finish the broadcast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_signal_broadcast_finishes_from_a_peer_with_a_slow_commit() {
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+
+    let (held, release) = hold_next_proposal(&n0);
+    let link = n1.peers.link(0).await.expect("node 1 reaches node 0");
+    let reply = link
+        .broadcast_signal(SIGNAL.into(), None, vec![0], None, None)
+        .await
+        .expect("node 0 answers");
+    held.await.expect("partition 0's proposal was held back");
+    assert_eq!(reply.status, 503, "{:?}", reply.body);
+
+    release.send(()).expect("the proposal is still held back");
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
+    assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4575: partition 0's leader is deposed with the broadcast's entry on no
+/// other member, so the new leader's log replaces it and it never commits
+/// anywhere. That is a definite "not applied": the broadcast must be sent
+/// again, to the new leader, and reach every partition exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_signal_broadcast_finishes_after_its_first_entry_was_replaced() {
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+
+    cut(nodes, 0).await;
+    let resp = broadcast(&n0).await;
+    assert!(
+        matches!(
+            resp,
+            apis::signal::BroadcastSignalResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+        ),
+        "the entry has no quorum: {resp:?}"
+    );
+    // The new leader commits its own entry at the index the broadcast took on
+    // node 0, which settles that the broadcast's entry is lost.
+    await_agreed_leaders(&[&n1, &n2]).await;
+    applied_barrier(&[&n1, &n2]).await;
+    await_deliveries(&[&n1, &n2], &probes, &[0, 0, 0]).await;
+
+    rejoin(nodes, 0).await;
+    await_agreed_leaders(&nodes).await;
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
+    assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4575: a peer continues a broadcast whose late proposal was refused by
+/// admission control. Once another of its partitions applied the broadcast,
+/// the retry is internal work a saturated lane cannot refuse again; until
+/// then it is still the client's command, even with a key supplied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_peer_continuation_retries_internally_once_accepted() {
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+
+    for (delivered, accepted) in [(1, true), (2, false)] {
+        let (held, release) = hold_next_proposal(&n0);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(tx.send(Err(crate::raft::ProposeError::Overloaded)).is_ok());
+        nano_server_storage::caller_scope::ingress(None, async {
+            n0.continue_peer_signal_broadcast(
+                SIGNAL.into(),
+                None,
+                None,
+                Some(7),
+                KeyedApply {
+                    applied: if accepted { vec![1] } else { vec![] },
+                    failed: vec![0],
+                    late: vec![(0, LateApply(rx))],
+                    ..Default::default()
+                },
+            );
+        })
+        .await;
+        let client = tokio::time::timeout(REPLY_BOUND, held)
+            .await
+            .expect("partition 0 is retried")
+            .expect("the retry reports its scope");
+        assert_eq!(client, !accepted, "accepted: {accepted}");
+        release.send(()).expect("the retry is held back");
+        // Only partition 0 is this node's to finish.
+        await_deliveries(&nodes, &probes, &[delivered, 0, 0]).await;
+    }
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4797: a peer applies the first partition, but its reply is lost. The peer
+/// is done and the ingress may not send an unkeyed broadcast on, so nobody
+/// finishes it. The client is told the outcome is unknown, and the ingress
+/// logs the signal and every partition that may lack it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_signal_broadcast_logs_what_a_lost_peer_reply_leaves_undelivered() {
+    use tracing::instrument::WithSubscriber as _;
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    // The ingress leads nothing, so it learns no key of its own.
+    super::rf3_transfer_leadership(nodes, 1, 2).await;
+    assert_eq!(leader_view(&n1, 0), Some(0), "node 0 leads partition 0");
+
+    let (held, release) = hold_next_proposal(&n0);
+    let link = n1.peers.link(0).await.expect("node 1 reaches node 0");
+    let log = crate::late_apply_tests::ErrorLog::default();
+    let ingress = n1
+        .broadcast_signal_cluster(SIGNAL.into(), None, None)
+        .with_subscriber(log.dispatch());
+    let lose_reply = async {
+        held.await.expect("partition 0's proposal was held back");
+        link.retire_app_lane().await;
+        release.send(()).expect("the proposal is still held back");
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(REPLY_BOUND, async { tokio::join!(ingress, lose_reply) })
+            .await
+            .expect("the broadcast is answered");
+    assert!(matches!(outcome.reply(), SignalBroadcastReply::Unknown));
+
+    let logged = log.events();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let signal = format!("signal_name={SIGNAL};");
+    for part in [signal.as_str(), "unknown=[0];", "undelivered=[1, 2];"] {
+        assert!(logged[0].contains(part), "{part} in {logged:?}");
+    }
+    await_deliveries(&nodes, &probes, &[1, 0, 0]).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #4575 (R9335): while strict engine enforcement waits, a peer holds every
+/// forwarded broadcast that is not an explicit continuation: unscoped work and
+/// a bare spawn that lost the client's scope (both sent with `internalOrigin`
+/// alone, R9356), and a client's command. The rest
+/// of a broadcast some partition accepted is marked, so it completes, both
+/// within the request and in the background after a slow first partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_strict_mode_holds_all_but_a_broadcasts_continuation() {
+    use nano_server_storage::caller_scope::ingress;
+    let (n0, n1, n2, handles, probes) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    assert_eq!(leader_view(&n0, 0), Some(0), "node 0 leads partition 0");
+    assert_eq!(leader_view(&n0, 1), Some(1), "node 1 leads partition 1");
+    for node in nodes {
+        node.engine_enforcement
+            .configure(crate::engine_enforcement::Setting {
+                desired: Some(true),
+                strict: true,
+            });
+        assert!(!node.refresh_engine_enforcement_effective().await);
+    }
+
+    let link = n0.peers.link(1).await.expect("node 0 reaches node 1");
+    let send = || {
+        let link = link.clone();
+        async move {
+            link.broadcast_signal(SIGNAL.into(), None, vec![1], None, Some(7))
+                .await
+                .expect("node 1 answers")
+        }
+    };
+    let bare = ingress(None, async { tokio::spawn(send()).await }).await;
+    for (kind, reply) in [
+        ("unscoped", send().await),
+        ("client command", ingress(None, send()).await),
+        ("bare spawn from a client path", bare.expect("no panic")),
+    ] {
+        assert_eq!(reply.status, 503, "{kind}: {:?}", reply.body);
+        let body = reply.body.unwrap_or_default().to_string();
+        assert!(
+            body.contains(crate::engine_enforcement::STRICT_REFUSAL),
+            "{kind}: {body}"
+        );
+    }
+    applied_barrier(&nodes).await;
+    await_deliveries(&nodes, &probes, &[0, 0, 0]).await;
+
+    assert_broadcast_200(&ingress(None, broadcast(&n0)).await);
+    await_deliveries(&nodes, &probes, &[1, 1, 1]).await;
+
+    let (held, release) = hold_next_proposal(&n0);
+    let resp = ingress(None, broadcast(&n0)).await;
+    assert_eq!(held.await, Ok(true), "the first apply is the client's");
+    assert!(
+        matches!(
+            resp,
+            apis::signal::BroadcastSignalResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+        ),
+        "no partition is known to have applied it: {resp:?}"
+    );
+    release.send(()).expect("the proposal is still held back");
+    await_deliveries(&nodes, &probes, &[2, 2, 2]).await;
+    assert_replicas_identical(nodes).await;
+    for node in nodes {
+        assert!(!node.engine_enforcement.effective(), "still waiting");
+    }
 
     shutdown(nodes, handles).await;
 }

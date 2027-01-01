@@ -44,7 +44,6 @@ async fn boot(
     dir: &std::path::Path,
     transport: &Arc<dyn RaftTransport>,
     cluster: &LocalCluster,
-    evict_eligible: bool,
 ) -> RaftPartition {
     let part = RaftPartition::bootstrap_member(
         node,
@@ -52,7 +51,6 @@ async fn boot(
         DeepthiHandle::spawn(Journal::in_memory_partition(PID), PID, None),
         transport.clone(),
         Some(dir.to_path_buf()),
-        evict_eligible,
     )
     .await
     .expect("boot member");
@@ -117,7 +115,7 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
     let cluster = LocalCluster::default();
     let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
 
-    let leader = boot(0, &dirs[0], &transport, &cluster, false).await;
+    let leader = boot(0, &dirs[0], &transport, &cluster).await;
     let mut members = BTreeMap::new();
     members.insert(0, BasicNode::new("local-0"));
     leader.initialize(members).await.expect("form group");
@@ -126,8 +124,8 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
         "leader elected"
     );
     let lagging = [
-        boot(1, &dirs[1], &transport, &cluster, true).await,
-        boot(2, &dirs[2], &transport, &cluster, true).await,
+        boot(1, &dirs[1], &transport, &cluster).await,
+        boot(2, &dirs[2], &transport, &cluster).await,
     ];
     for (i, _) in lagging.iter().enumerate() {
         let id = i as u64 + 1;
@@ -177,7 +175,7 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
     // 3. Log catch-up at the retained boundary: learner 1 restarts with its
     //    log ending at the purge point and streams the retained tail. It
     //    never installs a snapshot.
-    let caught_up = boot(1, &dirs[1], &transport, &cluster, true).await;
+    let caught_up = boot(1, &dirs[1], &transport, &cluster).await;
     assert!(
         wait_until(15_000, || last_log(&caught_up) == boundary).await,
         "the learner at the boundary catches up by log"
@@ -200,7 +198,7 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
         purged(&leader)
     );
     assert!(past - WINDOW > stop_at);
-    let behind = boot(2, &dirs[2], &transport, &cluster, true).await;
+    let behind = boot(2, &dirs[2], &transport, &cluster).await;
     assert!(
         wait_until(15_000, || metrics(&behind)
             .snapshot

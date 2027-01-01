@@ -5,7 +5,8 @@
 //! Two trees are involved:
 //!
 //! * the **model** flow-scope chain — an element's enclosing sub-processes, read
-//!   off [`crate::model::Element::parent`] ([`element_flow_scope_chain`]);
+//!   off [`crate::model::ProcessDefinition::flow_scope_of`]
+//!   ([`element_flow_scope_chain`]);
 //! * the **runtime** element-instance tree — `ProcessInstance::scopes` maps each
 //!   element instance living in a non-root scope to its enclosing scope element
 //!   instance; `0` is the process-level (root) scope.
@@ -16,20 +17,21 @@ use super::*;
 
 /// The model flow-scope chain of `element_id`: the ids of its enclosing
 /// sub-processes, **innermost first** (empty for a process-level element, or an
-/// unknown id). Bounded by the element count, so a malformed cyclic `parent`
+/// unknown id). A nested ad-hoc container is part of the chain although it is
+/// not in the element graph. Each scope is listed once, so a malformed cyclic `parent`
 /// chain cannot loop forever.
 pub(crate) fn element_flow_scope_chain(
     def: &crate::model::ProcessDefinition,
     element_id: &str,
 ) -> Vec<ElementId> {
     let mut chain = Vec::new();
-    let mut current = def.element(element_id).and_then(|e| e.parent.clone());
+    let mut current = def.flow_scope_of(element_id);
     while let Some(parent) = current {
-        if chain.len() > def.elements.len() || chain.contains(&parent) {
+        if chain.iter().any(|s| s == parent) {
             break;
         }
-        current = def.element(&parent).and_then(|e| e.parent.clone());
-        chain.push(parent);
+        chain.push(parent.to_string());
+        current = def.flow_scope_of(parent);
     }
     chain
 }
@@ -51,6 +53,8 @@ impl Engine {
     /// (an embedded sub-process, MI body, ad-hoc inner instance, …), or `0` if
     /// it lives in the process-level scope.
     pub(crate) fn scope_of(&self, instance_key: Key, element_instance_key: Key) -> Key {
+        #[cfg(test)]
+        count_scope_entries(1);
         self.state
             .instances
             .get(&instance_key)
@@ -350,6 +354,8 @@ impl Engine {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
+        #[cfg(test)]
+        count_scope_entries(instance.scopes.len());
         scope_tree_descendants(&instance.scopes, scope_eik)
     }
 
@@ -464,6 +470,22 @@ impl Engine {
         }
         Ok(plan(chain.len(), 0))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scope entries read by [`Engine::scope_of`] (one each),
+    /// [`Engine::scope_descendants`] (the whole map) and the process-root
+    /// case of [`Engine::event_subprocess_scope_members`] (every key it
+    /// collects, before duplicates are dropped), so a test can bound how
+    /// often one command walks a wide scope (#4058).
+    pub(crate) static SCOPE_ENTRIES_READ: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_scope_entries(n: usize) {
+    SCOPE_ENTRIES_READ.with(|c| c.set(c.get().saturating_add(n)));
 }
 
 /// Every key nested (transitively) under `root` in the child → parent map

@@ -154,6 +154,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/InstancePage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
 
   /process-definitions:
     get:
@@ -986,7 +987,8 @@ paths:
         for every conflict). A take-upstream file is written from the pack and
         reported under `overwrite`, not `conflicts` — so once all conflicts are
         resolved the apply is treated as clean and `scaffoldedFrom.version`
-        bumps.
+        bumps. Take-upstream never overrides a conflict whose `conflictDetails`
+        entry has `canTakeUpstream: false` (a symlink or an unreadable file).
       parameters: [ { $ref: '#/components/parameters/NamePath' } ]
       requestBody:
         required: false
@@ -2012,6 +2014,45 @@ components:
             a child yet.
           type: array
           items: { $ref: '#/components/schemas/CalledInstance' }
+        element_instances:
+          description: >-
+            The instance's element instances (runs), active and ended, in start
+            order. Maps a variable's `scope_key` to its element and run. Bounded:
+            every run that owns a variable is listed, then active and the newest
+            other runs up to 1000 in all. Compare with `element_instances_total`
+            to detect a partial list. Absent when the mapping is unavailable (an
+            older server, or an archived instance whose record does not carry it).
+          type: array
+          items: { $ref: '#/components/schemas/ElementInstance' }
+        element_instances_total:
+          description: >-
+            How many element instances the instance has, listed or not. Present
+            whenever `element_instances` is.
+          type: integer
+          format: int64
+
+    ElementInstance:
+      type: object
+      required: [key, element_id, element_name, element_type, state, start_date_ms, parent_scope_key]
+      properties:
+        key:
+          type: string
+          description: Element instance key; the `scope_key` of the run's local variables.
+        element_id: { type: string }
+        element_name: { type: string, nullable: true }
+        element_type:
+          type: string
+          description: Camunda element type spelling (e.g. SERVICE_TASK).
+        state:
+          type: string
+          description: '`Active` | `Completed` | `Terminated`.'
+        start_date_ms: { type: integer, format: int64 }
+        parent_scope_key:
+          type: string
+          nullable: true
+          description: >-
+            The enclosing element instance (sub-process or multi-instance body);
+            `null` at process level.
 
     CalledInstance:
       type: object
@@ -3038,6 +3079,12 @@ components:
           description: >-
             Files where upstream and local both changed and could not be
             auto-merged — NOT written; surfaced for manual resolution.
+        conflictDetails:
+          type: array
+          items: { $ref: '#/components/schemas/UpdateConflict' }
+          description: >-
+            Why each entry of `conflicts` conflicts (same paths, same order).
+            Omitted when there are no conflicts.
         orphans:
           type: array
           items: { type: string }
@@ -3061,22 +3108,82 @@ components:
             Present only when the pre-update snapshot could not be taken
             (best-effort): the update still proceeded, but no restore point was
             created.
+        lockfileFromPack:
+          type: boolean
+          description: >-
+            True when the pack ships an `npm-shrinkwrap.json`, which the overlay
+            installs as the project's `package-lock.json`; the refresh then runs
+            `npm ci` against it (unless `lockfileMismatch`).
+        lockfileMismatch:
+          type: boolean
+          description: >-
+            True when the pack's lockfile is taken upstream while the project
+            keeps a `package.json` that is not the pack's. The two may disagree,
+            which `npm ci` rejects, so the refresh runs `npm install` instead.
+        lockfileDiscarded:
+          type: boolean
+          description: >-
+            True when the pack ships no lockfile but changed `package.json`, so
+            the project's stale `package-lock.json` is discarded (removed on
+            apply; the checkpoint keeps a copy) and re-resolved by `npm install`.
         postUpdate:
           $ref: '#/components/schemas/PostUpdateOutcome'
+    UpdateConflict:
+      type: object
+      description: Why the overlay left one conflicted file unwritten.
+      required: [path, reason, message, canTakeUpstream]
+      properties:
+        path:
+          type: string
+          description: The project-relative path, as listed in `conflicts`.
+        reason:
+          type: string
+          enum: [diverged, lockfile-mismatch, symlink, unreadable]
+          description: >-
+            `diverged`: both versions differ and could not be merged.
+            `lockfile-mismatch`: the project's `package.json` is not the pack's,
+            so the pack's lockfile may not match it. `symlink`: the file, or a
+            directory above it, is a symlink. `unreadable`: the file could not be
+            read.
+        message:
+          type: string
+          description: A sentence for the user saying what is wrong and what to do.
+        canTakeUpstream:
+          type: boolean
+          description: >-
+            Whether take-upstream resolves it. False for `symlink` and
+            `unreadable`, which must be fixed by hand.
     PostUpdateOutcome:
       type: object
       description: >-
         Outcome of the automatic refresh run after a clean template apply
-        (`npm install` + `urban gen`), so the updated project is immediately
-        runnable without those two manual steps. Present only on a clean apply
-        (no conflicts); omitted for a dry run or when conflicts remain.
-      required: [installedDeps, generated]
+        (`npm ci` / `npm install` + `urban gen`), so the updated project is
+        immediately runnable without those manual steps. Present only on a
+        clean apply (no conflicts); omitted for a dry run or when conflicts
+        remain. A failed dependency install is blocking: `ok` is false and
+        `error` says what to run.
+      required: [ok, installedDeps, generated]
       properties:
+        ok:
+          type: boolean
+          description: >-
+            False when the refresh left the project unable to run (a failed
+            dependency install). The overlay files are written regardless.
+        error:
+          type: string
+          description: >-
+            The blocking failure when `ok` is false, naming the command to run
+            in the project.
         installedDeps:
           type: boolean
           description: >-
-            True when `npm install` ran to materialise dependencies the update
-            introduced or bumped out of the installed range.
+            True when `npm ci` / `npm install` ran to materialise dependencies
+            the update introduced or bumped out of the installed range.
+        cleanInstall:
+          type: boolean
+          description: >-
+            True when the install was an exact `npm ci` from the lockfile the
+            pack shipped (`npm-shrinkwrap.json`).
         generated:
           type: boolean
           description: >-
@@ -3086,9 +3193,8 @@ components:
           type: array
           items: { type: string }
           description: >-
-            Non-fatal problems (npm/urban unavailable, an install or gen
-            failure). The overlay itself still succeeded; these tell the maker
-            what to re-run by hand.
+            Non-fatal problems (urban unavailable, a gen failure). The overlay
+            itself still succeeded; these tell the maker what to re-run by hand.
     ActiveRunConfigRequest:
       type: object
       properties:

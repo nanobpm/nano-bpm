@@ -2,6 +2,7 @@ use nanobpmn_engine_core::DEFAULT_TENANT;
 use serde_json::json;
 
 use super::*;
+use crate::rest::{CLUSTER_VARIABLE_MAX_METADATA_BYTES, cluster_variable_result};
 
 fn store() -> ServerImpl {
     ServerImpl::default()
@@ -1874,7 +1875,7 @@ async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
         .cluster_variables()
         .get(None, "promoted")
         .map(|v| v.id);
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -1883,7 +1884,7 @@ async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
         num_partitions: 2,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let server = build_server_in_memory(vec![owned], topology);
     // As raft_bootstrap would: host the follower replica engine for p1.
     let replica_handle = DeepthiHandle::spawn(replica, 1, None);

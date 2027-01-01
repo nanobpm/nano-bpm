@@ -1,0 +1,195 @@
+//! #5040: a former sole voter that restarted empty is sent the log from its
+//! start. While the batches it holds end before the hand-off, the log names it
+//! as the only voter. That membership is an old one: the member must neither
+//! campaign from it nor refuse its leader.
+
+use std::time::Duration;
+
+use openraft::raft::{AppendEntriesRequest, VoteRequest};
+
+use super::*;
+use crate::oraft::{Entry, EntryPayload, LogId, Membership, Vote, leader_id};
+use crate::raft_net::{AppendEntriesResponse, RaftRpcRequest, RaftRpcResponse, dispatch};
+
+const ME: NodeId = 1;
+const LEADER: NodeId = 0;
+const BUDGET: Duration = Duration::from_secs(10);
+/// Many election ticks: a sole voter campaigns on the first one.
+const QUIET: Duration = Duration::from_secs(2);
+
+fn log_id(term: u64, leader: NodeId, index: u64) -> LogId {
+    LogId::new(leader_id(term, leader), index)
+}
+
+fn membership(log_id: LogId, configs: &[NodeId]) -> Entry {
+    Entry {
+        log_id,
+        payload: EntryPayload::Membership(Membership::new_with_defaults(
+            configs.iter().map(|&n| BTreeSet::from([n])).collect(),
+            [],
+        )),
+    }
+}
+
+async fn empty_member() -> RaftPartition {
+    RaftPartition::bootstrap_member(
+        ME,
+        0,
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+        Arc::new(NullTransport),
+        None,
+    )
+    .await
+    .expect("empty member")
+}
+
+async fn append(
+    part: &RaftPartition,
+    vote: Vote,
+    prev_log_id: Option<LogId>,
+    entries: Vec<Entry>,
+    leader_commit: Option<LogId>,
+) -> anyhow::Result<()> {
+    let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+        vote,
+        prev_log_id,
+        entries,
+        leader_commit,
+    });
+    match dispatch(&part.raft, req).await? {
+        RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success) => Ok(()),
+        other => anyhow::bail!("not accepted: {other:?}"),
+    }
+}
+
+async fn replays(part: &RaftPartition) -> bool {
+    part.replays_old_membership(BUDGET)
+        .await
+        .expect("the core answers")
+}
+
+/// The first batch ends after `[1]`. `old` wrote it, node 0 leads now with
+/// `vote` and committed `commit`.
+async fn copies_past_its_old_membership(old: LogId, vote: Vote, commit: Option<LogId>) {
+    let part = empty_member().await;
+    append(&part, vote, None, vec![membership(old, &[ME])], commit)
+        .await
+        .expect("the first batch");
+    assert!(
+        !part
+            .wait_for_self_leadership(QUIET)
+            .await
+            .expect("the core runs"),
+        "it does not campaign beside its leader"
+    );
+    assert!(replays(&part).await);
+
+    // An explicit election, unlike the timer's, is asked for by the caller. Its
+    // own vote would also end the replay state and refuse the leader for good.
+    part.request_election_for_test();
+    assert!(
+        !part
+            .wait_for_self_leadership(QUIET)
+            .await
+            .expect("the core runs"),
+        "it does not lead beside its leader when told to elect"
+    );
+    assert!(replays(&part).await, "the election did not start");
+
+    // Another candidate of the group is not refused either.
+    let next = vote.leader_id.term + 1;
+    let ask = RaftRpcRequest::Vote(VoteRequest::new(Vote::new(next, 2), commit));
+    dispatch(&part.raft, ask).await.expect("a vote request");
+    assert!(replays(&part).await, "a new candidate changes nothing");
+
+    let vote = Vote::new_committed(next + 1, LEADER);
+    let term = vote.leader_id.term;
+    let (joint, last) = (log_id(term, LEADER, 1), log_id(term, LEADER, 2));
+    let rest = vec![
+        membership(joint, &[ME, LEADER]),
+        membership(last, &[LEADER]),
+    ];
+    append(&part, vote, Some(old), rest, Some(last))
+        .await
+        .expect("the leader is not refused");
+    assert_eq!(
+        part.effective_voter_ids().await.expect("the core answers"),
+        [LEADER]
+    );
+    assert!(!replays(&part).await);
+    part.raft.shutdown().await.ok();
+}
+
+/// The log as a hand-off leaves it: an earlier leader wrote `[1]`. The current
+/// one may not have announced a commit position yet.
+#[tokio::test]
+async fn a_membership_from_before_the_leader_is_not_the_members_own_group() {
+    copies_past_its_old_membership(log_id(1, ME, 0), Vote::new_committed(3, LEADER), None).await;
+}
+
+/// The leader committed entries the member does not hold, which a group with
+/// this member as the only voter cannot do.
+#[tokio::test]
+async fn a_sole_voter_missing_committed_entries_is_still_copying() {
+    copies_past_its_old_membership(
+        log_id(1, LEADER, 0),
+        Vote::new_committed(1, LEADER),
+        Some(log_id(1, LEADER, 100)),
+    )
+    .await;
+}
+
+/// The other side: the leader that wrote `[1]` handed the group over, so the
+/// member leads without being asked to.
+#[tokio::test]
+async fn the_target_of_a_completed_hand_off_still_elects_itself() {
+    let part = empty_member().await;
+    let id = |index| log_id(3, LEADER, index);
+    let entries = vec![
+        membership(id(0), &[LEADER]),
+        membership(id(1), &[LEADER, ME]),
+        membership(id(2), &[ME]),
+    ];
+    let vote = Vote::new_committed(3, LEADER);
+    append(&part, vote, None, entries, Some(id(2)))
+        .await
+        .expect("the hand-off");
+    assert!(
+        part.wait_for_self_leadership(BUDGET)
+            .await
+            .expect("the core runs"),
+        "the new sole voter leads"
+    );
+    part.raft.shutdown().await.ok();
+}
+
+/// #4105: a sole voter can learn a superseded leader's higher vote without
+/// having taken an entry from it, e.g. from a learner's answer. Its group is
+/// still its own: it refuses that leader and leads again.
+#[tokio::test]
+async fn a_higher_vote_alone_does_not_make_a_sole_voter_a_copy() {
+    let part = empty_member().await;
+    part.initialize(BTreeMap::from([(ME, BasicNode::new("local"))]))
+        .await
+        .expect("form group");
+    assert!(part.wait_for_self_leadership(BUDGET).await.expect("leads"));
+    part.raft.runtime_config().elect(false);
+
+    part.depose_for_test(LEADER)
+        .await
+        .expect("the higher vote is taken");
+    let term = part.raft.metrics().borrow_watched().current_term;
+
+    assert!(!replays(&part).await);
+    let vote = Vote::new_committed(term, LEADER);
+    let refused = append(&part, vote, None, Vec::new(), None).await;
+    assert!(refused.is_err_and(|e| e.to_string().contains("#4105")));
+    part.raft.runtime_config().elect(true);
+    assert!(
+        part.wait_for_self_leadership(BUDGET)
+            .await
+            .expect("the core runs"),
+        "it leads its own group again"
+    );
+    part.raft.shutdown().await.ok();
+}

@@ -37,3 +37,11 @@ test('rejects missing jobs, malformed input and an empty job list', () => {
   assert.equal(cli(needs(['success', 'success', 'success']), []), 1);
   assert.equal(spawnSync(process.execPath, [SCRIPT, 'a'], { env: { PATH: process.env.PATH }, encoding: 'utf8' }).status, 1);
 });
+
+test('`job?` accepts skipped, and nothing else besides success (#4660)', () => {
+  const args = ['a', 'b?', 'c?'];
+  for (const ok of ['success', 'skipped']) assert.equal(cli(needs(['success', ok, ok]), args), 0, ok);
+  for (const bad of ['failure', 'cancelled', '', null]) assert.equal(cli(needs(['success', 'skipped', bad]), args), 1, `${bad}`);
+  assert.equal(cli(needs(['skipped', 'success', 'success']), args), 1, 'a plain name stays strict');
+  assert.equal(cli(needs(['success', 'success', 'success']), [...args, 'd?']), 1, 'missing from needs');
+});

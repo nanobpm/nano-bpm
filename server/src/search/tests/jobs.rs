@@ -4,6 +4,7 @@
 //! filter is exact in SQL — `totalItems`.
 
 use apis::job::SearchJobsResponse as Resp;
+use serde_json::json;
 
 use super::*;
 
@@ -32,7 +33,7 @@ fn reference(
     );
     let sorted: Vec<(u64, &readstore::JobRow)> =
         matched.into_iter().map(|job| (job.key, job)).collect();
-    let page = query::paginate(sorted, q.page.as_ref())?;
+    let page = query::paginate_pinned(sorted, q.page.as_ref(), &sort, "jobKey", job_sort_field)?;
     Ok((
         page.items.iter().map(|j| j.key).collect(),
         page.response.total_items,
@@ -291,6 +292,16 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
         f.error_code = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
         push(f, true);
     }
+    for priority in [
+        json!(0),
+        json!({}),
+        json!({ "$exists": true }),
+        json!({ "$exists": false }),
+        json!({ "$gte": 0, "$neq": 1 }),
+        json!({ "$in": [] }),
+    ] {
+        push(priority_filter(priority), true);
+    }
     for want in [true, false] {
         let mut f = models::JobFilter::new();
         f.has_failed_with_retries_left = Some(want);
@@ -331,7 +342,9 @@ fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
             a.dollar_exists = exists;
             advs.push(a);
         }
-        for v in [0, t - 1, t, t + 1] {
+        // `-5`: below every stored instant, and below `endTime`'s absent
+        // sentinel (#4577), which must still never match a value operator.
+        for v in [-5, 0, t - 1, t, t + 1] {
             let mut a = models::AdvancedDateTimeFilter::new();
             a.dollar_gte = Some(dt(v));
             advs.push(a);
@@ -397,6 +410,9 @@ async fn matches_the_reference(server: &ServerImpl) {
         Some(sort("type", false)),
         Some(sort("elementId", true)),
         Some(sort("processDefinitionId", false)),
+        // Indexed since #4577 (absent ends first ascending, last descending).
+        Some(sort("endTime", false)),
+        Some(sort("endTime", true)),
         Some(sort("state", false)),
         Some(sort("worker", true)),
     ];
@@ -510,7 +526,20 @@ async fn job_search_is_unchanged_when_completed_jobs_go_cold() {
         }
     };
     let before = all().await;
-    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 2);
+    // #4322: the archiver yields the shard between batches with no lock held,
+    // so a read issued during the pause runs instead of waiting for the pass
+    // (it would deadlock here if the pause held the shard's locks).
+    let mut pauses = Vec::new();
+    let pass = server.store.archive_cold_jobs_paced(u64::MAX, 1, 100, |d| {
+        pauses.push((d, server.store.jobs().len()))
+    });
+    assert_eq!(pass.moved, 2);
+    assert!(!pass.backlog, "the shard drained within the cap");
+    assert_eq!(pauses.len(), 2, "a pause after each full batch: {pauses:?}");
+    for (d, seen) in &pauses {
+        assert!(*d >= crate::readstore::ColdJobPacing::DEFAULT.min);
+        assert!(*seen >= 2, "the read during the pause saw every job");
+    }
     assert_eq!(all().await, before);
     matches_the_reference(&server).await;
 }
@@ -589,6 +618,45 @@ fn job_pushdown_classifies_each_filter_field() {
     assert!(job_pushdown(&f).is_none());
 }
 
+fn priority_filter(priority: serde_json::Value) -> models::JobFilter {
+    serde_json::from_value(json!({ "priority": priority })).expect("a job filter")
+}
+
+/// #4663 (review): any `priority` filter excludes a job stored without a
+/// priority (`spec/jobs.yaml`), in the matcher and in SQL.
+#[test]
+fn a_priority_filter_excludes_jobs_without_a_stored_priority() {
+    for (filter, matches_zero) in [
+        (json!({}), true),
+        (json!({ "$exists": true }), true),
+        (json!({ "$exists": false }), false),
+        (json!(0), true),
+        (json!({ "$neq": 0 }), false),
+        (json!({ "$neq": 1 }), true),
+        (json!({ "$in": [] }), false),
+    ] {
+        let f = priority_filter(filter.clone());
+        assert!(f.priority.is_some(), "{filter} is a filter");
+        assert!(!match_priority(&f.priority, None), "{filter}");
+        assert_eq!(
+            match_priority(&f.priority, Some(0)),
+            matches_zero,
+            "{filter}"
+        );
+        // No predicate at all would let SQL return the NULL rows.
+        if let Some(p) = job_pushdown(&f) {
+            assert!(p.exact && !p.predicates.is_empty(), "{filter}");
+            assert!(
+                p.predicates.iter().all(|p| p.op != Op::IsNull),
+                "{filter}: {:?}",
+                p.predicates
+            );
+        }
+    }
+    assert!(job_pushdown(&priority_filter(json!({ "$exists": false }))).is_none());
+    assert!(match_priority(&None, None), "no filter matches every job");
+}
+
 /// A `$like` literal prefix stops at the first wildcard, unescapes `\`,
 /// and its upper bound is the least string above every extension.
 #[test]
@@ -664,6 +732,28 @@ fn combined_filter_lists_over_the_bind_cap_go_residual() {
     assert_eq!(p.predicates.len(), 2);
 }
 
+/// The read scope's process ids join the filter's under the same bind cap
+/// (#2704): a filter just under the cap plus a large scope must not exceed
+/// SQLite's bind limit; what is dropped goes residual.
+#[test]
+fn read_scope_ids_stay_under_the_bind_cap() {
+    let mut f = models::JobFilter::new();
+    let mut ty = models::AdvancedStringFilter::new();
+    ty.dollar_in = Some((0..MAX_FILTER_PARAMS).map(|i| i.to_string()).collect());
+    f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(ty));
+    let p = job_pushdown(&f).expect("satisfiable");
+    let ids = (0..MAX_FILTER_PARAMS + 1000)
+        .map(|i| format!("p{i}"))
+        .collect();
+    let p = visible_pushdown(p, &ReadScope::Only(ids)).expect("non-empty scope");
+    let bound: usize = p.predicates.iter().map(|p| p.values.len()).sum();
+    assert!(bound <= MAX_FILTER_PARAMS, "{bound} bound values");
+    assert!(
+        !p.exact,
+        "dropped lists are decided by the residual matcher"
+    );
+}
+
 /// A read that exhausts the row budget is the caller's to fix (narrow the
 /// filter, or use a cursor): 400, never 500/501. A storage fault stays 500,
 /// and a vanished cursor row is the cursor's own 400 in its direction.
@@ -705,9 +795,17 @@ fn read_failures_map_to_the_declared_statuses() {
 #[test]
 fn row_budget_is_shared_across_shards() {
     let mut b = SharedBudget::new(10);
-    assert_eq!(b.next_shard(), RowBudget(10));
-    b.charge(6); // shard 1 fits on its own
-    assert_eq!(b.next_shard(), RowBudget(4), "shard 2 gets only the rest");
+    let read = |rows_scanned| QueryStats {
+        rows_scanned,
+        ..QueryStats::default()
+    };
+    assert_eq!(b.next_shard().budget, RowBudget(10));
+    b.charge(&read(6)); // shard 1 fits on its own
+    assert_eq!(
+        b.next_shard().budget,
+        RowBudget(4),
+        "shard 2 gets only the rest"
+    );
     // Shard 2 would need 6 more (fits alone, not together): it exhausts.
     match b.exhausted() {
         JobsReadError::RowBudget { budget, scanned } => {
@@ -716,8 +814,12 @@ fn row_budget_is_shared_across_shards() {
         }
         other => panic!("{other:?}"),
     }
-    b.charge(u64::MAX);
-    assert_eq!(b.next_shard(), RowBudget(0), "saturates, never wraps");
+    b.charge(&read(u64::MAX));
+    assert_eq!(
+        b.next_shard().budget,
+        RowBudget(0),
+        "saturates, never wraps"
+    );
 }
 
 /// An exhausted budget is a 400 that still records the rows it scanned, on
@@ -734,6 +836,7 @@ async fn exhausted_budget_reports_rows_scanned() {
     let opts = ReadOptions {
         budget: RowBudget(2),
         explain: false,
+        split: None,
     };
     let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
                         keys: &[i64],
@@ -833,6 +936,7 @@ async fn exact_totals_are_capped_and_flag_more() {
     let opts = ReadOptions {
         budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
         explain: false,
+        split: None,
     };
     let batches = std::cell::Cell::new(0usize);
     let mut residual =
@@ -926,6 +1030,7 @@ async fn fallback_cap_is_combined_across_shards() {
     let opts = ReadOptions {
         budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
         explain: false,
+        split: None,
     };
     let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
                         keys: &[i64],
@@ -949,4 +1054,329 @@ async fn fallback_cap_is_combined_across_shards() {
             }
         }
     }
+}
+
+/// `for_each_matching_job` (#3949 A) visits exactly the jobs the in-memory
+/// matcher selects, once each, in key order, for every differential filter,
+/// whatever the page size (one-row pages walk every keyset boundary).
+#[tokio::test]
+async fn bulk_job_read_equals_the_matcher_for_every_filter_and_page_size() {
+    let server = seeded(9, 2, 3).await;
+    let jobs = server.store.jobs();
+    for (filter, _) in filters(&server) {
+        let mut want: Vec<u64> = jobs
+            .iter()
+            .filter(|j| filter.as_ref().is_none_or(|f| job_matches_filter(f, j)))
+            .map(|j| j.key)
+            .collect();
+        want.sort_unstable();
+        let pushdown = match &filter {
+            None => Some(JobPushdown {
+                predicates: Vec::new(),
+                exact: true,
+            }),
+            Some(f) => job_pushdown(f),
+        };
+        for page_rows in [1, 2, 4, JOB_BULK_PAGE_ROWS] {
+            let mut got = Vec::new();
+            if let Some(p) = pushdown.clone() {
+                let matches = |j: &readstore::JobRow| {
+                    filter.as_ref().is_none_or(|f| job_matches_filter(f, j))
+                };
+                server
+                    .for_each_matching_job_paged(
+                        p.predicates,
+                        p.exact,
+                        &matches,
+                        page_rows,
+                        JOB_SEARCH_ROW_BUDGET,
+                        &mut |j| got.push(j.key),
+                    )
+                    .expect("bulk read");
+            }
+            got.sort_unstable();
+            assert_eq!(got, want, "filter {filter:?}, page {page_rows}");
+        }
+    }
+}
+
+/// The job-statistics `created` groups the full-table filter computes:
+/// `(type, bucket) -> (count, max created)`, for `grouping`.
+fn created_groups_by_filter(
+    jobs: &[readstore::JobRow],
+    from: u64,
+    to: u64,
+    ty: Option<&str>,
+    grouping: CreatedJobGrouping,
+) -> Vec<CreatedJobAgg> {
+    let mut m: std::collections::BTreeMap<(Option<String>, u64), (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for j in jobs {
+        let at = j.created_at_ms;
+        if at == 0 || at < from || at > to || ty.is_some_and(|t| t != j.job_type) {
+            continue;
+        }
+        let t = grouping.by_type.then(|| j.job_type.clone());
+        let b = grouping
+            .buckets
+            .map_or(0, |(res, last)| ((at - from) / res).min(last));
+        let slot = m.entry((t, b)).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.max(at);
+    }
+    m.into_iter()
+        .map(|((job_type, bucket), (count, last_ms))| CreatedJobAgg {
+            job_type,
+            bucket,
+            count,
+            last_ms,
+        })
+        .collect()
+}
+
+/// The job-statistics `created` aggregates (#3949) equal the pre-migration
+/// full-table filter for every window edge, type and grouping, on one shard
+/// and split over two.
+#[tokio::test]
+async fn created_job_aggregates_equal_the_full_table_filter() {
+    let one = seeded(6, 1, 2).await;
+    let jobs = one.store.jobs();
+    let two = two_shard_jobs(&one, jobs.len() / 2);
+    let mut times: Vec<u64> = jobs.iter().map(|j| j.created_at_ms).collect();
+    times.sort_unstable();
+    let (lo, hi) = (times[0], times[times.len() - 1]);
+    let windows = [
+        (0, u64::MAX / 4),
+        (lo, hi),
+        (lo, lo),
+        (hi, hi),
+        (lo.saturating_add(1), hi),
+        (0, lo.saturating_sub(1)),
+        (hi.saturating_add(1), hi.saturating_add(10)),
+    ];
+    for (from, to) in windows {
+        let span = to.saturating_sub(from);
+        for ty in [None, Some("demo-work"), Some("no-such-type")] {
+            for by_type in [false, true] {
+                for buckets in [None, Some((1, span)), Some((3, span / 3)), Some((1, 0))] {
+                    let grouping = CreatedJobGrouping { by_type, buckets };
+                    let want = created_groups_by_filter(&jobs, from, to, ty, grouping);
+                    for server in [&one, &two] {
+                        let got = server
+                            .created_job_aggregates(from, to, ty, grouping)
+                            .expect("aggregate read");
+                        assert_eq!(
+                            got, want,
+                            "window [{from}, {to}], type {ty:?}, grouping {grouping:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The statistics routes never visit rows, so they have no row budget
+/// (#3949): over a store where a bulk walk exceeds a (small, test) budget,
+/// the global statistics still count every job.
+#[tokio::test]
+async fn job_statistics_succeed_over_more_rows_than_the_budget() {
+    let server = seeded(12, 0, 0).await;
+    let n = server.store.jobs().len();
+    let small = n / 2;
+    let walk =
+        server.for_each_matching_job_paged(Vec::new(), true, &|_| true, 1, small, &mut |_| {});
+    assert!(
+        matches!(walk, Err(JobsReadError::RowBudget { .. })),
+        "the bulk walk exceeds a budget of {small}: {walk:?}"
+    );
+    let r = server
+        .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
+            to: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::MAX / 4_000)
+                .expect("ts"),
+            job_type: None,
+        })
+        .await;
+    let Ok(apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics(m)) = r else {
+        panic!("global statistics failed: {r:?}");
+    };
+    assert_eq!(m.created.count, n as i64);
+}
+
+/// The bulk read walks each shard with its own cursor (#3949 A): no shard
+/// rereads rows that another shard's progress discarded, so the rows scanned
+/// stay linear in the jobs visited whatever the page size and shard split.
+#[tokio::test]
+async fn bulk_job_read_does_not_reread_rows_across_shards() {
+    let base = seeded(12, 0, 0).await;
+    let n = base.store.jobs().len();
+    let split = n / 2;
+    let server = two_shard_jobs(&base, split);
+    for page_rows in [1, 2, 3] {
+        let mut got = Vec::new();
+        let scanned = server
+            .for_each_matching_job_paged(
+                Vec::new(),
+                true,
+                &|_| true,
+                page_rows,
+                JOB_SEARCH_ROW_BUDGET,
+                &mut |j| got.push(j.key),
+            )
+            .expect("bulk read");
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), n, "page {page_rows}");
+        // Each page scans its rows plus at most one has-more probe, and each
+        // shard ends on one more probe: linear, not pages × shards.
+        let bound = 2 * n as u64 + 2;
+        assert!(
+            scanned <= bound,
+            "page {page_rows}: scanned {scanned} rows for {n} jobs (bound {bound})"
+        );
+    }
+}
+
+/// The job-statistics and batch routes read SQLite on a blocking worker,
+/// never on the Tokio worker driving the request.
+#[tokio::test(flavor = "current_thread")]
+async fn job_statistics_read_runs_off_the_tokio_worker() {
+    let server = seeded(3, 0, 0).await;
+    let me = std::thread::current().id();
+    // No clear: the buffer is process-global and parallel tests record into
+    // it (clearing it here races `job_search_runs_off_the_tokio_worker`).
+    let r = server
+        .get_global_job_statistics_impl(&models::GetGlobalJobStatisticsQueryParams {
+            from: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("ts"),
+            to: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::MAX / 4_000)
+                .expect("ts"),
+            job_type: None,
+        })
+        .await;
+    assert!(matches!(
+        r,
+        Ok(apis::job::GetGlobalJobStatisticsResponse::Status200_GlobalJobMetrics(_))
+    ));
+    let threads = SEARCH_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!threads.is_empty(), "no bulk read recorded");
+    assert!(
+        !threads.contains(&me),
+        "statistics read ran on the Tokio worker"
+    );
+}
+
+/// Hot and cold jobs are walked with independent cursors (#3949 A): a
+/// residual filter that rejects every hot job and keeps only cold ones must
+/// not rescan the hot table on every page, so the rows scanned stay linear in
+/// the jobs of the shard whatever the page size.
+#[tokio::test]
+async fn bulk_job_read_does_not_rescan_hot_rows_per_cold_page() {
+    let server = seeded(24, 0, 0).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 6, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 6, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 6 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 6);
+    let n = server.store.jobs().len();
+    let cold = |j: &readstore::JobRow| j.state == nanobpmn_engine_core::JobState::Completed;
+    let mut got = Vec::new();
+    let scanned = server
+        .for_each_matching_job_paged(
+            Vec::new(),
+            false,
+            &cold,
+            1,
+            JOB_SEARCH_ROW_BUDGET,
+            &mut |j| got.push(j.key),
+        )
+        .expect("bulk read");
+    assert_eq!(got.len(), 6, "every cold job visited");
+    // Each table is scanned once, plus at most one has-more probe per page.
+    let bound = 2 * n as u64 + 2 * 6 + 4;
+    assert!(
+        scanned <= bound,
+        "scanned {scanned} rows for {n} jobs (bound {bound})"
+    );
+}
+
+/// A job archived from hot to cold after the hot walk visited it, but before
+/// the cold walk reaches it, is visited once, not twice (#3949 A).
+#[tokio::test]
+async fn bulk_job_read_visits_a_job_archived_between_walks_once() {
+    let server = seeded(8, 0, 0).await;
+    let done = server
+        .activate_for_stream("demo-work", "worker-b", 4, 60_000, None)
+        .await;
+    assert_eq!(done.len(), 4, "activated");
+    for job in &done {
+        let key: u64 = job.job_key.0.parse().expect("numeric job key");
+        server
+            .complete_job_for_stream(key, Default::default(), None, None)
+            .await
+            .expect("complete commits")
+            .wait()
+            .await;
+    }
+    let completed = || {
+        server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Completed)
+            .count()
+    };
+    for _ in 0..500 {
+        if completed() == 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(completed(), 4, "completed jobs projected");
+    let n = server.store.jobs().len();
+    let mut got = Vec::new();
+    let mut archived = false;
+    server
+        .for_each_matching_job_paged(
+            Vec::new(),
+            true,
+            &|_| true,
+            1,
+            JOB_SEARCH_ROW_BUDGET,
+            &mut |j| {
+                got.push(j.key);
+                if !archived {
+                    archived = true;
+                    // The archiver runs mid-walk, after hot jobs were visited.
+                    assert_eq!(server.store.archive_cold_jobs(u64::MAX, 1, 100), 4);
+                }
+            },
+        )
+        .expect("bulk read");
+    let unique: std::collections::HashSet<u64> = got.iter().copied().collect();
+    assert_eq!(unique.len(), got.len(), "a job was visited twice: {got:?}");
+    assert_eq!(got.len(), n, "every job visited");
 }

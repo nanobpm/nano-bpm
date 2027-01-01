@@ -39,6 +39,36 @@ pub struct Family {
     /// drop it at zero). Each family owns its entries so parallel changes to
     /// different families never touch this file.
     pub unbounded_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// The cost-scaling allow-list (#3982): every single-field
+    /// [`CostShape`](super::cost_scaling::CostShape) of the family's
+    /// resources whose cost grows with non-matching history (or that the
+    /// generic fixture cannot seed), each with its reason and tracking
+    /// issue. A ratchet: the guard fails on a shape that grows but is not
+    /// listed, and on a listed shape that is now flat (drop the entry).
+    pub cost_gaps: &'static [super::cost_scaling::CostGap],
+    /// The two-field `$eq` cost ratchet (#3982): per resource, the exact
+    /// number of [`pair_shapes`](super::cost_scaling::pair_shapes) that are
+    /// not flat, and the issue tracking them. Absent means none.
+    ///
+    /// The pairs left are residual cost by design (#4182), except where an
+    /// entry names another issue: the pairs the REST clients send are served
+    /// (`served_eq_pairs_do_not_scale_with_history`), and an index per
+    /// remaining pair would tax every event on the one projection thread
+    /// (#4571) for filters no client was found to send. Such a search costs
+    /// the rows matching its more selective indexed field, never the table.
+    /// Each family's list says which pairs it accepts. To serve another one,
+    /// first extend an existing index; add one only for a real request.
+    pub pair_cost_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// The `$eq` × one-sided range cost ratchet (#4577): per resource, the
+    /// exact number of
+    /// [`eq_range_shapes`](super::cost_scaling::eq_range_shapes) that are
+    /// not flat, and the issue tracking them. Absent means none.
+    pub eq_range_cost_ratchet: &'static [(&'static str, usize, &'static str)],
+    /// Same-shape twins of the family's resources that searches also read
+    /// (#3982), as `(base resource name, twin)`: the cost guard measures
+    /// every twin against its base's `cost_gaps` and `pair_cost_ratchet`, so
+    /// a twin's cost regressions are guarded without a second declaration.
+    pub cost_twins: &'static [(&'static str, ResourceDecl)],
 }
 
 /// Every family, in a fixed order.
@@ -49,6 +79,10 @@ pub const FAMILIES: &[Family] = &[
         indexes: jobs::INDEXES,
         admitted: jobs::ADMITTED,
         unbounded_ratchet: jobs::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: jobs::COST_GAPS,
+        pair_cost_ratchet: jobs::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: jobs::EQ_RANGE_COST_RATCHET,
+        cost_twins: jobs::COST_TWINS,
     },
     Family {
         name: "message_subscriptions",
@@ -56,6 +90,10 @@ pub const FAMILIES: &[Family] = &[
         indexes: message_subscriptions::INDEXES,
         admitted: message_subscriptions::ADMITTED,
         unbounded_ratchet: message_subscriptions::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: message_subscriptions::COST_GAPS,
+        pair_cost_ratchet: message_subscriptions::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: message_subscriptions::EQ_RANGE_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "decisions",
@@ -63,6 +101,10 @@ pub const FAMILIES: &[Family] = &[
         indexes: decisions::INDEXES,
         admitted: decisions::ADMITTED,
         unbounded_ratchet: decisions::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: decisions::COST_GAPS,
+        pair_cost_ratchet: decisions::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: decisions::EQ_RANGE_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "process",
@@ -70,6 +112,10 @@ pub const FAMILIES: &[Family] = &[
         indexes: process::INDEXES,
         admitted: process::ADMITTED,
         unbounded_ratchet: process::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: process::COST_GAPS,
+        pair_cost_ratchet: process::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: process::EQ_RANGE_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "element_instances",
@@ -77,6 +123,10 @@ pub const FAMILIES: &[Family] = &[
         indexes: element_instances::INDEXES,
         admitted: element_instances::ADMITTED,
         unbounded_ratchet: element_instances::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: element_instances::COST_GAPS,
+        pair_cost_ratchet: element_instances::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: element_instances::EQ_RANGE_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "remaining",
@@ -84,6 +134,10 @@ pub const FAMILIES: &[Family] = &[
         indexes: remaining::INDEXES,
         admitted: remaining::ADMITTED,
         unbounded_ratchet: remaining::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: remaining::COST_GAPS,
+        pair_cost_ratchet: remaining::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: remaining::EQ_RANGE_COST_RATCHET,
+        cost_twins: &[],
     },
     Family {
         name: "agent_wait",
@@ -91,14 +145,36 @@ pub const FAMILIES: &[Family] = &[
         indexes: agent_wait::INDEXES,
         admitted: agent_wait::ADMITTED,
         unbounded_ratchet: agent_wait::UNBOUNDED_SHAPE_RATCHET,
+        cost_gaps: agent_wait::COST_GAPS,
+        pair_cost_ratchet: agent_wait::PAIR_COST_RATCHET,
+        eq_range_cost_ratchet: agent_wait::EQ_RANGE_COST_RATCHET,
+        cost_twins: &[],
     },
+];
+
+/// Indexes an older release created that nothing declares any more, dropped at
+/// open: an undeclared index would survive every upgrade and tax each write.
+/// `idx_jobs_instance` and its cold twin are prefixes of `qx_jobs_instance`
+/// and `qx_jobs_cold_instance` (#4182), and
+/// `idx_process_instances_definition` of
+/// `qx_process_instances_definition_key_unsigned_key`.
+const RETIRED_INDEXES: &[&str] = &[
+    "idx_jobs_instance",
+    "idx_jobs_open",
+    "idx_jobs_cold_instance",
+    "idx_process_instances_definition",
 ];
 
 /// Creates every family's declared indexes that do not exist yet.
 /// Also the cold-jobs mirrors of the jobs family's indexes (#3979).
 pub fn apply_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    for name in RETIRED_INDEXES {
+        conn.execute_batch(&format!("DROP INDEX IF EXISTS main.\"{name}\""))?;
+    }
     apply(conn, FAMILIES.iter().flat_map(|f| f.indexes.iter()))?;
-    apply_sql(conn, jobs::cold_indexes().into_iter())
+    apply_sql(conn, jobs::cold_indexes().into_iter())?;
+    // Derived lookup tables a declared field needs (#4422).
+    agent_wait::apply_element_keys(conn)
 }
 
 fn apply<'a>(

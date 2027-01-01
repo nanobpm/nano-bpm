@@ -8,17 +8,41 @@ use nanobpmn_read_model as readstore;
 
 use crate::{convert::epoch, models, query, source::ReadSource, types};
 
+/// The indexed candidate rows of an incident search (#1890): every incident
+/// when unfiltered, else the superset its key predicates admit.
+fn incident_candidates<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::IncidentSearchQuery>,
+) -> Vec<readstore::IncidentRow> {
+    let pushdown = body
+        .and_then(|q| q.filter.as_ref())
+        .map(crate::pushdown::incident_pushdown)
+        .unwrap_or_default();
+    store.incidents_matching(&pushdown)
+}
+
 /// `POST /v2/incidents/search`: filter, sort and paginate every incident.
 pub fn search_incidents<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::IncidentSearchQuery>,
 ) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
     // Indexed candidates (#1890); the shared matcher still runs over them.
-    let rows = match body.and_then(|q| q.filter.as_ref()) {
-        Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
-        None => store.incidents(),
-    };
+    let rows = incident_candidates(store, body);
     search_incident_rows(&rows, body, |_| true)
+}
+
+/// [`search_incidents`] restricted to incidents of the process ids `visible`
+/// admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`), inside the
+/// match so totals and pages count only visible incidents.
+pub fn search_incidents_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::IncidentSearchQuery>,
+    visible: &nanobpmn_engine_core::identity::read_scope::ReadScope,
+) -> Result<models::IncidentSearchQueryResult, query::InvalidCursor> {
+    let rows = incident_candidates(store, body);
+    search_incident_rows(&rows, body, |inc| {
+        visible.admits(&inc.process_definition_id)
+    })
 }
 
 /// Runs the incident search pipeline over `rows`, pre-restricted by `scope`
@@ -49,27 +73,38 @@ pub fn search_incident_rows(
 
     let sorted: Vec<(u64, &readstore::IncidentRow)> =
         matched.into_iter().map(|inc| (inc.key, inc)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "incidentKey",
+        incident_sort_field,
+    )?;
     let items: Vec<models::IncidentResult> = page.items.into_iter().map(incident_result).collect();
     Ok(models::IncidentSearchQueryResult::new(page.response, items))
 }
 
 /// The incident search sort projection.
-pub fn incident_sort_val(inc: &readstore::IncidentRow, field: &str) -> query::SortVal {
+pub fn incident_sort_field(field: &str) -> query::SortField<readstore::IncidentRow> {
     match field {
-        "incidentKey" => query::SortVal::Num(inc.key as i128),
-        "creationTime" => query::SortVal::Num(inc.created_at_ms as i128),
-        "state" => query::SortVal::Str(incident_state_enum(inc.state).to_string()),
-        "errorType" => query::SortVal::Str(incident_error_type_enum(inc.kind).to_string()),
-        "processInstanceKey" => query::SortVal::Num(inc.instance_key as i128),
-        "elementId" => query::SortVal::Str(inc.element_id.clone()),
-        "elementInstanceKey" => query::SortVal::Num(inc.element_instance_key as i128),
-        "jobKey" => query::opt_num_sort_val(inc.job_key.map(|k| k as i128)),
-        "processDefinitionId" => query::SortVal::Str(inc.process_definition_id.clone()),
-        "processDefinitionKey" => query::key_sort_val(&inc.process_definition_key),
-        "tenantId" => query::SortVal::Str("<default>".to_string()),
-        _ => query::SortVal::Num(inc.key as i128),
+        "incidentKey" => query::SortField::Num(|inc| inc.key as i128),
+        "creationTime" => query::SortField::Num(|inc| inc.created_at_ms as i128),
+        "state" => query::SortField::Text(|inc| incident_state_enum(inc.state).to_string()),
+        "errorType" => query::SortField::Text(|inc| incident_error_type_enum(inc.kind).to_string()),
+        "processInstanceKey" => query::SortField::Num(|inc| inc.instance_key as i128),
+        "elementId" => query::SortField::Text(|inc| inc.element_id.clone()),
+        "elementInstanceKey" => query::SortField::Num(|inc| inc.element_instance_key as i128),
+        "jobKey" => query::SortField::OptNum(|inc| inc.job_key.map(|k| k as i128)),
+        "processDefinitionId" => query::SortField::Text(|inc| inc.process_definition_id.clone()),
+        "processDefinitionKey" => query::SortField::Key(|inc| &inc.process_definition_key),
+        "tenantId" => query::SortField::Text(|_| "<default>".to_string()),
+        _ => query::SortField::Num(|inc| inc.key as i128),
     }
+}
+
+/// The value of `inc` on `field` (see [`incident_sort_field`]).
+pub fn incident_sort_val(inc: &readstore::IncidentRow, field: &str) -> query::SortVal {
+    incident_sort_field(field).value(inc)
 }
 
 /// Maps an engine [`IncidentKind`] to the REST `errorType` taxonomy.

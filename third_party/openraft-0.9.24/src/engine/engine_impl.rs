@@ -217,8 +217,22 @@ where C: RaftTypeConfig
     /// Start to elect this node as leader
     #[tracing::instrument(level = "debug", skip(self))]
     pub(crate) fn elect(&mut self) {
+        // nanobpmn patch (nano-bpm#5040): every election starts here, on a timer or by an explicit
+        // command. A node that is sent the log from its start passes through old memberships. It must
+        // not lead beside the leader that sends them, and its own vote would hide that they are old.
+        if self.state.is_replaying_own_sole_vote(&self.config.id) {
+            tracing::debug!("the only voter by an old membership, do not elect");
+            return;
+        }
+
         let new_term = self.state.vote.leader_id().term + 1;
         let new_vote = Vote::new(new_term, self.config.id.clone());
+
+        // nanobpmn patch (nano-bpm#4891): a leader that campaigns again stops leading now. The
+        // candidate keeps the membership and the last log id of this moment. If the old leader
+        // appended logs until the votes arrive, the new leader would replicate to nodes that were
+        // removed meanwhile and would reuse the indexes of those logs.
+        self.leader = None;
 
         let candidate = self.new_candidate(new_vote.clone());
 
@@ -235,6 +249,13 @@ where C: RaftTypeConfig
         });
 
         self.server_state_handler().update_server_state_if_changed();
+    }
+
+    /// Whether this node is a candidate that has not yet counted its own vote.
+    ///
+    /// The local grant is always delivered, unless a higher vote ends the candidacy first.
+    pub(crate) fn is_own_vote_pending(&self) -> bool {
+        self.candidate.as_ref().map_or(false, |c| !c.granters().any(|id| id == self.config.id))
     }
 
     pub(crate) fn candidate_ref(&self) -> Option<&Candidate<C, LeaderQuorumSet<C::NodeId>>> {
@@ -476,6 +497,11 @@ where C: RaftTypeConfig
             "{}",
             func_name!()
         );
+
+        // nanobpmn patch (nano-bpm#5040): see `RaftState::is_replaying_own_sole_vote()`.
+        if leader_committed > self.state.leader_committed {
+            self.state.leader_committed = leader_committed.clone();
+        }
 
         let mut fh = self.following_handler();
         fh.commit_entries(leader_committed);

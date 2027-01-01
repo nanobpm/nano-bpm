@@ -25,6 +25,7 @@ pub const ROUTES: &[SearchRoute] = &[SearchRoute {
         let opts = ReadOptions {
             budget: RowBudget(PAGE as usize + 1),
             explain: false,
+            split: None,
         };
         let (page, stats, total) = s
             .with_read_conn(|c| {

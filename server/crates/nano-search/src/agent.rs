@@ -157,12 +157,19 @@ pub fn agent_instance_page(
         |row| row.agent_instance_key,
     );
 
-    let sorted: Vec<(u64, Key)> = matched
+    let sorted: Vec<(u64, &readstore::AgentInstanceRow)> = matched
         .into_iter()
-        .map(|row| (row.agent_instance_key, row.agent_instance_key))
+        .map(|row| (row.agent_instance_key, row))
         .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
-    Ok((page.response, page.items))
+    let page = query::paginate_pinned(
+        sorted,
+        body.and_then(|q| q.page.as_ref()),
+        &sort,
+        "agentInstanceKey",
+        agent_instance_sort_field,
+    )?;
+    let keys = page.items.iter().map(|r| r.agent_instance_key).collect();
+    Ok((page.response, keys))
 }
 
 /// The commit statuses an agent's history search selects: the request's
@@ -531,21 +538,30 @@ pub fn agent_history_item_result(
 }
 
 /// The [`query::SortVal`] for an agent-instance row on the given REST sort field.
-pub fn agent_instance_sort_val(row: &readstore::AgentInstanceRow, field: &str) -> query::SortVal {
+pub fn agent_instance_sort_field(field: &str) -> query::SortField<readstore::AgentInstanceRow> {
     match field {
-        "agentDefinitionKey" => query::SortVal::Num(row.agent_definition_key as i128),
-        "status" => query::SortVal::Str(row.status.as_str().to_string()),
-        "elementId" => query::SortVal::Str(row.element_id.clone()),
-        "processInstanceKey" => query::SortVal::Num(row.process_instance_key as i128),
-        "rootProcessInstanceKey" => query::SortVal::Num(row.root_process_instance_key as i128),
-        "processDefinitionKey" => query::SortVal::Num(row.process_definition_key as i128),
-        "tenantId" => query::SortVal::Str(row.tenant_id.clone()),
-        "creationDate" => query::SortVal::Num(row.creation_date_ms as i128),
-        "lastUpdatedDate" => query::SortVal::Num(row.last_updated_date_ms as i128),
-        "completionDate" => query::opt_num_sort_val(row.completion_date_ms.map(|v| v as i128)),
-        "agentInstanceKey" => query::SortVal::Num(row.agent_instance_key as i128),
-        _ => query::SortVal::Num(row.agent_instance_key as i128),
+        "agentDefinitionKey" => query::SortField::Num(|row| row.agent_definition_key as i128),
+        "status" => query::SortField::Text(|row| row.status.as_str().to_string()),
+        "elementId" => query::SortField::Text(|row| row.element_id.clone()),
+        "processInstanceKey" => query::SortField::Num(|row| row.process_instance_key as i128),
+        "rootProcessInstanceKey" => {
+            query::SortField::Num(|row| row.root_process_instance_key as i128)
+        }
+        "processDefinitionKey" => query::SortField::Num(|row| row.process_definition_key as i128),
+        "tenantId" => query::SortField::Text(|row| row.tenant_id.clone()),
+        "creationDate" => query::SortField::Num(|row| row.creation_date_ms as i128),
+        "lastUpdatedDate" => query::SortField::Num(|row| row.last_updated_date_ms as i128),
+        "completionDate" => {
+            query::SortField::OptNum(|row| row.completion_date_ms.map(|v| v as i128))
+        }
+        "agentInstanceKey" => query::SortField::Num(|row| row.agent_instance_key as i128),
+        _ => query::SortField::Num(|row| row.agent_instance_key as i128),
     }
+}
+
+/// The value of `row` on `field` (see [`agent_instance_sort_field`]).
+pub fn agent_instance_sort_val(row: &readstore::AgentInstanceRow, field: &str) -> query::SortVal {
+    agent_instance_sort_field(field).value(row)
 }
 
 /// The [`query::SortVal`] for an agent-history row on the given REST sort field.

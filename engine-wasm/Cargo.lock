@@ -1157,6 +1157,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "flate2",
+ "libc",
  "nano-server-net",
  "nano-tls",
  "nanobpmn-engine-core",
@@ -1172,6 +1173,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
@@ -1267,9 +1269,12 @@ dependencies = [
  "js-sys",
  "nanobpmn-engine-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "sqlite-wasm-rs",
+ "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

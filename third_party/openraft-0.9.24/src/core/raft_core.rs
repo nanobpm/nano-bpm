@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -54,6 +55,7 @@ use crate::error::InitializeError;
 use crate::error::QuorumNotEnough;
 use crate::error::RPCError;
 use crate::error::Timeout;
+use crate::error::WriteOutcomeUnknown;
 use crate::log_id::LogIdOptionExt;
 use crate::log_id::RaftLogId;
 use crate::metrics::RaftDataMetrics;
@@ -153,6 +155,65 @@ impl<C: RaftTypeConfig> LeaderData<C> {
     }
 }
 
+/// How long a leader keeps sending heartbeats while it waits for one log I/O, in units of
+/// `election_timeout_max`. A leader whose disk hangs must lose its leadership in the end.
+const MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS: u64 = 20;
+
+/// See [`MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS`].
+pub(crate) fn io_heartbeat_limit(config: &Config) -> Duration {
+    Duration::from_millis(config.election_timeout_max.saturating_mul(MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS))
+}
+
+/// nanobpmn patch (#4711): await a log I/O of `RaftCore`, and send the heartbeats that fall due
+/// meanwhile if this node is the leader (`leader_data` is `Some`).
+///
+/// `RaftCore` handles no `Notify::Tick` until the I/O finishes, so without this a large append makes
+/// the followers of a healthy leader elect another one. Only heartbeats are sent: they carry no log
+/// entry and no newly committed log id, and every other command still waits for the I/O. The order
+/// of writes and what is acknowledged after them do not change.
+async fn heartbeat_during_io<C, T>(
+    io: impl Future<Output = T> + OptionalSend,
+    leader_data: Option<&mut LeaderData<C>>,
+    replications: &BTreeMap<C::NodeId, ReplicationHandle<C>>,
+    config: &Config,
+    runtime_config: &RuntimeConfig,
+) -> T
+where
+    C: RaftTypeConfig,
+{
+    let mut io = std::pin::pin!(io);
+
+    let Some(leader_data) = leader_data else {
+        return io.await;
+    };
+
+    let interval = Duration::from_millis(config.heartbeat_interval);
+    let limit = io_heartbeat_limit(config);
+    let give_up_at = C::now() + limit;
+
+    loop {
+        select! {
+            biased;
+
+            res = &mut io => return res,
+            _ = C::sleep_until(leader_data.next_heartbeat) => {}
+        }
+
+        let now = C::now();
+        if now >= give_up_at {
+            tracing::error!("log I/O has not finished in {:?}, stop sending heartbeats", limit);
+            return io.await;
+        }
+
+        if runtime_config.enable_heartbeat.load(Ordering::Relaxed) {
+            for node in replications.values() {
+                let _ = node.tx_repl.send(Replicate::Heartbeat);
+            }
+        }
+        leader_data.next_heartbeat = now + interval;
+    }
+}
+
 // TODO: remove SM
 /// The core type implementing the Raft protocol.
 pub struct RaftCore<C, N, LS, SM>
@@ -205,6 +266,17 @@ where
     pub(crate) tx_server_metrics: watch::Sender<RaftServerMetrics<C::NodeId, C::Node>>,
 
     pub(crate) command_state: CommandState,
+
+    /// Whether the engine's command queue is blocked on a command that waits for a callback, e.g.
+    /// the reply to a snapshot install that has not finished.
+    ///
+    /// Nothing queued behind it runs, including `SendVote` and replies to the leader, so an
+    /// election started meanwhile can not be conducted. See `handle_tick_election()`.
+    pub(crate) output_blocked: bool,
+
+    /// When the engine's command queue last drained after it had been blocked, or a slow command
+    /// last finished.
+    pub(crate) output_unblocked_at: Option<InstantOf<C>>,
 
     pub(crate) span: Span,
 
@@ -508,6 +580,30 @@ where
         true
     }
 
+    /// nano-bpm (#4797): tell the clients whose entries an accepted snapshot covers that the outcome
+    /// is unknown. These entries are never applied one by one, so nothing else would answer them.
+    ///
+    /// `committed` is the first index not committed before the snapshot was accepted: entries below it
+    /// are already queued to be applied, and are answered by that. It must run before the engine's
+    /// commands do: when the snapshot conflicts with a local entry, `DeleteConflictLog` answers every
+    /// uncommitted write as not applied, although the snapshot may include the ones it covers.
+    fn answer_writes_covered_by_snapshot(&mut self, committed: u64) {
+        let covered_end = self.engine.state.committed().next_index();
+        if covered_end <= committed {
+            // Rejected, or not newer than the local state: nothing is installed.
+            return;
+        }
+
+        let mut covered = self.client_resp_channels.split_off(&committed);
+        let mut above = covered.split_off(&covered_end);
+        self.client_resp_channels.append(&mut above);
+
+        for (log_index, tx) in covered {
+            tracing::warn!(log_index, "a snapshot covers a pending write: its outcome is unknown");
+            tx.send(Err(ClientWriteError::WriteOutcomeUnknown(WriteOutcomeUnknown { log_index })));
+        }
+    }
+
     /// Send a heartbeat message to every followers/learners.
     ///
     /// Currently heartbeat is a blank log
@@ -723,11 +819,18 @@ where
 
         let callback = LogFlushed::new(log_io_id, tx);
 
-        self.log_store.append(entries, callback).await?;
-        rx.await
-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
-        Ok(())
+        let is_leader = self.engine.leader.is_some();
+
+        let log_store = &mut self.log_store;
+        let io = async move {
+            log_store.append(entries, callback).await?;
+            rx.await
+                .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
+                .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
+            Ok(())
+        };
+        let leader_data = self.leader_data.as_mut().filter(|_| is_leader);
+        heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -764,7 +867,16 @@ where
             return Ok(());
         }
 
-        let entries = self.log_store.get_log_entries(since..end).await?;
+        // nanobpmn patch (#4711): reading a large entry back is as slow as writing it.
+        let is_leader = self.engine.leader.is_some();
+        let entries = heartbeat_during_io(
+            self.log_store.get_log_entries(since..end),
+            self.leader_data.as_mut().filter(|_| is_leader),
+            &self.replications,
+            &self.config,
+            &self.runtime_config,
+        )
+        .await?;
         tracing::debug!(
             entries = display(DisplaySlice::<_>(entries.as_slice())),
             "about to apply"
@@ -824,9 +936,13 @@ where
         &mut self,
         target: C::NodeId,
         progress_entry: ProgressEntry<C::NodeId>,
-    ) -> ReplicationHandle<C> {
-        // Safe unwrap(): target must be in membership
-        let target_node = self.engine.state.membership_state.effective().get_node(&target).unwrap();
+    ) -> Option<ReplicationHandle<C>> {
+        // nanobpmn patch (nano-bpm#4891): a target that left the membership needs no stream, and
+        // must not stop this task.
+        let Some(target_node) = self.engine.state.membership_state.effective().get_node(&target) else {
+            tracing::error!(target = display(&target), "do not replicate to a node that is not a member");
+            return None;
+        };
 
         let membership_log_id = self.engine.state.membership_state.effective().log_id();
         let network = self.network.new_client(target.clone(), target_node).await;
@@ -836,10 +952,11 @@ where
 
         let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
 
-        ReplicationCore::<C, N, LS>::spawn(
+        let handle = ReplicationCore::<C, N>::spawn(
             target.clone(),
             session_id,
             self.config.clone(),
+            self.runtime_config.clone(),
             self.engine.state.committed().cloned(),
             progress_entry.matching,
             network,
@@ -848,7 +965,8 @@ where
             self.sm_handle.new_snapshot_reader(),
             self.tx_notify.clone(),
             tracing::span!(parent: &self.span, Level::DEBUG, "replication", id=display(&self.id), target=display(&target)),
-        )
+        );
+        Some(handle)
     }
 
     /// Remove all replication.
@@ -892,11 +1010,21 @@ where
         while let Some(cmd) = self.engine.output.pop_command() {
             tracing::debug!("run command: {:?}", cmd);
 
+            let started = C::now();
             let res = self.run_command(cmd).await?;
+
+            // nanobpmn patch (#4711, #5049): this task handled no message while it awaited the
+            // command's I/O (an append, or the read of the entries to apply), so the last contact
+            // with the leader looks as old as the I/O took. The ticks queued meanwhile must not
+            // start an election before the leader's queued messages are handled.
+            if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
+                self.output_unblocked_at = Some(C::now());
+            }
 
             if let Some(cmd) = res {
                 tracing::debug!("early return: postpone command: {:?}", cmd);
                 self.engine.output.postpone_command(cmd);
+                self.output_blocked = true;
 
                 if tracing::enabled!(Level::DEBUG) {
                     for c in self.engine.output.iter_commands().take(8) {
@@ -906,6 +1034,11 @@ where
 
                 return Ok(());
             }
+        }
+
+        if self.output_blocked {
+            self.output_blocked = false;
+            self.output_unblocked_at = Some(C::now());
         }
 
         Ok(())
@@ -1170,7 +1303,9 @@ where
                 self.engine.handle_begin_receiving_snapshot(tx);
             }
             RaftMsg::InstallFullSnapshot { vote, snapshot, tx } => {
+                let committed = self.engine.state.committed().next_index();
                 self.engine.handle_install_full_snapshot(vote, snapshot, tx);
+                self.answer_writes_covered_by_snapshot(committed);
             }
             RaftMsg::CheckIsLeaderRequest { tx } => {
                 self.handle_check_is_leader_request(tx).await;
@@ -1205,7 +1340,13 @@ where
 
                 match cmd {
                     ExternalCommand::Elect => {
-                        if self.engine.state.membership_state.effective().is_voter(&self.id) {
+                        if self.engine.is_own_vote_pending() {
+                            // The election just started. Restarting it would discard the grant that is
+                            // already on its way, and API messages are processed before that grant: a
+                            // caller that triggers faster than a vote is saved would keep a sole voter
+                            // from ever leading.
+                            tracing::debug!("ExternalCommand: an election is already starting");
+                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
                             // TODO: reject if it is already a leader?
                             self.engine.elect();
                             tracing::debug!("ExternalCommand: triggered election");
@@ -1341,6 +1482,20 @@ where
                         }
                     }
 
+                    replication::Response::LogsMissing {
+                        target,
+                        request_id,
+                        session_id,
+                    } => {
+                        // A task of a stepped-down leader may still be running while this node, as a
+                        // follower, purges logs. The session check drops its report.
+                        if self.does_replication_session_match(&session_id, "ReplicationLogsMissing")
+                            && self.engine.leader.is_some()
+                        {
+                            self.engine.replication_handler().handle_missing_logs(target, request_id);
+                        }
+                    }
+
                     replication::Response::StorageError { error } => {
                         tracing::error!(
                             error = display(&error),
@@ -1462,6 +1617,12 @@ where
                 tracing::debug!("skip election, single voter already has an active election in progress");
                 return;
             }
+            // nanobpmn patch (nano-bpm#5040): `Engine::elect()` refuses this. Return here so that a
+            // node that is still copying does not log an election on every tick.
+            if self.engine.state.is_replaying_own_sole_vote(&self.id) {
+                tracing::debug!("the only voter by an old membership, do not elect");
+                return;
+            }
             tracing::debug!("this is the only voter, do election at once");
         } else {
             tracing::debug!("there are multiple voter, check election timeout");
@@ -1491,6 +1652,19 @@ where
             // Follower/Candidate timer: next election
             if utime > Some(now - election_timeout) {
                 tracing::debug!("election timeout has not yet passed",);
+                return;
+            }
+
+            // While the command queue is blocked, the vote requests of a new election would only be
+            // queued: every timeout would raise the term again, and unblocking would then send all
+            // of them at once and depose a healthy leader. The leader has not heard from this node
+            // meanwhile either, so once unblocked give it a full timeout to get through.
+            //
+            // The blocked state is a flag, not the time it was last seen: this task can be
+            // descheduled for longer than the timeout, and the first tick after that comes here
+            // before the queue is examined again.
+            if self.output_blocked || self.output_unblocked_at > Some(now - election_timeout) {
+                tracing::debug!("command queue is or was recently blocked, do not elect");
                 return;
             }
 
@@ -1698,7 +1872,12 @@ where
                 self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
             }
             Command::Replicate { req, target } => {
-                let node = self.replications.get(&target).expect("replication to target node exists");
+                let node = self.replications.get(&target);
+                if node.is_none() && self.engine.state.membership_state.effective().get_node(&target).is_none() {
+                    // See `spawn_replication_stream()`: only a node that is not a member has no stream.
+                    return Ok(None);
+                }
+                let node = node.expect("replication to target node exists");
 
                 match req {
                     Inflight::None => {
@@ -1719,8 +1898,9 @@ where
                 self.remove_all_replication().await;
 
                 for (target, matching) in targets.iter() {
-                    let handle = self.spawn_replication_stream(target.clone(), matching.clone()).await;
-                    self.replications.insert(target.clone(), handle);
+                    if let Some(handle) = self.spawn_replication_stream(target.clone(), matching.clone()).await {
+                        self.replications.insert(target.clone(), handle);
+                    }
                 }
             }
             Command::StateMachine { command } => {

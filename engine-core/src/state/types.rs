@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
 use crate::shared_map::{SharedMap, SharedQueue, SharedSet};
+use crate::state::ended_elements::EndedElements;
 
 /// A globally-unique identifier for instances, element instances and jobs.
 ///
@@ -308,10 +309,11 @@ pub mod join_map_serde {
         map: &BTreeMap<JoinKey, V>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let mut entries: Vec<_> = map.iter().collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut seq = serializer.serialize_seq(Some(entries.len()))?;
-        for (key, value) in entries {
+        // A `BTreeMap` iterates in key order already, so entries stream
+        // straight to the serializer without an intermediate collection
+        // (#4398): the encoded bytes are those of the former sorted copy.
+        let mut seq = serializer.serialize_seq(Some(map.len()))?;
+        for (key, value) in map {
             seq.serialize_element(&EntryRef {
                 scope: key.scope,
                 element_id: &key.element_id,
@@ -618,10 +620,10 @@ pub struct Job {
     /// and updated by `FailJob`. A failure that drops it to zero raises an
     /// incident and parks the job ([`JobState::Failed`]).
     pub retries: i32,
-    /// Activation priority (0..=100; default [`DEFAULT_JOB_PRIORITY`]), resolved
-    /// from the service task's `zeebe:priorityDefinition` at job creation. Higher
-    /// priority is activated first; equal priorities fall back to oldest-first
-    /// (key order). Immutable for the job's lifetime.
+    /// Activation priority (any `i32`, higher first), resolved
+    /// from the element's or the process's `zeebe:jobPriorityDefinition` at job
+    /// creation. Higher priority is activated first; equal priorities fall back
+    /// to oldest-first (key order). `UpdateJob` can change it.
     #[cfg_attr(feature = "serde", serde(default = "default_job_priority"))]
     pub priority: i32,
     /// The logical instant the job was created (the `now` carried on the creating
@@ -767,12 +769,14 @@ impl Job {
     }
 }
 
-/// Default job-activation priority when no `zeebe:priorityDefinition` is declared.
+/// The job-activation priority of a record that carries none: the default when
+/// it was written. It stays 50 so an old journal replays unchanged (#4663); a
+/// new job that declares no priority gets the engine's current default, 0 as in
+/// Camunda.
 pub const DEFAULT_JOB_PRIORITY: i32 = 50;
 
 /// serde default for [`Job::priority`] / [`crate::Event::JobCreated`] on records
 /// serialized before the field existed.
-#[cfg(feature = "serde")]
 pub fn default_job_priority() -> i32 {
     DEFAULT_JOB_PRIORITY
 }
@@ -799,7 +803,7 @@ pub fn default_true() -> bool {
 /// [`restore_instance_snapshot`]), never persisted, so widening the stored key
 /// is replay-safe.
 #[inline]
-pub(crate) fn activation_order(priority: i32, key: Key) -> (i64, Key) {
+pub fn activation_order(priority: i32, key: Key) -> (i64, Key) {
     (-i64::from(priority), key)
 }
 
@@ -1048,6 +1052,14 @@ pub struct ProcessInstance {
     /// drained (all its inner tokens consumed) and to terminate a scope when an
     /// error boundary interrupts it.
     pub scopes: BTreeMap<Key, Key>,
+    /// When each active element instance started, as its `ElementActivating`
+    /// recorded it (#4906): a read model seeded from a snapshot reports the
+    /// real `startDate`. An element whose record carries no instant is absent.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub element_started_at: BTreeMap<Key, u64>,
     /// Process variables (used by exclusive-gateway conditions). Shared via `Arc`
     /// so activating a job (which snapshots the instance's variables) is a cheap
     /// refcount bump rather than a deep clone of the (up to 50 KB) decoded value
@@ -1349,6 +1361,19 @@ pub struct MigratedIdentity<'a> {
 }
 
 impl ProcessInstance {
+    /// The ad-hoc container that lists `element_instance_key` as an active tool,
+    /// and the tool's inner instance: `(container, inner instance)`. Two lookups
+    /// up the scope chain, so its cost does not grow with the other containers.
+    pub(crate) fn adhoc_tool_container_of(&self, element_instance_key: Key) -> Option<(Key, Key)> {
+        let inner_key = *self.scopes.get(&element_instance_key)?;
+        let container_key = *self.scopes.get(&inner_key)?;
+        self.adhoc_instances
+            .get(&container_key)?
+            .active
+            .contains(&element_instance_key)
+            .then_some((container_key, inner_key))
+    }
+
     /// Records a migration from the instance's CURRENT identity to
     /// `(target_process_id, target_definition_key)` that re-homed the `rows`
     /// `(key, mapped element id)` and left the `kept` rows `(key, element id)`
@@ -1475,9 +1500,10 @@ impl ProcessInstance {
 }
 
 /// An instance's compensable subscriptions, in completion order (oldest
-/// first), plus a per-scope count index DERIVED from them.
+/// first), plus a per-scope index DERIVED from them.
 ///
-/// The index answers "does scope `S` hold any subscription?" in O(1). Every
+/// The index answers "does scope `S` hold any subscription?" and "which
+/// completed element instances recorded one in `S`?" without a scan. Every
 /// completing sub-process and multi-instance child asks that question, so a
 /// linear scan would make a large sequential multi-instance run quadratic on
 /// the serialized engine path (#901 review). The index cannot drift from the
@@ -1497,26 +1523,53 @@ impl ProcessInstance {
 )]
 pub struct CompensationSubscriptions {
     items: Vec<CompensationSubscription>,
-    by_scope: BTreeMap<Key, usize>,
+    /// Scope -> element instances that recorded a subscription in it -> how
+    /// many each recorded. Never holds an empty map or a zero.
+    by_scope: BTreeMap<Key, BTreeMap<Key, usize>>,
+    /// Ad-hoc container -> how many of its execution paths recorded their scope
+    /// subscription in it (#4798). Never holds a zero.
+    adhoc_paths: BTreeMap<Key, usize>,
 }
 
 impl CompensationSubscriptions {
     /// Appends a subscription (completion order is significant).
     pub fn push(&mut self, subscription: CompensationSubscription) {
-        *self.by_scope.entry(subscription.scope).or_default() += 1;
+        *self
+            .by_scope
+            .entry(subscription.scope)
+            .or_default()
+            .entry(subscription.element_instance_key)
+            .or_default() += 1;
+        if subscription.is_adhoc_path() {
+            *self.adhoc_paths.entry(subscription.scope).or_default() += 1;
+        }
         self.items.push(subscription);
     }
 
     /// Keeps only the subscriptions `keep` accepts, preserving order.
     pub fn retain(&mut self, mut keep: impl FnMut(&CompensationSubscription) -> bool) {
         let by_scope = &mut self.by_scope;
+        let adhoc_paths = &mut self.adhoc_paths;
         self.items.retain(|c| {
             let kept = keep(c);
             if !kept {
-                if let Some(n) = by_scope.get_mut(&c.scope) {
-                    *n -= 1;
-                    if *n == 0 {
+                if let Some(recorded) = by_scope.get_mut(&c.scope) {
+                    if let Some(n) = recorded.get_mut(&c.element_instance_key) {
+                        *n -= 1;
+                        if *n == 0 {
+                            recorded.remove(&c.element_instance_key);
+                        }
+                    }
+                    if recorded.is_empty() {
                         by_scope.remove(&c.scope);
+                    }
+                }
+                if c.is_adhoc_path() {
+                    if let Some(n) = adhoc_paths.get_mut(&c.scope) {
+                        *n -= 1;
+                        if *n == 0 {
+                            adhoc_paths.remove(&c.scope);
+                        }
                     }
                 }
             }
@@ -1528,11 +1581,41 @@ impl CompensationSubscriptions {
     pub fn clear(&mut self) {
         self.items.clear();
         self.by_scope.clear();
+        self.adhoc_paths.clear();
     }
 
-    /// Whether any subscription was recorded in `scope` (O(1)).
+    /// Whether any subscription was recorded in `scope` (no scan).
     pub fn has_scope(&self, scope: Key) -> bool {
         self.by_scope.contains_key(&scope)
+    }
+
+    /// Whether an execution path of the ad-hoc container recorded its scope
+    /// subscription in it (no scan). Unlike [`Self::has_scope`], not true for
+    /// what an event sub-process of the container recorded there.
+    pub fn has_adhoc_path(&self, container: Key) -> bool {
+        self.adhoc_paths.contains_key(&container)
+    }
+
+    /// Whether the element instance has a subscription recorded in `scope`.
+    pub fn has_element_instance(&self, scope: Key, element_instance_key: Key) -> bool {
+        self.by_scope
+            .get(&scope)
+            .is_some_and(|r| r.contains_key(&element_instance_key))
+    }
+
+    /// Extends `scopes` with every scope nested in them that already completed:
+    /// a completed element instance with a subscription in a scope may itself
+    /// be the scope of further subscriptions, although it has left the live
+    /// scope tree. Cost: the subscriptions reached, not the whole history.
+    pub fn close_scopes(&self, scopes: &mut std::collections::BTreeSet<Key>) {
+        let mut pending: Vec<Key> = scopes.iter().copied().collect();
+        while let Some(scope) = pending.pop() {
+            for nested in self.by_scope.get(&scope).into_iter().flat_map(|r| r.keys()) {
+                if self.by_scope.contains_key(nested) && scopes.insert(*nested) {
+                    pending.push(*nested);
+                }
+            }
+        }
     }
 }
 
@@ -1600,11 +1683,49 @@ mod compensation_subscriptions_tests {
     /// The derived index must agree with a brute-force scan of the list after
     /// every kind of mutation.
     fn assert_index_consistent(subs: &CompensationSubscriptions) {
-        let mut expected: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut expected: BTreeMap<Key, BTreeMap<Key, usize>> = BTreeMap::new();
         for c in subs.iter() {
-            *expected.entry(c.scope).or_default() += 1;
+            *expected
+                .entry(c.scope)
+                .or_default()
+                .entry(c.element_instance_key)
+                .or_default() += 1;
         }
         assert_eq!(subs.by_scope, expected);
+        let mut paths: BTreeMap<Key, usize> = BTreeMap::new();
+        for c in subs.iter().filter(|c| c.is_adhoc_path()) {
+            *paths.entry(c.scope).or_default() += 1;
+        }
+        assert_eq!(subs.adhoc_paths, paths);
+    }
+
+    /// Only an ad-hoc path's scope subscription counts as a recorded path, not
+    /// that of another completed scope in the same container.
+    #[test]
+    fn adhoc_path_index_ignores_other_scope_subscriptions() {
+        let scope_sub = |key, element_id: &str| CompensationSubscription {
+            element_id: element_id.to_string(),
+            handler: String::new(),
+            scope_subscription: true,
+            ..sub(key, 1)
+        };
+        let path = crate::adhoc_inner_instance_id("host");
+        let mut subs: CompensationSubscriptions = vec![scope_sub(10, "esp")].into();
+        assert_index_consistent(&subs);
+        assert!(subs.has_scope(1) && !subs.has_adhoc_path(1));
+        subs.push(scope_sub(11, &path));
+        subs.push(scope_sub(12, &path));
+        for (gone, left) in [(11, true), (12, false)] {
+            assert!(subs.has_adhoc_path(1));
+            subs.retain(|c| c.element_instance_key != gone);
+            assert_index_consistent(&subs);
+            assert_eq!(subs.has_adhoc_path(1), left);
+        }
+        assert!(subs.has_scope(1));
+        subs.push(scope_sub(13, &path));
+        subs.clear();
+        assert_index_consistent(&subs);
+        assert!(!subs.has_adhoc_path(1));
     }
 
     #[test]
@@ -1629,6 +1750,27 @@ mod compensation_subscriptions_tests {
         subs.clear();
         assert_index_consistent(&subs);
         assert!(subs.is_empty() && !subs.has_scope(2));
+    }
+
+    /// Two subscriptions of one element instance: removing one keeps the scope
+    /// reachable.
+    #[test]
+    fn close_scopes_reaches_every_completed_nested_scope() {
+        let mut subs: CompensationSubscriptions =
+            vec![sub(3, 2), sub(2, 1), sub(2, 1), sub(9, 8)].into();
+        let close = |subs: &CompensationSubscriptions| {
+            let mut scopes = std::collections::BTreeSet::from([1]);
+            subs.close_scopes(&mut scopes);
+            scopes.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(close(&subs), vec![1, 2]);
+        let mut first = true;
+        subs.retain(|c| c.scope != 1 || !std::mem::take(&mut first));
+        assert_index_consistent(&subs);
+        assert_eq!(close(&subs), vec![1, 2]);
+        subs.retain(|c| c.scope != 1);
+        assert_index_consistent(&subs);
+        assert_eq!(close(&subs), vec![1]);
     }
 
     #[test]
@@ -1688,6 +1830,17 @@ pub struct CompensationSubscription {
     /// unchanged through migration.
     #[cfg_attr(feature = "serde", serde(default))]
     pub multi_instance_body: Option<bool>,
+}
+
+impl CompensationSubscription {
+    /// Whether this is the scope subscription of an ad-hoc container's
+    /// execution path (#633), recorded in the container.
+    pub fn is_adhoc_path(&self) -> bool {
+        self.scope_subscription
+            && self
+                .element_id
+                .ends_with(crate::ADHOC_INNER_INSTANCE_ID_POSTFIX)
+    }
 }
 
 /// A compensation throw event's outstanding wait: the handler activities it
@@ -1828,6 +1981,57 @@ pub struct AdHocState {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub path_seeds: BTreeMap<Key, BTreeMap<String, Value>>,
+    /// The execution path of each LIVE tool, as `#innerInstance` -> the inner
+    /// instance that started the path (#633). Compensation subscriptions are
+    /// recorded in the latter. An entry moves to `path_ends` when its inner
+    /// instance ends, so earlier turns cost nothing here; empty unless the
+    /// container takes part in compensation.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub path_roots: BTreeMap<Key, Key>,
+    /// The path (`path_roots` value) of each inner instance that ended, in the
+    /// order they ended (#633). A path finished at its LAST entry, whether or
+    /// not its last tool is compensable: that is its compensation order.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub path_ends: Vec<Key>,
+    /// The container's completion is due: its `end` listeners or a tool
+    /// activated since hold it open. Recorded at `ElementCompleting` only for a
+    /// container that takes part in compensation (#633), as previous releases
+    /// do, since they read it from a snapshot. Any other container records it
+    /// at `AdHocCompletionDeferred` (#4779).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub completing: bool,
+    /// An interrupting event sub-process fired in the container (#4717): it
+    /// accepts no more tools until it closes, also after that handler ended.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub interrupted: bool,
+    /// The container's completion cancelled its remaining instances and waits
+    /// for its `end` listeners (#4853); `AdHocCompleted` then reports it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub cancelled: bool,
+    /// A nested container applied its output mappings and opened its `end`
+    /// listeners (#4862), and no tool was activated since: its hand-over to the
+    /// parent must not apply them again. Recorded here because a migration may
+    /// change the listeners the definition declares meanwhile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub outputs_applied: bool,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST
@@ -1970,6 +2174,13 @@ pub enum IoMappingRedrive {
     AdHocToolActivation {
         element_id: ElementId,
         variables: BTreeMap<String, Value>,
+        /// The execution path the tool continues (#633), see
+        /// [`crate::Event::AdHocToolActivated`]'s `path_root`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        path_root: Option<Key>,
     },
     /// A call-activity **input**-mapping failure: re-attempt spawning the child
     /// process for the already-activated call activity (its boundary events were
@@ -2072,6 +2283,13 @@ pub enum IoMappingRedrive {
     AdHocToolJobType {
         element_id: ElementId,
         variables: BTreeMap<String, Value>,
+        /// The execution path the tool continues (#633), see
+        /// [`crate::Event::AdHocToolActivated`]'s `path_root`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        path_root: Option<Key>,
     },
     /// A task-listener job's `type` / `retries` expression failed (#1398): the
     /// user task rests with its deferred transition and no listener job; the
@@ -3025,11 +3243,8 @@ pub struct CorrelationReceipt {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(
-        from = "std::collections::VecDeque<RoutedDelivery>",
-        into = "std::collections::VecDeque<RoutedDelivery>"
-    )
+    derive(serde::Deserialize),
+    serde(from = "std::collections::VecDeque<RoutedDelivery>")
 )]
 pub struct RoutedDeliveries {
     /// Entries in the order this partition APPLIED them (oldest first), keyed
@@ -3262,6 +3477,22 @@ impl From<std::collections::VecDeque<RoutedDelivery>> for RoutedDeliveries {
         }
         l.cap = ROUTED_DELIVERY_LEDGER_CAP;
         l
+    }
+}
+
+/// Streams the applied-order list straight from the ledger (#4398): no clone
+/// of the ledger and no intermediate `VecDeque`, so serializing (and hashing
+/// the engine digest) costs no memory proportional to the pinned backlog. The
+/// bytes equal those of the former `into = VecDeque` form.
+#[cfg(feature = "serde")]
+impl serde::Serialize for RoutedDeliveries {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.order.len()))?;
+        for entry in self.order.values() {
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
     }
 }
 
@@ -3925,6 +4156,13 @@ pub struct State {
     /// [`State::rebuild_scope_teardown_announced`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub scope_teardown_announced: SharedMap<(Key, Key), u32>,
+    /// The distinct scopes under a pending [`FanoutContinuation::ScopeTeardown`]
+    /// (#4799) and how many entries (the teardown's own and its announcement
+    /// stages) name each. A teardown records a stage per chunk, so the "is
+    /// this halted?" checks read this instead of every pending entry.
+    /// Maintained and rebuilt with [`State::scope_teardown_announced`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub scope_teardown_targets: SharedMap<ScopeTeardownTarget, u32>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -4206,6 +4444,36 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub signal_output_staging_latched: bool,
+    /// Whether a replicated envelope has EVER enabled
+    /// `adhoc-container-outputs-v1` on this partition (#4222): from then on
+    /// a completing ad-hoc sub-process applies its own `zeebe:output`
+    /// mappings whatever a later entry's envelope says. One-way and
+    /// snapshotted; set only by applying
+    /// [`crate::Event::AdhocContainerOutputsActivated`], so journal replay
+    /// restores it too. Once set, a snapshot is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 17, which a pre-#4222 reader
+    /// refuses (falling back to replay, which rejects the latch record), and
+    /// the host requires the capability of every peer. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub adhoc_container_outputs_latched: bool,
+    /// The capabilities a replicated envelope has EVER activated on this
+    /// partition through the generic one-way activation latch (#4237), by
+    /// stable capability name. From then on the host applies every entry
+    /// under each of them whatever a later entry's envelope says. One-way
+    /// and snapshotted; grown only by applying
+    /// [`crate::Event::CapabilitiesActivated`], so journal replay restores it
+    /// too. Once non-empty, a snapshot is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 18, which a pre-#4237 reader
+    /// refuses (falling back to replay, which rejects the latch record), and
+    /// the host requires every named capability of every peer. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "SharedSet::is_empty")
+    )]
+    pub activated_capabilities: SharedSet<String>,
     /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot
@@ -4451,6 +4719,14 @@ pub struct State {
     /// `serde(default)`: older snapshots load empty.
     #[cfg_attr(feature = "serde", serde(default))]
     pub recently_terminated: SharedQueue<Key>,
+    /// Element instances that ended but are not projected into the read model
+    /// yet (#4957), so a replica that installs this state as a snapshot can
+    /// report them. Not part of the state's identity: see [`EndedElements`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "EndedElements::is_empty")
+    )]
+    pub ended_elements: EndedElements,
     /// Total terminal transitions ever applied (`ProcessInstanceCompleted` /
     /// `ProcessInstanceTerminated`) — a **replicated** monotonic epoch
     /// (#1574 review). The [`recently_terminated`](Self::recently_terminated)
@@ -5454,19 +5730,44 @@ impl State {
         out
     }
 
-    /// Derives [`State::scope_teardown_announced`] from
+    /// Derives [`State::scope_teardown_announced`]
+    /// and [`State::scope_teardown_targets`] from
     /// [`State::pending_fanouts`] (the single source of truth).
-    pub fn derive_scope_teardown_announced(&self) -> SharedMap<(Key, Key), u32> {
-        let mut out = SharedMap::new();
+    pub fn derive_scope_teardown_indexes(
+        &self,
+    ) -> (
+        SharedMap<(Key, Key), u32>,
+        SharedMap<ScopeTeardownTarget, u32>,
+    ) {
+        let mut announced = SharedMap::new();
+        let mut targets = SharedMap::new();
         for continuation in self.pending_fanouts.values() {
-            index_scope_teardown(&mut out, continuation, true);
+            index_scope_teardown(&mut announced, &mut targets, continuation, true);
         }
-        out
+        (announced, targets)
     }
 
-    /// Re-derives the serde-skipped [`State::scope_teardown_announced`].
+    /// The distinct scope teardowns pending in `instance_key` (#4799).
+    pub fn scope_teardowns_in(
+        &self,
+        instance_key: Key,
+    ) -> impl Iterator<Item = &ScopeTeardownTarget> {
+        let from = ScopeTeardownTarget {
+            instance_key,
+            scope_element_instance_key: 0,
+            subscription_key: 0,
+            signal_key: 0,
+        };
+        self.scope_teardown_targets
+            .range(from..)
+            .map(|(target, _)| target)
+            .take_while(move |target| target.instance_key == instance_key)
+    }
+
+    /// Re-derives the serde-skipped scope-teardown indexes.
     pub fn rebuild_scope_teardown_announced(&mut self) {
-        self.scope_teardown_announced = self.derive_scope_teardown_announced();
+        (self.scope_teardown_announced, self.scope_teardown_targets) =
+            self.derive_scope_teardown_indexes();
     }
 
     /// Whether a pending scope teardown has announced the
@@ -5484,9 +5785,12 @@ impl State {
     #[cfg(test)]
     pub(crate) fn assert_scope_teardown_announced_consistent(&self) {
         assert_eq!(
-            self.scope_teardown_announced,
-            self.derive_scope_teardown_announced(),
-            "scope-teardown announcement index (#3699) drifted from pending_fanouts"
+            (
+                self.scope_teardown_announced.clone(),
+                self.scope_teardown_targets.clone()
+            ),
+            self.derive_scope_teardown_indexes(),
+            "scope-teardown indexes (#3699, #4799) drifted from pending_fanouts"
         );
     }
 
@@ -7255,33 +7559,58 @@ pub(crate) fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+/// The scope one pending [`FanoutContinuation::ScopeTeardown`] tears down
+/// (#4799). Ordered by instance first, for [`State::scope_teardowns_in`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ScopeTeardownTarget {
+    pub instance_key: Key,
+    pub scope_element_instance_key: Key,
+    pub subscription_key: Key,
+    pub signal_key: Key,
+}
+
 /// Adds (`add`) or removes one count per `announced` entry of a
-/// [`FanoutContinuation::ScopeTeardown`] in the announcement index (#3699);
-/// other continuations are ignored. The count step is the pure
+/// [`FanoutContinuation::ScopeTeardown`] in the announcement index (#3699),
+/// and one for the scope it tears down in the target index (#4799); other
+/// continuations are ignored. The count step is the pure
 /// [`crate::state::announce_count::next_count`] kernel.
 pub(crate) fn index_scope_teardown(
     index: &mut SharedMap<(Key, Key), u32>,
+    targets: &mut SharedMap<ScopeTeardownTarget, u32>,
     continuation: &FanoutContinuation,
     add: bool,
 ) {
     let FanoutContinuation::ScopeTeardown {
         instance_key,
+        scope_element_instance_key,
+        subscription_key,
+        signal_key,
         announced,
         ..
     } = continuation
     else {
         return;
     };
+    let target = ScopeTeardownTarget {
+        instance_key: *instance_key,
+        scope_element_instance_key: *scope_element_instance_key,
+        subscription_key: *subscription_key,
+        signal_key: *signal_key,
+    };
+    step_count(targets, target, add);
     for eik in announced {
-        let key = (*instance_key, *eik);
-        let current = index.get(&key).copied().unwrap_or(0);
-        match crate::state::announce_count::next_count(current, add) {
-            Some(n) => {
-                index.insert(key, n);
-            }
-            None => {
-                index.remove(&key);
-            }
+        step_count(index, (*instance_key, *eik), add);
+    }
+}
+
+fn step_count<K: Ord + Clone>(index: &mut SharedMap<K, u32>, key: K, add: bool) {
+    let current = index.get(&key).copied().unwrap_or(0);
+    match crate::state::announce_count::next_count(current, add) {
+        Some(n) => {
+            index.insert(key, n);
+        }
+        None => {
+            index.remove(&key);
         }
     }
 }
@@ -7310,4 +7639,204 @@ pub enum StagedToken {
     MapStart,
     /// Ends the innermost open list or context.
     End,
+}
+
+/// #4398: the join-map and routed-delivery serializers stream their entries
+/// (no in-memory copy of the collection), with bytes identical to the former
+/// collect-then-serialize forms. Peak heap during serialization is measured by
+/// a per-thread counting allocator and reported (`--nocapture`).
+#[cfg(all(test, feature = "serde"))]
+mod streaming_serializer_tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, VecDeque};
+
+    use super::*;
+
+    struct PerThreadPeak;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn grow(n: usize) {
+        let _ = LIVE.try_with(|l| {
+            let v = l.get().saturating_add(n);
+            l.set(v);
+            let _ = PEAK.try_with(|p| p.set(p.get().max(v)));
+        });
+    }
+
+    fn shrink(n: usize) {
+        let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(n)));
+    }
+
+    // SAFETY: delegates every call to `System` unchanged; only counts bytes.
+    unsafe impl GlobalAlloc for PerThreadPeak {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grow(layout.size());
+            // SAFETY: same contract as the caller's.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            shrink(layout.size());
+            // SAFETY: same contract as the caller's.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            shrink(layout.size());
+            grow(new_size);
+            // SAFETY: same contract as the caller's.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: PerThreadPeak = PerThreadPeak;
+
+    /// Peak heap growth (bytes above the starting live size) while `f` runs
+    /// on this thread.
+    fn peak_during(f: impl FnOnce()) -> usize {
+        let base = LIVE.with(Cell::get);
+        PEAK.with(|p| p.set(base));
+        f();
+        PEAK.with(Cell::get).saturating_sub(base)
+    }
+
+    const N: u64 = 50_000;
+    /// Streaming must not allocate per entry; a fixed small allowance.
+    const STREAM_BUDGET: usize = 4 * 1024;
+
+    #[derive(serde::Serialize)]
+    struct Joins {
+        #[serde(with = "join_map_serde")]
+        map: BTreeMap<JoinKey, u32>,
+    }
+
+    /// The pre-#4398 serializer: collect, sort, then serialize.
+    #[derive(serde::Serialize)]
+    struct LegacyEntry<'a> {
+        scope: u64,
+        element_id: &'a str,
+        value: &'a u32,
+    }
+
+    fn legacy_join_json(map: &BTreeMap<JoinKey, u32>) -> Vec<u8> {
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(k, v)| LegacyEntry {
+                scope: k.scope,
+                element_id: &k.element_id,
+                value: v,
+            })
+            .collect();
+        #[derive(serde::Serialize)]
+        struct LegacyJoins<'a> {
+            map: Vec<LegacyEntry<'a>>,
+        }
+        serde_json::to_vec(&LegacyJoins { map: entries }).unwrap_or_default()
+    }
+
+    fn joins(n: u64) -> Joins {
+        let mut map = BTreeMap::new();
+        for i in 0..n {
+            map.insert(
+                JoinKey::new(n - i, format!("join_{}", i % 7)),
+                (i % 3) as u32,
+            );
+        }
+        Joins { map }
+    }
+
+    fn pinned_ledger(n: u64) -> RoutedDeliveries {
+        let mut l = RoutedDeliveries::default();
+        for k in 0..n {
+            l.record(RoutedDelivery {
+                delivery_key: n - k,
+                subscription_key: Some(k),
+                close_tombstone: k % 5 == 0,
+                receipt: Some(CorrelationReceipt {
+                    accepted: true,
+                    consumed: true,
+                    deferred: false,
+                    message_key: k,
+                    instance_key: k,
+                    target_partition: 0,
+                    element_id: None,
+                }),
+                settled: false,
+                awaiting_ack: k % 2 == 0,
+            });
+        }
+        l
+    }
+
+    #[test]
+    fn join_map_bytes_match_the_collecting_form() {
+        let j = joins(500);
+        let streamed = serde_json::to_vec(&j).unwrap();
+        assert!(
+            streamed == legacy_join_json(&j.map),
+            "join-map bytes drifted"
+        );
+    }
+
+    #[test]
+    fn routed_ledger_bytes_match_the_collecting_form() {
+        let l = pinned_ledger(500);
+        let streamed = serde_json::to_vec(&l).unwrap();
+        let legacy: VecDeque<RoutedDelivery> = l.clone().into();
+        assert!(
+            streamed == serde_json::to_vec(&legacy).unwrap(),
+            "routed-ledger bytes drifted"
+        );
+        let back: RoutedDeliveries = serde_json::from_slice(&streamed).unwrap();
+        assert_eq!(back, l);
+    }
+
+    #[test]
+    fn large_open_join_set_serializes_in_constant_memory() {
+        let j = joins(N);
+        let streamed = peak_during(|| {
+            serde_json::to_writer(std::io::sink(), &j).unwrap();
+        });
+        let collecting = peak_during(|| {
+            let mut entries: Vec<_> = j.map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            std::hint::black_box(&entries);
+        });
+        eprintln!(
+            "#4398 join map, {N} open joins: streaming peak {streamed} B, \
+             collecting peak {collecting} B"
+        );
+        assert!(streamed <= STREAM_BUDGET, "streaming peak {streamed} B");
+        assert!(
+            collecting > (N as usize) * 8,
+            "collecting peak {collecting} B"
+        );
+    }
+
+    #[test]
+    fn large_pinned_delivery_backlog_serializes_in_constant_memory() {
+        let l = pinned_ledger(N);
+        let streamed = peak_during(|| {
+            serde_json::to_writer(std::io::sink(), &l).unwrap();
+        });
+        let collecting = peak_during(|| {
+            let v: VecDeque<RoutedDelivery> = l.clone().into();
+            std::hint::black_box(&v);
+        });
+        eprintln!(
+            "#4398 routed ledger, {N} pinned deliveries: streaming peak {streamed} B, \
+             collecting peak {collecting} B"
+        );
+        assert!(streamed <= STREAM_BUDGET, "streaming peak {streamed} B");
+        assert!(
+            collecting > (N as usize) * 8,
+            "collecting peak {collecting} B"
+        );
+    }
 }

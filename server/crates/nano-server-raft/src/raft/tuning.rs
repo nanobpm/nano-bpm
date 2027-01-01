@@ -316,9 +316,6 @@ pub const DEFAULT_KEEP_LOGS: u64 = 1000;
 /// the vendored P3 patch shipped with (ADR 0019, soak 4).
 pub const DEFAULT_LAGGING_RETAIN: u64 = 400_000;
 
-/// openraft's default `purge_batch_size`, the floor of the derived batch.
-pub const DEFAULT_PURGE_BATCH: u64 = 256;
-
 /// The lagging-retention window in entries (`NANOBPMN_RAFT_LAGGING_RETAIN`,
 /// default [`DEFAULT_LAGGING_RETAIN`], `0` disables it). The one reader of the
 /// variable: the openraft log-retention config and the recovery throttle's
@@ -353,17 +350,19 @@ pub struct LogRetention {
 /// default is roughly 200–800 MiB per replica, not per node). In-memory
 /// partitions keep only `keep_logs`.
 ///
-/// The purge batch is sized to the window (`window / 16`, floored at openraft's
-/// default 256) so a large window is purged in a few large deletes rather than
-/// many small ones. `purge_batch` (`NANOBPMN_RAFT_PURGE_BATCH`) overrides it,
-/// floored at 1. Pure and total.
+/// The purge batch is sized to the window (`window / 16`, at least 1) so a large
+/// window is purged in a few large deletes rather than many small ones. openraft
+/// purges nothing until a whole batch is eligible, so a log holds up to one batch
+/// more than its window: a fixed floor would override a small window.
+/// `purge_batch` (`NANOBPMN_RAFT_PURGE_BATCH`) overrides it, at least 1. Pure and
+/// total.
 pub fn log_retention(
     keep_logs: u64,
     lagging_retain: u64,
     purge_batch: Option<u64>,
 ) -> LogRetention {
     let window = keep_logs.saturating_add(lagging_retain);
-    let derived = (window / 16).max(DEFAULT_PURGE_BATCH);
+    let derived = window / 16;
     LogRetention {
         max_in_snapshot_log_to_keep: window,
         purge_batch_size: purge_batch.unwrap_or(derived).max(1),
@@ -421,6 +420,10 @@ pub(super) fn raft_config(retention: LogRetention) -> Config {
         heartbeat_interval: raft_env_u64("NANOBPMN_RAFT_HEARTBEAT_MS", 250),
         election_timeout_min: raft_env_u64("NANOBPMN_RAFT_ELECTION_MIN_MS", 500),
         election_timeout_max: raft_env_u64("NANOBPMN_RAFT_ELECTION_MAX_MS", 1000),
+        // A member asks whether it would win before it raises its term, so one
+        // that missed heartbeats behind its own slow I/O does not depose a
+        // healthy leader (#4711, #4156). 0.9 needed a vendored patch for this.
+        enable_pre_vote: Some(true),
         // openraft never snapshots on its own: the app-side cadence driver
         // (`snapshot_cadence`) triggers a snapshot every N applied entries
         // (`snapshot_logs_for_partition`), scaled by the recovery multiplier
@@ -489,6 +492,23 @@ pub(super) fn raft_config(retention: LogRetention) -> Config {
         ),
         ..Default::default()
     }
+}
+
+/// The AppendEntries requests (heartbeats and log entries) of this process that
+/// were not answered by their deadline, in the Prometheus text format. Counted
+/// where they are sent, so unlike the log lines none can be missing. The
+/// kind `heartbeat` is every request without entries: openraft 0.10 does not
+/// say whether one is a heartbeat, a leadership check or a replication probe.
+pub fn append_timeouts_prometheus_text() -> String {
+    let (heartbeats, entries) = super::append_timeouts::counts();
+    format!(
+        "# HELP nanobpm_raft_append_timeouts_total AppendEntries requests sent by this node \
+         that were not answered by their deadline, by kind. The kind heartbeat is every request \
+         without entries, including leadership checks for linearizable reads.\n\
+         # TYPE nanobpm_raft_append_timeouts_total counter\n\
+         nanobpm_raft_append_timeouts_total{{kind=\"heartbeat\"}} {heartbeats}\n\
+         nanobpm_raft_append_timeouts_total{{kind=\"entries\"}} {entries}\n"
+    )
 }
 
 /// Per-partition live-log byte ceiling that drives a byte-based snapshot: when a
@@ -560,7 +580,7 @@ pub(super) fn refuse_unreplicable_retained_log(
 /// `approx_bytes`): `approx_bytes` ignores some variants' payloads (deploys
 /// carry whole models) and undercounts JSON escaping, so an estimate-based
 /// guard would admit commands that make undecodable AppendEntries.
-pub(super) fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
+pub(super) fn admit_submission(mut s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
     // #4020: a client command that outlived its queue deadline is never
     // proposed; it gets the retryable overload rejection instead of a late
     // success the client has already given up on.
@@ -568,7 +588,11 @@ pub(super) fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submiss
         s.reject(ProposeError::Overloaded);
         return 0;
     }
-    let bytes = submission_bytes(s.item());
+    let Some(bytes) = s.bytes() else {
+        // Its waiter withdrew it at the deadline (#4043).
+        s.reject(ProposeError::Overloaded);
+        return 0;
+    };
     if bytes > limit {
         s.reject(ProposeError::Other(format!(
             "command of ~{bytes} bytes exceeds the replicated command limit of {limit} bytes \
@@ -623,7 +647,7 @@ pub fn replicated_command_limit_bytes() -> u64 {
 
 #[cfg(test)]
 mod log_retention_tests {
-    use super::{DEFAULT_KEEP_LOGS, DEFAULT_PURGE_BATCH, LogRetention, log_retention};
+    use super::{DEFAULT_KEEP_LOGS, LogRetention, log_retention};
 
     /// openraft 0.10's purge point for a snapshot at `snapshot_last_index`: the
     /// first index it may NOT purge (`calc_purge_upto`:
@@ -666,9 +690,15 @@ mod log_retention_tests {
             log_retention(DEFAULT_KEEP_LOGS, 0, None),
             LogRetention {
                 max_in_snapshot_log_to_keep: DEFAULT_KEEP_LOGS,
-                purge_batch_size: DEFAULT_PURGE_BATCH,
+                purge_batch_size: DEFAULT_KEEP_LOGS / 16,
             }
         );
+        // openraft purges nothing until a whole batch is eligible, so the batch
+        // is what a log may hold beyond the window the operator asked for.
+        for window in [0, 1, 20, 255, 4_096] {
+            let batch = log_retention(window, 0, None).purge_batch_size;
+            assert!(batch <= (window / 16).max(1), "window {window}: {batch}");
+        }
         assert_eq!(
             log_retention(1_000, 400_000, None).purge_batch_size,
             401_000 / 16

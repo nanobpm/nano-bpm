@@ -28,10 +28,15 @@
 //! fallback: the matching rows, at most [`FALLBACK_MAX_ROWS`], are sorted and
 //! paged in memory with the shared `nano-search` pipeline.
 
-use nanobpmn_read_model::query::resources::jobs::{JOBS, JOBS_COLD, job_on, jobs_on, state_code};
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+use nanobpmn_read_model::query::resources::jobs::{
+    CreatedJobAgg, CreatedJobGrouping, END_TIME_ABSENT, JOBS, JOBS_COLD, created_job_aggregates,
+    end_time_value, job_on, jobs_on, state_code,
+};
 use nanobpmn_read_model::query::{
-    Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
-    RowBudget, Sort, Value, count_matching_capped, merge_key_pages, select_page_batched, validate,
+    Allowance, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError,
+    ReadOptions, RowBudget, Sort, Value, count_matching_capped_within, merge_key_pages,
+    select_page_batched, validate,
 };
 
 #[allow(
@@ -58,6 +63,13 @@ const JOB_SEARCH_CONCURRENCY: usize = 4;
 /// (#4111).
 pub(crate) const JOB_TOTAL_COUNT_CAP: u64 = 10_000;
 
+/// Blocking workers job reads (searches and bulk reads) may occupy at once.
+static JOB_READ_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(JOB_SEARCH_CONCURRENCY);
+
+/// Jobs one page of [`ServerImpl::for_each_matching_job`] holds in memory.
+pub(crate) const JOB_BULK_PAGE_ROWS: usize = 5_000;
+
 /// Matches the fallback (a sort no index orders) sorts in memory.
 pub(crate) const FALLBACK_MAX_ROWS: usize = 50_000;
 
@@ -72,6 +84,8 @@ const INDEXED_SORTS: &[&str] = &[
     "elementId",
     "processDefinitionId",
     "creationTime",
+    // NOT NULL in SQL, an absent end below every present one (#4577).
+    "endTime",
 ];
 
 /// The pushed-down form of a job filter.
@@ -208,6 +222,31 @@ fn state_values(name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// `pushdown` restricted to the jobs of the process ids `visible` admits
+/// (#2704), as an exact `IN` predicate, so the restriction runs inside the
+/// query and the total counts only visible jobs. `None` when no process is
+/// visible (no job can match).
+pub(crate) fn visible_pushdown(
+    mut pushdown: JobPushdown,
+    visible: &ReadScope,
+) -> Option<JobPushdown> {
+    let ReadScope::Only(ids) = visible else {
+        return Some(pushdown);
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    pushdown.predicates.push(Predicate::new(
+        "processDefinitionId",
+        Op::In,
+        ids.iter().map(|id| Value::Text(id.clone())).collect(),
+    ));
+    // Re-cap after the scope's ids: a dropped predicate (possibly this one)
+    // only widens SQL's candidates; the residual matcher checks visibility.
+    cap_bind_params(&mut pushdown, MAX_FILTER_PARAMS);
+    Some(pushdown)
+}
+
 /// The query-layer form of `f`, or `None` when no job can match it.
 pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
     let mut out = JobPushdown {
@@ -321,14 +360,27 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
         ));
     }
     // `creationTime` is stored NOT NULL, `0` meaning absent.
-    push_time(&mut out, "creationTime", f.creation_time.as_ref(), true);
     push_time(
-        &mut out,
+        &mut out.predicates,
+        "creationTime",
+        f.creation_time.as_ref(),
+        Absent::Zero,
+    );
+    push_time(
+        &mut out.predicates,
         "lastUpdateTime",
         f.last_update_time.as_ref(),
-        false,
+        Absent::Null,
     );
-    push_time(&mut out, "endTime", f.end_time.as_ref(), false);
+    push_time(
+        &mut out.predicates,
+        "endTime",
+        f.end_time.as_ref(),
+        Absent::Sentinel(END_TIME_ABSENT),
+    );
+    if !push_priority(&mut out, f.priority.as_ref()) {
+        return None;
+    }
     match &f.deadline {
         None => {}
         // An explicit `null` selects the jobs with no deadline.
@@ -336,7 +388,9 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
             out.predicates
                 .push(Predicate::new("deadline", Op::IsNull, Vec::new()))
         }
-        Some(types::Nullable::Present(d)) => push_time(&mut out, "deadline", Some(d), false),
+        Some(types::Nullable::Present(d)) => {
+            push_time(&mut out.predicates, "deadline", Some(d), Absent::Null)
+        }
     }
     cap_bind_params(&mut out, MAX_FILTER_PARAMS);
     Some(out)
@@ -397,6 +451,61 @@ fn push_opt_text(
     true
 }
 
+/// Whether `job` passes the `priority` filter. Any such filter, even an empty
+/// one or `$exists: false`, excludes a job stored without a priority
+/// (`spec/jobs.yaml`). [`push_priority`] is the same rule in SQL.
+pub(crate) fn match_priority(
+    filter: &Option<models::IntegerFilterProperty>,
+    priority: Option<i32>,
+) -> bool {
+    filter.is_none()
+        || (priority.is_some() && query::match_integer(filter, priority.map(i64::from)))
+}
+
+/// Pushes the `priority` filter exactly as [`match_priority`] decides it.
+/// Returns `false` when no row can match (`$exists: false`, an empty `$in`).
+fn push_priority(out: &mut JobPushdown, prop: Option<&models::IntegerFilterProperty>) -> bool {
+    let field = "priority";
+    let int = |v: i32| Value::Int(i64::from(v));
+    let a = match prop {
+        None => return true,
+        Some(models::IntegerFilterProperty::I32(v)) => {
+            out.predicates
+                .push(Predicate::new(field, Op::Eq, vec![int(*v)]));
+            return true;
+        }
+        Some(models::IntegerFilterProperty::AdvancedIntegerFilter(a)) => a,
+    };
+    if a.dollar_exists == Some(false) {
+        return false;
+    }
+    out.predicates
+        .push(Predicate::new(field, Op::IsNotNull, Vec::new()));
+    for (op, v) in [
+        (Op::Eq, a.dollar_eq),
+        (Op::Neq, a.dollar_neq),
+        (Op::Gt, a.dollar_gt),
+        (Op::Gte, a.dollar_gte),
+        (Op::Lt, a.dollar_lt),
+        (Op::Lte, a.dollar_lte),
+    ] {
+        if let Some(v) = v {
+            out.predicates.push(Predicate::new(field, op, vec![int(v)]));
+        }
+    }
+    if let Some(v) = &a.dollar_in {
+        if v.is_empty() {
+            return false;
+        }
+        out.predicates.push(Predicate::new(
+            field,
+            Op::In,
+            v.iter().copied().map(int).collect(),
+        ));
+    }
+    true
+}
+
 /// The literal prefix of a `$like` pattern (`*` any run, `?` one
 /// character, `\` escapes the next one, as `nano-search` matches it): every
 /// matching value starts with it. A trailing lone `\` ends the prefix (the
@@ -453,16 +562,31 @@ fn push_like_prefix(out: &mut JobPushdown, field: &str, like: Option<&str>) {
         .push(Predicate::new(field, Op::Gte, vec![Value::Text(prefix)]));
 }
 
+/// How a time field's column reads an absent value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Absent {
+    /// NULL: a value operator already fails it.
+    Null,
+    /// `0` (NOT NULL, the matcher's `creationTime`): present is `> 0`.
+    Zero,
+    /// A negative sentinel below every (clamped, non-negative) present
+    /// value (`endTime`, #4577): present is `>= 0`.
+    Sentinel(i64),
+    /// The field is never absent (NOT NULL, always written): every row is
+    /// present, so `$exists: true` adds no term.
+    Never,
+}
+
 /// Pushes a date-time filter on `field` exactly as `match_date_time_ms`
 /// decides it (epoch milliseconds; a value operator never matches an absent
-/// value). `zero_absent`: the column is NOT NULL and `0` means absent (the
-/// matcher's `creationTime`), so every value operator also requires `> 0`
-/// and `$exists` reads `= 0` / `> 0`; otherwise absent is NULL.
-fn push_time(
-    out: &mut JobPushdown,
+/// value). A column that reads absent as a value ([`Absent::Zero`],
+/// [`Absent::Sentinel`]) has every value operator also require presence,
+/// and `$exists` reads `= absent` / presence; otherwise absent is NULL.
+pub(crate) fn push_time(
+    out: &mut Vec<Predicate>,
     field: &str,
     prop: Option<&models::DateTimeFilterProperty>,
-    zero_absent: bool,
+    absent: Absent,
 ) {
     let ms = |d: &chrono::DateTime<chrono::Utc>| Value::Int(d.timestamp_millis());
     let mut preds: Vec<Predicate> = Vec::new();
@@ -495,26 +619,31 @@ fn push_time(
             }
         }
     }
-    let present = |out: &mut Vec<Predicate>| {
-        if zero_absent {
-            out.push(Predicate::new(field, Op::Gt, vec![Value::Int(0)]));
-        } else {
-            out.push(Predicate::new(field, Op::IsNotNull, Vec::new()));
-        }
+    let present = |out: &mut Vec<Predicate>| match absent {
+        Absent::Zero => out.push(Predicate::new(field, Op::Gt, vec![Value::Int(0)])),
+        Absent::Sentinel(_) => out.push(Predicate::new(field, Op::Gte, vec![Value::Int(0)])),
+        Absent::Null => out.push(Predicate::new(field, Op::IsNotNull, Vec::new())),
+        Absent::Never => {}
     };
-    match exists {
-        Some(true) => present(&mut preds),
-        Some(false) if zero_absent => {
+    match (exists, absent) {
+        (Some(true), _) => present(&mut preds),
+        (Some(false), Absent::Zero) => {
             preds.push(Predicate::new(field, Op::Eq, vec![Value::Int(0)]))
         }
-        Some(false) => preds.push(Predicate::new(field, Op::IsNull, Vec::new())),
-        None => {}
+        (Some(false), Absent::Sentinel(v)) => {
+            preds.push(Predicate::new(field, Op::Eq, vec![Value::Int(v)]))
+        }
+        (Some(false), Absent::Null) => preds.push(Predicate::new(field, Op::IsNull, Vec::new())),
+        // An empty `IN` matches no row.
+        (Some(false), Absent::Never) => preds.push(Predicate::new(field, Op::In, Vec::new())),
+        (None, _) => {}
     }
-    // A NULL already fails every value operator; a stored `0` does not.
-    if valued && zero_absent {
+    // A NULL already fails every value operator; a stored absent value
+    // does not.
+    if valued && absent != Absent::Null {
         present(&mut preds);
     }
-    out.predicates.extend(preds);
+    out.extend(preds);
 }
 
 /// Filter values one job search binds as SQL parameters, leaving ample room
@@ -576,9 +705,34 @@ struct CursorAt<'a> {
     matches: &'a dyn Fn(&readstore::JobRow) -> bool,
 }
 
+/// The `JOBS` position a cursor pins under `sort` (#4718), if any.
+fn pinned_cursor(
+    page: Option<&models::SearchQueryPageRequest>,
+    key: u64,
+    sort: &[query::SortKey],
+) -> Option<Cursor> {
+    let pinned = query::pinned_position::<u64, _>(page, sort, job_sort_field)?;
+    let sort_values = pinned
+        .iter()
+        .zip(sort)
+        .map(|(v, k)| match (k.field.as_str(), v) {
+            // The layer stores an absent end as a sentinel, not NULL.
+            ("endTime", query::SortVal::Null) => Some(Value::Int(end_time_value(None))),
+            ("endTime", query::SortVal::Num(ms)) => {
+                Some(Value::Int(end_time_value(u64::try_from(*ms).ok())))
+            }
+            (_, v) => query::value_of_sort_val(v),
+        })
+        .collect::<Option<Vec<Value>>>()?;
+    Some(Cursor {
+        sort_values,
+        key: key as i64,
+    })
+}
+
 /// Why a job search read produced no page.
 #[derive(Debug)]
-enum JobsReadError {
+pub(crate) enum JobsReadError {
     /// The cursor job is gone or no longer matches the search.
     BadCursor,
     /// The search read more candidate rows than the per-request budget,
@@ -607,22 +761,33 @@ impl JobsReadError {
 struct SharedBudget {
     limit: usize,
     scanned: usize,
+    /// What is left where a shard reads several files (ADR 0075, Q4).
+    split: Allowance,
 }
 
 impl SharedBudget {
     fn new(limit: usize) -> Self {
-        Self { limit, scanned: 0 }
+        Self {
+            limit,
+            scanned: 0,
+            split: Allowance::for_rows(limit),
+        }
     }
 
-    /// The budget the next shard may spend.
-    fn next_shard(&self) -> RowBudget {
-        RowBudget(self.limit.saturating_sub(self.scanned))
+    /// What the next shard may spend.
+    fn next_shard(&self) -> ReadOptions {
+        ReadOptions {
+            budget: RowBudget(self.limit.saturating_sub(self.scanned)),
+            explain: false,
+            split: Some(self.split),
+        }
     }
 
-    /// Charges a shard that completed having scanned `rows`.
-    fn charge(&mut self, rows: u64) {
-        let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+    /// Charges what a completed read cost.
+    fn charge(&mut self, cost: &QueryStats) {
+        let rows = usize::try_from(cost.rows_scanned).unwrap_or(usize::MAX);
         self.scanned = self.scanned.saturating_add(rows);
+        self.split.charge(cost);
     }
 
     /// The error for a shard that exhausted its share: reported against the
@@ -673,6 +838,30 @@ fn read_failed(e: JobsReadError, cursor: Option<PageDirection>) -> apis::job::Se
                 e.to_string(),
             ))
         }
+    }
+}
+
+/// A failed [`ServerImpl::for_each_matching_job`] as a problem for routes
+/// other than the search: `Ok` carries a 400 problem (the read exceeded the
+/// row budget, so the caller must narrow it), `Err` a 500 storage fault.
+pub(crate) fn bulk_read_problem(
+    e: JobsReadError,
+    what: &str,
+) -> Result<models::ProblemDetail, models::ProblemDetail> {
+    match e {
+        JobsReadError::RowBudget { budget, .. }
+        | JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
+            Ok(crate::rejection(
+                crate::ProblemKind::InvalidArgument,
+                format!("{what} reads more than {budget} jobs; narrow the filter or the window"),
+            ))
+        }
+        JobsReadError::BadCursor => Err(problem(
+            "Job read failed",
+            500,
+            "unexpected cursor failure".to_string(),
+        )),
+        JobsReadError::Store(e) => Err(problem("Job read failed", 500, e.to_string())),
     }
 }
 
@@ -730,6 +919,7 @@ fn sort_value(job: &readstore::JobRow, sort: Option<&Sort>) -> Value {
         Some("elementId") => Value::Text(job.element_id.clone()),
         Some("processDefinitionId") => Value::Text(job.process_definition_id.clone()),
         Some("creationTime") => int(job.created_at_ms),
+        Some("endTime") => Value::Int(end_time_value(job.end_ms)),
         _ => int(job.key),
     }
 }
@@ -791,6 +981,8 @@ impl ServerImpl {
         let mut total = 0u64;
         let mut total_capped = false;
         let mut budget = SharedBudget::new(opts.budget.0);
+        let mut counting =
+            Allowance::for_rows(count.map_or(0, |(_, c)| usize::try_from(c).unwrap_or(usize::MAX)));
         // A fallback read (`skip_rows_on_more`) caps the matches over every
         // shard, not per shard (#3904): each shard reads at most what the
         // shards before it left of `spec.limit` (one row once nothing is left,
@@ -803,8 +995,8 @@ impl ServerImpl {
                 spec.limit = cap.saturating_sub(kept).max(1);
             }
             let shard_opts = ReadOptions {
-                budget: budget.next_shard(),
-                ..opts
+                explain: opts.explain,
+                ..budget.next_shard()
             };
             let resolve = pending.take();
             let (page, shard_rows, n) = shard
@@ -815,7 +1007,7 @@ impl ServerImpl {
                         match job_on(conn, c.key as i64)?.filter(|r| (c.matches)(r)) {
                             Some(row) => {
                                 spec.cursor = Some(Cursor {
-                                    sort_value: sort_value(&row, spec.sort.as_ref()),
+                                    sort_values: vec![sort_value(&row, spec.sort.first())],
                                     key: row.key as i64,
                                 })
                             }
@@ -833,7 +1025,7 @@ impl ServerImpl {
                         &mut *residual,
                         |_, k| Ok(k.to_vec()),
                     )?;
-                    let cold_opts = ReadOptions {
+                    let mut cold_opts = ReadOptions {
                         budget: RowBudget(
                             shard_opts
                                 .budget
@@ -842,6 +1034,7 @@ impl ServerImpl {
                         ),
                         ..shard_opts
                     };
+                    cold_opts.charge(&hot.1);
                     let cold = select_page_batched(
                         conn,
                         &JOBS_COLD,
@@ -861,15 +1054,17 @@ impl ServerImpl {
                     let n = match count {
                         Some((p, cap)) => {
                             let cap = cap.saturating_sub(total);
-                            let hot = count_matching_capped(conn, &JOBS, p, cap)?;
+                            let hot =
+                                count_matching_capped_within(conn, &JOBS, p, cap, &mut counting)?;
                             if hot.1 {
-                                hot
+                                (hot.0, true)
                             } else {
-                                let cold = count_matching_capped(
+                                let cold = count_matching_capped_within(
                                     conn,
                                     &JOBS_COLD,
                                     p,
                                     cap.saturating_sub(hot.0),
+                                    &mut counting,
                                 )?;
                                 (hot.0.saturating_add(cold.0), cold.1)
                             }
@@ -884,7 +1079,7 @@ impl ServerImpl {
                     e => JobsReadError::Store(e),
                 })?
                 .ok_or(JobsReadError::BadCursor)?;
-            budget.charge(page.1.rows_scanned);
+            budget.charge(&page.1);
             kept = kept.saturating_add(page.0.items.len());
             let overflow = skip_rows_on_more && (page.0.has_more || kept > cap);
             pages.push(page);
@@ -906,6 +1101,206 @@ impl ServerImpl {
         })
     }
 
+    /// Visits every job that `predicates` (and, when `!exact`, the residual
+    /// `matches`) select, once each, shard by shard and, within a shard, hot
+    /// then cold jobs, each in job-key order (#3949 A). Callers are order-independent. It replaces the
+    /// whole-table `store.jobs()` load for non-search callers: memory is one
+    /// page at a time, and the rows scanned over all shards and pages are
+    /// capped by [`JOB_SEARCH_ROW_BUDGET`] (a [`JobsReadError::RowBudget`]
+    /// beyond it). Each shard is walked with its own keyset cursor, so no
+    /// shard ever rereads rows another shard's progress discarded; likewise
+    /// the hot and cold tables of a shard each have their own cursor. Each page
+    /// is its own read snapshot; a job archived from hot to cold between the
+    /// walks is still visited once. Synchronous: call it only from a blocking
+    /// worker (see [`Self::run_bulk_job_read`]).
+    pub(crate) fn for_each_matching_job(
+        &self,
+        predicates: Vec<Predicate>,
+        exact: bool,
+        matches: &dyn Fn(&readstore::JobRow) -> bool,
+        f: &mut dyn FnMut(readstore::JobRow),
+    ) -> Result<(), JobsReadError> {
+        self.for_each_matching_job_paged(
+            predicates,
+            exact,
+            matches,
+            JOB_BULK_PAGE_ROWS,
+            JOB_SEARCH_ROW_BUDGET,
+            f,
+        )
+        .map(|_| ())
+    }
+
+    /// [`Self::for_each_matching_job`] with `page_rows` jobs per page and a
+    /// `budget_rows` row budget (tests use tiny pages and budgets). Returns
+    /// the rows scanned.
+    pub(super) fn for_each_matching_job_paged(
+        &self,
+        mut predicates: Vec<Predicate>,
+        exact: bool,
+        matches: &dyn Fn(&readstore::JobRow) -> bool,
+        page_rows: usize,
+        budget_rows: usize,
+        f: &mut dyn FnMut(readstore::JobRow),
+    ) -> Result<u64, JobsReadError> {
+        if !exact {
+            predicates.push(force_residual());
+        }
+        let mut residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection,
+                            keys: &[i64],
+                            _: &[Predicate]|
+         -> Result<Vec<bool>, ReadModelError> {
+            let hits: std::collections::HashSet<u64> = jobs_on(conn, keys)?
+                .iter()
+                .filter(|job| matches(job))
+                .map(|job| job.key)
+                .collect();
+            Ok(keys.iter().map(|k| hits.contains(&(*k as u64))).collect())
+        };
+        let mut spec = QuerySpec {
+            predicates,
+            sort: vec![Sort {
+                field: "jobKey".to_string(),
+                descending: false,
+            }],
+            cursor: None,
+            direction: PageDirection::After,
+            limit: page_rows.max(1),
+        };
+        validate(&JOBS, &spec)?;
+        let mut budget = SharedBudget::new(budget_rows);
+        for (_, shard) in self.store.shards() {
+            // Keys visited in this shard's hot walk. Each page is its own
+            // snapshot, so the archiver can move an already-visited hot job
+            // into `jobs_cold` before the cold walk reaches it; skipping these
+            // keys there keeps visitation once-only. Bounded by the row budget.
+            let mut seen_hot: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            // Hot, then cold jobs (#3979), each walked to exhaustion with its
+            // own cursor: a table whose rows the residual rejects is scanned
+            // once, never again per page of the other table.
+            for table in [&JOBS, &JOBS_COLD] {
+                spec.cursor = None;
+                loop {
+                    let opts = budget.next_shard();
+                    let ((page, stats), rows) = shard
+                        .with_read_conn(|conn| {
+                            let page = select_page_batched(
+                                conn,
+                                table,
+                                &spec,
+                                opts,
+                                &mut residual,
+                                |_, k| Ok(k.to_vec()),
+                            )?;
+                            let rows = jobs_on(conn, &page.0.items)?;
+                            Ok((page, rows))
+                        })
+                        .map_err(|e| match e {
+                            ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
+                            e => JobsReadError::Store(e),
+                        })?;
+                    budget.charge(&stats);
+                    let mut rows: std::collections::HashMap<u64, readstore::JobRow> =
+                        rows.into_iter().map(|r| (r.key, r)).collect();
+                    let is_hot = std::ptr::eq(table, &JOBS);
+                    for k in &page.items {
+                        let key = *k as u64;
+                        if is_hot {
+                            seen_hot.insert(key);
+                        } else if seen_hot.contains(&key) {
+                            continue;
+                        }
+                        if let Some(row) = rows.remove(&key) {
+                            f(row);
+                        }
+                    }
+                    match page.items.last() {
+                        Some(last) if page.has_more => {
+                            spec.cursor = Some(Cursor {
+                                sort_values: vec![Value::Int(*last)],
+                                key: *last,
+                            })
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        Ok(u64::try_from(budget.scanned).unwrap_or(u64::MAX))
+    }
+
+    /// The job-statistics `created` aggregates (#3949): per shard, one SQL
+    /// aggregate over its hot and cold jobs in one read transaction (see
+    /// [`created_job_aggregates`]), the shards' groups then summed. It visits
+    /// no rows and has no row budget, so a window over any number of jobs
+    /// succeeds. Synchronous: call it only from a blocking worker (see
+    /// [`Self::run_bulk_job_read`]).
+    pub(crate) fn created_job_aggregates(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        job_type: Option<&str>,
+        grouping: CreatedJobGrouping,
+    ) -> Result<Vec<CreatedJobAgg>, ReadModelError> {
+        let mut merged: std::collections::BTreeMap<(Option<String>, u64), (u64, u64)> =
+            std::collections::BTreeMap::new();
+        for (_, shard) in self.store.shards() {
+            let groups = shard.with_read_conn(|conn| {
+                created_job_aggregates(conn, from_ms, to_ms, job_type, grouping)
+            })?;
+            for g in groups {
+                let slot = merged.entry((g.job_type, g.bucket)).or_insert((0, 0));
+                slot.0 = slot.0.saturating_add(g.count);
+                slot.1 = slot.1.max(g.last_ms);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|((job_type, bucket), (count, last_ms))| CreatedJobAgg {
+                job_type,
+                bucket,
+                count,
+                last_ms,
+            })
+            .collect())
+    }
+
+    /// Runs a synchronous bulk job read (`f`) on a blocking worker, never on
+    /// a Tokio worker: it reads SQLite and waits for read-pool connections.
+    /// It shares the job search's permits, so bulk reads and searches
+    /// together occupy at most [`JOB_SEARCH_CONCURRENCY`] blocking workers.
+    /// A caller that disconnects while queued never starts the read.
+    pub(crate) async fn run_bulk_job_read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ServerImpl) -> T + Send + 'static,
+    ) -> Result<T, ()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let permit =
+            nanobpmn_read_model::hold::waiting_for("a search permit", JOB_READ_PERMITS.acquire())
+                .await
+                .map_err(|_| ())?;
+        let server = self.clone();
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
+            let _permit = permit;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(());
+            }
+            #[cfg(test)]
+            tests::record_search_thread();
+            Ok(f(&server))
+        }))
+        .await
+        .map_err(|_| ())?
+    }
+
     /// `POST /v2/jobs/search`. The search reads SQLite synchronously and waits
     /// for read-pool connections, so it runs on a blocking worker, never on a
     /// Tokio worker: a burst of slow searches cannot starve unrelated routes.
@@ -917,8 +1312,6 @@ impl ServerImpl {
         body: &Option<models::JobSearchQuery>,
     ) -> Result<apis::job::SearchJobsResponse, ()> {
         use std::sync::atomic::{AtomicBool, Ordering};
-        static JOB_SEARCH_PERMITS: tokio::sync::Semaphore =
-            tokio::sync::Semaphore::const_new(JOB_SEARCH_CONCURRENCY);
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
@@ -927,18 +1320,26 @@ impl ServerImpl {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
-        let permit = JOB_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+        // #2704: the jobs of processes the caller may read, pushed into the
+        // query as a predicate.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let permit =
+            nanobpmn_read_model::hold::waiting_for("a search permit", JOB_READ_PERMITS.acquire())
+                .await
+                .map_err(|_| ())?;
         let server = self.clone();
         let body = body.clone();
         // The permit moves into the blocking task, so a cancelled caller still
         // holds it until the blocking work really ends.
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(nanobpmn_read_model::hold::propagate(move || {
             let _permit = permit;
             if cancelled.load(Ordering::SeqCst) {
                 return Err(());
             }
-            server.search_jobs_blocking(&body)
-        })
+            server.search_jobs_blocking(&body, &visible)
+        }))
         .await
         .map_err(|_| ())?
     }
@@ -948,6 +1349,7 @@ impl ServerImpl {
     fn search_jobs_blocking(
         &self,
         body: &Option<models::JobSearchQuery>,
+        visible: &ReadScope,
     ) -> Result<apis::job::SearchJobsResponse, ()> {
         use apis::job::SearchJobsResponse as Resp;
         #[cfg(test)]
@@ -982,6 +1384,7 @@ impl ServerImpl {
             }),
             Some(f) => job_pushdown(f),
         };
+        let pushdown = pushdown.and_then(|p| visible_pushdown(p, visible));
         let Some(pushdown) = pushdown else {
             // A contradiction: no job can match, so no cursor row can either.
             observe(&QueryStats::default());
@@ -999,7 +1402,10 @@ impl ServerImpl {
         if !pushdown.exact {
             predicates.push(force_residual());
         }
-        let matches = |job: &readstore::JobRow| filter.is_none_or(|f| job_matches_filter(f, job));
+        let matches = |job: &readstore::JobRow| {
+            visible.admits(&job.process_definition_id)
+                && filter.is_none_or(|f| job_matches_filter(f, job))
+        };
         // One `jobs_on` read per candidate batch, not one row read per
         // candidate (#3880).
         let mut residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection,
@@ -1016,6 +1422,7 @@ impl ServerImpl {
         let opts = ReadOptions {
             budget: RowBudget(JOB_SEARCH_ROW_BUDGET),
             explain: false,
+            split: None,
         };
 
         let Some(layer_sort) = indexed_sort(&sort) else {
@@ -1068,15 +1475,17 @@ impl ServerImpl {
             );
             let sorted: Vec<(u64, &readstore::JobRow)> =
                 matched.into_iter().map(|job| (job.key, job)).collect();
-            let page = match query::paginate(sorted, page_request) {
-                Ok(page) => page,
-                Err(e) => {
-                    observe(&stats);
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                        crate::invalid_cursor_problem(&e),
-                    ));
-                }
-            };
+            let page =
+                match query::paginate_pinned(sorted, page_request, &sort, "jobKey", job_sort_field)
+                {
+                    Ok(page) => page,
+                    Err(e) => {
+                        observe(&stats);
+                        return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                            crate::invalid_cursor_problem(&e),
+                        ));
+                    }
+                };
             let items: Vec<models::JobSearchResult> = page
                 .items
                 .into_iter()
@@ -1091,18 +1500,26 @@ impl ServerImpl {
             ));
         };
 
-        // Keyset path. A cursor row must still exist and match the search: a
+        // Keyset path. A cursor that pins its position resumes from it. The
+        // row of a key-only cursor must still exist and match the search: a
         // cursor this search could not have issued is rejected, never
         // restarted from the first page.
         let direction = window.cursor.map_or(PageDirection::After, |(_, d)| d);
-        let cursor_at = window.cursor.map(|(key, _)| CursorAt {
-            key,
-            matches: &matches,
-        });
+        let pinned = window
+            .cursor
+            .and_then(|(key, _)| pinned_cursor(page_request, key, &sort))
+            .and_then(|c| query::seekable(&JOBS, layer_sort.as_slice(), c));
+        let cursor_at = match (&pinned, window.cursor) {
+            (None, Some((key, _))) => Some(CursorAt {
+                key,
+                matches: &matches,
+            }),
+            _ => None,
+        };
         let spec = QuerySpec {
             predicates: predicates.clone(),
-            sort: layer_sort,
-            cursor: None,
+            sort: layer_sort.into_iter().collect(),
+            cursor: pinned,
             direction,
             limit: window.skip.saturating_add(window.limit),
         };
@@ -1140,7 +1557,7 @@ impl ServerImpl {
             // capped count is a lower bound flagged by `hasMoreTotalItems`.
             let count_spec = QuerySpec {
                 predicates: predicates.clone(),
-                sort: None,
+                sort: Vec::new(),
                 cursor: None,
                 direction: PageDirection::After,
                 limit: FALLBACK_MAX_ROWS,
@@ -1159,11 +1576,8 @@ impl ServerImpl {
             let before = window.cursor.is_some();
             residual_page_total(page.items.len(), page.has_more, before)
         };
-        let mut response = query::page_response(
-            total,
-            rows.first().map(|r| r.key),
-            rows.last().map(|r| r.key),
-        );
+        let mut response =
+            query::pinned_page_response(total, &sort, "jobKey", &rows, |job| job.key, job_sort_val);
         response.has_more_total_items = has_more_total;
         let items: Vec<models::JobSearchResult> = rows
             .iter()

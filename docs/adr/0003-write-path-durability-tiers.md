@@ -138,10 +138,9 @@ rebuild the group as a fresh sole-voter group seeded from its replica engine.
   leaderless passes (`NANOBPMN_LEADER_DURABLE_GRACE_TICKS`, default 3) the node
   acts. The failure detector is `peer_reachable(node)` (a dialable Falcon
   uplink; `true` for self).
-- **Single-promoter safety.** `designated_successor(p)` is the first node in
-  `replicas_of(p)` order (leader-first, deterministic) that is reachable. Every
-  survivor computes the same successor from the same replica order with no
-  coordination, so **at most one node promotes**.
+- **Single-promoter safety.** The survivor that received the most of the log takes
+  over; on a tie, the first in a replica order (owner first) that every node
+  computes alike. See the lineage gate amendment below (#4684).
 - **Promotion.** `promote_partition(p, epoch)` takes the engine actor that already
   holds the replicated state (its replica engine, or the owned actor), shuts down
   the stale group, and rebuilds a fresh single-voter group via
@@ -273,3 +272,78 @@ release binary). Two dimensions to report against the `quorum` baseline:
   tier). Proposed env: `NANOBPMN_REPLICATION=quorum|leader-durable`.
 - Related: ADR 0002 (lease digest — shares the async transport), ADR 0001 (peer
   piggyback channel), `docs/distributed-scaling-design.md`.
+
+## Amendment: the leader-durable lineage gate (#4684)
+
+A leader-durable group has one voter, so no election compares logs. Before this
+amendment a returning owner led from whatever it had, even an empty log, and a
+promoted survivor's log was in memory only. Both lost replicated work.
+
+- **Order.** What a node holds of a partition is `(promotion epoch, term, entries)`,
+  compared in that order. An empty log ranks below everything.
+- **Gate.** Before a node leads at boot, or takes over a leaderless partition, it
+  asks the other replicas what they hold (`ReplicaLineage`, a cluster-only frame).
+  It yields to a peer that leads or holds more, waits for one that is still reading
+  its disk, and, if it holds nothing itself, refuses while a replica is silent.
+  The decision is the pure kernel `server/crates/nano-server-raft/src/lineage_gate.rs`.
+- **Received, not applied.** `entries` counts what the member received of a sole
+  voter's log, whether or not its engine has applied it: the dead leader may have
+  acknowledged it. The chosen node applies all of it before it claims an epoch,
+  because its announcement makes the others replace their copies. A connected peer
+  that does not say how much it holds is waited for, for 10 seconds; then it counts
+  as silent.
+- **Durable promotion.** A promoted lineage forms on the member's own `raft/p<N>`.
+  It accepts writes only once its seed snapshot and its epoch stamp are on disk.
+  The directory it replaces is kept until then. No peer hears of the promotion
+  before that either: an announcement makes the others replace their copies. Until
+  then they wait, and neither follow it nor lead beside it.
+- **One promotion state.** From its reservation until that stamp, the promotion is
+  one state of the member. While it lasts, proposals are held whoever triggers the
+  election, and peers are told `forming`, so a returning owner waits. After the
+  reservation the node ranks the copies again: its `ReplicaLineage` request then
+  carries a `seal`, and a peer refuses all Raft RPCs for that partition, and
+  finishes those it has admitted, before it says what it holds. If a peer holds
+  more, the attempt is aborted, which ends the state. A sealed peer takes
+  replication again once it sees that the promotion is over or its node is gone.
+- **Refusal is visible.** `/debug/raft` prints a `lineage_gate=` line with the reason.
+  `NANOBPMN_LEAD_FROM_EMPTY=1` is the operator's override for a peer that is gone.
+
+- **A full stop without one node** (#4854). A follower's copy is in memory, so
+  after a full stop only the disk of the node that last led a partition holds it.
+  Started without that node, the others hold nothing and wait for it, without a time
+  limit: they cannot know what it acknowledged, and leading from nothing would drop
+  it. Once peers had 30 seconds to start, they name it in the log and in
+  `/debug/raft`. A partition the missing node did not lead is led again by the node
+  that holds it.
+- **Snapshots from before a hand-off** (#4854). A hand-off keeps the group, so the
+  new leader's newest snapshot can still name the previous leader as the only voter.
+  That node, restarted and empty, would install it and elect itself. It refuses such
+  a snapshot, and the leader replaces it.
+- **Log entries from before a hand-off** (#5040). The same node can be sent the log
+  from its start instead. Until the copy reaches the hand-off, that log names it as
+  the only voter. It takes such a membership as an old one when the leader is newer
+  than the one that wrote it, or has committed entries the node does not hold. Then
+  it neither elects itself nor refuses its leader. This is kept in memory only, like
+  the copy itself.
+- **An incomplete first copy counts as empty** (#4878). A follower that starts, or
+  joins a new lineage, remembers the first commit position its leader announces that
+  covers everything committed before. Until it holds everything up to there, it does
+  not lead while a replica is silent, unless a peer that answers did complete its copy
+  of the same lineage. Once complete it stays so until the next restart or lineage,
+  however far it falls behind later, so an ordinary failover is not delayed; only a
+  member that stopped before it applied that much counts as partial again. The
+  position travels in every AppendEntries, so a leader on an older release announces
+  it too. The `ReplicaLineage` report says `caught_up`; a peer on an older release
+  does not, and then vouches for nothing. Such a peer also still leads from a partial
+  copy itself: the rule protects a cluster once every node runs it.
+  A partial copy is in memory, and the override needs a restart, which drops it. So a
+  replica restarted with the override says so in its report (`gives_up_silent`), and
+  the longest partial copy that answers leads without a restart of its own.
+
+**Not covered.** A silent peer blocks only a node that is *empty* or never completed
+its first copy: one with older data still leads when every node that holds more is
+off, because refusing would make each single-node outage an outage of the partition.
+So a follower that caught up once and is behind when its leader is lost leads without
+the writes it had not received yet. Writes accepted on both sides of a
+network split still lose one side. Both are the availability this tier chooses;
+`quorum` does not have them.

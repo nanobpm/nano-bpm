@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use nanobpmn_engine_core::{EngineSnapshot, InstanceSnapshot, Key};
 
+use crate::durable_fs::{FileIdentity, ensure_path_names_handle};
 use crate::varspill::VarSpillStore;
 use crate::varstore::VarStore;
 
@@ -120,6 +121,8 @@ control_frame_with_aliases!(
     "config_distribution_control",
     "scope_teardown_stages_control",
     "signal_output_staging_control",
+    "adhoc_container_outputs_control",
+    "capability_activation_control",
 );
 
 /// The control frame as WRITTEN (#2404, #2660). Identical to
@@ -138,7 +141,10 @@ control_frame_with_aliases!(
 /// is recorded (#3464), `config_distribution_control` once a revisioned
 /// configuration write ever applied (#3606), `scope_teardown_stages_control`
 /// once a scope teardown was staged (#3698), `signal_output_staging_control`
-/// once a signal recipient output was staged (#3611, #4052). A reader
+/// once a signal recipient output was staged (#3611, #4052),
+/// `adhoc_container_outputs_control` once the ad-hoc container outputs latch
+/// is recorded (#4222), `capability_activation_control` once any capability
+/// is activated through the generic latch (#4237). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -175,6 +181,10 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "capability_activation_control"
+    } else if version >= nanobpmn_engine_core::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION {
+        "adhoc_container_outputs_control"
+    } else if version >= nanobpmn_engine_core::PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION {
         "signal_output_staging_control"
     } else if version >= nanobpmn_engine_core::PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION {
         "scope_teardown_stages_control"
@@ -392,9 +402,9 @@ where
         mut resolve_spilled,
         control_only,
     } = req;
-    let tmp = path.with_extension("tmp");
+    let (staging, file) = Staging::create(&path.with_extension("tmp"))?;
     let outcome = write_streaming_snapshot_inner(
-        &tmp,
+        file,
         header_line,
         covered_events,
         base_id,
@@ -406,12 +416,52 @@ where
         control_only,
     );
     match outcome {
-        Ok(f) => promote_snapshot(f, &tmp, path),
+        Ok(f) => promote_snapshot(f, &staging, path),
         Err(e) => {
             // Never leave a partial snapshot behind to be mistaken for a complete
             // one on recovery.
-            let _ = std::fs::remove_file(&tmp);
+            staging.discard();
             Err(e)
+        }
+    }
+}
+
+/// A staging file whose identity was read BEFORE any body was written to it
+/// (#4610): a file system that cannot give one fails with an empty file, never
+/// with a full serialized body that cannot be proven ours to delete.
+struct Staging {
+    path: std::path::PathBuf,
+    identity: FileIdentity,
+}
+
+impl Staging {
+    fn create(path: &Path) -> std::io::Result<(Self, File)> {
+        Self::create_with(path, FileIdentity::of)
+    }
+
+    /// [`create`](Self::create) with an injectable identity query (for tests).
+    fn create_with(
+        path: &Path,
+        identify: impl FnOnce(&File) -> std::io::Result<FileIdentity>,
+    ) -> std::io::Result<(Self, File)> {
+        let file = File::create(path)?;
+        match identify(&file) {
+            Ok(identity) => {
+                let path = path.to_path_buf();
+                Ok((Self { path, identity }, file))
+            }
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes the staging file, unless its path was swapped for another file.
+    fn discard(&self) {
+        if ensure_path_names_handle(&self.path, self.identity).is_ok() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -422,19 +472,13 @@ where
 /// read-only one), rename, then fsync the containing directory so the rename
 /// itself is durable. Every failure propagates, so a caller never compacts or
 /// publishes a pointer to a body whose directory entry may not survive a crash.
-/// Off Unix std cannot open a directory handle, so there is no barrier to take.
-fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
-    promote_snapshot_with(f, tmp, path, sync_rename_dir)
+fn promote_snapshot(f: File, staging: &Staging, path: &Path) -> std::io::Result<File> {
+    promote_snapshot_with(f, staging, path, sync_rename_dir)
 }
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
-/// Off Unix std cannot open a directory handle, so there is nothing to sync.
-fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    File::open(sync_dir_of(path))?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+    crate::seglog::fsync_dir(sync_dir_of(path))
 }
 
 /// [`promote_snapshot`] with an injectable directory barrier (for tests).
@@ -447,58 +491,149 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// checkpoint. The content is complete and fsynced; only the directory entry's
 /// durability is uncertain: after a crash `path` may hold either the
 /// pre-rename state or this replacement, so recovery must not assume a
-/// rollback. A previous checkpoint at `path` is not preserved separately
-/// (tracked in #4065). The error still propagates, so the caller skips compaction and
-/// pointer publication; a later successful write's own cleanup reaps the file.
+/// rollback. The error still propagates, so the caller skips compaction and
+/// pointer publication. Recovery syncs the directory before it uses the file, and
+/// falls back to the preserved one when the file is unusable; the single-journal
+/// writer adds no further checkpoint until a barrier succeeds (#4610).
+///
+/// A previous checkpoint at `path` is first preserved beside it (#4065, see
+/// [`preserve_previous_checkpoint`]), so at every step at least one checkpoint
+/// is durable. A barrier failure while preserving it aborts BEFORE the rename:
+/// `path` keeps the previous checkpoint, as for a failed content fsync.
 ///
 /// `f` is the writer's OWN serialization handle (#3927 review), never a reopen
-/// of `tmp`: the content is fsynced through it, and the promotion refuses
-/// (removing nothing it did not write) if the `tmp` pathname no longer names
+/// of the staging path: the content is fsynced through it, and the promotion refuses
+/// (removing nothing it did not write) if the staging path no longer names
 /// that handle's file, so a staging path swapped after serialization can never
 /// be renamed into place as if it were the writer's output.
 fn promote_snapshot_with(
     f: File,
-    tmp: &Path,
+    staging: &Staging,
     path: &Path,
-    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+    mut dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
-    f.sync_all()?;
-    ensure_path_names_handle(tmp, &f)?;
-    std::fs::rename(tmp, path)?;
+    let Staging {
+        path: tmp,
+        identity,
+    } = staging;
+    let identity = *identity;
+    let staged = (|| {
+        crate::seglog::sync_file(&f)?;
+        ensure_path_names_handle(tmp, identity)?;
+        let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
+        std::fs::rename(tmp, path)?;
+        Ok(prev)
+    })();
+    let prev = match staged {
+        Ok(prev) => prev,
+        Err(e) => {
+            // The body never reached `path`: drop it, or repeated failures under
+            // advancing names would fill the disk (#4610).
+            staging.discard();
+            return Err(e);
+        }
+    };
     // Re-check after the rename: a swap between the check and the rename must
     // not be published as the writer's output either.
-    ensure_path_names_handle(path, &f)?;
+    ensure_path_names_handle(path, identity)?;
     dir_barrier(path)?;
+    // The replacement's directory entry is durable: the preserved copy is no
+    // longer the only usable checkpoint. A failed reap is harmless (the next
+    // promotion replaces it), so it never fails the promotion.
+    if let Some(prev) = prev {
+        let _ = std::fs::remove_file(prev);
+    }
     Ok(f)
 }
 
-/// Fail unless `path` (not following a symlink) names the same on-disk file
-/// as the open handle `f`. Off Unix std exposes no portable file identity, so
-/// the check is a no-op there.
-fn ensure_path_names_handle(path: &Path, f: &File) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (h, p) = (f.metadata()?, std::fs::symlink_metadata(path)?);
-        if (h.dev(), h.ino()) != (p.dev(), p.ino()) {
-            return Err(std::io::Error::other(format!(
-                "snapshot staging path {} no longer names the serialized file",
-                path.display()
-            )));
-        }
+/// The suffix of a preserved checkpoint's name.
+const PREVIOUS_SUFFIX: &str = ".prev";
+
+/// The side name a checkpoint at `path` is preserved under while a
+/// replacement is promoted over it (#4065).
+pub(crate) fn previous_checkpoint_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(PREVIOUS_SUFFIX);
+    std::path::PathBuf::from(name)
+}
+
+/// The inverse of [`previous_checkpoint_path`]: the name a preserved copy is
+/// the previous version of, or `None` when `name` is not one.
+pub(crate) fn strip_previous_suffix(name: &str) -> Option<&str> {
+    name.strip_suffix(PREVIOUS_SUFFIX)
+}
+
+/// The path `path` is a checkpoint for: `path` itself, or the original of a
+/// preserved copy.
+pub(crate) fn current_checkpoint_path(path: &Path) -> std::path::PathBuf {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => path.with_file_name(strip_previous_suffix(name).unwrap_or(name)),
+        None => path.to_path_buf(),
     }
-    #[cfg(not(unix))]
-    let _ = (path, f);
-    Ok(())
+}
+
+/// Before a rename replaces the checkpoint at `path` (the shared-journal
+/// `msnapshot.bin` is overwritten in place), keep the existing body reachable
+/// under [`previous_checkpoint_path`] (#4065): if the post-rename directory
+/// barrier fails, the last checkpoint known to be durable is not lost.
+///
+/// The copy is a hard link where the file system has them: the rename swaps the
+/// directory entry and leaves the old inode's bytes untouched, so the link
+/// keeps them intact.
+///
+/// Two directory barriers keep a durable checkpoint at every step, and either
+/// one failing aborts the promotion with `path` untouched:
+/// - A `.prev` left by an earlier failed barrier may be the ONLY durable
+///   checkpoint, so it is dropped only once the entry at `path` is durable.
+/// - The new `.prev` entry is durable before the caller's rename replaces
+///   `path`, so a crash after a failed post-rename barrier cannot lose it.
+///
+/// Returns the preserved path, or `None` when `path` did not exist.
+fn preserve_previous_checkpoint(
+    path: &Path,
+    dir_barrier: &mut impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if !entry_exists(path)? {
+        return Ok(None);
+    }
+    let prev = previous_checkpoint_path(path);
+    if entry_exists(&prev)? {
+        dir_barrier(path)?;
+        std::fs::remove_file(&prev)?;
+    }
+    std::fs::hard_link(path, &prev).or_else(|_| copy_checkpoint(path, &prev))?;
+    dir_barrier(path)?;
+    Ok(Some(prev))
+}
+
+/// Whether `path` names a directory entry (not following a symlink). Any error
+/// other than "not found" propagates, never reads as absence.
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The fallback for a file system without hard links: an fsynced copy into a
+/// file it creates. It never truncates an existing `to`, which could be a link
+/// to `from`.
+fn copy_checkpoint(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    crate::durable_fs::sync_file(&target)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
 /// yields `Some("")` for a bare filename (and `None` for a root), neither of
 /// which `File::open` accepts, so both map to the current directory (#3925
-/// review). Unix-or-test only: off Unix the production caller is compiled
-/// out, and an ungated helper would be `dead_code` under deny-warnings.
-#[cfg(any(unix, test))]
-fn sync_dir_of(path: &Path) -> &Path {
+/// review).
+pub(crate) fn sync_dir_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -507,7 +642,7 @@ fn sync_dir_of(path: &Path) -> &Path {
 
 #[allow(clippy::too_many_arguments)]
 fn write_streaming_snapshot_inner<I, RC, RS>(
-    tmp: &Path,
+    file: File,
     header_line: &str,
     covered_events: u64,
     base_id: Option<u64>,
@@ -523,7 +658,6 @@ where
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
     RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
 {
-    let file = File::create(tmp)?;
     let mut w = BufWriter::new(file);
 
     // Header (always-parseable envelope line) then the control frame.
@@ -757,8 +891,55 @@ pub fn read_streaming_snapshot_based<R>(
 where
     R: FnMut(InstanceSnapshot),
 {
-    let file = File::open(path)?;
+    let file = open_frames(path)?;
     read_streaming_snapshot_based_from(file, restore_control, restore)
+}
+
+/// Opens a journal snapshot to read its frames.
+fn open_frames(path: &Path) -> std::io::Result<impl Read> {
+    let file = File::open(path)?;
+    #[cfg(test)]
+    let file = read_fault::wrap(path, file)?;
+    Ok(file)
+}
+
+/// Test-only fault injection for [`open_frames`] (#4610): this thread's reads
+/// of an armed file fail with an OS error halfway through.
+#[cfg(test)]
+pub(crate) mod read_fault {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::io::{Error, Read, Result};
+    use std::path::{Path, PathBuf};
+
+    /// The raw OS error of an injected failure: `EIO`, or
+    /// `ERROR_IO_DEVICE`.
+    pub(crate) const OS_ERROR: i32 = if cfg!(windows) { 1117 } else { 5 };
+
+    thread_local! {
+        static ARMED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Arms `path`, or disarms the thread.
+    pub(crate) fn arm(path: Option<&Path>) {
+        ARMED.with(|a| *a.borrow_mut() = path.map(Path::to_path_buf));
+    }
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize> {
+            Err(Error::from_raw_os_error(OS_ERROR))
+        }
+    }
+
+    pub(super) fn wrap(path: &Path, file: File) -> Result<Box<dyn Read>> {
+        if ARMED.with(|a| a.borrow().as_deref() != Some(path)) {
+            return Ok(Box::new(file));
+        }
+        let half = file.metadata()?.len() / 2;
+        Ok(Box::new(file.take(half).chain(Failing)))
+    }
 }
 
 fn read_streaming_snapshot_based_from<RD, R>(
@@ -1057,6 +1238,9 @@ struct MultiControlFrame {
     /// Additive: absent decodes as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_id: Option<u64>,
+    /// See [`MultiMarks::control_only`]. Additive: absent decodes as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_only: Option<bool>,
 }
 
 /// One instance chunk in a combined multi-partition snapshot, tagged with the
@@ -1081,30 +1265,54 @@ struct MultiInstanceChunk {
 /// resolving it. Fail-closed and atomic (tmp + fsync + rename, partial file
 /// removed on error), exactly like [`write_streaming_snapshot_from_stores`].
 ///
-/// `base_ids` maps a partition to the rebase-floor identity stamped into its
-/// control frame (#1405); a partition absent from the map is written without one.
+/// `marks` is what is stamped into each partition's control frame.
 pub fn write_multi_streaming_snapshot(
     path: &Path,
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
-    base_ids: &std::collections::BTreeMap<u64, u64>,
+    marks: &MultiMarks,
 ) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
+    write_multi_streaming_snapshot_with(path, header_line, entries, marks, sync_rename_dir)
+}
+
+/// [`write_multi_streaming_snapshot`] with an injectable directory barrier
+/// (production passes [`sync_rename_dir`]; tests inject a failure to pin the
+/// crash-recovery guarantee of #4066). The barrier also runs BEFORE the rename
+/// when a checkpoint is being replaced (#4065, see [`promote_snapshot_with`]);
+/// a failure there leaves the old checkpoint at `path`.
+///
+/// **Guarantee when the post-rename barrier fails (#4066).** The rename has
+/// already happened, so `path` holds the NEW, fully fsynced checkpoint and the error
+/// propagates. After a crash the directory entry may hold either the OLD or
+/// the NEW `msnapshot.bin`; each is a whole fsynced checkpoint. Because the
+/// write returned an error, the maintenance tick skips `compact_multi` and
+/// prune for that round, so the journal prefix the new checkpoint covers is
+/// still retained (hot, or in the cold archive the old checkpoint's
+/// compaction produced). Replay from EITHER checkpoint therefore rebuilds the
+/// full history.
+pub(crate) fn write_multi_streaming_snapshot_with(
+    path: &Path,
+    header_line: &str,
+    entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
+    marks: &MultiMarks,
+    dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (staging, file) = Staging::create(&path.with_extension("tmp"))?;
+    let outcome = write_multi_streaming_snapshot_inner(file, header_line, entries, marks);
     match outcome {
-        Ok(f) => promote_snapshot(f, &tmp, path).map(drop),
+        Ok(f) => promote_snapshot_with(f, &staging, path, dir_barrier).map(drop),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            staging.discard();
             Err(e)
         }
     }
 }
 
 fn write_multi_streaming_snapshot_inner(
-    tmp: &Path,
+    file: File,
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
-    base_ids: &std::collections::BTreeMap<u64, u64>,
+    marks: &MultiMarks,
 ) -> std::io::Result<File> {
     // Off the engine actor: decompose any deferred capture here (#3218).
     let entries: Vec<_> = entries
@@ -1124,7 +1332,6 @@ fn write_multi_streaming_snapshot_inner(
             },
         )
         .collect();
-    let file = File::create(tmp)?;
     let mut w = BufWriter::new(file);
 
     w.write_all(header_line.as_bytes())?;
@@ -1138,7 +1345,8 @@ fn write_multi_streaming_snapshot_inner(
                 partition: *partition,
                 covered_events: *covered_events,
                 control: control.clone(),
-                base_id: base_ids.get(partition).copied(),
+                base_id: marks.base_ids.get(partition).copied(),
+                control_only: marks.control_only.get(partition).copied(),
             },
         )
         .map_err(into_invalid_data)?;
@@ -1369,18 +1577,26 @@ pub fn read_multi_streaming_snapshot(
 /// control frames (#1405); a partition without one is absent.
 pub type MultiBaseIds = std::collections::BTreeMap<u64, u64>;
 
-/// [`read_multi_streaming_snapshot`] plus each partition's control-frame
-/// rebase-floor identity.
+/// What each partition's control frame in a combined snapshot records about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiMarks {
+    pub base_ids: MultiBaseIds,
+    /// Whether the entry leaves its instances' variables to the var store
+    /// (`true`) or holds them itself (`false`) (#4561). A partition is absent
+    /// when the entry was written before this was recorded.
+    pub control_only: std::collections::BTreeMap<u64, bool>,
+}
+
+/// [`read_multi_streaming_snapshot`] plus each partition's [`MultiMarks`].
 #[allow(clippy::type_complexity)]
 pub fn read_multi_streaming_snapshot_based(
     path: &Path,
 ) -> std::io::Result<(
     std::collections::BTreeMap<u64, (u64, EngineSnapshot)>,
-    MultiBaseIds,
+    MultiMarks,
 )> {
-    let mut bases = MultiBaseIds::new();
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
+    let mut marks = MultiMarks::default();
+    let mut reader = BufReader::new(open_frames(path)?);
 
     // Line 1: envelope header (validated by the caller).
     let mut header_line = String::new();
@@ -1411,7 +1627,10 @@ pub fn read_multi_streaming_snapshot_based(
             let frame: MultiControlFrame =
                 serde_json::from_value(value).map_err(into_invalid_data)?;
             if let Some(id) = frame.base_id {
-                bases.insert(frame.partition, id);
+                marks.base_ids.insert(frame.partition, id);
+            }
+            if let Some(control_only) = frame.control_only {
+                marks.control_only.insert(frame.partition, control_only);
             }
             map.insert(frame.partition, (frame.covered_events, frame.control));
         } else {
@@ -1441,7 +1660,7 @@ pub fn read_multi_streaming_snapshot_based(
              restore an incomplete instance set",
         ));
     }
-    Ok((map, bases))
+    Ok((map, marks))
 }
 
 #[cfg(test)]
@@ -1455,20 +1674,76 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Promotes the file `f` a test wrote at `tmp`.
+    fn promote(
+        f: std::fs::File,
+        tmp: &std::path::Path,
+        path: &std::path::Path,
+        dir_barrier: impl FnMut(&std::path::Path) -> std::io::Result<()>,
+    ) -> std::io::Result<std::fs::File> {
+        let staging = staged(&f, tmp);
+        super::promote_snapshot_with(f, &staging, path, dir_barrier)
+    }
+
+    /// The [`super::Staging`] of a file `f` a test wrote at `tmp`.
+    fn staged(f: &std::fs::File, tmp: &std::path::Path) -> super::Staging {
+        super::Staging {
+            path: tmp.to_path_buf(),
+            identity: super::FileIdentity::of(f).unwrap(),
+        }
+    }
+
+    /// #4610: a file whose identity cannot be read is refused, and removed,
+    /// before any body is written to it.
+    #[test]
+    fn an_unidentifiable_staging_file_is_removed_before_it_has_a_body() {
+        let d = tmp_path("staging-identity").parent().unwrap().to_path_buf();
+        let tmp = d.join("s.tmp");
+        let res = super::Staging::create_with(&tmp, |f| {
+            assert_eq!(f.metadata()?.len(), 0);
+            Err(std::io::Error::other("no identity"))
+        });
+        assert!(res.is_err());
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// #3927 review: a staging path replaced after serialization (the
-    /// writer's handle is no longer what `tmp` names) is never promoted.
-    #[cfg(unix)]
+    /// writer's handle is no longer what `tmp` names) is never promoted, even
+    /// when the replacement has the same size and timestamp (#4610).
     #[test]
     fn swapped_staging_path_is_not_promoted() {
         let d = tmp_path("promote-swap").parent().unwrap().to_path_buf();
         let (tmp, fin) = (d.join("s.tmp"), d.join("snapshot.9.bin"));
         std::fs::write(&tmp, b"captured").unwrap();
         let held = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
-        // Swap: unlink the serialized file and put different bytes at `tmp`.
-        std::fs::remove_file(&tmp).unwrap();
+        let staging = staged(&held, &tmp);
+        // Swap: move the serialized file away and put different bytes at `tmp`.
+        std::fs::rename(&tmp, d.join("moved")).unwrap();
         std::fs::write(&tmp, b"impostor").unwrap();
-        assert!(super::promote_snapshot_with(held, &tmp, &fin, |_| Ok(())).is_err());
+        let impostor = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        let mtime = held.metadata().unwrap().modified().unwrap();
+        impostor.set_modified(mtime).unwrap();
+        assert!(super::promote_snapshot_with(held, &staging, &fin, |_| Ok(())).is_err());
         assert!(!fin.exists(), "a swapped staging file must not be promoted");
+        // It is not the writer's file, so the writer does not delete it either.
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"impostor");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #4610: a promotion that fails before its rename leaves no staging file.
+    #[test]
+    fn a_promotion_that_fails_before_the_rename_drops_its_staging_file() {
+        let d = tmp_path("promote-staging").parent().unwrap().to_path_buf();
+        let (tmp, fin) = (d.join("s.tmp"), d.join("msnapshot.bin"));
+        std::fs::write(&fin, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        let staging = staged(&f, &tmp);
+        let fail = |_: &std::path::Path| Err(std::io::Error::other("sync"));
+        assert!(super::promote_snapshot_with(f, &staging, &fin, fail).is_err());
+        assert_eq!(std::fs::read(&fin).unwrap(), b"old");
+        assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1483,24 +1758,35 @@ mod tests {
         // satisfies.
         let (tmp, fin) = (d.join("a.tmp"), d.join("snapshot.1.bin"));
         std::fs::write(&tmp, b"first").unwrap();
-        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
+        assert!(promote(wr(&tmp), &tmp, &fin, fail).is_err());
         assert_eq!(std::fs::read(&fin).unwrap(), b"first");
         assert!(!tmp.exists());
-        // A file already at the final name is replaced, not rolled back.
+        // A file already at the final name is replaced, not rolled back, when
+        // only the post-rename barrier fails.
         std::fs::write(&tmp, b"new").unwrap();
-        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
+        let mut calls = 0;
+        let fail_after_rename = |_: &Path| {
+            calls += 1;
+            if calls == 1 { Ok(()) } else { fail(&fin) }
+        };
+        assert!(promote(wr(&tmp), &tmp, &fin, fail_after_rename).is_err());
         // ...and keeps the fsynced replacement: a rollback would discard the
         // only snapshot matching a recovery floor the caller already published.
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         assert!(!tmp.exists());
+        // #4065: the replaced checkpoint stays reachable, intact, beside it.
+        let prev = super::previous_checkpoint_path(&fin);
+        assert_eq!(std::fs::read(&prev).unwrap(), b"first");
         // A successful overwrite replaces the contents and leaves no backup.
         std::fs::write(&tmp, b"new").unwrap();
-        super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
+        promote(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        // ...and a durable promotion reaps the preserved copy.
+        assert!(!prev.exists());
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
-        let held = super::promote_snapshot_with(wr(&tmp), &tmp, &fin2, |_| Ok(())).unwrap();
+        let held = promote(wr(&tmp), &tmp, &fin2, |_| Ok(())).unwrap();
         // #3927 review: the returned handle is open on the promoted file, so
         // its identity is the writer's output, not whatever a later pathname
         // lookup finds.
@@ -1515,6 +1801,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #4611 review: whatever sequence of barriers fails over consecutive
+    /// promotions, a checkpoint whose directory entry is durable stays on disk.
+    /// The barrier records the durable entries (name -> body) at each success;
+    /// at every barrier and return, one of them must still be in place.
+    #[test]
+    fn a_durable_checkpoint_survives_every_barrier_failure_sequence() {
+        use std::cell::RefCell;
+        use std::path::Path;
+        let wr = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        // Two promotions take at most 2 + 3 barriers.
+        for mask in 0u32..1 << 5 {
+            let d = tmp_path("promote-seq").parent().unwrap().to_path_buf();
+            let (tmp, fin) = (d.join("m.tmp"), d.join("msnapshot.bin"));
+            let prev = super::previous_checkpoint_path(&fin);
+            let entries = || [&fin, &prev].map(|p| std::fs::read(p).ok());
+            std::fs::write(&fin, b"0").unwrap();
+            let durable = RefCell::new(entries());
+            let check = |at: &str| {
+                let now = entries();
+                let kept = durable
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .any(|b| now.iter().flatten().any(|n| n == b));
+                assert!(kept, "mask {mask:#b}, {at}: no durable checkpoint is left");
+            };
+            let mut calls = 0;
+            for body in [b"1", b"2"] {
+                std::fs::write(&tmp, body).unwrap();
+                let before = std::fs::read(&fin).unwrap();
+                let res = promote(wr(&tmp), &tmp, &fin, |_| {
+                    check("barrier");
+                    // The preserved entry must be durable before the rename.
+                    if std::fs::read(&fin).unwrap() == body {
+                        assert_eq!(
+                            durable.borrow()[1].as_deref(),
+                            Some(before.as_slice()),
+                            "mask {mask:#b}: renamed over an unsynced backup"
+                        );
+                    }
+                    calls += 1;
+                    if mask & (1 << (calls - 1)) != 0 {
+                        return Err(std::io::Error::other("sync"));
+                    }
+                    *durable.borrow_mut() = entries();
+                    Ok(())
+                });
+                check("return");
+                if res.is_ok() {
+                    assert_eq!(std::fs::read(&fin).unwrap(), body);
+                    assert!(!prev.exists());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The no-hard-link fallback copies the body and never truncates a target.
+    #[test]
+    fn copy_checkpoint_copies_and_never_overwrites() {
+        let d = tmp_path("promote-copy").parent().unwrap().to_path_buf();
+        let (from, to) = (d.join("a.bin"), d.join("a.bin.prev"));
+        std::fs::write(&from, b"body").unwrap();
+        super::copy_checkpoint(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"body");
+        std::fs::write(&from, b"other").unwrap();
+        assert!(super::copy_checkpoint(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"body");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn sync_dir_of_maps_bare_filename_to_current_dir() {
         use std::path::Path;
@@ -1526,10 +1883,8 @@ mod tests {
             super::sync_dir_of(Path::new("d/snapshot.bin")),
             Path::new("d")
         );
-        // Opening a directory as a file is Unix-only (Windows needs
-        // FILE_FLAG_BACKUP_SEMANTICS), matching the production sync gate.
-        #[cfg(unix)]
-        assert!(std::fs::File::open(super::sync_dir_of(Path::new("snapshot.bin"))).is_ok());
+        // The mapped directory takes the barrier on every platform.
+        super::sync_rename_dir(Path::new("snapshot.bin")).unwrap();
     }
 
     use nanobpmn_engine_core::{
@@ -1635,7 +1990,10 @@ mod tests {
 
             let (control, resident) = Engine::decompose_state_for_streaming(engine.state().clone());
             let path = tmp_path("multi-base-id");
-            let ids: MultiBaseIds = base_id.map(|id| (0, id)).into_iter().collect();
+            let written = MultiMarks {
+                base_ids: base_id.map(|id| (0, id)).into_iter().collect(),
+                control_only: base_id.map(|_| (0, true)).into_iter().collect(),
+            };
             write_multi_streaming_snapshot(
                 &path,
                 &header_line(),
@@ -1647,12 +2005,12 @@ mod tests {
                     SpillStores::default(),
                     false,
                 )],
-                &ids,
+                &written,
             )
             .expect("multi streaming write");
-            let (map, bases) = read_multi_streaming_snapshot_based(&path).unwrap();
+            let (map, marks) = read_multi_streaming_snapshot_based(&path).unwrap();
             assert_eq!(map.get(&0).map(|(c, _)| *c), Some(5));
-            assert_eq!(bases.get(&0).copied(), base_id);
+            assert_eq!(marks, written);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
     }
@@ -2060,6 +2418,139 @@ mod tests {
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.signal_output_staging_latched, latched);
             assert_eq!(restored.state.scope_teardown_staged, scope);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #4222: a partition that recorded the ad-hoc container outputs latch
+    /// writes its control frame under `adhoc_container_outputs_control`, which
+    /// a pre-#4222 reader (the #3611 frame shape) refuses, while one that did
+    /// not stays readable by it; this build restores both with the latch.
+    #[test]
+    fn an_adhoc_container_outputs_latch_fences_pre_4222_readers() {
+        /// Byte-for-byte the pre-#4222 (#3611) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreAdhocContainerOutputsControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control",
+                alias = "config_distribution_control",
+                alias = "scope_teardown_stages_control",
+                alias = "signal_output_staging_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for (latched, staged) in [(false, false), (false, true), (true, false), (true, true)] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            snap.state.adhoc_container_outputs_latched = latched;
+            snap.state.signal_output_staging_latched = staged;
+            let path = tmp_path(&format!("adhoc-container-outputs-{latched}-{staged}"));
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            assert_eq!(
+                serde_json::from_str::<PreAdhocContainerOutputsControlFrame>(control_line).is_err(),
+                latched,
+                "a pre-#4222 reader must refuse iff the latch is recorded"
+            );
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(restored.state.adhoc_container_outputs_latched, latched);
+            assert_eq!(restored.state.signal_output_staging_latched, staged);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #4237: a partition that activated a capability through the generic
+    /// latch writes its control frame under a new key, which a pre-#4237
+    /// reader (the #4222 frame shape) refuses, while one that did not stays
+    /// readable by it; this build restores both with the activated set.
+    #[test]
+    fn a_capability_activation_latch_fences_pre_4237_readers() {
+        /// Byte-for-byte the pre-#4237 (#4222) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreCapabilityActivationControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control",
+                alias = "config_distribution_control",
+                alias = "scope_teardown_stages_control",
+                alias = "signal_output_staging_control",
+                alias = "adhoc_container_outputs_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for (activated, adhoc) in [(false, false), (false, true), (true, false), (true, true)] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            if activated {
+                snap.state
+                    .activated_capabilities
+                    .insert("terminal-deadlines-v1".to_string());
+            }
+            snap.state.adhoc_container_outputs_latched = adhoc;
+            let path = tmp_path(&format!("capability-activation-{activated}-{adhoc}"));
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            assert_eq!(
+                serde_json::from_str::<PreCapabilityActivationControlFrame>(control_line).is_err(),
+                activated,
+                "a pre-#4237 reader must refuse iff a capability is activated"
+            );
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(
+                restored
+                    .state
+                    .activated_capabilities
+                    .contains("terminal-deadlines-v1"),
+                activated
+            );
+            assert_eq!(restored.state.adhoc_container_outputs_latched, adhoc);
             let _ = std::fs::remove_file(&path);
         }
     }

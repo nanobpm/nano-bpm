@@ -52,5 +52,37 @@ pub(crate) fn open_connection(path: Option<&Path>) -> rusqlite::Result<Connectio
     }
     let mut conn = Connection::open_in_memory()?;
     crate::query::step_budget::install(&mut conn)?;
+    super::size_statement_cache(&conn);
     Ok(conn)
+}
+
+/// Brings the empty in-memory database `conn` to what `build` makes of one. A
+/// test engine opens a single store, so there is nothing to copy it from.
+pub(crate) fn init_in_memory(
+    conn: &mut Connection,
+    build: fn(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    build(conn)
+}
+
+/// SQLite's built-in WAL autocheckpoint threshold: the in-memory store has no
+/// WAL, so this only keeps the seam identical to the `native` backend's.
+pub(crate) fn wal_autocheckpoint_pages() -> i64 {
+    1000
+}
+
+/// The wasm build keeps the cache its compile flags give it: the store is in
+/// memory, so a page the cache drops costs no file read.
+pub(crate) fn size_projection_cache(_conn: &Connection) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+/// The wasm build's compile flags already keep temporary storage in memory.
+pub(crate) fn keep_temp_in_memory(_conn: &Connection) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+/// The wasm build is in memory and attaches no archive file.
+pub(crate) fn size_archive_cache(_conn: &Connection, _schema: &str) -> rusqlite::Result<()> {
+    Ok(())
 }

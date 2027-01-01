@@ -200,7 +200,8 @@ async fn search_incidents(server: &ServerImpl, args: Value) -> Value {
         Ok(b) => b,
         Err(e) => return e,
     };
-    match server.search_incidents_impl(&body).await {
+    match crate::search::observe_route("searchIncidents", server.search_incidents_impl(&body)).await
+    {
         Ok(resp) => map_rest_response(&resp),
         Err(()) => tool_error_result("search incidents failed", 500),
     }
@@ -242,7 +243,12 @@ async fn search_process_definitions(server: &ServerImpl, args: Value) -> Value {
         Ok(b) => b,
         Err(e) => return e,
     };
-    match server.search_process_definitions_impl(&body).await {
+    match crate::search::observe_route(
+        "searchProcessDefinitions",
+        server.search_process_definitions_impl(&body),
+    )
+    .await
+    {
         Ok(resp) => map_rest_response(&resp),
         Err(()) => tool_error_result("search process definitions failed", 500),
     }
@@ -349,7 +355,12 @@ async fn search_process_instances(server: &ServerImpl, args: Value) -> Value {
         Ok(b) => b,
         Err(e) => return e,
     };
-    match server.search_process_instances_impl(&body).await {
+    match crate::search::observe_route(
+        "searchProcessInstances",
+        server.search_process_instances_impl(&body),
+    )
+    .await
+    {
         Ok(resp) => map_rest_response(&resp),
         Err(()) => tool_error_result("search process instances failed", 500),
     }
@@ -459,7 +470,9 @@ async fn search_user_tasks(server: &ServerImpl, args: Value) -> Value {
         Ok(b) => b,
         Err(e) => return e,
     };
-    match server.search_user_tasks_impl(&body).await {
+    match crate::search::observe_route("searchUserTasks", server.search_user_tasks_impl(&body))
+        .await
+    {
         Ok(resp) => map_rest_response(&resp),
         Err(()) => tool_error_result("search user tasks failed", 500),
     }
@@ -495,7 +508,12 @@ async fn search_variables(server: &ServerImpl, args: Value) -> Value {
         Ok(b) => b,
         Err(e) => return e,
     };
-    match server.search_variables_impl(&query, &body).await {
+    match crate::search::observe_route(
+        "searchVariables",
+        server.search_variables_impl(&query, &body),
+    )
+    .await
+    {
         Ok(resp) => map_rest_response(&resp),
         Err(()) => tool_error_result("search variables failed", 500),
     }

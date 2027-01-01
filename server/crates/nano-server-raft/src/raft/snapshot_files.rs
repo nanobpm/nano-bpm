@@ -13,10 +13,11 @@ use super::*;
 /// state machine can persist / reopen the exact file openraft hands back through
 /// [`install_snapshot`](RaftStateMachine::install_snapshot).
 ///
-/// All three async traits simply delegate to the inner file, which is `Unpin`, so
-/// the wrapper is `Unpin` too and can be pin-projected with [`Pin::new`].
+/// The body is a [`GatedFile`], whose operations the owning member can refuse and
+/// drain, and whose file it can close, at retirement (#4497, #4828). It is
+/// `Unpin`, so the wrapper is too.
 pub struct SnapshotFile {
-    file: tokio::fs::File,
+    body: GatedFile,
     path: PathBuf,
     /// Set on the RECEIVE path only (#1488 review): the in-flight registration
     /// for this `incoming-*.tmp` file, taken by `install_snapshot` so the file
@@ -27,9 +28,13 @@ pub struct SnapshotFile {
 
 impl SnapshotFile {
     /// A snapshot body opened for reading (build/serve path): never in flight.
-    pub(crate) fn open(file: tokio::fs::File, path: PathBuf) -> Self {
+    pub(crate) async fn open(
+        file: tokio::fs::File,
+        path: PathBuf,
+        gate: &super::halt::SnapshotGate,
+    ) -> Self {
         Self {
-            file,
+            body: GatedFile::new(file.into_std().await, gate),
             path,
             in_flight: None,
         }
@@ -38,12 +43,13 @@ impl SnapshotFile {
     /// A receive-path `incoming-*.tmp` body, registered in flight from its
     /// creation until its promotion rename.
     pub(super) fn receiving(
-        file: tokio::fs::File,
+        file: std::fs::File,
         path: PathBuf,
         in_flight: InFlightSnapshot,
+        gate: &super::halt::SnapshotGate,
     ) -> Self {
         Self {
-            file,
+            body: GatedFile::new(file, gate),
             path,
             in_flight: Some(in_flight),
         }
@@ -55,68 +61,162 @@ impl SnapshotFile {
         &self.path
     }
 
-    /// Splits into `(file, path, in_flight)` by value, keeping the in-flight
-    /// registration alive in the caller until it drops it.
-    pub(super) fn into_parts(self) -> (tokio::fs::File, PathBuf, Option<InFlightSnapshot>) {
-        (self.file, self.path, self.in_flight)
+    /// Test-only: the body's file, as an operation under way holds it.
+    #[cfg(test)]
+    pub(super) fn handle(&self) -> Arc<super::halt::GatedHandle> {
+        Arc::clone(&self.body.file)
+    }
+
+    /// Splits into `(file, path, in_flight)` by value once every acknowledged
+    /// write has landed, keeping the in-flight registration alive in the
+    /// caller until it drops it. Fails if the last write did. The file leaves
+    /// the gate, so the caller must hold the member's lifecycle lock.
+    pub(super) async fn into_parts(
+        mut self,
+    ) -> std::io::Result<(std::fs::File, PathBuf, Option<InFlightSnapshot>)> {
+        std::future::poll_fn(|cx| self.body.poll_drain(cx)).await?;
+        Ok((self.body.file.take()?, self.path, self.in_flight))
     }
 }
 
-/// The on-disk identity of an open file: `(dev, ino)` on Unix. Used to prove a
-/// path still names the file a handle was opened on (#3925 review).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(not(unix))]
-    len: u64,
-    #[cfg(not(unix))]
-    modified: Option<std::time::SystemTime>,
+/// The largest single read or write a [`GatedFile`] buffers.
+const MAX_GATED_IO: usize = 2 * 1024 * 1024;
+
+/// A snapshot body whose file belongs to the member's
+/// [`SnapshotGate`](super::halt::SnapshotGate) (#4497, #4828).
+///
+/// openraft moves snapshot chunks on tasks outside the engine lifecycle lock,
+/// and `tokio::fs::File` acknowledges a write before its detached blocking
+/// operation has run. So neither the lifecycle lock nor the handle can tell a
+/// retirement that the last operation is over. Here the blocking operation
+/// itself holds the file's lock: closing the gate waits for a started one, and
+/// one that starts later is refused.
+///
+/// Like the tokio file, a write is acknowledged once it is handed to the
+/// blocking pool; its error surfaces on the next operation.
+struct GatedFile {
+    file: Arc<super::halt::GatedHandle>,
+    /// The outstanding operation: the bytes a read returned, none for a write.
+    pending: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
+    /// Whether `pending` is a read.
+    reading: bool,
+    /// Bytes read from the file and not handed out yet.
+    unread: std::io::Cursor<Vec<u8>>,
 }
 
-impl FileIdentity {
-    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }
+impl GatedFile {
+    fn new(file: std::fs::File, gate: &super::halt::SnapshotGate) -> Self {
+        Self {
+            file: gate.adopt(file),
+            pending: None,
+            reading: false,
+            unread: std::io::Cursor::default(),
         }
-        #[cfg(not(unix))]
-        {
-            Self {
-                len: meta.len(),
-                modified: meta.modified().ok(),
-            }
-        }
     }
-}
 
-/// Refuses (fails closed) unless `path` — not following a symlink — names
-/// the same file as `handle`. A missing path is a mismatch too.
-pub(super) fn ensure_path_names_handle(path: &Path, handle: FileIdentity) -> std::io::Result<()> {
-    let at_path = std::fs::symlink_metadata(path)?;
-    if !at_path.file_type().is_file() || FileIdentity::of(&at_path) != handle {
-        return Err(std::io::Error::other(format!(
-            "refusing to promote {path:?}: the path no longer names the snapshot file that was read"
-        )));
+    /// How far the file's cursor is ahead of the reader's.
+    fn read_ahead(&self) -> u64 {
+        (self.unread.get_ref().len() as u64).saturating_sub(self.unread.position())
     }
-    Ok(())
+
+    /// Resolves once the outstanding operation, if any, is over.
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let done = std::task::ready!(Pin::new(pending).poll(cx));
+        self.pending = None;
+        self.reading = false;
+        let read = done.map_err(std::io::Error::other).flatten()?;
+        self.unread = std::io::Cursor::new(read);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        use std::io::Read as _;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.read_ahead() == 0 {
+            if !self.reading {
+                std::task::ready!(self.poll_drain(cx))?;
+                let len = buf.remaining().min(MAX_GATED_IO);
+                let file = Arc::clone(&self.file);
+                self.reading = true;
+                self.pending = Some(tokio::task::spawn_blocking(move || {
+                    file.with(|file| {
+                        let mut read = Vec::with_capacity(len);
+                        file.take(len as u64).read_to_end(&mut read)?;
+                        Ok(read)
+                    })
+                }));
+            }
+            std::task::ready!(self.poll_drain(cx))?;
+        }
+        // Nothing here is the end of the file.
+        let n = self.unread.read(buf.initialize_unfilled())?;
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        use std::io::Seek as _;
+        std::task::ready!(self.poll_drain(cx))?;
+        let ahead = self.read_ahead() as i64;
+        self.unread = std::io::Cursor::default();
+        let chunk = buf.get(..MAX_GATED_IO).unwrap_or(buf).to_vec();
+        let len = chunk.len();
+        let file = Arc::clone(&self.file);
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            file.with(|mut file| {
+                if ahead > 0 {
+                    file.seek_relative(-ahead)?;
+                }
+                file.write_all(&chunk)?;
+                Ok(Vec::new())
+            })
+        }));
+        Poll::Ready(Ok(len))
+    }
+
+    fn start_seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<()> {
+        use std::io::{Seek as _, SeekFrom};
+        // As for the tokio file: the caller drains with `poll_complete`
+        // first, so a seek can never move an outstanding operation.
+        if self.pending.is_some() {
+            return Err(std::io::Error::other(
+                "an operation is outstanding; call poll_complete before start_seek",
+            ));
+        }
+        let position = match position {
+            SeekFrom::Current(by) => {
+                SeekFrom::Current(by.saturating_sub_unsigned(self.read_ahead()))
+            }
+            absolute => absolute,
+        };
+        self.file.with(|mut file| file.seek(position))?;
+        self.unread = std::io::Cursor::default();
+        Ok(())
+    }
+
+    fn poll_complete(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+        use std::io::Seek as _;
+        std::task::ready!(self.poll_drain(cx))?;
+        let at = self.file.with(|mut file| file.stream_position())?;
+        Poll::Ready(Ok(at.saturating_sub(self.read_ahead())))
+    }
 }
 
 #[cfg(test)]
 impl SnapshotFile {
     /// A send-side snapshot handle over `path` (raft_net transfer tests).
     pub(crate) async fn open_for_test(path: PathBuf) -> std::io::Result<Self> {
-        Ok(Self {
-            file: tokio::fs::File::open(&path).await?,
-            path,
-            in_flight: None,
-        })
+        let file = tokio::fs::File::open(&path).await?;
+        Ok(Self::open(file, path, &Default::default()).await)
     }
 }
 
@@ -126,7 +226,7 @@ impl tokio::io::AsyncRead for SnapshotFile {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_read(cx, buf)
+        self.get_mut().body.poll_read(cx, buf)
     }
 }
 
@@ -136,25 +236,25 @@ impl tokio::io::AsyncWrite for SnapshotFile {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().file).poll_write(cx, buf)
+        self.get_mut().body.poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_flush(cx)
+        self.get_mut().body.poll_drain(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
+        self.get_mut().body.poll_drain(cx)
     }
 }
 
 impl tokio::io::AsyncSeek for SnapshotFile {
     fn start_seek(self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
-        Pin::new(&mut self.get_mut().file).start_seek(position)
+        self.get_mut().body.start_seek(position)
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
-        Pin::new(&mut self.get_mut().file).poll_complete(cx)
+        self.get_mut().body.poll_complete(cx)
     }
 }
 
@@ -362,7 +462,7 @@ pub(super) fn write_divergence_marker(marker: &Path, d: &Divergence) -> std::io:
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     std::fs::rename(&tmp, marker)?;
     sync_dir(dir)
@@ -378,23 +478,25 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 
 /// Fsyncs `dir` so a rename/unlink in it is durable; failures propagate (a
 /// swallowed directory fsync would report a non-durable fence as durable).
-///
-/// Unix only: a directory handle can be fsynced there. Windows cannot open a
-/// directory through `std::fs::File` (it needs `FILE_FLAG_BACKUP_SEMANTICS`),
-/// so the non-Unix variant is a documented no-op (see its limitation note)
-/// rather than a barrier that fails every publication.
-#[cfg(unix)]
-pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+/// The crate's one directory barrier: the Raft log store uses it too. On
+/// Windows it refuses a filesystem not proven to persist directory entries, so
+/// the log is never purged on an unproven publication (#4059).
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    nano_server_storage::durable_fs::sync_dir_proven(dir)
 }
 
-/// Known limitation: on non-Unix targets this is NOT a durability barrier.
-/// It returns `Ok(())` without syncing, so callers must not read success as a
-/// guarantee that a snapshot rename or unlink survives power loss there.
-/// Tracked in https://github.com/nanobpm/nano-bpm/issues/4059.
-#[cfg(not(unix))]
-pub(super) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
+/// Makes a (re)created member directory durable: fsyncs `dir` itself and
+/// then its parent, so the directory entry survives power loss (#4303).
+/// Fails closed when either barrier fails or `dir` has no parent.
+pub(super) fn sync_member_dir_barrier(dir: &Path) -> std::io::Result<()> {
+    sync_dir(dir)?;
+    let parent = dir.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory to sync", dir.display()),
+        )
+    })?;
+    sync_dir(parent)
 }
 
 /// Establishes the boot-time divergence fence (#1691), failing closed: when
@@ -407,12 +509,12 @@ pub(super) fn persist_divergence_fence(marker: &Path, d: &Divergence) -> std::io
         return Ok(());
     };
     let fallback = (|| {
-        std::fs::OpenOptions::new()
+        let marker_file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(marker)?
-            .sync_all()?;
+            .open(marker)?;
+        nano_server_storage::durable_fs::sync_file(&marker_file)?;
         sync_dir(marker_parent(marker)?)
     })();
     match fallback {
@@ -589,13 +691,26 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        nano_server_storage::durable_fs::sync_file(&f)?;
     }
     std::fs::rename(&tmp, snapshot_ptr_path(dir))?;
     // fsync the directory so the rename is durable. Failures propagate: the
     // caller reaps the superseded snapshot body only after this returns Ok, so
     // a swallowed error could leave a recovered pointer naming a reaped file.
     sync_dir(dir)
+}
+
+/// Publishes a snapshot covering `last_log_id` in `dir` (a body file plus the
+/// durable pointer naming it), for tests outside the `raft` module (#4497).
+#[cfg(test)]
+pub(crate) fn publish_test_snapshot(dir: &Path, last_log_id: LogId) {
+    let path = dir.join(format!("snap-{}.bin", last_log_id.index));
+    std::fs::write(&path, b"x").expect("write snapshot body");
+    let meta = SnapshotMeta {
+        last_log_id: Some(last_log_id),
+        last_membership: StoredMembership::default(),
+    };
+    write_snapshot_ptr(dir, &StoredSnapshot::new(meta, path)).expect("write snapshot pointer");
 }
 
 /// Read the durable current-snapshot pointer, returning the [`StoredSnapshot`] it
@@ -623,6 +738,19 @@ pub(super) fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
     log_dir.join("snapshots")
 }
 
+/// The log id the snapshot published in `snapshot_dir` covers, iff its
+/// pointer parses and the body it names is present (#4497).
+///
+/// Purge authorization reads this, so the pointer it reads must be durable: a
+/// concurrent publish may have renamed the pointer without yet syncing the
+/// directory. The directory is synced after the read; a sync failure returns
+/// `None`, leaving the durable purge floor unchanged.
+pub(crate) fn published_snapshot_log_id(snapshot_dir: &Path) -> Option<LogId> {
+    let id = read_snapshot_ptr(snapshot_dir).and_then(|s| s.meta.last_log_id)?;
+    sync_dir(snapshot_dir).ok()?;
+    Some(id)
+}
+
 /// The log index the durable snapshot of the partition whose LOG dir is
 /// `log_dir` covers (read from its `snapshots/` subdirectory, the layout
 /// `bootstrap_member` uses), iff its pointer parses AND the `.bin` body it
@@ -631,6 +759,113 @@ pub(super) fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
 /// before stamping the partition-0 marker.
 pub fn durable_snapshot_index(log_dir: &Path) -> Option<u64> {
     read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id.map(|id| id.index))
+}
+
+/// What a hand-off target's durable member directory positively holds
+/// (#4303), as decided by [`probe_handoff_target_dir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffTargetDir {
+    /// Nothing of any lineage was installed or replicated: no published
+    /// snapshot pointer, no log entry and no commit marker. The member never
+    /// held a voting membership, so the directory may be discarded.
+    Unseeded,
+    /// A published, readable snapshot of the transferred lineage (at this
+    /// log index) whose body is present: the member must be resumed from it.
+    Seeded(u64),
+}
+
+/// Fallible, fail-closed probe of a hand-off target's durable member
+/// directory `log_dir` (#4303). Unlike [`durable_snapshot_index`], which
+/// folds every read error into `None`, this returns `Err` for anything it
+/// cannot positively classify — an unreadable or malformed snapshot pointer,
+/// a pointer naming a missing body, an unreadable directory or commit
+/// marker, or replicated log entries without a published snapshot — so the
+/// caller leaves such state untouched instead of discarding a directory that
+/// may hold the sole voter's log.
+pub fn probe_handoff_target_dir(log_dir: &Path) -> std::io::Result<HandoffTargetDir> {
+    use std::io::{Error, ErrorKind};
+    let entries = match std::fs::read_dir(log_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HandoffTargetDir::Unseeded),
+        Err(e) => return Err(e),
+    };
+    let snap_dir = snapshot_dir_of(log_dir);
+    match std::fs::read(snapshot_ptr_path(&snap_dir)) {
+        Ok(bytes) => {
+            let ptr: PersistedSnapshotPtr = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            if !snap_dir.join(&ptr.file).is_file() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "the snapshot pointer in {} names a missing body {}",
+                        snap_dir.display(),
+                        ptr.file
+                    ),
+                ));
+            }
+            let Some(id) = ptr.last_log_id else {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "the snapshot pointer in {} has no log id",
+                        snap_dir.display()
+                    ),
+                ));
+            };
+            return Ok(HandoffTargetDir::Seeded(id.index));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // No published snapshot: the directory is unseeded only if it holds no
+    // replicated log entry and no commit marker either.
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_log =
+            name == "log.ndjson" || (name.starts_with("seg-") && name.ends_with(".ndjson"));
+        if is_log && entry.metadata()?.len() > 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "{} holds replicated log entries but no published snapshot",
+                    log_dir.display()
+                ),
+            ));
+        }
+        if name == "state.json" {
+            let bytes = std::fs::read(entry.path())?;
+            if !bytes.is_empty() {
+                let state: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+                let Some(state) = state.as_object() else {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "{} holds a state.json that is not an object",
+                            log_dir.display()
+                        ),
+                    ));
+                };
+                // Any non-null history marker (a commit or a purge point)
+                // means the directory held a lineage: never unseeded.
+                for marker in ["committed", "last_purged"] {
+                    if state.get(marker).is_some_and(|c| !c.is_null()) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "{} records `{marker}` but no published snapshot",
+                                log_dir.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(HandoffTargetDir::Unseeded)
 }
 
 /// Whether hosting `log_dir`'s durable on-disk log would hit a **purge-hole** —
@@ -686,6 +921,41 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The last log id the member directory `log_dir` holds on disk, in its log or
+/// its published snapshot (#4684); `None` when it holds nothing. Read before
+/// the member is hosted, so a node can tell its peers what it has.
+pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_log_id();
+    Ok(snapshot.max(log))
+}
+
+/// Whether the member directory `log_dir` proves that a hand-off moved the
+/// vote to `me` (#4684): its newest membership, in the log or the published
+/// snapshot, names `me` as the only voter. A leader appends that membership
+/// only once the joint one before it committed, and nothing commits without
+/// `me` from there on. A learner's or a joint membership proves nothing.
+pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
+    if !log_dir.try_exists()? {
+        return Ok(false);
+    }
+    let sole = |m: &StoredMembership| {
+        let configs = m.membership().get_joint_config();
+        configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
+    };
+    // An installed snapshot may be newer than the membership the log retains.
+    let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
+    let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
+    Ok(match (log, snapshot) {
+        (Some(l), Some(s)) => sole(if l.log_id() >= s.log_id() { &l } else { &s }),
+        (Some(m), None) | (None, Some(m)) => sole(&m),
+        (None, None) => false,
+    })
+}
+
 /// The replication state journaled in each [`Event::RaftEntryApplied`] record
 /// (#1405): the applied log id and the membership in effect after it. Opaque to
 /// engine-core (carried as a JSON string), decoded only here.
@@ -693,12 +963,18 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
 /// `digest` (ADR 0066 slice 5, #1664) is this replica's chain digest AFTER the
 /// entry. Additive on the wire: a pre-#1664 record decodes with `None` (the
 /// chain re-bases at the next entry), and a pre-#1664 reader ignores it.
+///
+/// `journaled_index` (#4603) is set only by the adoption of a snapshot that
+/// ends in blank entries: the last entry before them, read back by
+/// [`journaled_index`]. Additive in the same way.
 #[derive(Serialize, Deserialize)]
 pub(super) struct JournaledRaftState {
     log_id: LogId,
     membership: StoredMembership,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<EntryDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journaled_index: Option<u64>,
 }
 
 impl JournaledRaftState {
@@ -726,10 +1002,22 @@ pub(super) fn journaled_raft_state(
     membership: &StoredMembership,
     digest: Option<EntryDigest>,
 ) -> std::io::Result<String> {
+    adopted_raft_state(log_id, membership, digest, None)
+}
+
+/// [`journaled_raft_state`] of an adopted snapshot that covers `log_id`, whose
+/// last entry that is not blank is `journaled` (`None`: not known).
+pub(super) fn adopted_raft_state(
+    log_id: LogId,
+    membership: &StoredMembership,
+    digest: Option<EntryDigest>,
+    journaled: Option<u64>,
+) -> std::io::Result<String> {
     serde_json::to_string(&JournaledRaftState {
         log_id,
         membership: membership.clone(),
         digest,
+        journaled_index: journaled.filter(|index| *index < log_id.index),
     })
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

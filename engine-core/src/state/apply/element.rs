@@ -1,13 +1,93 @@
 //! Element-family appliers: element lifecycle, sequence flows, joins, multi-instance, ad-hoc and compensation.
 
 use crate::event::Event;
-use crate::model::Value;
+use crate::model::{ElementId, Value};
+use crate::state::ended_elements::EndedElement;
 use crate::state::types::*;
+
+/// Keeps the element instances that end now (#4957): `element`, or every open
+/// one of the instance. Call it while hot state still holds them. A parked join
+/// never activated, so it has no element instance to report.
+pub(super) fn record_ended(
+    state: &mut State,
+    instance_key: Key,
+    element: Option<(Key, &ElementId)>,
+    ended_at: u64,
+    completed: bool,
+) {
+    if !state.ended_elements.is_recording() {
+        return;
+    }
+    let Some(instance) = state.instances.get(&instance_key) else {
+        return;
+    };
+    // A legacy instance pins no definition: name the one it resolves to.
+    let process_definition_key = state.migration_source_key(instance);
+    let ended = |(element_instance_key, element_id): (Key, &ElementId)| EndedElement {
+        instance_key,
+        parent_instance_key: instance.parent_process_instance_key.unwrap_or(0),
+        element_instance_key,
+        element_id: element_id.clone(),
+        scope: instance
+            .scopes
+            .get(&element_instance_key)
+            .copied()
+            .unwrap_or(0),
+        process_id: instance.process_id.clone(),
+        process_definition_key,
+        started_at: instance
+            .element_started_at
+            .get(&element_instance_key)
+            .copied()
+            .unwrap_or(0),
+        ended_at,
+        completed,
+    };
+    let reported = |key: &Key| !instance.parked_joins.contains(key);
+    match element {
+        Some(one) => {
+            if reported(&one.0) {
+                state.ended_elements.push(ended(one));
+            }
+        }
+        None => {
+            for (key, element_id) in instance.active.iter().filter(|(key, _)| reported(key)) {
+                state.ended_elements.push(ended((*key, element_id)));
+            }
+        }
+    }
+}
 
 pub(super) fn apply_element(state: &mut State, event: &Event) {
     match event {
-        // COMPLETING / TERMINATING are transient transitions with no state change.
-        Event::ElementCompleting { .. } | Event::ElementTerminating { .. } => {}
+        // COMPLETING / TERMINATING are transient transitions with no state
+        // change, except that a compensating ad-hoc container can stay
+        // COMPLETING while it takes new tools (#633).
+        Event::ElementTerminating { .. } => {}
+        Event::ElementCompleting {
+            instance_key,
+            element_instance_key,
+            element_id,
+        } => {
+            let compensates = state.instances.get(instance_key).is_some_and(|i| {
+                i.adhoc_instances.contains_key(element_instance_key)
+                    && state.definition_for(i).is_some_and(|p| {
+                        p.definition
+                            .adhoc
+                            .iter()
+                            .any(|d| d.container_id == *element_id && d.compensation)
+                    })
+            });
+            if compensates {
+                if let Some(adhoc) = state
+                    .instances
+                    .get_mut(instance_key)
+                    .and_then(|i| i.adhoc_instances.get_mut(element_instance_key))
+                {
+                    adhoc.completing = true;
+                }
+            }
+        }
 
         // ACTIVATING registers the live token (an activation-time incident parks
         // it here, before ACTIVATED); ACTIVATED re-registers it idempotently.
@@ -16,6 +96,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             element_instance_key,
             element_id,
             scope,
+            started_at,
             race,
         } => {
             register_token(
@@ -29,6 +110,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.last_root_completed = None;
                 instance.activating.insert(*element_instance_key);
+                if *started_at != 0 {
+                    instance
+                        .element_started_at
+                        .insert(*element_instance_key, *started_at);
+                }
                 if latched {
                     instance.latched_activations.insert(*element_instance_key);
                 }
@@ -76,6 +162,26 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             // #2118: a call activity leaving its token consumes (or drops)
             // its retained release.
             state.remove_pending_call_release(*element_instance_key);
+            if let Event::ElementCompleted {
+                element_id,
+                ended_at,
+                ..
+            }
+            | Event::ElementTerminated {
+                element_id,
+                ended_at,
+                ..
+            } = event
+            {
+                let completed = matches!(event, Event::ElementCompleted { .. });
+                record_ended(
+                    state,
+                    *instance_key,
+                    Some((*element_instance_key, element_id)),
+                    *ended_at,
+                    completed,
+                );
+            }
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 // #2165: remember a root-scope completion as the last step;
                 // anything else (a nested or terminated element) clears it.
@@ -88,6 +194,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     _ => None,
                 };
                 instance.active.remove(element_instance_key);
+                instance.element_started_at.remove(element_instance_key);
                 instance.activating.remove(element_instance_key);
                 instance.latched_activations.remove(element_instance_key);
                 let parent_scope = instance.scopes.remove(element_instance_key);
@@ -100,6 +207,9 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     parent_scope.and_then(|parent| instance.adhoc_instances.get_mut(&parent))
                 {
                     adhoc.path_seeds.remove(element_instance_key);
+                    if let Some(root) = adhoc.path_roots.remove(element_instance_key) {
+                        adhoc.path_ends.push(root);
+                    }
                 }
                 // Zeebe drops a scope's local variables (an activity's input
                 // mappings, a sub-process's or multi-instance child's locals) when
@@ -282,6 +392,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 for eik in parked {
                     instance.parked_joins.remove(&eik);
                     instance.active.remove(&eik);
+                    instance.element_started_at.remove(&eik);
                     instance.activating.remove(&eik);
                     instance.latched_activations.remove(&eik);
                     instance.scopes.remove(&eik);
@@ -656,6 +767,12 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         iterations: 0,
                         completion_condition_fulfilled: false,
                         path_seeds: std::collections::BTreeMap::new(),
+                        path_roots: std::collections::BTreeMap::new(),
+                        path_ends: Vec::new(),
+                        completing: false,
+                        cancelled: false,
+                        interrupted: false,
+                        outputs_applied: false,
                     },
                 );
             }
@@ -670,6 +787,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             child_key,
             local_variables,
             path_seed,
+            path_root,
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 // The tool's flow scope is its `#innerInstance` (set by its
@@ -682,12 +800,30 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         }
                     }
                 }
-                instance.scope_parents.insert(*child_key, *container_key);
+                if let (Some(root), Some(inner)) =
+                    (path_root, instance.scopes.get(child_key).copied())
+                {
+                    if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                        adhoc.path_roots.insert(inner, *root);
+                    }
+                }
+                // A compensation throw's inner instance is a variable scope of
+                // its own (#633): the throw reads the path's values through it,
+                // so it sees what its handlers wrote.
+                let parent = instance
+                    .scopes
+                    .get(child_key)
+                    .copied()
+                    .filter(|inner| instance.scope_parents.contains_key(inner))
+                    .unwrap_or(*container_key);
+                instance.scope_parents.insert(*child_key, parent);
                 instance
                     .scope_variables
                     .insert(*child_key, local_variables.clone());
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.active.insert(*child_key);
+                    // New work: the container's outputs are due again.
+                    adhoc.outputs_applied = false;
                 }
             }
         }
@@ -743,6 +879,34 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.completion_condition_fulfilled = true;
                 }
+            }
+        }
+
+        // An interrupting event sub-process took the container over (#4717).
+        Event::AdHocInterrupted {
+            instance_key,
+            container_key,
+        } => {
+            if let Some(instance) = state.instances.get_mut(instance_key) {
+                if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                    adhoc.interrupted = true;
+                }
+            }
+        }
+
+        // The container completes once the tools that hold it open drain.
+        Event::AdHocCompletionDeferred {
+            instance_key,
+            container_key,
+            cancelled,
+        } => {
+            if let Some(adhoc) = state
+                .instances
+                .get_mut(instance_key)
+                .and_then(|i| i.adhoc_instances.get_mut(container_key))
+            {
+                adhoc.completing = true;
+                adhoc.cancelled |= *cancelled;
             }
         }
 

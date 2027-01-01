@@ -1,3 +1,14 @@
+diff -ruN third_party/openraft-0.9.24/Cargo.toml third_party/openraft-0.9.24/Cargo.toml
+--- third_party/openraft-0.9.24/Cargo.toml
++++ third_party/openraft-0.9.24/Cargo.toml
+@@ -51,6 +51,7 @@
+ ]
+ 
+ [features]
++abort-on-core-panic = []
+ bench = []
+ bt = [
+     "anyerror/backtrace",
 diff -ruN third_party/openraft-0.9.24/src/config/config.rs third_party/openraft-0.9.24/src/config/config.rs
 --- third_party/openraft-0.9.24/src/config/config.rs
 +++ third_party/openraft-0.9.24/src/config/config.rs
@@ -140,10 +151,176 @@ diff -ruN third_party/openraft-0.9.24/src/config/mod.rs third_party/openraft-0.9
 +pub use config::set_snapshot_logs_multiplier_permille;
  pub use config::SnapshotPolicy;
  pub use error::ConfigError;
+diff -ruN third_party/openraft-0.9.24/src/core/mod.rs third_party/openraft-0.9.24/src/core/mod.rs
+--- third_party/openraft-0.9.24/src/core/mod.rs
++++ third_party/openraft-0.9.24/src/core/mod.rs
+@@ -14,6 +14,7 @@
+ pub(crate) mod sm;
+ mod tick;
+ 
++pub(crate) use raft_core::io_heartbeat_limit;
+ pub(crate) use raft_core::ApplyResult;
+ pub(crate) use raft_core::ApplyingEntry;
+ pub use raft_core::RaftCore;
 diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft-0.9.24/src/core/raft_core.rs
 --- third_party/openraft-0.9.24/src/core/raft_core.rs
 +++ third_party/openraft-0.9.24/src/core/raft_core.rs
-@@ -748,7 +748,19 @@
+@@ -3,6 +3,7 @@
+ use std::fmt::Debug;
+ use std::fmt::Display;
+ use std::fmt::Formatter;
++use std::future::Future;
+ use std::marker::PhantomData;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+@@ -54,6 +55,7 @@
+ use crate::error::QuorumNotEnough;
+ use crate::error::RPCError;
+ use crate::error::Timeout;
++use crate::error::WriteOutcomeUnknown;
+ use crate::log_id::LogIdOptionExt;
+ use crate::log_id::RaftLogId;
+ use crate::metrics::RaftDataMetrics;
+@@ -153,6 +155,65 @@
+     }
+ }
+ 
++/// How long a leader keeps sending heartbeats while it waits for one log I/O, in units of
++/// `election_timeout_max`. A leader whose disk hangs must lose its leadership in the end.
++const MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS: u64 = 20;
++
++/// See [`MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS`].
++pub(crate) fn io_heartbeat_limit(config: &Config) -> Duration {
++    Duration::from_millis(config.election_timeout_max.saturating_mul(MAX_IO_HEARTBEAT_ELECTION_TIMEOUTS))
++}
++
++/// nanobpmn patch (#4711): await a log I/O of `RaftCore`, and send the heartbeats that fall due
++/// meanwhile if this node is the leader (`leader_data` is `Some`).
++///
++/// `RaftCore` handles no `Notify::Tick` until the I/O finishes, so without this a large append makes
++/// the followers of a healthy leader elect another one. Only heartbeats are sent: they carry no log
++/// entry and no newly committed log id, and every other command still waits for the I/O. The order
++/// of writes and what is acknowledged after them do not change.
++async fn heartbeat_during_io<C, T>(
++    io: impl Future<Output = T> + OptionalSend,
++    leader_data: Option<&mut LeaderData<C>>,
++    replications: &BTreeMap<C::NodeId, ReplicationHandle<C>>,
++    config: &Config,
++    runtime_config: &RuntimeConfig,
++) -> T
++where
++    C: RaftTypeConfig,
++{
++    let mut io = std::pin::pin!(io);
++
++    let Some(leader_data) = leader_data else {
++        return io.await;
++    };
++
++    let interval = Duration::from_millis(config.heartbeat_interval);
++    let limit = io_heartbeat_limit(config);
++    let give_up_at = C::now() + limit;
++
++    loop {
++        select! {
++            biased;
++
++            res = &mut io => return res,
++            _ = C::sleep_until(leader_data.next_heartbeat) => {}
++        }
++
++        let now = C::now();
++        if now >= give_up_at {
++            tracing::error!("log I/O has not finished in {:?}, stop sending heartbeats", limit);
++            return io.await;
++        }
++
++        if runtime_config.enable_heartbeat.load(Ordering::Relaxed) {
++            for node in replications.values() {
++                let _ = node.tx_repl.send(Replicate::Heartbeat);
++            }
++        }
++        leader_data.next_heartbeat = now + interval;
++    }
++}
++
+ // TODO: remove SM
+ /// The core type implementing the Raft protocol.
+ pub struct RaftCore<C, N, LS, SM>
+@@ -206,6 +267,17 @@
+ 
+     pub(crate) command_state: CommandState,
+ 
++    /// Whether the engine's command queue is blocked on a command that waits for a callback, e.g.
++    /// the reply to a snapshot install that has not finished.
++    ///
++    /// Nothing queued behind it runs, including `SendVote` and replies to the leader, so an
++    /// election started meanwhile can not be conducted. See `handle_tick_election()`.
++    pub(crate) output_blocked: bool,
++
++    /// When the engine's command queue last drained after it had been blocked, or a slow command
++    /// last finished.
++    pub(crate) output_unblocked_at: Option<InstantOf<C>>,
++
+     pub(crate) span: Span,
+ 
+     pub(crate) _p: PhantomData<SM>,
+@@ -508,6 +580,30 @@
+         true
+     }
+ 
++    /// nano-bpm (#4797): tell the clients whose entries an accepted snapshot covers that the outcome
++    /// is unknown. These entries are never applied one by one, so nothing else would answer them.
++    ///
++    /// `committed` is the first index not committed before the snapshot was accepted: entries below it
++    /// are already queued to be applied, and are answered by that. It must run before the engine's
++    /// commands do: when the snapshot conflicts with a local entry, `DeleteConflictLog` answers every
++    /// uncommitted write as not applied, although the snapshot may include the ones it covers.
++    fn answer_writes_covered_by_snapshot(&mut self, committed: u64) {
++        let covered_end = self.engine.state.committed().next_index();
++        if covered_end <= committed {
++            // Rejected, or not newer than the local state: nothing is installed.
++            return;
++        }
++
++        let mut covered = self.client_resp_channels.split_off(&committed);
++        let mut above = covered.split_off(&covered_end);
++        self.client_resp_channels.append(&mut above);
++
++        for (log_index, tx) in covered {
++            tracing::warn!(log_index, "a snapshot covers a pending write: its outcome is unknown");
++            tx.send(Err(ClientWriteError::WriteOutcomeUnknown(WriteOutcomeUnknown { log_index })));
++        }
++    }
++
+     /// Send a heartbeat message to every followers/learners.
+     ///
+     /// Currently heartbeat is a blank log
+@@ -723,11 +819,18 @@
+ 
+         let callback = LogFlushed::new(log_io_id, tx);
+ 
+-        self.log_store.append(entries, callback).await?;
+-        rx.await
+-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
+-            .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
+-        Ok(())
++        let is_leader = self.engine.leader.is_some();
++
++        let log_store = &mut self.log_store;
++        let io = async move {
++            log_store.append(entries, callback).await?;
++            rx.await
++                .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?
++                .map_err(|e| StorageIOError::write_logs(AnyError::error(e)))?;
++            Ok(())
++        };
++        let leader_data = self.leader_data.as_mut().filter(|_| is_leader);
++        heartbeat_during_io(io, leader_data, &self.replications, &self.config, &self.runtime_config).await
+     }
+ 
+     #[tracing::instrument(level = "debug", skip_all)]
+@@ -748,11 +851,32 @@
              end
          );
  
@@ -164,6 +341,232 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              return Ok(());
          }
  
+-        let entries = self.log_store.get_log_entries(since..end).await?;
++        // nanobpmn patch (#4711): reading a large entry back is as slow as writing it.
++        let is_leader = self.engine.leader.is_some();
++        let entries = heartbeat_during_io(
++            self.log_store.get_log_entries(since..end),
++            self.leader_data.as_mut().filter(|_| is_leader),
++            &self.replications,
++            &self.config,
++            &self.runtime_config,
++        )
++        .await?;
+         tracing::debug!(
+             entries = display(DisplaySlice::<_>(entries.as_slice())),
+             "about to apply"
+@@ -812,9 +936,13 @@
+         &mut self,
+         target: C::NodeId,
+         progress_entry: ProgressEntry<C::NodeId>,
+-    ) -> ReplicationHandle<C> {
+-        // Safe unwrap(): target must be in membership
+-        let target_node = self.engine.state.membership_state.effective().get_node(&target).unwrap();
++    ) -> Option<ReplicationHandle<C>> {
++        // nanobpmn patch (nano-bpm#4891): a target that left the membership needs no stream, and
++        // must not stop this task.
++        let Some(target_node) = self.engine.state.membership_state.effective().get_node(&target) else {
++            tracing::error!(target = display(&target), "do not replicate to a node that is not a member");
++            return None;
++        };
+ 
+         let membership_log_id = self.engine.state.membership_state.effective().log_id();
+         let network = self.network.new_client(target.clone(), target_node).await;
+@@ -824,10 +952,11 @@
+ 
+         let session_id = ReplicationSessionId::new(leader.vote.clone(), membership_log_id.clone());
+ 
+-        ReplicationCore::<C, N, LS>::spawn(
++        let handle = ReplicationCore::<C, N>::spawn(
+             target.clone(),
+             session_id,
+             self.config.clone(),
++            self.runtime_config.clone(),
+             self.engine.state.committed().cloned(),
+             progress_entry.matching,
+             network,
+@@ -836,7 +965,8 @@
+             self.sm_handle.new_snapshot_reader(),
+             self.tx_notify.clone(),
+             tracing::span!(parent: &self.span, Level::DEBUG, "replication", id=display(&self.id), target=display(&target)),
+-        )
++        );
++        Some(handle)
+     }
+ 
+     /// Remove all replication.
+@@ -880,11 +1010,21 @@
+         while let Some(cmd) = self.engine.output.pop_command() {
+             tracing::debug!("run command: {:?}", cmd);
+ 
++            let started = C::now();
+             let res = self.run_command(cmd).await?;
+ 
++            // nanobpmn patch (#4711, #5049): this task handled no message while it awaited the
++            // command's I/O (an append, or the read of the entries to apply), so the last contact
++            // with the leader looks as old as the I/O took. The ticks queued meanwhile must not
++            // start an election before the leader's queued messages are handled.
++            if started.elapsed() >= Duration::from_millis(self.config.heartbeat_interval) {
++                self.output_unblocked_at = Some(C::now());
++            }
++
+             if let Some(cmd) = res {
+                 tracing::debug!("early return: postpone command: {:?}", cmd);
+                 self.engine.output.postpone_command(cmd);
++                self.output_blocked = true;
+ 
+                 if tracing::enabled!(Level::DEBUG) {
+                     for c in self.engine.output.iter_commands().take(8) {
+@@ -896,6 +1036,11 @@
+             }
+         }
+ 
++        if self.output_blocked {
++            self.output_blocked = false;
++            self.output_unblocked_at = Some(C::now());
++        }
++
+         Ok(())
+     }
+ 
+@@ -1158,7 +1303,9 @@
+                 self.engine.handle_begin_receiving_snapshot(tx);
+             }
+             RaftMsg::InstallFullSnapshot { vote, snapshot, tx } => {
++                let committed = self.engine.state.committed().next_index();
+                 self.engine.handle_install_full_snapshot(vote, snapshot, tx);
++                self.answer_writes_covered_by_snapshot(committed);
+             }
+             RaftMsg::CheckIsLeaderRequest { tx } => {
+                 self.handle_check_is_leader_request(tx).await;
+@@ -1193,7 +1340,13 @@
+ 
+                 match cmd {
+                     ExternalCommand::Elect => {
+-                        if self.engine.state.membership_state.effective().is_voter(&self.id) {
++                        if self.engine.is_own_vote_pending() {
++                            // The election just started. Restarting it would discard the grant that is
++                            // already on its way, and API messages are processed before that grant: a
++                            // caller that triggers faster than a vote is saved would keep a sole voter
++                            // from ever leading.
++                            tracing::debug!("ExternalCommand: an election is already starting");
++                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
+                             // TODO: reject if it is already a leader?
+                             self.engine.elect();
+                             tracing::debug!("ExternalCommand: triggered election");
+@@ -1329,6 +1482,20 @@
+                         }
+                     }
+ 
++                    replication::Response::LogsMissing {
++                        target,
++                        request_id,
++                        session_id,
++                    } => {
++                        // A task of a stepped-down leader may still be running while this node, as a
++                        // follower, purges logs. The session check drops its report.
++                        if self.does_replication_session_match(&session_id, "ReplicationLogsMissing")
++                            && self.engine.leader.is_some()
++                        {
++                            self.engine.replication_handler().handle_missing_logs(target, request_id);
++                        }
++                    }
++
+                     replication::Response::StorageError { error } => {
+                         tracing::error!(
+                             error = display(&error),
+@@ -1450,6 +1617,12 @@
+                 tracing::debug!("skip election, single voter already has an active election in progress");
+                 return;
+             }
++            // nanobpmn patch (nano-bpm#5040): `Engine::elect()` refuses this. Return here so that a
++            // node that is still copying does not log an election on every tick.
++            if self.engine.state.is_replaying_own_sole_vote(&self.id) {
++                tracing::debug!("the only voter by an old membership, do not elect");
++                return;
++            }
+             tracing::debug!("this is the only voter, do election at once");
+         } else {
+             tracing::debug!("there are multiple voter, check election timeout");
+@@ -1482,6 +1655,19 @@
+                 return;
+             }
+ 
++            // While the command queue is blocked, the vote requests of a new election would only be
++            // queued: every timeout would raise the term again, and unblocking would then send all
++            // of them at once and depose a healthy leader. The leader has not heard from this node
++            // meanwhile either, so once unblocked give it a full timeout to get through.
++            //
++            // The blocked state is a flag, not the time it was last seen: this task can be
++            // descheduled for longer than the timeout, and the first tick after that comes here
++            // before the queue is examined again.
++            if self.output_blocked || self.output_unblocked_at > Some(now - election_timeout) {
++                tracing::debug!("command queue is or was recently blocked, do not elect");
++                return;
++            }
++
+             tracing::info!("election timeout passed, check if it is a voter for election");
+         }
+ 
+@@ -1686,7 +1872,12 @@
+                 self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
+             }
+             Command::Replicate { req, target } => {
+-                let node = self.replications.get(&target).expect("replication to target node exists");
++                let node = self.replications.get(&target);
++                if node.is_none() && self.engine.state.membership_state.effective().get_node(&target).is_none() {
++                    // See `spawn_replication_stream()`: only a node that is not a member has no stream.
++                    return Ok(None);
++                }
++                let node = node.expect("replication to target node exists");
+ 
+                 match req {
+                     Inflight::None => {
+@@ -1707,8 +1898,9 @@
+                 self.remove_all_replication().await;
+ 
+                 for (target, matching) in targets.iter() {
+-                    let handle = self.spawn_replication_stream(target.clone(), matching.clone()).await;
+-                    self.replications.insert(target.clone(), handle);
++                    if let Some(handle) = self.spawn_replication_stream(target.clone(), matching.clone()).await {
++                        self.replications.insert(target.clone(), handle);
++                    }
+                 }
+             }
+             Command::StateMachine { command } => {
+diff -ruN third_party/openraft-0.9.24/src/defensive.rs third_party/openraft-0.9.24/src/defensive.rs
+--- third_party/openraft-0.9.24/src/defensive.rs
++++ third_party/openraft-0.9.24/src/defensive.rs
+@@ -10,6 +10,7 @@
+ use crate::StorageError;
+ use crate::Violation;
+ 
++/// Check that `entries` are exactly the entries of `range`: both ends present and no gap between.
+ pub fn check_range_matches_entries<C: RaftTypeConfig, RB: RangeBounds<u64> + Debug + OptionalSend>(
+     range: RB,
+     entries: &[C::Entry],
+@@ -63,5 +64,21 @@
+         }
+     }
+ 
++    // nano-bpm local patch: the ends alone do not prove the range is complete. Without this, a gap
++    // in the middle of the log is applied across silently.
++    for pair in entries.windows(2) {
++        let want = pair[0].get_log_id().index + 1;
++        let got = pair[1].get_log_id().index;
++        if got != want {
++            return Err(
++                DefensiveError::new(ErrorSubject::LogIndex(want), Violation::LogIndexNotFound {
++                    want,
++                    got: Some(got),
++                })
++                .into(),
++            );
++        }
++    }
++
+     Ok(())
+ }
 diff -ruN third_party/openraft-0.9.24/src/engine/engine_config.rs third_party/openraft-0.9.24/src/engine/engine_config.rs
 --- third_party/openraft-0.9.24/src/engine/engine_config.rs
 +++ third_party/openraft-0.9.24/src/engine/engine_config.rs
@@ -206,7 +609,45 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
  use crate::LogIdOptionExt;
  use crate::Membership;
  use crate::RaftLogId;
-@@ -429,7 +430,17 @@
+@@ -216,9 +217,23 @@
+     /// Start to elect this node as leader
+     #[tracing::instrument(level = "debug", skip(self))]
+     pub(crate) fn elect(&mut self) {
++        // nanobpmn patch (nano-bpm#5040): every election starts here, on a timer or by an explicit
++        // command. A node that is sent the log from its start passes through old memberships. It must
++        // not lead beside the leader that sends them, and its own vote would hide that they are old.
++        if self.state.is_replaying_own_sole_vote(&self.config.id) {
++            tracing::debug!("the only voter by an old membership, do not elect");
++            return;
++        }
++
+         let new_term = self.state.vote.leader_id().term + 1;
+         let new_vote = Vote::new(new_term, self.config.id.clone());
+ 
++        // nanobpmn patch (nano-bpm#4891): a leader that campaigns again stops leading now. The
++        // candidate keeps the membership and the last log id of this moment. If the old leader
++        // appended logs until the votes arrive, the new leader would replicate to nodes that were
++        // removed meanwhile and would reuse the indexes of those logs.
++        self.leader = None;
++
+         let candidate = self.new_candidate(new_vote.clone());
+ 
+         tracing::info!("{}, new candidate: {}", func_name!(), candidate);
+@@ -236,6 +251,13 @@
+         self.server_state_handler().update_server_state_if_changed();
+     }
+ 
++    /// Whether this node is a candidate that has not yet counted its own vote.
++    ///
++    /// The local grant is always delivered, unless a higher vote ends the candidacy first.
++    pub(crate) fn is_own_vote_pending(&self) -> bool {
++        self.candidate.as_ref().map_or(false, |c| !c.granters().any(|id| id == self.config.id))
++    }
++
+     pub(crate) fn candidate_ref(&self) -> Option<&Candidate<C, LeaderQuorumSet<C::NodeId>>> {
+         self.candidate.as_ref()
+     }
+@@ -429,7 +451,17 @@
          let is_ok = res.is_ok();
  
          if let Some(tx) = tx {
@@ -225,7 +666,19 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
              self.output.push_command(Command::Respond {
                  when: None,
                  resp: Respond::new(Ok(resp), tx),
-@@ -566,11 +577,32 @@
+@@ -466,6 +498,11 @@
+             func_name!()
+         );
+ 
++        // nanobpmn patch (nano-bpm#5040): see `RaftState::is_replaying_own_sole_vote()`.
++        if leader_committed > self.state.leader_committed {
++            self.state.leader_committed = leader_committed.clone();
++        }
++
+         let mut fh = self.following_handler();
+         fh.commit_entries(leader_committed);
+     }
+@@ -566,9 +603,30 @@
              return false;
          }
  
@@ -234,8 +687,8 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        self.log_handler().schedule_policy_based_purge(retain_from);
          self.try_purge_log();
          true
-     }
- 
++    }
++
 +    /// Compute the log-retention floor for a lagging replication target, or `None`
 +    /// to disable retention (stock purge behavior).
 +    ///
@@ -254,11 +707,9 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
 +        let min_needed = leader.progress.iter().map(|(_, e)| e.matching.next_index()).min()?;
 +        let head_next = self.state.snapshot_meta.last_log_id.next_index();
 +        Some(min_needed.max(head_next.saturating_sub(cap)))
-+    }
-+
+     }
+ 
      /// Try to purge logs up to the expected position.
-     ///
-     /// If the node is a leader, it will only purge logs when no replication tasks are using them.
 diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 --- third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
 +++ third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
@@ -353,10 +804,136 @@ diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs thir
  
          tracing::debug!(
              snapshot_last_log_id = debug(self.state.snapshot_meta.last_log_id.clone()),
+diff -ruN third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs
+--- third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs
++++ third_party/openraft-0.9.24/src/engine/handler/replication_handler/mod.rs
+@@ -328,6 +328,47 @@
+         }
+     }
+ 
++    /// Replicate to `target` by snapshot, because the logs of the request in flight are gone from the
++    /// local log store.
++    ///
++    /// If the current snapshot does not cover the missing logs, build one that does. The next
++    /// heartbeat then retries.
++    #[tracing::instrument(level = "debug", skip_all)]
++    pub(crate) fn handle_missing_logs(&mut self, target: C::NodeId, request_id: RequestId) {
++        let snapshot_last = self.state.snapshot_last_log_id().cloned();
++
++        let Some(p) = self.leader.progress.get_mut(&target) else {
++            return;
++        };
++
++        let first_missing = match &p.inflight {
++            Inflight::Logs { log_id_range, .. } if p.inflight.is_my_id(request_id) => log_id_range.prev.next_index(),
++            _ => {
++                tracing::debug!("ignore stale missing-logs report: {}, progress: {}", request_id, p);
++                return;
++            }
++        };
++
++        if let Some(inflight) = p.fallback_to_snapshot(first_missing, snapshot_last) {
++            Self::send_to_target(self.output, &target, inflight);
++        } else {
++            tracing::error!(
++                "log {} needed by target={} is missing and not covered by the current snapshot({})",
++                first_missing,
++                target,
++                self.state.snapshot_last_log_id().display()
++            );
++
++            // A snapshot can only cover applied logs.
++            if self.state.io_applied().next_index() > first_missing {
++                self.snapshot_handler().trigger_snapshot();
++            }
++        }
++
++        // The logs are no longer in use by this target.
++        self.try_purge_log();
++    }
++
+     /// Update replication streams to reflect replication progress change.
+     #[tracing::instrument(level = "debug", skip_all)]
+     pub(crate) fn rebuild_replication_streams(&mut self) {
+diff -ruN third_party/openraft-0.9.24/src/engine/tests/elect_test.rs third_party/openraft-0.9.24/src/engine/tests/elect_test.rs
+--- third_party/openraft-0.9.24/src/engine/tests/elect_test.rs
++++ third_party/openraft-0.9.24/src/engine/tests/elect_test.rs
+@@ -10,6 +10,7 @@
+ use crate::engine::Engine;
+ use crate::engine::LogIdList;
+ use crate::raft::VoteRequest;
++use crate::raft::VoteResponse;
+ use crate::testing::log_id;
+ use crate::utime::UTime;
+ use crate::CommittedLeaderId;
+@@ -148,3 +149,42 @@
+     }
+     Ok(())
+ }
++
++/// nanobpmn patch (nano-bpm#4891): a leader that campaigns again must stop leading.
++///
++/// The candidate takes its voters, learners and last log id when the election starts. A leader
++/// that kept appending until the votes arrived left all three outdated: the new leader started
++/// replication to a removed node, which is a panic in `RaftCore`, and gave its first log the index
++/// of a log that was already there.
++#[test]
++fn test_elect_again_by_leader_stops_leading() -> anyhow::Result<()> {
++    let m1_learner2 = Membership::new(vec![btreeset! {1}], btreeset! {2});
++
++    let mut eng = eng();
++    eng.config.id = 1;
++    eng.state
++        .membership_state
++        .set_effective(Arc::new(EffectiveMembership::new(Some(log_id(0, 1, 1)), m1_learner2)));
++    eng.state.vote = UTime::new(TokioInstant::now(), Vote::new_committed(1, 1));
++    eng.testing_new_leader();
++    eng.state.server_state = ServerState::Leader;
++    assert!(eng.leader_handler().is_ok(), "precondition: node 1 leads");
++
++    eng.elect();
++
++    assert!(eng.leader_handler().is_err(), "no log is appended during the election");
++    assert_eq!(ServerState::Candidate, eng.state.server_state);
++    assert!(eng.output.take_commands().contains(&Command::QuitLeader));
++
++    eng.handle_vote_resp(1, VoteResponse::new(Vote::new(2, 1), None, true));
++
++    assert_eq!(Vote::new_committed(2, 1), *eng.leader_handler().unwrap().leader.vote_ref());
++    let targets = eng.output.take_commands().into_iter().find_map(|c| match c {
++        Command::RebuildReplicationStreams { targets } => Some(targets),
++        _ => None,
++    });
++    let targets = targets.unwrap().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
++    assert_eq!(vec![2], targets);
++
++    Ok(())
++}
 diff -ruN third_party/openraft-0.9.24/src/error.rs third_party/openraft-0.9.24/src/error.rs
 --- third_party/openraft-0.9.24/src/error.rs
 +++ third_party/openraft-0.9.24/src/error.rs
-@@ -708,7 +708,12 @@
+@@ -196,6 +196,20 @@
+     /// When writing a change-membership entry.
+     #[error(transparent)]
+     ChangeMembershipError(#[from] ChangeMembershipError<NID>),
++
++    /// nano-bpm (#4797): an installed snapshot covers the written entry.
++    #[error(transparent)]
++    WriteOutcomeUnknown(#[from] WriteOutcomeUnknown),
++}
++
++/// nano-bpm (#4797): a snapshot was installed over a log entry whose writer was still waiting. The
++/// snapshot carries no per-entry result and does not tell whether it includes this very entry, so the
++/// write may or may not have been applied.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
++#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
++#[error("the write's outcome is unknown: a snapshot was installed over log index {log_index}")]
++pub struct WriteOutcomeUnknown {
++    pub log_index: u64,
+ }
+ 
+ impl<NID, N> TryAsRef<ForwardToLeader<NID, N>> for ClientWriteError<NID, N>
+@@ -708,7 +722,12 @@
              Ok(_) => AppendEntriesResponse::Success,
              Err(e) => match e {
                  RejectAppendEntries::ByVote(v) => AppendEntriesResponse::HigherVote(v),
@@ -381,6 +958,14 @@ diff -ruN third_party/openraft-0.9.24/src/lib.rs third_party/openraft-0.9.24/src
  pub use crate::config::SnapshotPolicy;
  pub use crate::core::ServerState;
  pub use crate::entry::Entry;
+@@ -102,6 +103,7 @@
+ pub use crate::raft_state::RaftState;
+ pub use crate::raft_types::SnapshotId;
+ pub use crate::raft_types::SnapshotSegmentId;
++pub use crate::replication::append_entries_timeouts;
+ pub use crate::storage::LogState;
+ pub use crate::storage::RaftLogReader;
+ pub use crate::storage::RaftSnapshotBuilder;
 diff -ruN third_party/openraft-0.9.24/src/network/snapshot_transport.rs third_party/openraft-0.9.24/src/network/snapshot_transport.rs
 --- third_party/openraft-0.9.24/src/network/snapshot_transport.rs
 +++ third_party/openraft-0.9.24/src/network/snapshot_transport.rs
@@ -584,6 +1169,32 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/mod.rs third_party/open
              self.inflight.conflict(request_id, conflict)?;
          }
  
+@@ -235,6 +261,25 @@
+         Ok(&self.inflight)
+     }
+ 
++    /// Give up the inflight logs starting at `first_missing`, and send a snapshot instead.
++    ///
++    /// Return `None` and leave nothing inflight if the snapshot does not cover `first_missing`.
++    pub(crate) fn fallback_to_snapshot(
++        &mut self,
++        first_missing: u64,
++        snapshot_last: Option<LogId<NID>>,
++    ) -> Option<&Inflight<NID>> {
++        self.inflight = Inflight::None;
++
++        if snapshot_last.next_index() <= first_missing {
++            return None;
++        }
++
++        self.curr_inflight_id += 1;
++        self.inflight = Inflight::snapshot(snapshot_last).with_id(self.curr_inflight_id);
++        Some(&self.inflight)
++    }
++
+     /// Return the index range(`[start,end]`) of the first log in the next AppendEntries.
+     ///
+     /// The returned range is left close and right close.
 diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/openraft-0.9.24/src/progress/entry/tests.rs
 --- third_party/openraft-0.9.24/src/progress/entry/tests.rs
 +++ third_party/openraft-0.9.24/src/progress/entry/tests.rs
@@ -685,6 +1296,29 @@ diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/op
  /// LogStateReader impl for testing
  struct LogState {
      last: Option<LogId<u64>>,
+@@ -320,3 +411,22 @@
+     }
+     Ok(())
+ }
++
++#[test]
++fn test_fallback_to_snapshot() -> anyhow::Result<()> {
++    // The snapshot covers the first missing log: send it with a new request id.
++    let mut pe = ProgressEntry::empty(20).with_curr_inflight_id(3);
++    pe.inflight = inflight_logs(5, 10).with_id(3);
++    let snapshot = Inflight::snapshot(Some(log_id(6))).with_id(4);
++    assert_eq!(Some(&snapshot), pe.fallback_to_snapshot(6, Some(log_id(6))));
++    assert_eq!(snapshot, pe.inflight);
++
++    // It does not: nothing is left in flight, so a later retry is possible.
++    for snapshot_last in [None, Some(log_id(5))] {
++        pe.inflight = inflight_logs(5, 10).with_id(4);
++        assert_eq!(None, pe.fallback_to_snapshot(6, snapshot_last));
++        assert_eq!(Inflight::None, pe.inflight);
++    }
++
++    Ok(())
++}
 diff -ruN third_party/openraft-0.9.24/src/progress/inflight/mod.rs third_party/openraft-0.9.24/src/progress/inflight/mod.rs
 --- third_party/openraft-0.9.24/src/progress/inflight/mod.rs
 +++ third_party/openraft-0.9.24/src/progress/inflight/mod.rs
@@ -773,10 +1407,403 @@ diff -ruN third_party/openraft-0.9.24/src/raft/message/append_entries.rs third_p
          }
      }
  }
+diff -ruN third_party/openraft-0.9.24/src/raft/mod.rs third_party/openraft-0.9.24/src/raft/mod.rs
+--- third_party/openraft-0.9.24/src/raft/mod.rs
++++ third_party/openraft-0.9.24/src/raft/mod.rs
+@@ -299,12 +299,17 @@
+             tx_server_metrics,
+ 
+             command_state: CommandState::default(),
++            output_blocked: false,
++            output_unblocked_at: None,
+             span: core_span,
+ 
+             _p: Default::default(),
+         };
+ 
+-        let core_handle = C::AsyncRuntime::spawn(core.main(rx_shutdown).instrument(trace_span!("spawn").or_current()));
++        let core_main = core.main(rx_shutdown);
++        #[cfg(feature = "abort-on-core-panic")]
++        let core_main = abort_on_panic(core_main);
++        let core_handle = C::AsyncRuntime::spawn(core_main.instrument(trace_span!("spawn").or_current()));
+ 
+         let inner = RaftInner {
+             id,
+@@ -907,3 +912,28 @@
+         Ok(())
+     }
+ }
++
++/// nanobpmn patch (nano-bpm#4891): run `core_main`, and abort the process if it panics.
++///
++/// A panic ends only the `RaftCore` task, so a test that does not use that Raft group afterwards
++/// passes. Only test builds enable the feature.
++#[cfg(feature = "abort-on-core-panic")]
++async fn abort_on_panic<F: Future>(core_main: F) -> F::Output {
++    use std::io::Write;
++
++    use futures::FutureExt;
++
++    match std::panic::AssertUnwindSafe(core_main).catch_unwind().await {
++        Ok(output) => output,
++        Err(panic) => {
++            let message = panic
++                .downcast_ref::<String>()
++                .map(String::as_str)
++                .or_else(|| panic.downcast_ref::<&str>().copied())
++                .unwrap_or("unknown");
++            // Not `eprintln!`: the test harness captures it, and the capture is lost on abort.
++            let _ = writeln!(std::io::stderr(), "abort: the RaftCore task panicked: {message}");
++            std::process::abort();
++        }
++    }
++}
+diff -ruN third_party/openraft-0.9.24/src/raft_state/mod.rs third_party/openraft-0.9.24/src/raft_state/mod.rs
+--- third_party/openraft-0.9.24/src/raft_state/mod.rs
++++ third_party/openraft-0.9.24/src/raft_state/mod.rs
+@@ -90,6 +90,10 @@
+     /// If a log is in use by a replication task, the purge is postponed and is stored in this
+     /// field.
+     pub(crate) purge_upto: Option<LogId<NID>>,
++
++    /// nanobpmn patch (nano-bpm#5040): the greatest log id a leader said it committed, in an
++    /// append-entries request this node accepted. Unlike `committed`, it can be past the last log.
++    pub(crate) leader_committed: Option<LogId<NID>>,
+ }
+ 
+ impl<NID, N, I> Default for RaftState<NID, N, I>
+@@ -110,6 +114,7 @@
+             accepted: Accepted::default(),
+             io_state: IOState::default(),
+             purge_upto: None,
++            leader_committed: None,
+         }
+     }
+ }
+@@ -376,6 +381,33 @@
+     /// [Determine Server State]: crate::docs::data::vote#vote-and-membership-define-the-server-state
+     pub(crate) fn is_leading(&self, id: &NID) -> bool {
+         self.membership_state.contains(id) && self.vote.leader_id().voted_for().as_ref() == Some(id)
++    }
++
++    /// nanobpmn patch (nano-bpm#5040): whether the membership that names `id`, this node, as the
++    /// only voter is an old one, from the part of another leader's log received so far.
++    ///
++    /// While this node really is the only voter, nobody else can lead and nothing commits without
++    /// it. So the membership is old if this node accepted logs from another leader that is newer
++    /// than the leader that wrote it, or that committed logs this node does not have. A leader
++    /// that hands the group to this node writes the membership itself, and does neither.
++    ///
++    /// The vote alone does not tell: a node that is the only voter can learn the higher vote of an
++    /// unrelated leader. What was accepted is not persisted, so this is `false` after a restart
++    /// until the leader is heard again.
++    pub fn is_replaying_own_sole_vote(&self, id: &NID) -> bool {
++        let effective = self.membership_state.effective();
++        if !effective.voter_ids().eq([id.clone()]) {
++            return false;
++        }
++
++        let source = self.accepted.leader_id();
++        let is_me = |leader: Option<NID>| leader.as_ref() == Some(id);
++        if is_me(source.voted_for()) || is_me(self.vote_ref().leader_id().voted_for()) {
++            return false;
++        }
++
++        let written_by_older = effective.log_id().as_ref().map_or(false, |l| l.leader_id < source.to_committed());
++        written_by_older || self.leader_committed.as_ref() > self.last_log_id()
+     }
+ 
+     /// The node is leader
 diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
 --- third_party/openraft-0.9.24/src/replication/mod.rs
 +++ third_party/openraft-0.9.24/src/replication/mod.rs
-@@ -429,10 +429,10 @@
+@@ -7,6 +7,9 @@
+ pub(crate) mod request_id;
+ pub(crate) mod response;
+ 
++use std::future::Future;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -25,6 +28,8 @@
+ use tracing_futures::Instrument;
+ 
+ use crate::config::Config;
++use crate::config::RuntimeConfig;
++use crate::core::io_heartbeat_limit;
+ use crate::core::notify::Notify;
+ use crate::core::sm::handle::SnapshotReader;
+ use crate::display_ext::DisplayOptionExt;
+@@ -48,15 +53,31 @@
+ use crate::replication::hint::ReplicationHint;
+ use crate::replication::request_id::RequestId;
+ use crate::storage::RaftLogReader;
+-use crate::storage::RaftLogStorage;
+ use crate::storage::Snapshot;
+ use crate::type_config::alias::InstantOf;
+ use crate::type_config::alias::JoinHandleOf;
+ use crate::type_config::alias::LogIdOf;
+ use crate::type_config::TypeConfigExt;
+ use crate::AsyncRuntime;
++
++/// Replication's AppendEntries requests of this process that were not answered by their deadline.
++/// They count here because a log line can be dropped, and a progress report of an old term is
++/// ignored.
++static HEARTBEAT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
++static ENTRIES_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
++
++/// How many AppendEntries requests the replication of all Raft instances of this process sent that
++/// were not answered by their deadline: heartbeats, and requests for log entries. The leadership
++/// check of a linearizable read sends its own AppendEntries requests, which are not counted.
++pub fn append_entries_timeouts() -> (u64, u64) {
++    (
++        HEARTBEAT_TIMEOUTS.load(Ordering::Relaxed),
++        ENTRIES_TIMEOUTS.load(Ordering::Relaxed),
++    )
++}
+ use crate::LogId;
+ use crate::MessageSummary;
++use crate::OptionalSend;
+ use crate::RaftLogId;
+ use crate::RaftTypeConfig;
+ use crate::StorageError;
+@@ -79,11 +100,10 @@
+ /// NOTE: we do not stack replication requests to targets because this could result in
+ /// out-of-order delivery. We always buffer until we receive a success response, then send the
+ /// next payload from the buffer.
+-pub(crate) struct ReplicationCore<C, N, LS>
++pub(crate) struct ReplicationCore<C, N>
+ where
+     C: RaftTypeConfig,
+     N: RaftNetworkFactory<C>,
+-    LS: RaftLogStorage<C>,
+ {
+     /// The ID of the target Raft node which replication events are to be sent to.
+     target: C::NodeId,
+@@ -124,15 +144,15 @@
+     /// It will be reset to `None` when an successful response is received.
+     backoff: Option<Backoff>,
+ 
+-    /// The `RaftLogReader` of a `RaftStorage` interface.
+-    log_reader: LS::LogReader,
+-
+     /// The handle to get a snapshot directly from state machine.
+     snapshot_reader: SnapshotReader<C>,
+ 
+     /// The Raft's runtime config.
+     config: Arc<Config>,
+ 
++    /// nanobpmn patch (#4711): tells whether heartbeats are enabled.
++    runtime_config: Arc<RuntimeConfig>,
++
+     /// The log id of the highest log entry which is known to be committed in the cluster.
+     committed: Option<LogId<C::NodeId>>,
+ 
+@@ -147,11 +167,10 @@
+     entries_hint: ReplicationHint,
+ }
+ 
+-impl<C, N, LS> ReplicationCore<C, N, LS>
++impl<C, N> ReplicationCore<C, N>
+ where
+     C: RaftTypeConfig,
+     N: RaftNetworkFactory<C>,
+-    LS: RaftLogStorage<C>,
+ {
+     /// Spawn a new replication task for the target node.
+     #[tracing::instrument(level = "trace", skip_all,fields(target=display(&target), session_id=display(&session_id)))]
+@@ -161,11 +180,12 @@
+         target: C::NodeId,
+         session_id: ReplicationSessionId<C::NodeId>,
+         config: Arc<Config>,
++        runtime_config: Arc<RuntimeConfig>,
+         committed: Option<LogId<C::NodeId>>,
+         matching: Option<LogId<C::NodeId>>,
+         network: N::Network,
+         snapshot_network: N::Network,
+-        log_reader: LS::LogReader,
++        log_reader: impl RaftLogReader<C>,
+         snapshot_reader: SnapshotReader<C>,
+         tx_raft_core: mpsc::UnboundedSender<Notify<C>>,
+         span: tracing::Span,
+@@ -188,9 +208,9 @@
+             snapshot_network: Arc::new(Mutex::new(snapshot_network)),
+             snapshot_state: None,
+             backoff: None,
+-            log_reader,
+             snapshot_reader,
+             config,
++            runtime_config,
+             committed,
+             matching,
+             tx_raft_core,
+@@ -200,7 +220,7 @@
+             entries_hint: Default::default(),
+         };
+ 
+-        let join_handle = C::AsyncRuntime::spawn(this.main().instrument(span));
++        let join_handle = C::AsyncRuntime::spawn(this.main(log_reader).instrument(span));
+ 
+         ReplicationHandle {
+             join_handle,
+@@ -208,8 +228,8 @@
+         }
+     }
+ 
+-    #[tracing::instrument(level="debug", skip(self), fields(session=%self.session_id, target=display(&self.target), cluster=%self.config.cluster_name))]
+-    async fn main(mut self) -> Result<(), ReplicationClosed> {
++    #[tracing::instrument(level="debug", skip(self, log_reader), fields(session=%self.session_id, target=display(&self.target), cluster=%self.config.cluster_name))]
++    async fn main(mut self, mut log_reader: impl RaftLogReader<C>) -> Result<(), ReplicationClosed> {
+         loop {
+             let action = self.next_action.take();
+ 
+@@ -232,11 +252,11 @@
+                     let d = DataWithId::new(RequestId::new_heartbeat(), LogIdRange::new(m.clone(), m.clone()));
+ 
+                     log_data = Some(d.clone());
+-                    self.send_log_entries(d).await
++                    self.send_log_entries(&mut log_reader, d).await
+                 }
+                 Data::Logs(log) => {
+                     log_data = Some(log.clone());
+-                    self.send_log_entries(log).await
++                    self.send_log_entries(&mut log_reader, log).await
+                 }
+                 Data::Snapshot(snap) => self.stream_snapshot(snap).await,
+                 Data::SnapshotCallback(resp) => self.handle_snapshot_callback(resp),
+@@ -361,6 +381,7 @@
+     #[tracing::instrument(level = "debug", skip_all)]
+     async fn send_log_entries(
+         &mut self,
++        log_reader: &mut impl RaftLogReader<C>,
+         log_ids: DataWithId<LogIdRange<C::NodeId>>,
+     ) -> Result<Option<Data<C>>, ReplicationError<C::NodeId, C::Node>> {
+         let request_id = log_ids.request_id();
+@@ -394,13 +415,25 @@
+                 (vec![], r)
+             } else {
+                 // limited_get_log_entries will return logs smaller than the range [start, end).
+-                let logs = self.log_reader.limited_get_log_entries(start, end).await?;
++                let logs = self.heartbeat_during_read(log_reader.limited_get_log_entries(start, end)).await??;
+ 
+-                let first = logs.first().map(|x| x.get_log_id().clone()).unwrap();
+-                let last = logs.last().map(|x| x.get_log_id().clone()).unwrap();
++                // The logs may have been purged after RaftCore chose the range. Sending what is
++                // left would panic (nothing left) or leave a gap on the follower (head lost).
++                let Some((first, last)) = Self::contiguous_bounds(&logs, start) else {
++                    tracing::warn!(
++                        target = display(&self.target),
++                        "logs [{}..{}) to replicate are no longer in the log store, got {} entries; \
++                        ask RaftCore to replicate by snapshot",
++                        start,
++                        end,
++                        logs.len(),
++                    );
++                    self.send_logs_missing(request_id);
++                    return Ok(None);
++                };
+ 
+                 debug_assert!(
+-                    !logs.is_empty() && logs.len() <= (end - start) as usize,
++                    logs.len() <= (end - start) as usize,
+                     "expect logs ⊆ [{}..{}) but got {} entries, first: {}, last: {}",
+                     start,
+                     end,
+@@ -414,6 +447,91 @@
+             }
+         };
+ 
++        self.send_append_entries(log_ids, sending_range, logs).await
++    }
++
++    /// nanobpmn patch (#4711): await a log read, and send the heartbeats that fall due meanwhile.
++    ///
++    /// A read may have to wait for a slow log write, e.g. RaftCore's append of the next entry. Without
++    /// heartbeats the target would elect another leader. This task times them itself: RaftCore asks for
++    /// none while a request with payload is in flight.
++    /// They stop after [`io_heartbeat_limit`]: a leader that can not read its log must lose its
++    /// leadership in the end.
++    ///
++    /// The read is polled all the time, because it may hold a place in the queue for the log store.
++    async fn heartbeat_during_read<T>(
++        &mut self,
++        read: impl Future<Output = T> + OptionalSend,
++    ) -> Result<T, ReplicationError<C::NodeId, C::Node>> {
++        let mut read = std::pin::pin!(read);
++        let interval = Duration::from_millis(self.config.heartbeat_interval);
++        let started = C::now();
++        let give_up_at = started + io_heartbeat_limit(&self.config);
++        let mut next_heartbeat = started + interval;
++
++        loop {
++            select! {
++                biased;
++
++                res = &mut read => return Ok(res),
++                event = self.rx_event.recv() => {
++                    match event.ok_or(ReplicationClosed::new("rx_repl is closed in heartbeat_during_read()"))? {
++                        Replicate::Heartbeat => {}
++                        event => self.process_event(event),
++                    }
++                    continue;
++                }
++                _ = C::sleep_until(next_heartbeat) => {}
++            }
++
++            let now = C::now();
++            next_heartbeat = now + interval;
++            if now >= give_up_at {
++                tracing::error!(target = display(&self.target), "log read has not finished, heartbeat skipped");
++                continue;
++            }
++            if !self.runtime_config.enable_heartbeat.load(Ordering::Relaxed) {
++                continue;
++            }
++
++            let range = LogIdRange::new(self.matching.clone(), self.matching.clone());
++            let heartbeat = DataWithId::new(RequestId::new_heartbeat(), range.clone());
++
++            let mut read_res = None;
++            let sent = {
++                let mut rpc = std::pin::pin!(self.send_append_entries(heartbeat, range, vec![]));
++                loop {
++                    select! {
++                        biased;
++
++                        sent = &mut rpc => break sent,
++                        res = &mut read, if read_res.is_none() => read_res = Some(res),
++                    }
++                }
++            };
++            match sent {
++                Ok(_) => {}
++                Err(ReplicationError::RPCError(err)) => {
++                    tracing::warn!(target = display(&self.target), "heartbeat error during a log read: {}", err);
++                }
++                Err(err) => return Err(err),
++            }
++            if let Some(res) = read_res {
++                return Ok(res);
++            }
++        }
++    }
++
++    /// Send one AppendEntries RPC with `logs`, which cover `sending_range`, and handle the response.
++    ///
++    /// `log_ids` is the whole range requested. If there is more of it to send, it is returned.
++    async fn send_append_entries(
++        &mut self,
++        log_ids: DataWithId<LogIdRange<C::NodeId>>,
++        sending_range: LogIdRange<C::NodeId>,
++        logs: Vec<C::Entry>,
++    ) -> Result<Option<Data<C>>, ReplicationError<C::NodeId, C::Node>> {
++        let request_id = log_ids.request_id();
+         let leader_time = C::now();
+ 
+         // Build the heartbeat frame to be sent to the follower.
+@@ -429,16 +547,21 @@
              payload=%payload.summary(),
              now = debug(leader_time),
              "start sending append_entries, timeout: {:?}",
@@ -789,7 +1816,18 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          let option = RPCOption::new(the_timeout);
          let res = C::timeout(the_timeout, self.network.append_entries(payload, option)).await;
  
-@@ -481,11 +481,36 @@
+         tracing::debug!("append_entries res: {:?}", res);
+ 
+         let append_res = res.map_err(|_e| {
++            let timeouts = match request_id {
++                RequestId::HeartBeat => &HEARTBEAT_TIMEOUTS,
++                RequestId::AppendEntries { .. } | RequestId::Snapshot { .. } => &ENTRIES_TIMEOUTS,
++            };
++            timeouts.fetch_add(1, Ordering::Relaxed);
+             let to = Timeout {
+                 action: RPCTypes::AppendEntries,
+                 id: self.session_id.vote_ref().leader_id().voted_for().unwrap(),
+@@ -481,11 +604,36 @@
                      sender_vote: self.session_id.vote_ref().clone(),
                  }))
              }
@@ -831,3 +1869,148 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                  self.send_progress(request_id, ReplicationResult::new(leader_time, Err(conflict)));
  
                  Ok(None)
+@@ -493,6 +641,30 @@
+         }
+     }
+ 
++    /// Return the first and last log id of `logs`, if they are contiguous from index `start`.
++    ///
++    /// A log reader is allowed to return only the first few of the requested logs, but never none
++    /// of them, nor to skip one.
++    fn contiguous_bounds(logs: &[C::Entry], start: u64) -> Option<(LogIdOf<C>, LogIdOf<C>)> {
++        let contiguous = logs.iter().zip(start..).all(|(ent, index)| ent.get_log_id().index == index);
++        if !contiguous {
++            return None;
++        }
++        Some((logs.first()?.get_log_id().clone(), logs.last()?.get_log_id().clone()))
++    }
++
++    /// Inform RaftCore that the logs of a request are gone from the local log store.
++    /// RaftCore will then replicate to this target by snapshot.
++    fn send_logs_missing(&mut self, request_id: RequestId) {
++        let _ = self.tx_raft_core.send(Notify::Network {
++            response: Response::LogsMissing {
++                target: self.target.clone(),
++                request_id,
++                session_id: self.session_id.clone(),
++            },
++        });
++    }
++
+     /// Send the error result to RaftCore.
+     /// RaftCore will then submit another replication command.
+     fn send_progress_error(&mut self, request_id: RequestId, err: RPCError<C::NodeId, C::Node>) {
+diff -ruN third_party/openraft-0.9.24/src/replication/response.rs third_party/openraft-0.9.24/src/replication/response.rs
+--- third_party/openraft-0.9.24/src/replication/response.rs
++++ third_party/openraft-0.9.24/src/replication/response.rs
+@@ -46,6 +46,21 @@
+         session_id: ReplicationSessionId<C::NodeId>,
+     },
+ 
++    /// The logs a replication request refers to are not in the local log store any more, e.g., they
++    /// are purged after the request is submitted. Nothing is sent to the target.
++    ///
++    /// The target has to be replicated by snapshot.
++    LogsMissing {
++        /// The ID of the target node the logs should have been sent to.
++        target: C::NodeId,
++
++        /// The id of the request that can not be served.
++        request_id: RequestId,
++
++        /// In which session this message is sent. See [`Response::Progress`].
++        session_id: ReplicationSessionId<C::NodeId>,
++    },
++
+     /// [`StorageError`] error has taken place locally(not on remote node) when replicating, and
+     /// [`RaftCore`](`crate::core::RaftCore`) needs to shutdown. Sent by a replication task
+     /// [`crate::replication::ReplicationCore`].
+@@ -85,6 +100,17 @@
+                 )
+             }
+ 
++            Self::LogsMissing {
++                target,
++                request_id,
++                session_id,
++            } => {
++                format!(
++                    "ReplicationLogsMissing: target: {}, id: {}, session_id: {}",
++                    target, request_id, session_id
++                )
++            }
++
+             Self::StorageError { error } => format!("ReplicationStorageError: {}", error),
+ 
+             Self::HigherVote {
+diff -ruN third_party/openraft-0.9.24/src/storage/helper.rs third_party/openraft-0.9.24/src/storage/helper.rs
+--- third_party/openraft-0.9.24/src/storage/helper.rs
++++ third_party/openraft-0.9.24/src/storage/helper.rs
+@@ -1,14 +1,13 @@
+ use std::marker::PhantomData;
+ use std::sync::Arc;
+ 
+-use anyerror::AnyError;
+-
+ use crate::display_ext::DisplayOptionExt;
+ use crate::engine::LogIdList;
+ use crate::entry::RaftPayload;
+ use crate::log_id::RaftLogId;
+ use crate::raft_state::io_state::log_io_id::LogIOId;
+ use crate::raft_state::IOState;
++use crate::storage::RaftLogReaderExt;
+ use crate::storage::RaftLogStorage;
+ use crate::storage::RaftStateMachine;
+ use crate::type_config::TypeConfigExt;
+@@ -17,12 +16,10 @@
+ use crate::EffectiveMembership;
+ use crate::LogIdOptionExt;
+ use crate::MembershipState;
+-use crate::RaftLogReader;
+ use crate::RaftSnapshotBuilder;
+ use crate::RaftState;
+ use crate::RaftTypeConfig;
+ use crate::StorageError;
+-use crate::StorageIOError;
+ use crate::StoredMembership;
+ 
+ /// StorageHelper provides additional methods to access a [`RaftLogStorage`] and
+@@ -171,6 +168,7 @@
+             accepted: Default::default(),
+             io_state,
+             purge_upto: last_purged_log_id,
++            leader_committed: None,
+         })
+     }
+ 
+@@ -189,27 +187,9 @@
+ 
+         while start < end {
+             let chunk_end = std::cmp::min(end, start + chunk_size);
+-            let entries = log_reader.try_get_log_entries(start..chunk_end).await?;
+-
+-            let first = entries.first().map(|x| x.get_log_id().index);
+-            let last = entries.last().map(|x| x.get_log_id().index);
+-
+-            let make_err = || {
+-                let err = AnyError::error(format!(
+-                    "Failed to get log entries, expected index: [{}, {}), got [{:?}, {:?})",
+-                    start, chunk_end, first, last
+-                ));
+-
+-                tracing::error!("{}", err);
+-                err
+-            };
+-
+-            if first != Some(start) {
+-                return Err(StorageIOError::read_log_at_index(start, make_err()).into());
+-            }
+-            if last != Some(chunk_end - 1) {
+-                return Err(StorageIOError::read_log_at_index(chunk_end - 1, make_err()).into());
+-            }
++            // nano-bpm local patch: `get_log_entries` rejects a gap anywhere in the chunk; the upstream
++            // check here covered only its first and last entry.
++            let entries = log_reader.get_log_entries(start..chunk_end).await?;
+ 
+             tracing::info!(
+                 "re-apply {} log entries: [{}, {}),",

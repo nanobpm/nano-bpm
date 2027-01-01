@@ -361,6 +361,17 @@ fn two_issuers_each_use_their_own_keys_and_mapping() {
     let b = p.authenticate_token(&kb.sign(&b_claims)).unwrap().unwrap();
     assert_eq!((b.id.as_str(), b.kind), ("demo", PrincipalKind::User));
     assert_eq!(b.groups, vec!["ops".to_string(), "dev".to_string()]);
+    assert!(b.groups_claim_present);
+    // #2829: an explicit empty groups claim is present; an absent one is not.
+    let empty = json!({"iss": ISS_B, "aud": "account", "sub": "u-42", "azp": "console",
+        "preferred_username": "demo", "groups": [], "exp": now() + 300});
+    let e = p.authenticate_token(&kb.sign(&empty)).unwrap().unwrap();
+    assert!(e.groups.is_empty());
+    assert!(e.groups_claim_present);
+    let absent = json!({"iss": ISS_B, "aud": "account", "sub": "u-42", "azp": "console",
+        "preferred_username": "demo", "exp": now() + 300});
+    let n = p.authenticate_token(&kb.sign(&absent)).unwrap().unwrap();
+    assert!(!n.groups_claim_present);
 
     // Issuer B's key does not verify a token claiming issuer A.
     assert_eq!(

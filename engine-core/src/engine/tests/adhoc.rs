@@ -7912,6 +7912,7 @@ fn adhoc_seeded_service_only_activation_latches_the_fence() {
         child_key: 3,
         local_variables: BTreeMap::new(),
         path_seed: BTreeMap::new(),
+        path_root: None,
     };
     assert!(!empty.carries_adhoc_script_tools());
 }
@@ -8989,6 +8990,7 @@ fn adhoc_path_seed_dropped_at_inner_instance_teardown() {
             instance_key: inst,
             element_instance_key: inner[0],
             element_id,
+            ended_at: 0,
         },
     );
     assert!(

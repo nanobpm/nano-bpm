@@ -1,4 +1,4 @@
-use super::parse_deploy_resources;
+use crate::deploy_resources::parse_deploy_resources;
 
 const MINIMAL_BPMN: &str = r#"
       <bpmn:definitions
@@ -97,4 +97,45 @@ fn form_extension_match_is_case_insensitive() {
         Err((title, detail)) => panic!("expected success, got {title}: {detail}"),
     };
     assert!(parsed.processes.is_empty());
+}
+
+/// #4663 (review): a deployment reports the deprecated job-priority tag of a
+/// `.bpmn` and of an `.xml` resource, and nothing for the current tag.
+#[test]
+fn a_legacy_job_priority_tag_is_reported_for_every_bpmn_resource() {
+    let model = |id: &str, tag: &str| {
+        format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                 xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+              <bpmn:process id="{id}">
+                <bpmn:startEvent id="s" />
+                <bpmn:serviceTask id="work">
+                  <bpmn:extensionElements>
+                    <zeebe:taskDefinition type="w" />
+                    <zeebe:{tag} priority="7" />
+                  </bpmn:extensionElements>
+                </bpmn:serviceTask>
+                <bpmn:endEvent id="e" />
+                <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="work" />
+                <bpmn:sequenceFlow id="f1" sourceRef="work" targetRef="e" />
+              </bpmn:process>
+            </bpmn:definitions>"#
+        )
+    };
+    let parsed = match parse_deploy_resources(&[
+        ("a.bpmn".into(), model("a", "priorityDefinition")),
+        ("b.xml".into(), model("b", "priorityDefinition")),
+        ("c.bpmn".into(), model("c", "jobPriorityDefinition")),
+    ]) {
+        Ok(p) => p,
+        Err((title, detail)) => panic!("expected success, got {title}: {detail}"),
+    };
+    assert_eq!(parsed.processes.len(), 3);
+    assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
+    for (warning, resource) in parsed.warnings.iter().zip(["'a.bpmn'", "'b.xml'"]) {
+        assert!(
+            warning.starts_with(resource) && warning.contains("zeebe:jobPriorityDefinition"),
+            "{warning}"
+        );
+    }
 }

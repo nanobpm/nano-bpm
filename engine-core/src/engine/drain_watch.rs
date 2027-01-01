@@ -40,7 +40,8 @@ pub(super) struct ScopeChildren {
     /// guard against a scope change the watch never observed.
     len: usize,
     /// Read since the last command started; unread counts are dropped at
-    /// the next command so the cache stays bounded by what commands touch.
+    /// the next command so the cache stays bounded by what commands touch
+    /// and by the pending scope teardowns (see [`DrainWatch::reset`]).
     used: bool,
 }
 
@@ -148,6 +149,11 @@ pub(super) struct DrainWatch {
     /// [`Self::observe`]; dropped whenever an instance's scopes change
     /// untracked, and when a command leaves them unread.
     children: BTreeMap<Key, ScopeChildren>,
+    /// Instances whose kept child counts [`Self::reset`] decides on: those
+    /// read lately and those a scope teardown stopped holding. The counts a
+    /// pending teardown holds are not listed, so a command does not pay for
+    /// the teardowns pending in other instances (#4799).
+    recheck: BTreeSet<Key>,
     /// Whether the last command drained to a fixpoint and nothing has
     /// changed state outside `Engine::emit` since (#3562). The next command
     /// then starts with a bounded window: only what it touches can newly
@@ -157,6 +163,13 @@ pub(super) struct DrainWatch {
     /// replay or a direct state mutation, and after a command that did not
     /// reach its fixpoint (rejected midway, paused by the debugger).
     settled: bool,
+    /// Ad-hoc containers hosting an event sub-process, as `(instance,
+    /// container)`, that earlier windows of this command may have drained and
+    /// the sweep has not looked at yet (#4717): it completes one per pass.
+    parked_hosts: BTreeSet<(Key, Key)>,
+    /// The log length up to which this command's events are swept, apart from
+    /// [`Self::parked_hosts`]: later passes read the log from here.
+    swept_to: usize,
 }
 
 impl DrainWatch {
@@ -164,17 +177,55 @@ impl DrainWatch {
     /// The child counts read by the previous command survive (they describe
     /// state, which only [`Self::observe`]d events change between commands;
     /// see [`Self::forget_counts`]), so a `ContinueFanout` chain reuses them.
-    pub(super) fn reset(&mut self) {
+    /// So do the counts of an instance `chunked` holds for (#4799): a scope
+    /// teardown is pending in it, and the continuations that only wait for
+    /// one another between its chunks read no counts.
+    pub(super) fn reset(&mut self, chunked: impl Fn(Key) -> bool) {
         self.candidates.clear();
         self.untracked.clear();
         self.bounded = std::mem::take(&mut self.settled);
-        self.children.retain(|_, c| std::mem::take(&mut c.used));
+        self.parked_hosts.clear();
+        self.swept_to = 0;
+        let children = &mut self.children;
+        self.recheck.retain(|instance| {
+            #[cfg(test)]
+            super::scope_plan::count_cache_visit();
+            let Some(counts) = children.get_mut(instance) else {
+                return false;
+            };
+            if std::mem::take(&mut counts.used) {
+                return true;
+            }
+            if !chunked(*instance) {
+                children.remove(instance);
+            }
+            false
+        });
+    }
+
+    /// A scope teardown of `instance_key` is being cleared: its counts are
+    /// no longer held by it, so the next [`Self::reset`] decides on them.
+    pub(super) fn release_counts(&mut self, instance_key: Key) {
+        self.recheck.insert(instance_key);
+    }
+
+    /// Every kept count is either held by a pending teardown (`chunked`) or
+    /// up for a decision, so none can leak.
+    #[cfg(test)]
+    pub(super) fn assert_no_count_leaks(&self, chunked: impl Fn(Key) -> bool) {
+        for instance in self.children.keys() {
+            assert!(
+                self.recheck.contains(instance) || chunked(*instance),
+                "the child counts of {instance} leaked"
+            );
+        }
     }
 
     /// Drops every kept child count: state changed outside `Engine::emit`
     /// (replay, a test's direct `state_mut`).
     pub(super) fn forget_counts(&mut self) {
         self.children.clear();
+        self.recheck.clear();
         self.settled = false;
     }
 
@@ -184,6 +235,32 @@ impl DrainWatch {
         self.candidates.clear();
         self.untracked.clear();
         self.bounded = true;
+    }
+
+    /// Keeps `hosts` for later passes and starts a new window at `swept_to`:
+    /// apart from the parked hosts, the sweep found nothing left to complete.
+    /// Without any parked host the window stays as it is.
+    pub(super) fn park_hosts(
+        &mut self,
+        hosts: impl IntoIterator<Item = (Key, Key)>,
+        swept_to: usize,
+    ) {
+        self.parked_hosts.extend(hosts);
+        if self.parked_hosts.is_empty() {
+            return;
+        }
+        self.swept_to = swept_to;
+        self.new_window();
+    }
+
+    /// Takes the next parked host, in key order.
+    pub(super) fn next_parked_host(&mut self) -> Option<(Key, Key)> {
+        self.parked_hosts.pop_first()
+    }
+
+    /// The log length up to which this command's events are swept.
+    pub(super) fn swept_to(&self) -> usize {
+        self.swept_to
     }
 
     /// The current command drained to its fixpoint: the next one may start
@@ -281,6 +358,7 @@ impl DrainWatch {
             *children = ScopeChildren::build(scopes);
         }
         children.used = true;
+        self.recheck.insert(instance_key);
         children
     }
 }

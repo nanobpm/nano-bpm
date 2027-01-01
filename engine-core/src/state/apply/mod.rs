@@ -73,12 +73,14 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             if let Some(previous) = &previous {
                 crate::state::types::index_scope_teardown(
                     &mut state.scope_teardown_announced,
+                    &mut state.scope_teardown_targets,
                     previous,
                     false,
                 );
             }
             crate::state::types::index_scope_teardown(
                 &mut state.scope_teardown_announced,
+                &mut state.scope_teardown_targets,
                 continuation,
                 true,
             );
@@ -119,6 +121,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             if let Some(removed) = &removed {
                 crate::state::types::index_scope_teardown(
                     &mut state.scope_teardown_announced,
+                    &mut state.scope_teardown_targets,
                     removed,
                     false,
                 );
@@ -464,6 +467,8 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::AdHocToolActivated { .. }
         | Event::AdHocToolCompleted { .. }
         | Event::AdHocCompletionConditionFulfilled { .. }
+        | Event::AdHocInterrupted { .. }
+        | Event::AdHocCompletionDeferred { .. }
         | Event::AdHocIterated { .. }
         | Event::AdHocCompleted { .. } => element::apply_element(state, event),
         Event::JobCreated { .. }
@@ -478,6 +483,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::IncidentRaised { .. }
         | Event::JobRetriesUpdated { .. }
         | Event::JobTimeoutUpdated { .. }
+        | Event::JobPriorityUpdated { .. }
         | Event::IncidentResolved { .. }
         | Event::JobCanceled { .. } => job::apply_job(state, event),
         Event::UserTaskTransitionDeferred { .. }
@@ -521,6 +527,8 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::BoundaryCancelingListenersActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
+        | Event::AdhocContainerOutputsActivated { .. }
+        | Event::CapabilitiesActivated { .. }
         | Event::MessageStartSubscriptionCreated { .. }
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already

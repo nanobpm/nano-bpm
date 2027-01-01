@@ -92,6 +92,7 @@ fn jobs_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, String> {
                 let opts = ReadOptions {
                     budget: READ_BUDGET,
                     explain: false,
+                    split: None,
                 };
                 let (page, stats) =
                     select_page(c, &JOBS, &spec, opts, |_, _, _| Ok(true), jobs_on)?;
@@ -141,8 +142,15 @@ fn element_instances_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, St
     for _ in 0..2 {
         pages += 1;
         // The handler counts `totalItems` on every page request.
-        let (counted, _) = s
-            .with_read_conn(|conn| ei_q::count_capped(conn, &count_spec, ei_q::COUNT_SCAN_CAP))
+        let (counted, _, _) = s
+            .with_read_conn(|conn| {
+                ei_q::count_capped(
+                    conn,
+                    &count_spec,
+                    ei_q::COUNT_SCAN_CAP,
+                    &mut nanobpmn_read_model::query::Allowance::for_rows(ei_q::COUNT_SCAN_CAP),
+                )
+            })
             .map_err(|e| format!("count failed: {e}"))?;
         let spec = QuerySpec {
             predicates: predicates.clone(),
@@ -153,6 +161,7 @@ fn element_instances_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, St
         let opts = ReadOptions {
             budget: READ_BUDGET,
             explain: false,
+            split: None,
         };
         // Like the handler's `select_rows`, keys and rows come from one
         // connection and snapshot per page.

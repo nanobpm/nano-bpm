@@ -136,6 +136,11 @@ pub struct ReplicatedBatch {
     /// bytes are unchanged.
     #[serde(skip)]
     _live: BatchLiveGuard,
+    /// The log id this node's leader gave the batch, shared with its clones, so
+    /// the proposer can tell what became of an entry openraft discarded. Never
+    /// on the wire: only the proposing node needs it.
+    #[serde(skip)]
+    log_id: Arc<OnceLock<LogId>>,
 }
 
 // Manual `Deserialize` (rather than derive + `#[serde(skip)]`/`default`) so the
@@ -175,6 +180,20 @@ impl ReplicatedBatch {
             digest: None,
             digest_cutover: false,
             _live: BatchLiveGuard::with_bytes(bytes),
+            log_id: Arc::default(),
+        }
+    }
+
+    /// Where the batch entered this node's log, if it did.
+    pub(super) fn log_id(&self) -> Option<LogId> {
+        self.log_id.get().copied()
+    }
+
+    /// Called by the log stores for every entry they are about to append.
+    pub(crate) fn note_log_id(entry: &Entry) {
+        if let EntryPayload::Normal(batch) = &entry.payload {
+            // Set once: a batch is proposed again only if it was never appended.
+            let _ = batch.log_id.set(entry.log_id);
         }
     }
 
@@ -205,7 +224,10 @@ impl ReplicatedBatch {
 /// so replicas stay in lockstep; only the leader surfaces the rejection.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReplicatedItem {
-    pub events: Vec<Event>,
+    /// Shared with the apply, never deep-copied: the copy of an oversized
+    /// command's events took seconds of an async worker on EVERY replica, and
+    /// a follower only discards it (#4789).
+    pub events: Arc<Vec<Event>>,
     #[serde(default)]
     pub error: Option<(u16, String)>,
     /// The rejection class of `error` (its ProblemDetail title, e.g.
@@ -220,6 +242,12 @@ pub struct ReplicatedItem {
     /// read-back. `None` for every other command.
     #[serde(default)]
     pub deployment: Option<crate::deploy_resolution::DeploymentResolution>,
+    /// For a successfully applied `ThrowJobError`: the job it settled, read in
+    /// the SAME engine turn, just before the apply (#4136), so a migration
+    /// committed after the proposal can never misattribute the error. `None`
+    /// for every other command, and when the job was already settled.
+    #[serde(default)]
+    pub job_error: Option<crate::job_error::JobErrorMeta>,
 }
 
 /// Why a [`RaftPartition::propose_result`] failed before the command could be
@@ -238,7 +266,9 @@ pub enum ProposeError {
     /// should re-resolve the leader and retry.
     Leader,
     /// Any other propose failure (storage fault, batcher teardown, arity
-    /// mismatch, …). Not a leadership race; surfaced as an internal error.
+    /// mismatch, a snapshot installed over the pending entry (#4797), …). Not
+    /// a leadership race: the command may have been applied, so it is
+    /// surfaced as an internal error.
     Other(String),
     /// Refused by bounded command admission (#4020): the proposing lane was
     /// saturated, or the command outlived its queue deadline before it was
@@ -317,8 +347,29 @@ where
 }
 
 pub(super) fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
-    e.forward_to_leader()
+    rejected_before_append(e)
         .is_some_and(|f| f.reason == openraft::errors::ForwardReason::LeaseExpired)
+}
+
+/// The leader hint of a write that was refused before its entry was appended,
+/// so that sending it again is safe. openraft's own `forward_to_leader()` also
+/// returns the hint of a `LogEntryDiscarded` write, which another leader may
+/// still commit: sending that one again could apply it twice (#4797).
+fn rejected_before_append(
+    e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
+) -> Option<&openraft::errors::ForwardToLeader<RaftConfig>> {
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => Some(forward),
+        _ => None,
+    }
+}
+
+/// Whether the entry of a write left this node's log before it was applied here.
+pub(super) fn is_discarded(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+    matches!(
+        e,
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))
+    )
 }
 
 impl ProposeError {
@@ -337,10 +388,14 @@ impl ProposeError {
     pub(super) fn from_client_write(
         e: RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
     ) -> Self {
-        if e.forward_to_leader().is_some() {
-            ProposeError::Leader
-        } else {
-            ProposeError::Other(e.to_string())
+        if rejected_before_append(&e).is_some() {
+            return ProposeError::Leader;
+        }
+        match e {
+            RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)) => {
+                ProposeError::Other(format!("the write's outcome is unknown: {e}"))
+            }
+            e => ProposeError::Other(e.to_string()),
         }
     }
 }
@@ -400,10 +455,11 @@ pub fn engine_error_status_for(kind: &str, e: &nanobpmn_engine_core::EngineError
 pub fn rejected_item(kind: &str, e: &nanobpmn_engine_core::EngineError) -> ReplicatedItem {
     let p = e.problem_for(kind);
     ReplicatedItem {
-        events: Vec::new(),
+        events: Arc::default(),
         error: Some((p.status, p.detail)),
         error_title: Some(p.kind.title().to_string()),
         deployment: None,
+        job_error: None,
     }
 }
 

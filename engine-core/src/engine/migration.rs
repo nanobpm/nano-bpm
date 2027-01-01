@@ -156,6 +156,12 @@ pub(crate) fn is_adhoc_container(def: &ProcessDefinition, id: &str) -> bool {
     def.adhoc.iter().any(|ad| ad.container_id == id)
 }
 
+/// Whether the instances of `id` are scopes event sub-processes arm in: a
+/// (sub-)process body or an ad-hoc container (#4717).
+fn owns_event_subprocess_scope(def: &ProcessDefinition, id: &str) -> bool {
+    is_adhoc_container(def, id) || def.element(id).is_some_and(|e| e.kind.owns_token_scope())
+}
+
 /// The direct flow scope of a migrated active element id (`None` = the
 /// process): an ad-hoc tool and a container's `#innerInstance` both sit in
 /// their container (#1630); any other element in its enclosing sub-process.
@@ -236,9 +242,7 @@ impl Engine {
         let mut scopes: Vec<(Option<&str>, Option<&str>)> = vec![(None, None)];
         let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (_, source_id) in active {
-            let owns = source
-                .element(source_id)
-                .is_some_and(|e| e.kind.owns_token_scope());
+            let owns = owns_event_subprocess_scope(source, source_id);
             if owns && seen.insert(source_id.as_str()) {
                 if let Some(t) = mapped.get(source_id) {
                     scopes.push((Some(source_id.as_str()), Some(t.as_str())));
@@ -527,15 +531,16 @@ impl Engine {
     }
 
     /// Every armed trigger resting on any of `hosts` (element-instance key ->
-    /// host element id), grouped by host and sorted by key. One pass over each
-    /// partition-wide trigger table per migration, not one per active element.
+    /// host element id), grouped by host and sorted by key. One pass over the migrating instance's
+    /// live triggers of each kind (#4159), never over the partition-wide tables.
     fn armed_triggers_on(
         &self,
+        instance_key: Key,
         hosts: &BTreeMap<Key, ElementId>,
         source: &ProcessDefinition,
     ) -> BTreeMap<Key, Vec<ArmedTrigger>> {
         let mut by_host: BTreeMap<Key, Vec<ArmedTrigger>> = BTreeMap::new();
-        for t in self.state.timers.values() {
+        for t in self.state.live_timers_of(instance_key) {
             if !hosts.contains_key(&t.element_instance_key) {
                 continue;
             }
@@ -589,7 +594,7 @@ impl Engine {
                 None => None,
             }
         };
-        for s in self.state.message_subscriptions.values() {
+        for s in self.state.live_message_subscriptions_of(instance_key) {
             if !hosts.contains_key(&s.element_instance_key) {
                 continue;
             }
@@ -621,7 +626,7 @@ impl Engine {
                     }),
                 });
         }
-        for s in self.state.signal_subscriptions.values() {
+        for s in self.state.live_signal_subscriptions_of(instance_key) {
             if !hosts.contains_key(&s.element_instance_key) {
                 continue;
             }
@@ -651,7 +656,7 @@ impl Engine {
                     }),
                 });
         }
-        for s in self.state.conditional_subscriptions.values() {
+        for s in self.state.live_conditional_subscriptions_of(instance_key) {
             if !hosts.contains_key(&s.element_instance_key) {
                 continue;
             }
@@ -803,8 +808,15 @@ impl Engine {
         // Index triggers and lifecycle blockers once per migration so the
         // per-element loop below is a lookup, not a partition-wide scan.
         let hosts: BTreeMap<Key, ElementId> = active.iter().cloned().collect();
-        let mut armed_by_host = self.armed_triggers_on(&hosts, source);
-        let not_armable = self.hosts_not_armable_now(instance_key, &hosts);
+        let mut armed_by_host = self.armed_triggers_on(instance_key, &hosts, source);
+        let mut not_armable = self.hosts_not_armable_now(instance_key, &hosts);
+        not_armable.extend(self.adhoc_event_hosts_outside_active_phase(
+            instance_key,
+            &hosts,
+            source,
+            target,
+            mapped,
+        ));
         let call_eiks: std::collections::BTreeSet<Key> = active
             .iter()
             .filter(|(_, e)| {
@@ -1086,9 +1098,7 @@ impl Engine {
         // instance (embedded / event sub-process) with its mapped target.
         let mut scopes: Vec<(Key, Option<ElementId>, Option<ElementId>)> = vec![(0, None, None)];
         for (eik, source_id) in active {
-            let owns = source
-                .element(source_id)
-                .is_some_and(|e| e.kind.owns_token_scope());
+            let owns = owns_event_subprocess_scope(source, source_id);
             if !owns {
                 continue;
             }
@@ -1341,15 +1351,7 @@ impl Engine {
             }
             // New target event sub-processes (no source counterpart) arm only
             // in a steady, not-yet-interrupted scope.
-            let interrupted = active.iter().any(|(eik, id)| {
-                matches!(
-                    source.element(id).map(|e| &e.kind),
-                    Some(ElementKind::EventSubProcess {
-                        interrupting: true,
-                        ..
-                    })
-                ) && self.scope_of(instance_key, *eik) == scope_eik
-            });
+            let interrupted = self.scope_interrupted_by_event_subprocess(instance_key, scope_eik);
             if !interrupted
                 && !not_armable.contains(&scope_eik)
                 && !self.root_pending(instance_key, scope_eik, source, active)
@@ -1456,7 +1458,7 @@ impl Engine {
             // its own.
             return false;
         }
-        let start_listener_pending = self.state.jobs.values().any(|j| {
+        let start_listener_pending = self.state.live_jobs_of(instance_key).any(|j| {
             j.element_instance_key == scope_eik
                 && matches!(
                     j.kind,
@@ -1473,7 +1475,7 @@ impl Engine {
         if start_listener_pending {
             return true;
         }
-        self.state.incidents.values().any(|inc| {
+        self.state.live_incidents_of(instance_key).any(|inc| {
             inc.element_instance_key == scope_eik
                 && inc.state == state::IncidentState::Active
                 && match &inc.redrive {
@@ -1514,15 +1516,15 @@ impl Engine {
             && active.iter().any(|(eik, id)| {
                 self.scope_of(instance_key, *eik) == 0
                     && source.element(id).is_some_and(|e| e.kind.is_start_event())
-                    && self.start_event_activation_pending(*eik)
+                    && self.start_event_activation_pending(instance_key, *eik)
             })
     }
 
     /// Whether element instance `eik` (a process-level start event) is parked
     /// in a state that will re-run its activation body: an outstanding **start**
     /// execution-listener job, or an active **activation-phase** incident.
-    fn start_event_activation_pending(&self, eik: Key) -> bool {
-        let start_listener_pending = self.state.jobs.values().any(|j| {
+    fn start_event_activation_pending(&self, instance_key: Key, eik: Key) -> bool {
+        let start_listener_pending = self.state.live_jobs_of(instance_key).any(|j| {
             j.element_instance_key == eik
                 && matches!(
                     j.kind,
@@ -1539,7 +1541,7 @@ impl Engine {
         if start_listener_pending {
             return true;
         }
-        self.state.incidents.values().any(|inc| {
+        self.state.live_incidents_of(instance_key).any(|inc| {
             inc.element_instance_key == eik
                 && inc.state == state::IncidentState::Active
                 && match &inc.redrive {
@@ -1557,6 +1559,10 @@ impl Engine {
     /// job (start chain not drained, end chain running — including a `Failed`
     /// listener job parked on an incident) is outstanding, or while an active
     /// ioMapping-style incident will re-drive its activation or completion.
+    ///
+    /// Every host is an element instance of `instance_key`, so each scan reads
+    /// only that instance's live records (#4159): the work is bounded by the
+    /// migrating instance, never by the partition's other instances.
     fn hosts_not_armable_now(
         &self,
         instance_key: Key,
@@ -1564,8 +1570,7 @@ impl Engine {
     ) -> BTreeSet<Key> {
         let mut blocked: BTreeSet<Key> = self
             .state
-            .jobs
-            .values()
+            .live_jobs_of(instance_key)
             .filter(|j| {
                 hosts.contains_key(&j.element_instance_key)
                     && matches!(
@@ -1580,8 +1585,7 @@ impl Engine {
             .collect();
         blocked.extend(
             self.state
-                .incidents
-                .values()
+                .live_incidents_of(instance_key)
                 .filter(|inc| {
                     hosts.contains_key(&inc.element_instance_key)
                         && inc.state == state::IncidentState::Active
@@ -1603,27 +1607,73 @@ impl Engine {
         // a trigger the migration newly adds there must stay unarmed too, or
         // it could fire mid-chain and interrupt synchronously, discarding the
         // deferred boundary's resumption.
-        // Scoped to this instance through the `deferred_boundary_chains`
-        // index, and each deferred scope is checked once however many
-        // `canceling` chains it waits on.
-        let deferred_scopes: BTreeSet<Key> = self
+        // Deduplicated: several tasks deferring the same boundary check the
+        // hosts once.
+        let deferred: BTreeSet<Key> = self
             .state
-            .element_resources
-            .live
-            .deferred_boundary_chains
-            .range((instance_key, Key::MIN, Key::MIN)..=(instance_key, Key::MAX, Key::MAX))
-            .map(|&(_, eik, _)| eik)
+            .live_user_tasks_of(instance_key)
+            .filter_map(|task| {
+                task.pending
+                    .as_ref()
+                    .and_then(|p| p.interrupting_boundary.as_ref())
+                    .map(|d| d.element_instance_key)
+            })
             .collect();
-        for &deferred in &deferred_scopes {
+        for deferred_eik in deferred {
             for &host in hosts.keys() {
-                if host == deferred
-                    || self.is_ancestor_element_instance(instance_key, deferred, host)
+                if host == deferred_eik
+                    || self.is_ancestor_element_instance(instance_key, deferred_eik, host)
                 {
                     blocked.insert(host);
                 }
             }
         }
         blocked
+    }
+
+    /// The ad-hoc containers among `hosts` whose own execution listeners keep them
+    /// out of their active phase without a live listener job (#4717), so a
+    /// migration must arm nothing on them: an uncaught error parks one where its
+    /// `start` listener ran, before its activation body, and from its `end`
+    /// listeners on its triggers are cancelled, however those listeners ended.
+    ///
+    /// Only for a container that hosts an event sub-process in the source or the
+    /// target. Any other host keeps the released behaviour: no model capability
+    /// holds its migration back in a rolling upgrade, so an older replica would
+    /// journal other events for the same command.
+    fn adhoc_event_hosts_outside_active_phase(
+        &self,
+        instance_key: Key,
+        hosts: &BTreeMap<Key, ElementId>,
+        source: &ProcessDefinition,
+        target: &ProcessDefinition,
+        mapped: &BTreeMap<String, String>,
+    ) -> BTreeSet<Key> {
+        let is_event_host = |def: &ProcessDefinition, id: &str| {
+            is_adhoc_container(def, id) && def.hosts_event_subprocess(id)
+        };
+        let unhandled_errors: BTreeSet<Key> = self
+            .state
+            .live_incidents_of(instance_key)
+            .filter(|inc| inc.kind == state::IncidentKind::UnhandledError)
+            .map(|inc| inc.element_instance_key)
+            .collect();
+        hosts
+            .iter()
+            .filter(|(_, id)| {
+                is_event_host(source, id)
+                    || mapped.get(*id).is_some_and(|t| is_event_host(target, t))
+            })
+            .map(|(&host, _)| host)
+            .filter(|&host| {
+                // A failed listener expression is in `hosts_not_armable_now`.
+                self.end_listener_job_created(host)
+                    || (unhandled_errors.contains(&host)
+                        && self.job_behind_unhandled_error(host).is_some_and(|j| {
+                            matches!(j.kind, state::JobKind::ExecutionListener { .. })
+                        }))
+            })
+            .collect()
     }
 }
 
@@ -1657,6 +1707,27 @@ pub(crate) fn compensation_boundary_type_change(
         }
         _ => None,
     }
+}
+
+/// The flow scopes a compensation subscription of `activity_id` is nested in,
+/// **innermost first**: its model flow-scope chain plus the `#innerInstance`
+/// level between an ad-hoc container and its activities, which records a scope
+/// subscription of its own (#633).
+fn compensation_scope_chain(def: &ProcessDefinition, activity_id: &str) -> Vec<ElementId> {
+    let mut chain: Vec<ElementId> = Vec::new();
+    let mut inside = activity_id.to_string();
+    for scope in super::flow_scope::element_flow_scope_chain(def, activity_id) {
+        // An event sub-process runs in the container itself (#4717).
+        let in_container = def
+            .element(&inside)
+            .is_some_and(|e| matches!(e.kind, ElementKind::EventSubProcess { .. }));
+        if !in_container && is_adhoc_container(def, &scope) {
+            chain.push(super::adhoc::adhoc_inner_instance_id(&scope));
+        }
+        chain.push(scope.clone());
+        inside = scope;
+    }
+    chain
 }
 
 /// The compensation boundary events attached to `activity_id` (sorted by id).
@@ -1789,8 +1860,8 @@ pub(crate) fn plan_compensation_migration(
                     .is_some_and(|e| e.multi_instance.is_some())
             })),
         });
-        let source_chain = super::flow_scope::element_flow_scope_chain(source_def, &sub.element_id);
-        let target_chain = super::flow_scope::element_flow_scope_chain(target_def, target_activity);
+        let source_chain = compensation_scope_chain(source_def, &sub.element_id);
+        let target_chain = compensation_scope_chain(target_def, target_activity);
         for level in 0..source_chain.len().max(target_chain.len()) {
             match (source_chain.get(level), target_chain.get(level)) {
                 (Some(s), Some(t)) => {
@@ -1843,4 +1914,63 @@ pub(crate) fn plan_compensation_migration(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod partition_scan_guard {
+    /// The partition-wide scans of a runtime record table in `src`. Whitespace
+    /// is ignored, because rustfmt splits a long chain over several lines.
+    fn partition_wide_scans(src: &str) -> Vec<String> {
+        let src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+        let tables = [
+            "jobs",
+            "incidents",
+            "user_tasks",
+            "timers",
+            "message_subscriptions",
+            "signal_subscriptions",
+            "conditional_subscriptions",
+            "instances",
+        ];
+        let mut hits = Vec::new();
+        for table in tables {
+            for scan in [".values()", ".iter()", ".keys()", ".range(", "{"] {
+                // Built from parts so this guard's own source never matches.
+                let needle = format!("{}.{table}{scan}", "self.state");
+                if src.contains(&needle) {
+                    hits.push(needle);
+                }
+            }
+        }
+        hits
+    }
+
+    /// Migration runs on the single-writer apply path of every replica, so
+    /// its work must be bounded by the migrating instance (#4159). Guards the
+    /// defect class: no partition-wide scan of a runtime record table — read
+    /// the instance's records through the live index (`live_*_of`) instead.
+    #[test]
+    fn migration_never_scans_partition_wide_record_tables() {
+        let hits = partition_wide_scans(include_str!("migration.rs"));
+        assert!(
+            hits.is_empty(),
+            "partition-wide scans in migration.rs: {hits:?}"
+        );
+    }
+
+    /// The guard sees every spelling of a scan: on one line, split by rustfmt
+    /// (as the original #4159 scans were), and a `for` loop over the table.
+    #[test]
+    fn guard_detects_every_spelling_of_a_scan() {
+        let root = "self.state";
+        for src in [
+            format!("{root}.jobs.values().any(f)"),
+            "self\n    .state\n    .jobs\n    .values()\n    .filter(f)".to_string(),
+            format!("{root}\n    .incidents\n    .values()"),
+            format!("for (k, t) in &{root}.timers {{"),
+        ] {
+            assert_eq!(partition_wide_scans(&src).len(), 1, "missed: {src}");
+        }
+        assert!(partition_wide_scans(&format!("{root}.jobs.get(&key)")).is_empty());
+    }
 }

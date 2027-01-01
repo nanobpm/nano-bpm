@@ -11,15 +11,16 @@ use tower::ServiceExt;
 use super::*;
 
 fn mem_store() -> DocumentStore {
-    DocumentStore::new(DocumentConfig::in_memory()).unwrap()
+    DocumentStore::new(DocumentConfig::in_memory())
 }
 
 fn local_store(dir: &Path) -> DocumentStore {
-    DocumentStore::new(DocumentConfig {
+    let store = DocumentStore::new(DocumentConfig {
         backend: Backend::Local(dir.to_path_buf()),
         ..DocumentConfig::in_memory()
-    })
-    .unwrap()
+    });
+    store.create_dir().unwrap();
+    store
 }
 
 fn doc(id: Option<&str>, content: &[u8]) -> NewDocument {
@@ -229,8 +230,7 @@ fn size_limit_is_enforced() {
     let s = DocumentStore::new(DocumentConfig {
         max_size_bytes: 4,
         ..DocumentConfig::in_memory()
-    })
-    .unwrap();
+    });
     assert!(s.create(doc(None, b"1234"), Utc::now()).is_ok());
     assert_eq!(
         s.create(doc(None, b"12345"), Utc::now()).map(|_| ()),
@@ -1046,7 +1046,7 @@ fn metadata_lookup_applies_the_get_checks() {
     let s = local_store(dir.path());
     let now = Utc::now();
     s.create(doc(Some("m"), b"x"), now).unwrap();
-    std::fs::remove_file(DocumentStore::paths(dir.path(), "m").0).unwrap();
+    std::fs::remove_file(document_files(dir.path(), "m").0).unwrap();
     assert!(matches!(
         s.metadata("m", None, now),
         Err(DocumentError::NotFound(_))
@@ -1354,4 +1354,655 @@ fn a_restarted_store_sweeps_staging_files_and_keeps_documents() {
     restarted.sweep(now);
     assert!(!tmp.exists());
     assert_eq!(restarted.get("keep.txt", None, now).unwrap().1, b"kept");
+}
+
+// -- the standby's change log (#4454) ----------------------------------------
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The documents of a store directory: every document file, no other.
+fn document_dir(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A journal head the test moves.
+fn journal_at(head: &Arc<AtomicU64>) -> document_tail::Position {
+    let head = Arc::clone(head);
+    Arc::new(move || head.load(Ordering::SeqCst))
+}
+
+fn put(store: &DocumentStore, id: &str, content: &[u8]) {
+    store.create(doc(Some(id), content), Utc::now()).unwrap();
+}
+
+/// Applies the changes after `from` as the standby does.
+fn follow_into(tail: &DocumentTail, dir: &Path, from: u64) -> u64 {
+    let (_, changes) = tail.changes_after(from, usize::MAX).unwrap();
+    let mut last = from;
+    for c in &changes {
+        assert_eq!(c.seq, last + 1, "no gap, no repeat");
+        let content = match &c.put {
+            Some(_) => {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut tail.open_content(c.seq).unwrap(), &mut buf)
+                    .unwrap();
+                buf
+            }
+            None => Vec::new(),
+        };
+        // Twice: a follower killed before it recorded the change repeats it.
+        document_tail::apply(dir, c, &content).unwrap();
+        document_tail::apply(dir, c, &content).unwrap();
+        last = c.seq;
+    }
+    last
+}
+
+#[test]
+fn a_copy_holds_the_documents_at_its_position_and_the_tail_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let head = Arc::new(AtomicU64::new(10));
+    put(&store, "kept", b"kept");
+    put(&store, "deleted", b"deleted");
+    put(&store, "replaced", b"old");
+    let pinned = store.pin_for_copy(journal_at(&head)).unwrap().unwrap();
+    // While the copy runs, up to its position 12 ...
+    store.delete("deleted", Utc::now()).unwrap();
+    store.delete("replaced", Utc::now()).unwrap();
+    put(&store, "replaced", b"new");
+    head.store(12, Ordering::SeqCst);
+    put(&store, "added", b"added");
+    let at_b = document_dir(tmp.path());
+    // ... and after it.
+    head.store(13, Ordering::SeqCst);
+    store.delete("replaced", Utc::now()).unwrap();
+    put(&store, "replaced", b"newest");
+    store.delete("added", Utc::now()).unwrap();
+    put(&store, "late", b"");
+
+    let files = pinned.held.files();
+    let tail = store.tail().unwrap();
+    let seq = tail.replay_onto(&files, pinned.from, 12).unwrap();
+    assert_eq!(document_dir(&files), at_b, "the documents at B");
+    assert_eq!(seq, pinned.from + 4);
+    // Settling writes to the links only, never through them.
+    assert_eq!(
+        store.get("replaced", None, Utc::now()).unwrap().1,
+        b"newest"
+    );
+
+    assert!(tail.acknowledge(seq));
+    assert!(tail.covers(seq) && !tail.covers(seq - 1));
+    let last = follow_into(tail, &files, seq);
+    assert_eq!(document_dir(&files), document_dir(tmp.path()));
+    assert!(tail.acknowledge(last));
+    assert!(!tail.acknowledge(seq), "freed since");
+    assert_eq!(tail.held_bytes(), 0);
+    assert!(tail.covers(last));
+    assert_eq!(tail.changes_after(last, 9).unwrap(), (last, vec![]));
+}
+
+/// The documents linked for a copy already hold changes the log replays: the
+/// replay ends at the same documents whichever of them the links have.
+#[test]
+fn a_copy_that_links_a_change_and_replays_it_ends_at_the_same_documents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let head = Arc::new(AtomicU64::new(1));
+    let from = store
+        .tail()
+        .unwrap()
+        .start(tmp.path(), journal_at(&head))
+        .unwrap();
+    put(&store, "a", b"1");
+    store.delete("a", Utc::now()).unwrap();
+    put(&store, "a", b"2");
+    put(&store, "b", b"b");
+    store.delete("b", Utc::now()).unwrap();
+    // The log is already running, so this links the state after them.
+    let pinned = store.pin_for_copy(journal_at(&head)).unwrap().unwrap();
+    let files = pinned.held.files();
+    store.tail().unwrap().replay_onto(&files, from, 1).unwrap();
+    assert_eq!(document_dir(&files), document_dir(tmp.path()));
+}
+
+#[test]
+fn an_expiry_sweep_reaches_the_change_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let now = Utc::now();
+    let mut expiring = doc(Some("expiring"), b"x");
+    expiring.expires_at = Some(now + TimeDelta::seconds(60));
+    store.create(expiring, now).unwrap();
+    let pinned = store
+        .pin_for_copy(journal_at(&Arc::default()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.sweep(now + TimeDelta::seconds(61)), 1);
+    let (_, changes) = store.tail().unwrap().changes_after(pinned.from, 9).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        (changes[0].id.as_str(), &changes[0].put),
+        ("expiring", &None)
+    );
+}
+
+#[test]
+fn held_documents_are_counted_until_the_hold_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    put(&store, "before", b"not recorded");
+    assert_eq!(tail.held_bytes(), 0);
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    put(&store, "big", &[7; 5000]);
+    store.delete("big", Utc::now()).unwrap();
+    // The deleted document's content is still held, and counted.
+    assert!(tail.held_bytes() > 5000);
+    assert_eq!(
+        tail.open_content(from + 1)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len(),
+        5000
+    );
+    tail.end();
+    assert_eq!(tail.held_bytes(), 0);
+    assert!(!tail.covers(from) && tail.changes_after(from, 1).is_none());
+    // A log started again does not take up where the ended one stopped, not
+    // even for a standby that had every recorded change: the store changed
+    // unrecorded since.
+    let last = from + 2;
+    put(&store, "unrecorded", b"x");
+    let again = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    assert!(!tail.covers(last) && !tail.covers(from) && tail.covers(again));
+    assert!(tail.changes_after(last, 9).is_none());
+}
+
+/// A change that cannot be held never fails the client's write; the log is
+/// given up instead of leaving a gap.
+#[test]
+fn a_change_that_cannot_be_held_gives_the_log_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    for e in std::fs::read_dir(tmp.path()).unwrap().flatten() {
+        if document_tail::is_held_dir(&e.path()) {
+            std::fs::remove_dir_all(e.path()).unwrap();
+        }
+    }
+    put(&store, "a", b"a");
+    assert_eq!(store.get("a", None, Utc::now()).unwrap().1, b"a");
+    assert_eq!(tail.held_bytes(), u64::MAX, "past every budget");
+    assert!(!tail.covers(from));
+    assert!(tail.replay_onto(tmp.path(), from, 0).is_err());
+    // Nor does the log that replaces it cover the lost change.
+    tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    assert!(!tail.covers(from + 1));
+}
+
+#[test]
+fn a_sweep_removes_held_files_only_once_their_process_ended() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let held = HeldDir::create(tmp.path()).unwrap();
+    // As a killed process leaves it: no lock on the owner file.
+    let stale = tmp.path().join(".standby-tail-stale");
+    std::fs::create_dir_all(stale.join("files")).unwrap();
+    std::fs::write(stale.join("owner.lock"), b"").unwrap();
+    assert_eq!(store.sweep(Utc::now()), 1);
+    assert!(!stale.exists());
+    assert!(held.files().exists());
+}
+
+/// A corrupt or foreign change never reaches the standby's documents.
+#[test]
+fn a_standby_refuses_a_change_that_does_not_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(&dst).unwrap();
+    let store = local_store(&src);
+    let tail = store.tail().unwrap();
+    let from = tail.start(&src, journal_at(&Arc::default())).unwrap();
+    put(&store, "a", b"good");
+    let (_, changes) = tail.changes_after(from, 1).unwrap();
+    assert!(document_tail::apply(&dst, &changes[0], b"evil").is_err());
+    let mut outside = changes[0].clone();
+    outside.id = "../a".into();
+    assert!(document_tail::apply(&dst, &outside, b"good").is_err());
+    assert!(document_dir(&dst).is_empty() && !tmp.path().join("a.bin").exists());
+}
+
+/// A replay needs neither the log's lock nor the log: the changes it took keep
+/// their content while clients write, a standby acknowledges and the log ends.
+#[test]
+fn a_replay_keeps_its_content_after_the_log_dropped_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    let pinned = store.pin_for_copy(journal_at(&Arc::default())).unwrap();
+    let pinned = pinned.unwrap();
+    put(&store, "a", b"a");
+    put(&store, "b", b"b");
+    let at_b = document_dir(tmp.path());
+    let replay = tail.snapshot(pinned.from, 0).unwrap();
+    store.delete("a", Utc::now()).unwrap();
+    assert!(tail.acknowledge(pinned.from + 3));
+    assert!(tail.open_content(pinned.from + 1).is_err(), "freed");
+    tail.end();
+    let files = pinned.held.files();
+    assert_eq!(replay.onto(&files).unwrap(), pinned.from + 2);
+    assert_eq!(document_dir(&files), at_b);
+    // The last user removes the held files.
+    drop((replay, pinned));
+    let held = || {
+        std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| document_tail::is_held_dir(&e.path()))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while held() {
+        assert!(std::time::Instant::now() < deadline, "held files remain");
+        std::thread::yield_now();
+    }
+}
+
+/// An acknowledgement that races a read ends it with `None`, never with a
+/// silent gap.
+#[test]
+fn a_concurrent_acknowledgement_never_hides_a_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tail = DocumentTail::default();
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    let asked = AtomicU64::new(from);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for seq in from + 1..from + 100_000 {
+                tail.record("a", None);
+                asked.store(seq - 1, Ordering::SeqCst);
+                assert!(tail.acknowledge(seq));
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        while !done.load(Ordering::SeqCst) {
+            let seq = asked.load(Ordering::SeqCst);
+            if let Some((head, changes)) = tail.changes_after(seq, 1)
+                && head > seq
+            {
+                assert_eq!(changes.first().map(|c| c.seq), Some(seq + 1));
+            }
+        }
+    });
+}
+
+/// #4548: a start that died between creating the store's directory and syncing
+/// its parents leaves that to the next start.
+#[test]
+fn every_start_makes_the_store_directory_durable() {
+    use std::cell::RefCell;
+    use std::io::{Error, ErrorKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data/external/documents");
+    let above: Vec<&Path> = dir.ancestors().skip(1).collect();
+    let external = above[0];
+
+    // The entry of `documents` was created, but could not be synced.
+    let failed = document_tail::create_dirs_with(&dir, &|d| {
+        if d == external && dir.exists() {
+            return Err(Error::other("lost"));
+        }
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert!(dir.exists());
+
+    let synced = RefCell::new(Vec::new());
+    document_tail::create_dirs_with(&dir, &|d| {
+        synced.borrow_mut().push(d.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    for d in &above {
+        assert!(synced.borrow().iter().any(|s| s == d), "{}", d.display());
+    }
+
+    // A failure on an existing directory still refuses the start, but not one
+    // that this process can never sync: it created nothing there.
+    let fails = |kind: ErrorKind, dir: &Path| {
+        document_tail::create_dirs_with(dir, &|d| {
+            if d == external {
+                return Err(Error::from(kind));
+            }
+            Ok(())
+        })
+    };
+    assert!(fails(ErrorKind::Other, &dir).is_err());
+    assert!(fails(ErrorKind::PermissionDenied, &dir).is_ok());
+    let other = external.join("other");
+    assert!(fails(ErrorKind::PermissionDenied, &other).is_err());
+    assert!(!other.exists());
+
+    // And with the real sync.
+    document_tail::create_dirs(&other).unwrap();
+    assert!(other.is_dir());
+}
+
+/// The attach creates the directories the documents are in: each one's entry is
+/// synced, up to the data directory.
+#[test]
+fn applied_documents_are_synced_up_to_the_data_directory() {
+    let root = Path::new("data");
+    let synced = Mutex::new(Vec::new());
+    document_tail::sync_dirs_with(&root.join("external/documents"), root, &|d| {
+        synced.lock().unwrap().push(d.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        *synced.lock().unwrap(),
+        [
+            root.join("external/documents"),
+            root.join("external"),
+            root.to_path_buf()
+        ]
+    );
+}
+
+/// Neither the link nor the copy fallback writes to a target that exists: it
+/// may be a link to the source, or to an older version the change log holds.
+#[test]
+fn a_link_or_copy_never_writes_through_an_existing_link() {
+    for link in [document_tail::link_or_copy, document_tail::copy_new] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        std::fs::write(path("live"), b"live").unwrap();
+        std::fs::write(path("old"), b"old").unwrap();
+        std::fs::hard_link(path("live"), path("to-live")).unwrap();
+        std::fs::hard_link(path("old"), path("to-old")).unwrap();
+        for to in ["to-live", "to-old"] {
+            let e = link(&path("live"), &path(to)).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(path("live")).unwrap(), b"live");
+        assert_eq!(std::fs::read(path("old")).unwrap(), b"old");
+        link(&path("live"), &path("new")).unwrap();
+        assert_eq!(std::fs::read(path("new")).unwrap(), b"live");
+    }
+}
+
+/// A listing may name a document twice while others come and go: the second
+/// time pins the current version, and leaves the first one's content alone.
+#[test]
+fn a_document_listed_twice_is_pinned_at_its_current_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = local_store(tmp.path());
+    let tail = store.tail().unwrap();
+    let from = tail.start(tmp.path(), journal_at(&Arc::default())).unwrap();
+    let held = HeldDir::create(tmp.path()).unwrap();
+    let pin = || DocumentStore::pin_document(tmp.path(), &held.files(), "a").unwrap();
+    put(&store, "a", b"first");
+    pin();
+    pin();
+    assert_eq!(store.get("a", None, Utc::now()).unwrap().1, b"first");
+    store.delete("a", Utc::now()).unwrap();
+    put(&store, "a", b"second");
+    pin();
+    assert_eq!(document_dir(&held.files()), document_dir(tmp.path()));
+    let first = tail.open_content(from + 1).unwrap();
+    assert_eq!(std::io::read_to_string(first).unwrap(), "first");
+}
+
+/// #4548: a paused store refuses every change and serves reads, and the
+/// expiry sweep waits too.
+#[test]
+fn a_paused_store_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    let now = Utc::now();
+    put(&store, "kept", b"kept");
+    let mut short = doc(Some("short"), b"short");
+    short.expires_at = Some(now + TimeDelta::seconds(5));
+    store.create(short, now).unwrap();
+    store.pause();
+    let settled = store.settle().unwrap();
+    assert!(settled.is_some());
+    let later = now + TimeDelta::seconds(60);
+    assert_eq!(
+        store.create(doc(Some("new"), b"x"), now).unwrap_err(),
+        DocumentError::Paused
+    );
+    assert_eq!(store.delete("kept", now), Err(DocumentError::Paused));
+    assert_eq!(store.sweep(later), 0);
+    assert_eq!(store.get("kept", None, now).unwrap().1, b"kept");
+    assert_eq!(store.settle().unwrap(), settled);
+    store.resume();
+    assert_eq!(store.sweep(later), 1);
+    put(&store, "new", b"x");
+    assert_ne!(store.settle().unwrap(), settled);
+    assert_eq!(mem_store().settle().unwrap(), None);
+}
+
+/// A change holds the store's lock, so one that began before the pause is in
+/// what [`DocumentStore::settle`] returns.
+#[test]
+fn settling_waits_for_a_change_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    let lock = store.lock_for_change(dir.path()).unwrap();
+    store.pause();
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = &store;
+        s.spawn(move || tx.send(store.settle().unwrap()).unwrap());
+        let early = rx.recv_timeout(std::time::Duration::from_millis(100));
+        assert!(early.is_err(), "settled during a change");
+        drop(lock);
+        assert!(rx.recv().unwrap().is_some());
+    });
+}
+
+/// #4548: a new leader notes its first upload, deletion or expiry before it
+/// makes it, and makes none it cannot note.
+#[test]
+fn a_new_leader_notes_its_first_document_change() {
+    use nano_server_storage::handover::{HANDOVER_NAME, Record, Ticket, load, store as save};
+    // The change is noted for older releases too, as `activated`.
+    let leading = |changed| Record::Leading {
+        ticket: Ticket {
+            attempt: "a".into(),
+            position: 1,
+            standby_id: "s".into(),
+            documents: Some(1),
+        },
+        source_unreachable: false,
+        activated: changed,
+        documents_changed: changed,
+    };
+    let now = Utc::now();
+    let later = now + TimeDelta::seconds(60);
+    type Change<'a> = &'a dyn Fn(&DocumentStore) -> bool;
+    let changes: [Change; 3] = [
+        &|s| s.create(doc(Some("new"), b"x"), now).is_ok(),
+        &|s| s.delete("short", now).is_ok(),
+        &|s| s.sweep(later) == 1,
+    ];
+    for change in changes {
+        let (data, docs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = local_store(docs.path());
+        let mut short = doc(Some("short"), b"short");
+        short.expires_at = Some(now + TimeDelta::seconds(5));
+        store.create(short, now).unwrap();
+        let before = document_dir(docs.path());
+        save(data.path(), &leading(false)).unwrap();
+        store.note_changes_in(data.path());
+        assert!(store.delete("unknown", now).is_err());
+        assert_eq!(store.sweep(now), 0);
+        assert_eq!(load(data.path()).unwrap(), Some(leading(false)));
+        std::fs::write(data.path().join(HANDOVER_NAME), b"torn").unwrap();
+        assert!(!change(&store), "not noted, so not made");
+        assert!(document_dir(docs.path()) == before);
+        save(data.path(), &leading(false)).unwrap();
+        assert!(change(&store));
+        assert_eq!(load(data.path()).unwrap(), Some(leading(true)));
+    }
+}
+
+/// The inventory names what a client can tell apart, and no leftovers.
+#[test]
+fn an_inventory_tells_documents_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    let digest = || document_tail::inventory(dir.path()).unwrap();
+    let empty = digest();
+    put(&store, "a", b"one");
+    let one = digest();
+    assert_ne!(one, empty);
+    std::fs::write(dir.path().join("orphan.bin"), b"x").unwrap();
+    assert_eq!(digest(), one);
+    store.delete("a", Utc::now()).unwrap();
+    assert_eq!(digest(), empty);
+    put(&store, "a", b"two");
+    assert_ne!(digest(), one);
+    document_tail::check_contents(dir.path()).unwrap();
+    std::fs::write(dir.path().join("a.bin"), b"owt").unwrap();
+    assert!(document_tail::check_contents(dir.path()).is_err());
+    std::fs::remove_file(dir.path().join("a.bin")).unwrap();
+    assert!(document_tail::check_contents(dir.path()).is_err());
+}
+
+/// #4548: a takeover without the source refuses content left without its
+/// metadata by a follower killed mid-change.
+#[test]
+fn a_takeover_refuses_content_without_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    put(&store, "a", b"one");
+    document_tail::check_complete(dir.path()).unwrap();
+    std::fs::remove_file(dir.path().join("a.json")).unwrap();
+    let err = document_tail::check_complete(dir.path()).unwrap_err();
+    assert!(err.to_string().contains("no metadata"), "{err}");
+}
+
+/// #4548: a follower that ends anywhere in a batch leaves a document that the
+/// batch deletes and stores again either whole or visibly cut off.
+#[test]
+fn a_replaced_document_is_never_silently_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(&dst).unwrap();
+    let store = local_store(&src);
+    let tail = store.tail().unwrap();
+    let from = tail.start(&src, journal_at(&Arc::default())).unwrap();
+    put(&store, "a", b"old");
+    put(&store, "gone", b"x");
+    let before = follow_into(tail, &dst, from);
+    store.delete("a", Utc::now()).unwrap();
+    put(&store, "a", b"new");
+    store.delete("gone", Utc::now()).unwrap();
+    let (_, changes) = tail.changes_after(before, usize::MAX).unwrap();
+    let content = |c: &nano_server_storage::standby_tail::DocumentChange| {
+        let mut buf = Vec::new();
+        if c.put.is_some() {
+            std::io::Read::read_to_end(&mut tail.open_content(c.seq)?, &mut buf)?;
+        }
+        Ok(buf)
+    };
+
+    // The source is gone before the new content arrives.
+    let old = document_dir(&dst);
+    let lost = |_: &_| Err(std::io::Error::other("the source is gone"));
+    document_tail::apply_all(&dst, &changes[..2], lost, |e| e).unwrap_err();
+    assert!(document_dir(&dst) == old);
+
+    // The new content cannot be staged: the old one is still seen.
+    std::fs::create_dir(dst.join(".tmp-standby")).unwrap();
+    document_tail::apply_all(&dst, &changes, content, |e| e).unwrap_err();
+    assert!(dst.join("a.bin").exists() && !dst.join("a.json").exists());
+    document_tail::check_complete(&dst).unwrap_err();
+    std::fs::remove_dir(dst.join(".tmp-standby")).unwrap();
+
+    // Applied again, it ends at the source's documents.
+    document_tail::apply_all(&dst, &changes, content, |e| e).unwrap();
+    assert!(document_dir(&dst) == document_dir(&src));
+}
+
+/// #4548: a check that reads a document's metadata, finds its content gone
+/// while a replayed change rewrites it, then reads the same metadata again
+/// does not call the document damaged.
+#[test]
+fn a_replayed_change_during_the_check_is_not_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    put(&store, "a", b"one");
+    let first = std::cell::Cell::new(true);
+    // The first content read lands between the replay's delete and rewrite.
+    let read = |p: &std::path::Path| {
+        if first.replace(false) {
+            Err(std::io::ErrorKind::NotFound.into())
+        } else {
+            std::fs::read(p)
+        }
+    };
+    document_tail::check_contents_with(dir.path(), &read).unwrap();
+    // Content that is still wrong once the metadata is back is damage.
+    std::fs::write(dir.path().join("a.bin"), b"owt").unwrap();
+    first.set(true);
+    assert!(document_tail::check_contents_with(dir.path(), &read).is_err());
+}
+
+/// #4548: a check whose first content read lands inside a replayed put, and
+/// whose second lands after a delete of the same document, does not call the
+/// document damaged: the delete removed it, so nothing is lost.
+#[test]
+fn a_delete_during_the_check_is_not_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = local_store(dir.path());
+    put(&store, "a", b"one");
+    let reads = std::cell::Cell::new(0);
+    let read = |p: &std::path::Path| {
+        reads.set(reads.get() + 1);
+        match reads.get() {
+            // Inside the put: the metadata is unchanged, the content not there.
+            1 => Err(std::io::ErrorKind::NotFound.into()),
+            // The delete removes both before the second read.
+            2 => {
+                std::fs::remove_file(dir.path().join("a.json")).unwrap();
+                std::fs::remove_file(dir.path().join("a.bin")).unwrap();
+                std::fs::read(p)
+            }
+            _ => std::fs::read(p),
+        }
+    };
+    document_tail::check_contents_with(dir.path(), &read).unwrap();
+    assert_eq!(reads.get(), 2);
+}
+
+/// The generated answers know no 503; the problem's status reaches the client.
+#[tokio::test]
+async fn a_paused_store_answers_503() {
+    let p = bad_request(&DocumentError::Paused);
+    assert_eq!(p.status, 503);
+    for generated in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
+        let mut resp = Response::new(Body::from(serde_json::to_vec(&p).unwrap()));
+        *resp.status_mut() = generated;
+        let resp = server_errors_as_5xx(resp).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

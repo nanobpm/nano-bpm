@@ -42,8 +42,7 @@ fn env_or(key: &str, default: &str) -> String {
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -65,7 +64,10 @@ async fn main() {
     // Workers each open their own subscription socket regardless of client, so a
     // single shared client is fine for the worker side (mirrors loadgen).
     let client = CamundaClient::new(gateway_auth::client_options(&base_url, transport != "rest"))
-    .expect("build camunda client");
+        .unwrap_or_else(|e| {
+            eprintln!("build camunda client: {e}");
+            std::process::exit(1)
+        });
 
     let completed = Arc::new(AtomicU64::new(0));
     let w1_completed = Arc::new(AtomicU64::new(0));

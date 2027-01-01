@@ -334,6 +334,15 @@ mod kani_harness {
         let gate = any_gate();
         let tenant = any_tenant();
         let v = decide(enabled, gate, auths, &r, tenant);
+        if enabled && gate == Gate::Principal {
+            let mut held = false;
+            for j in 0..n {
+                held |= grants(&auths[j], &r);
+            }
+            // No grant is `Forbidden`, never `TenantDenied`, whatever the
+            // tenant (#2831).
+            assert!(held || v == Verdict::Forbidden);
+        }
         match gate {
             Gate::Internal | Gate::Anonymous => assert!(v == Verdict::Skip),
             Gate::NoPrincipal => {
@@ -356,6 +365,7 @@ mod kani_harness {
                 }
                 Verdict::Forbidden => {
                     assert!(enabled);
+                    kani::cover!(tenant == TenantCheck::NotMember);
                     for j in 0..n {
                         assert!(!grants(&auths[j], &r));
                     }
@@ -363,6 +373,15 @@ mod kani_harness {
                 }
                 Verdict::TenantDenied => {
                     assert!(tenant == TenantCheck::NotMember);
+                    // Permission before tenant (#2831): with authorizations
+                    // enabled, a tenant denial implies a matching grant.
+                    if enabled {
+                        let mut held = false;
+                        for j in 0..n {
+                            held |= grants(&auths[j], &r);
+                        }
+                        assert!(held);
+                    }
                     kani::cover!(enabled);
                 }
                 Verdict::Skip => assert!(!enabled && tenant != TenantCheck::NotMember),

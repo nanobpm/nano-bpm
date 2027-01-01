@@ -73,7 +73,7 @@ fn subprocess_terminate_end_terminates_a_call_activity_child_in_its_scope() {
     // job cancelled with it.
     assert!(events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == child_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == child_key
     )));
     assert_eq!(
         engine.instance(child_key).unwrap().state,
@@ -92,7 +92,7 @@ fn subprocess_terminate_end_terminates_a_call_activity_child_in_its_scope() {
     )));
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == instance_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == instance_key
     )));
     assert_eq!(
         engine.instance(instance_key).unwrap().state,
@@ -160,13 +160,13 @@ fn top_level_terminate_end_in_a_called_process_completes_the_parent_call_activit
     )));
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == child_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == child_key
     )));
     // ...and the terminate does NOT propagate to the parent: the call activity
     // completes and the parent runs to ordinary completion.
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key: ik } if *ik == parent_key
+        Event::ProcessInstanceTerminated { instance_key: ik, .. } if *ik == parent_key
     )));
     assert!(events.iter().any(|e| matches!(
         e,
@@ -804,11 +804,11 @@ fn cancelling_a_call_activity_parent_cancels_its_child() {
     // Cancelling the parent cascades to the in-flight child (Zeebe parity).
     assert!(cancel.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key } if *instance_key == parent_key
+        Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == parent_key
     )));
     assert!(cancel.iter().any(|e| matches!(
         e,
-        Event::ProcessInstanceTerminated { instance_key } if *instance_key == child_key
+        Event::ProcessInstanceTerminated { instance_key, .. } if *instance_key == child_key
     )));
     assert_eq!(
         engine.instance(parent_key).unwrap().state,
@@ -2215,6 +2215,35 @@ fn retire_below_reaps_an_ended_tree_leaf_first_within_budget() {
     }
 }
 
+/// #4517 review: retiring a named ended root must honour `max_remove` across
+/// its call-activity tree too: leaf-first, one instance per call, and the
+/// root is reported deferred until its descendants are gone.
+#[test]
+fn retire_instances_leaf_first_reaps_a_named_tree_within_budget() {
+    let (mut engine, root, mid, leaf) = ended_three_level_tree();
+    let none = |_: Key| false;
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![leaf], vec![root])
+    );
+    assert!(engine.instance(mid).is_some() && engine.instance(root).is_some());
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![mid], vec![root])
+    );
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![root], vec![])
+    );
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![], vec![])
+    );
+    for key in [root, mid, leaf] {
+        assert!(!holds_any_state_for(&engine, key), "{key} left behind");
+    }
+}
+
 /// #1982 review — a MULTI-INSTANCE call-activity child's own `zeebe:output`
 /// mapping (`result → o3`) propagates to the flow scope as each inner instance
 /// completes, exactly like a service-task child, so a later sequential sibling
@@ -3189,5 +3218,98 @@ fn the_cost_ratchet_turns_red_on_a_full_backlog_scan() {
         !within_cost_ratchet(small, large),
         "an injected full-backlog scan must fail the ratchet: {small} at 100 \
          pending vs {large} at 1,000"
+    );
+}
+
+/// #4517 review: a terminated call chain deeper than the minimum visit budget
+/// still drains one leaf per `max_remove == 1` call instead of restarting at
+/// the same root forever.
+#[test]
+fn retire_instances_leaf_first_drains_a_chain_deeper_than_the_scan_floor() {
+    let def = ProcessBuilder::new("deep")
+        .start_event("s")
+        .call_activity("c", "deep")
+        .end_event("e")
+        .connect("s", "c")
+        .connect("c", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("deep"))
+        .unwrap();
+    let root = parent_key_of(&created, "deep");
+    let depth = engine.state.instances.len();
+    assert!(depth > 64, "chain depth {depth}");
+    engine
+        .apply_command(Command::cancel_instance(root))
+        .unwrap();
+    let none = |_: Key| false;
+    for _ in 0..depth {
+        let (removed, _) = engine.retire_instances_leaf_first_with(&[root], 1, &none);
+        assert_eq!(removed.len(), 1, "no progress");
+    }
+    assert!(engine.state.instances.is_empty());
+}
+
+/// #4517 review: a wide ended tree drains one child per call under a budget
+/// of one and the root goes last.
+#[test]
+fn retire_instances_leaf_first_drains_a_wide_tree() {
+    let callee = ProcessBuilder::new("callee")
+        .start_event("cs")
+        .user_task("ut")
+        .end_event("ce")
+        .connect("cs", "ut")
+        .connect("ut", "ce")
+        .build()
+        .unwrap();
+    let def = ProcessBuilder::new("wide")
+        .start_event("start")
+        .call_activity("each", "callee")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("done")
+        .connect("start", "each")
+        .connect("each", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(callee))
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let items = (0..200).map(Value::Int).collect();
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "wide",
+            vars(&[("items", Value::List(items))]),
+        ))
+        .unwrap();
+    let root = parent_key_of(&created, "wide");
+    engine
+        .apply_command(Command::cancel_instance(root))
+        .unwrap();
+    let none = |_: Key| false;
+    for _ in 0..200 {
+        let (removed, deferred) = engine.retire_instances_leaf_first_with(&[root], 1, &none);
+        assert_eq!(removed.len(), 1);
+        assert_ne!(removed, vec![root]);
+        assert_eq!(deferred, vec![root]);
+    }
+    assert_eq!(
+        engine.retire_instances_leaf_first_with(&[root], 1, &none),
+        (vec![root], vec![])
     );
 }

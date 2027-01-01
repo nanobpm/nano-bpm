@@ -23,9 +23,11 @@ import { createBojtosSession, dispatchRound } from "@nanobpm/bojtos-kit";
 import { createServer } from "vite";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const require = createRequire(import.meta.url);
 // The lean engine the page loads (the package's "." entry is lean/nanobpmn_engine.js).
-const wasm = readFileSync(join(dirname(require.resolve("@nanobpm/engine-wasm")), "nanobpmn_engine_bg.wasm"));
+// Resolved from bojtos-kit, not from here: the kit may carry its own nested
+// engine-wasm, and the binary must come from the same copy as the kit's JS glue.
+const requireFromKit = createRequire(import.meta.resolve("@nanobpm/bojtos-kit"));
+const wasm = readFileSync(join(dirname(requireFromKit.resolve("@nanobpm/engine-wasm")), "nanobpmn_engine_bg.wasm"));
 
 const vite = await createServer({ root: here, logLevel: "silent", server: { middlewareMode: true }, appType: "custom" });
 const { SCENARIOS } = await vite.ssrLoadModule("/src/scenarios.ts");

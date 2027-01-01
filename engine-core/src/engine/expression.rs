@@ -388,10 +388,12 @@ pub(crate) fn evaluate_user_task_priority(
 }
 
 /// Zeebe `BpmnJobBehavior.evalPriorityExp`: an integral `NUMBER` (a decimal
-/// with no fraction, e.g. `1.0`, is accepted), clamped into `i32`.
+/// with no fraction, e.g. `1.0`, is accepted). One outside `i32` is a failure
+/// when `strict` (Camunda, #4663), else clamped as the previous release did.
 pub(crate) fn evaluate_job_priority(
     raw: &str,
     vars: &BTreeMap<String, Value>,
+    strict: bool,
 ) -> Result<i32, Failure> {
     let integral = |d: f64| d.is_finite() && d.fract() == 0.0;
     let wrong = |kind: &str| {
@@ -416,7 +418,14 @@ pub(crate) fn evaluate_job_priority(
     } else {
         raw.trim().parse::<i64>().map_err(|_| wrong("STRING"))?
     };
-    Ok(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    match i32::try_from(n) {
+        Ok(priority) => Ok(priority),
+        Err(_) if strict => Err(Failure::extract_value(format!(
+            "Expected result of the expression '{}' for the job priority to be an integer within the 32-bit signed range, but was '{n}'.",
+            raw.trim(),
+        ))),
+        Err(_) => Ok(if n < 0 { i32::MIN } else { i32::MAX }),
+    }
 }
 
 /// A timer definition's text (Zeebe `CatchEventBehavior` timer evaluation): a

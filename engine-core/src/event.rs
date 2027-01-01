@@ -5,6 +5,9 @@
 //! carries enough data to rebuild state, the event stream is a replayable log —
 //! persist it however you like and replay to recover.
 
+#[cfg(feature = "serde")]
+mod listener_job_wire;
+
 use std::collections::BTreeMap;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
@@ -283,6 +286,14 @@ pub struct MessageStartCorrelation {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub lock_partition: Option<u64>,
+}
+
+/// Omits an unknown (`0`) element instant (#4906), so a record without one
+/// keeps the shape earlier builds write.
+#[cfg(feature = "serde")]
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's signature")]
+pub(crate) fn is_zero_instant(at: &u64) -> bool {
+    *at == 0
 }
 
 /// A fact emitted by the engine. The ordering of a command's returned events is
@@ -911,6 +922,18 @@ pub enum Event {
         /// `ElementActivated`, which records the scope.
         #[cfg_attr(feature = "serde", serde(default))]
         scope: Key,
+        /// The logical instant the element started (the command's `now`,
+        /// #4906), its `startDate`, so every projection of the same log
+        /// derives the same date instead of stamping its own wall clock.
+        /// Emission sites write `0`; `Engine::normalize_emission` stamps it.
+        /// `0` (omitted from the record) means unknown: the record predates
+        /// the field, or its partition had not yet activated
+        /// `element-lifecycle-instants-v1`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        started_at: u64,
         /// LEGACY (#1676, retired by #2004): the event-based gateway element
         /// instance whose deferred choice armed this (catch) element instance.
         /// Before the `event-gateway-runtime-v1` latch is set, this build
@@ -951,6 +974,13 @@ pub enum Event {
         instance_key: Key,
         element_instance_key: Key,
         element_id: ElementId,
+        /// The logical instant the element ended (the command's `now`, #4906),
+        /// its `endDate`. See `started_at` on [`Event::ElementActivating`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        ended_at: u64,
     },
     /// An element instance entered `TERMINATING`: it is being torn down
     /// without completing — interrupted by an interrupting boundary event or
@@ -967,6 +997,13 @@ pub enum Event {
         instance_key: Key,
         element_instance_key: Key,
         element_id: ElementId,
+        /// The logical instant the element ended (the command's `now`, #4906),
+        /// its `endDate`. See `started_at` on [`Event::ElementActivating`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        ended_at: u64,
     },
 
     /// A split gateway (exclusive, or an inclusive fork) selected its outgoing
@@ -1128,7 +1165,7 @@ pub enum Event {
     /// is completed. `created_at` is the logical instant it was created (carried
     /// on the event so replay reconstructs the same timestamp). `priority` is the
     /// *resolved* job-activation priority (FEEL evaluated against the instance
-    /// variables, or a literal; default 50) — higher priority is activated first.
+    /// variables, or a literal; 0 when undeclared, 50 before #4663) — higher priority is activated first.
     JobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1166,6 +1203,7 @@ pub enum Event {
     /// the element's enclosing scope (carried so completing the job can drive the
     /// next listener or resume the lifecycle transition). The token rests until
     /// the job completes.
+    #[cfg_attr(feature = "serde", serde(with = "listener_job_wire::execution"))]
     ExecutionListenerJobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1175,13 +1213,12 @@ pub enum Event {
         event_type: crate::model::ListenerEventType,
         listener_index: usize,
         scope: Key,
-        #[cfg_attr(feature = "serde", serde(default))]
         created_at: u64,
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_retries")
-        )]
         retries: i32,
+        /// Activation priority (#4663). A record written before the field
+        /// existed has the default of its time; one with another value is
+        /// fenced from a release that would drop it (`listener_job_wire`).
+        priority: i32,
     },
     /// A job was activated by a worker and locked until `deadline` (a logical
     /// instant supplied by the caller). Another worker cannot activate it until
@@ -1438,6 +1475,19 @@ pub enum Event {
         operation_reference: Option<i64>,
     },
 
+    /// A job's activation priority was updated (Camunda `PRIORITY_UPDATED`,
+    /// #4663). Does not change job state; a waiting job moves to its new place
+    /// in the activation order.
+    JobPriorityUpdated {
+        job_key: Key,
+        instance_key: Key,
+        priority: i32,
+        /// Caller audit correlation id, derived at `Engine::emit` (see
+        /// [`Event::JobRetriesUpdated`]).
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+    },
+
     /// A job's activation lock was extended: its `deadline` was reset to a later
     /// logical instant while it stayed `Activated` (e.g. a worker holding a
     /// long-running job open). Does not change job state; the holder keeps the
@@ -1539,6 +1589,7 @@ pub enum Event {
     /// transition. Only emitted for user tasks that declare task listeners, so
     /// listener-free user tasks are byte-identical to the pre-task-listener
     /// engine.
+    #[cfg_attr(feature = "serde", serde(with = "listener_job_wire::task"))]
     TaskListenerJobCreated {
         job_key: Key,
         instance_key: Key,
@@ -1548,13 +1599,12 @@ pub enum Event {
         job_type: String,
         event_type: crate::model::TaskListenerEventType,
         listener_index: usize,
-        #[cfg_attr(feature = "serde", serde(default))]
         created_at: u64,
-        #[cfg_attr(
-            feature = "serde",
-            serde(default = "crate::state::types::default_job_retries")
-        )]
         retries: i32,
+        /// Activation priority (#4663). A record written before the field
+        /// existed has the default of its time; one with another value is
+        /// fenced from a release that would drop it (`listener_job_wire`).
+        priority: i32,
     },
     /// A user task began deferring a lifecycle transition behind its task
     /// listeners (ADR 0037 §6). Records the in-flight transition on the task
@@ -1631,7 +1681,18 @@ pub enum Event {
     /// complete normally). The resource-cancellation events this command
     /// produced (`JobCanceled`, `TimerCanceled`, `MessageSubscriptionCanceled`)
     /// precede it; this event closes any still-active incident on the instance.
-    ProcessInstanceTerminated { instance_key: Key },
+    ProcessInstanceTerminated {
+        instance_key: Key,
+        /// The logical instant of the termination (the command's `now`,
+        /// #4906): the `endDate` of every element instance still open, which
+        /// has no terminal record of its own. See `started_at` on
+        /// [`Event::ElementActivating`].
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_zero_instant")
+        )]
+        terminated_at: u64,
+    },
 
     /// Cancellation of a process instance began, but one or more user tasks are
     /// running their `canceling` task listeners (ADR 0037 §6). The instance's
@@ -2408,6 +2469,13 @@ pub enum Event {
         raft_state: String,
         #[cfg_attr(feature = "serde", serde(default))]
         start_dispatch_rr: u64,
+        /// The entry's instant in Unix milliseconds: the latest `now` its
+        /// proposers put in the log, so it is the same on every replica. The
+        /// read model dates the entry's events with it instead of its own
+        /// clock (#4603). `0`: none (a membership entry, or a record written
+        /// before the field existed).
+        #[cfg_attr(feature = "serde", serde(default))]
+        at_ms: u64,
     },
     /// An open message subscription was cancelled before correlating because the
     /// element it guarded left the flow first (e.g. a boundary subscription whose
@@ -2815,6 +2883,16 @@ pub enum Event {
             serde(default, skip_serializing_if = "BTreeMap::is_empty")
         )]
         path_seed: BTreeMap<String, Value>,
+        /// The `#innerInstance` that started this tool's execution path (#633):
+        /// the scope the path's compensation subscriptions are recorded in,
+        /// shared by every follow-up of an inner flow. Recorded only for a
+        /// container that takes part in compensation
+        /// ([`crate::model::AdHocSubProcessDef::compensation`]).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        path_root: Option<Key>,
     },
     /// An ad-hoc tool child completed: its `output` (the container's evaluated
     /// `output_element`, if any) is appended to the container's accumulated
@@ -2842,6 +2920,36 @@ pub enum Event {
     AdHocCompletionConditionFulfilled {
         instance_key: Key,
         container_key: Key,
+    },
+    /// An interrupting event sub-process fired in the container (#4717): from
+    /// now until it closes the container accepts no more tools, also once the
+    /// event sub-process has ended and only `end` listeners or an incident keep
+    /// the container open (Zeebe: an interrupted flow scope activates no
+    /// children). Durable so replay rejects the same activations.
+    AdHocInterrupted {
+        instance_key: Key,
+        container_key: Key,
+    },
+    /// The container's completion was due, but a tool activated meanwhile keeps
+    /// it open (#4779), or it hosts an event sub-process, whose triggers are
+    /// evaluated before it completes (#4717). Durable so the tool's end
+    /// completes the container instead of asking its agent for another turn. A
+    /// previous release cannot decode it: a replicated partition emits it only
+    /// once it activated `adhoc-completion-wait-v1`, or for a container hosting
+    /// an event sub-process, which that release refuses anyway.
+    ///
+    /// `cancelled`: the completion cancelled the remaining instances and now
+    /// waits for the container's `end` listeners (#4853). Durable so the
+    /// eventual [`Event::AdHocCompleted`] still reports it. Set only once
+    /// `adhoc-cancelled-end-listeners-v1` is active.
+    AdHocCompletionDeferred {
+        instance_key: Key,
+        container_key: Key,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        cancelled: bool,
     },
     /// An ad-hoc container completed (the agent signalled completion, or no tools
     /// remained and none were requested, or a cancel was requested). Its runtime
@@ -3013,6 +3121,38 @@ pub enum Event {
     /// journal so replay restores it: the rolling-upgrade boundary of the
     /// protocol. Partition-level; names no instance.
     StartDispatchAckActivated { partition: u64 },
+    /// A replicated envelope enabled `adhoc-container-outputs-v1` on this
+    /// partition for the first time (#4222, `CLUSTER_VERSION` 22): every
+    /// cluster member applies an ad-hoc sub-process's own `zeebe:output`
+    /// mappings, so from here on every completing container applies them,
+    /// whatever a later entry's envelope says (a member that restarts or
+    /// becomes unreachable must not switch the semantics back). One-way
+    /// latch, recorded in the journal so replay restores it; the snapshot
+    /// carries it as `State::adhoc_container_outputs_latched`.
+    /// Partition-level; names no instance.
+    AdhocContainerOutputsActivated { partition: u64 },
+    /// A replicated envelope activated the named capabilities on this
+    /// partition for the first time (#4237, `CLUSTER_VERSION` 23): the
+    /// leader confirmed that every member advertises each of them AND the
+    /// generic `capability-activation-latch-v1`. From here on the host
+    /// applies every entry under those capabilities, whatever a later
+    /// entry's envelope says (a member that restarts or becomes unreachable,
+    /// or a new leader that has not yet learnt its peers' capabilities, must
+    /// not switch the semantics back). `features` are stable capability
+    /// names, sorted and never already activated. One-way latch, recorded in
+    /// the journal so replay restores it; the snapshot carries it as
+    /// `State::activated_capabilities`. Partition-level; names no instance.
+    CapabilitiesActivated {
+        partition: u64,
+        features: Vec<String>,
+        /// The logical instant (ms) of the command that recorded the latch,
+        /// the replicated clock reading every replica journals alike. The
+        /// usage ledger derives its coverage start from it when
+        /// `usage-metrics-v1` activates (#4426), so an idle partition gets
+        /// one too. Additive: `None` for a record written before the field.
+        #[cfg_attr(feature = "serde", serde(default))]
+        activated_at: Option<u64>,
+    },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -3485,31 +3625,13 @@ impl Event {
         bytes.saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
     }
 
-    /// Whether this event is one of the loss-lifecycle variants the #1608
-    /// settlement backfill folds (`OrphanStampSuperseded`,
-    /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,
-    /// `ProcessInstanceTerminated`). The ONE canonical filter, shared by the
-    /// backfill fold and the storage readers that feed it (so retained-history
-    /// reads keep only these, not every archived payload).
-    pub fn is_loss_lifecycle(&self) -> bool {
-        matches!(
-            self,
-            Event::OrphanStampSuperseded { .. }
-                | Event::VariablesLostQuarantined { .. }
-                | Event::ProcessInstanceCompleted { .. }
-                | Event::ProcessInstanceTerminated { .. }
-        )
-    }
-
     /// The process-instance key of a **terminal** transition (completed or
-    /// terminated), if this event is one. Used by the follower-replica apply
-    /// path to reclaim the hot-state shell of an instance the moment it reaches
-    /// a terminal state — a replica has no read-model exporter to drive that
-    /// eviction, so without this its terminal shells would accumulate unbounded.
+    /// terminated), if this event is one. Used by the Raft apply path to record
+    /// which ended instances still await projection into the read model.
     pub fn terminal_instance_key(&self) -> Option<Key> {
         match self {
             Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+            | Event::ProcessInstanceTerminated { instance_key, .. } => Some(*instance_key),
             _ => None,
         }
     }
@@ -3557,6 +3679,7 @@ impl Event {
             | Event::JobSettlementRecorded { instance_key, .. }
             | Event::JobRetriesUpdated { instance_key, .. }
             | Event::JobTimeoutUpdated { instance_key, .. }
+            | Event::JobPriorityUpdated { instance_key, .. }
             | Event::UserTaskCreated { instance_key, .. }
             | Event::UserTaskAssigned { instance_key, .. }
             | Event::UserTaskUpdated { instance_key, .. }
@@ -3599,6 +3722,8 @@ impl Event {
             | Event::AdHocToolCompleted { instance_key, .. }
             | Event::AdHocIterated { instance_key, .. }
             | Event::AdHocCompletionConditionFulfilled { instance_key, .. }
+            | Event::AdHocInterrupted { instance_key, .. }
+            | Event::AdHocCompletionDeferred { instance_key, .. }
             | Event::AdHocCompleted { instance_key, .. }
             | Event::MessageSubscriptionClosing { instance_key, .. }
             | Event::MessageCorrelationAcknowledging { instance_key, .. }
@@ -3607,7 +3732,7 @@ impl Event {
             | Event::VariablesLostQuarantined { instance_key, .. }
             | Event::OrphanStampSuperseded { instance_key, .. }
             | Event::ProcessInstanceCompleted { instance_key }
-            | Event::ProcessInstanceTerminated { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key, .. }
             | Event::ProcessInstanceHistoryDeleted { instance_key, .. } => Some(*instance_key),
             // A standalone decision evaluation (and its deletion) belongs to no
             // process instance: `0` is the "none" sentinel (Zeebe's `-1`).
@@ -3654,6 +3779,8 @@ impl Event {
             | Event::BoundaryCancelingListenersActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
             | Event::StartDispatchAckActivated { .. }
+            | Event::AdhocContainerOutputsActivated { .. }
+            | Event::CapabilitiesActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -3916,6 +4043,8 @@ impl Event {
             | Event::MessageCorrelationAckV2Activated { partition }
             | Event::DeploymentInstallStagingActivated { partition }
             | Event::StartDispatchAckActivated { partition }
+            | Event::AdhocContainerOutputsActivated { partition }
+            | Event::CapabilitiesActivated { partition, .. }
             | Event::ConfigDistributionActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. }
@@ -4202,7 +4331,8 @@ impl Event {
             | Event::JobCompleted { job_key, .. }
             | Event::JobCanceled { job_key, .. }
             | Event::JobRetriesUpdated { job_key, .. }
-            | Event::JobTimeoutUpdated { job_key, .. } => m = m.max(*job_key),
+            | Event::JobTimeoutUpdated { job_key, .. }
+            | Event::JobPriorityUpdated { job_key, .. } => m = m.max(*job_key),
             Event::IncidentRaised {
                 incident_key,
                 element_instance_key,
@@ -4352,13 +4482,21 @@ impl Event {
             Event::AdHocActivated { container_key, .. }
             | Event::AdHocIterated { container_key, .. }
             | Event::AdHocCompletionConditionFulfilled { container_key, .. }
+            | Event::AdHocInterrupted { container_key, .. }
+            | Event::AdHocCompletionDeferred { container_key, .. }
             | Event::AdHocCompleted { container_key, .. } => m = m.max(*container_key),
             Event::AdHocToolActivated {
                 container_key,
                 child_key,
+                path_root,
                 ..
+            } => {
+                m = m
+                    .max(*container_key)
+                    .max(*child_key)
+                    .max(path_root.unwrap_or(0))
             }
-            | Event::AdHocToolCompleted {
+            Event::AdHocToolCompleted {
                 container_key,
                 child_key,
                 ..
@@ -4559,6 +4697,96 @@ impl std::fmt::Display for EventDecodeError {
 }
 
 impl std::error::Error for EventDecodeError {}
+
+/// Declares the loss-lifecycle variants ONCE and derives both filters from the
+/// list: the one over decoded events and the one over their serialized tags.
+macro_rules! loss_lifecycle_events {
+    ($($variant:ident),+ $(,)?) => {
+        impl Event {
+            /// Whether this event is one of the loss-lifecycle variants the
+            /// #1608 settlement backfill folds (`OrphanStampSuperseded`,
+            /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,
+            /// `ProcessInstanceTerminated`). The ONE canonical filter, shared
+            /// by the backfill fold and the storage readers that feed it (so
+            /// retained-history reads keep only these, not every archived
+            /// payload).
+            pub fn is_loss_lifecycle(&self) -> bool {
+                matches!(self, $(Event::$variant { .. })|+)
+            }
+        }
+
+        /// The serialized tags of the [`Event::is_loss_lifecycle`] variants.
+        #[cfg(feature = "serde")]
+        const LOSS_LIFECYCLE_TAGS: &[&str] = &[$(stringify!($variant)),+];
+    };
+}
+
+loss_lifecycle_events!(
+    OrphanStampSuperseded,
+    VariablesLostQuarantined,
+    ProcessInstanceCompleted,
+    ProcessInstanceTerminated,
+);
+
+/// Whether a journal line could hold an [`Event::is_loss_lifecycle`] event,
+/// judged by its leading event tag alone, so a reader that wants only those
+/// never parses the payload of any other record (#4569).
+///
+/// `false` is a proof: the line starts exactly as [`encode_record_json`]
+/// writes it, with the tag of a variant this build knows and that is not a
+/// loss-lifecycle one. Anything else (another key order, an unknown tag, a
+/// line that does not end an object) is `true`, and the caller's full decode
+/// ([`decode_record_json`]) classifies it as before.
+#[cfg(feature = "serde")]
+pub fn may_be_loss_lifecycle_json(line: &str) -> bool {
+    let line = line.trim_ascii();
+    let event = line.strip_prefix("{\"event\":").unwrap_or(line);
+    let Some((tag, _)) = event
+        .strip_prefix("{\"")
+        .and_then(|rest| rest.split_once("\":"))
+        .filter(|(tag, _)| line.ends_with('}') && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
+    else {
+        return true;
+    };
+    // The tag decides before its payload does: with a `null` payload only an
+    // unknown tag is an unknown variant.
+    LOSS_LIFECYCLE_TAGS.contains(&tag)
+        || matches!(
+            decode_event_json(&format!("{{\"{tag}\":null}}")),
+            Err(EventDecodeError::UnknownVariant { .. })
+        )
+}
+
+/// The JSON of `event` for an API consumer: the persisted form, but with a
+/// listener job's `event_type` and `priority` written plainly, not in the
+/// downgrade fence of the stored record (#4663). [`decode_event_json`] reads
+/// both.
+#[cfg(feature = "serde")]
+pub fn event_api_json(event: &Event) -> serde_json::Result<serde_json::Value> {
+    let mut json = serde_json::to_value(event)?;
+    let (event_type, priority) = match event {
+        Event::ExecutionListenerJobCreated {
+            event_type,
+            priority,
+            ..
+        } => (serde_json::to_value(event_type)?, *priority),
+        Event::TaskListenerJobCreated {
+            event_type,
+            priority,
+            ..
+        } => (serde_json::to_value(event_type)?, *priority),
+        _ => return Ok(json),
+    };
+    let fields = json.as_object_mut().and_then(|tagged| {
+        let (_, body) = tagged.iter_mut().next()?;
+        body.as_object_mut()
+    });
+    if let Some(fields) = fields {
+        fields.insert("event_type".into(), event_type);
+        fields.insert("priority".into(), priority.into());
+    }
+    Ok(json)
+}
 
 /// Decode a single persisted journal line into an [`Event`] under the current
 /// build, classifying any failure into a typed [`EventDecodeError`].
@@ -4944,7 +5172,9 @@ mod terminal_worker_serde_compat_tests {
 
 #[cfg(all(test, feature = "serde"))]
 mod event_decode_tests {
-    use super::{decode_event_json, Event, EventDecodeError};
+    use super::{
+        decode_event_json, encode_record_json, may_be_loss_lifecycle_json, Event, EventDecodeError,
+    };
 
     /// A well-formed record naming a variant this build does not define is a
     /// typed `UnknownVariant` rejection carrying the offending tag — the
@@ -5020,6 +5250,62 @@ mod event_decode_tests {
                 reused_process_definition_key: 0
             }
         );
+    }
+
+    /// #4569: the tag filter agrees with [`Event::is_loss_lifecycle`] in both
+    /// wire forms, and never rules out a line it cannot classify.
+    #[test]
+    fn loss_lifecycle_tag_filter_matches_the_event_filter() {
+        let events = [
+            Event::OrphanStampSuperseded {
+                instance_key: 1,
+                episode: 2,
+                kind: Some(crate::OrphanKind::Resident),
+            },
+            Event::VariablesLostQuarantined {
+                instance_key: 1,
+                incident_key: 2,
+                episode: 3,
+            },
+            Event::ProcessInstanceCompleted { instance_key: 1 },
+            Event::ProcessInstanceTerminated {
+                instance_key: 1,
+                terminated_at: 0,
+            },
+            Event::DeploymentCreated {
+                deployment_key: 9,
+                reused_process_definition_key: 0,
+            },
+            Event::IncidentResolved {
+                incident_key: 1,
+                instance_key: 10,
+                job_key: None,
+                resolved_at: 1,
+                operation_reference: None,
+            },
+        ];
+        for event in &events {
+            for reference in [None, Some(7)] {
+                let line = encode_record_json(event, reference).unwrap();
+                assert_eq!(
+                    may_be_loss_lifecycle_json(&line),
+                    event.is_loss_lifecycle(),
+                    "{line}"
+                );
+            }
+        }
+        for line in [
+            r#"{"SomeFutureEvent":{"instance_key":1}}"#,
+            r#"{"event":{"SomeFutureEvent":{}},"operation_reference":1}"#,
+            r#"{"operation_reference":1,"event":{"ProcessInstanceCompleted":{"instance_key":1}}}"#,
+            r#"{"operation_reference":1,"event":{"DeploymentCreated":{"deployment_key":9}}}"#,
+            r#"{ "DeploymentCreated":{"deployment_key":9}}"#,
+            r#"{"DeploymentCreated":{"deployment_key"#,
+            r#""ProcessInstanceCompleted""#,
+            "",
+        ] {
+            assert!(may_be_loss_lifecycle_json(line), "{line}");
+        }
     }
 
     /// Regression (defect class): serde raises the *same* "unknown variant"

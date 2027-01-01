@@ -43,6 +43,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope,
                 race: None,
+                started_at: 0,
             },
             // No `ElementActivated` yet: Zeebe's `MultiInstanceBodyProcessor`
             // evaluates the body's input mappings, input collection and boundary
@@ -457,6 +458,7 @@ impl Engine {
                     element_id: element_id.clone(),
                     scope: body_key,
                     race: None,
+                    started_at: 0,
                 },
                 Event::MultiInstanceChildActivated {
                     instance_key,
@@ -547,6 +549,7 @@ impl Engine {
                             element_id: element_id.clone(),
                             scope: body_key,
                             race: None,
+                            started_at: 0,
                         },
                         Event::MultiInstanceChildActivated {
                             instance_key,
@@ -577,6 +580,7 @@ impl Engine {
                 element_id: element_id.clone(),
                 scope: body_key,
                 race: None,
+                started_at: 0,
             },
             Event::MultiInstanceChildActivated {
                 instance_key,
@@ -731,6 +735,7 @@ impl Engine {
                             container_key: child_key,
                             element_id: id.clone(),
                             variables: BTreeMap::new(),
+                            path_root: None,
                         });
                     }
                     // An empty collection has nothing to run: the container
@@ -743,6 +748,13 @@ impl Engine {
                             cancel: false,
                         });
                     }
+                    // Each child container is its own scope (#4717).
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        child_key,
+                        Some(&element_id),
+                        child_vars,
+                    )?);
                     return Ok((events, followups));
                 }
                 // Zeebe `BpmnJobBehavior.evaluateJobExpressions` per child: a
@@ -800,6 +812,13 @@ impl Engine {
                         scope_key: child_key,
                         variables: catalog_var,
                     });
+                    // Each child container is its own scope (#4717).
+                    events.extend(self.arm_event_subprocesses(
+                        instance_key,
+                        child_key,
+                        Some(&element_id),
+                        child_vars,
+                    )?);
                 }
             }
             // A multi-instance child that is an embedded SUB-PROCESS opens its own
@@ -1043,6 +1062,7 @@ impl Engine {
                 instance_key,
                 element_instance_key: child_eik,
                 element_id: element_id.clone(),
+                ended_at: 0,
             },
         ];
         // #901: a completing multi-instance sub-process CHILD is a flow scope
@@ -1649,6 +1669,23 @@ impl Engine {
         }
         drop(teardown_idx);
         self.torn_down_scopes.extend(torn_down);
+        // The body is an ad-hoc tool (#4761): it completes back to its container,
+        // not along outgoing flows. Its output is the loop's collection; the
+        // element's output mappings already ran per child (#1999).
+        if let Some((container_key, inner_key)) =
+            self.adhoc_tool_container_of(instance_key, body_key)
+        {
+            let (more, followups) = self.complete_adhoc_tool(
+                instance_key,
+                body_key,
+                element_id,
+                container_key,
+                inner_key,
+                Some(collection_map.unwrap_or_default()),
+            );
+            events.extend(more);
+            return (events, followups);
+        }
         // Disarm every boundary event armed on the BODY as the loop enters
         // completion (before end listeners, mirroring the sub-process/ad-hoc
         // completion paths). An interrupting boundary on an MI activity is armed
@@ -1713,6 +1750,7 @@ impl Engine {
             instance_key,
             element_instance_key: body_key,
             element_id: element_id.clone(),
+            ended_at: 0,
         });
         events.push(Event::MultiInstanceCompleted {
             instance_key,
@@ -1781,6 +1819,7 @@ impl Engine {
                 instance_key,
                 element_instance_key: body_key,
                 element_id: element_id.clone(),
+                ended_at: 0,
             },
             Event::MultiInstanceCompleted {
                 instance_key,

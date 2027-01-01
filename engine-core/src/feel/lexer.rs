@@ -200,7 +200,15 @@ fn lex_string(chars: &[char], start: usize, quote: char) -> Result<(String, usiz
                 Some('n') => s.push('\n'),
                 Some('r') => s.push('\r'),
                 Some('t') => s.push('\t'),
-                Some(other) => s.push(*other),
+                Some('b') => s.push('\u{8}'),
+                Some('f') => s.push('\u{c}'),
+                // feel-scala's `translateEscapes` leaves any other sequence
+                // untouched, so regex classes like `\s` / `\d` keep their
+                // backslash (#4131).
+                Some(other) => {
+                    s.push('\\');
+                    s.push(*other);
+                }
                 None => return Err(FeelError("unterminated string escape".to_string())),
             }
             i = i.saturating_add(1);

@@ -1,7 +1,9 @@
 //! REST parity 8.10 (#3206): the operations that returned 501 are served.
 use nanobpmn_engine_core::Event;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 
 use super::*;
+use crate::rest::usage_metrics_response;
 
 const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
@@ -431,6 +433,7 @@ async fn definition_statistics_exclude_ended_instances() {
                 instance_key: 21,
                 element_instance_key: 211,
                 element_id: "t".to_string(),
+                ended_at: 0,
             },
             &Event::ProcessInstanceCompleted { instance_key: 21 },
         ])
@@ -479,6 +482,7 @@ async fn definition_statistics_exclude_migrated_source_rows() {
                 instance_key: 20,
                 element_instance_key: 201,
                 element_id: "t".to_string(),
+                ended_at: 0,
             },
             &Event::ProcessInstanceMigrated {
                 instance_key: 20,
@@ -519,7 +523,7 @@ async fn owner_statistics_read_answers_known_and_404s_unknown() {
     let shard = &server.store.shards()[0].1;
     shard.export(&[&created(20), &activated(20, 201)]).unwrap();
     let kind = crate::falcon::ReadKind::ProcessInstanceElementStatistics;
-    let (status, body) = server.read_by_key_local(kind, 20);
+    let (status, body) = server.read_by_key_local(kind, 20, &mut None);
     assert_eq!(status, 200);
     let r: models::ProcessInstanceElementStatisticsQueryResult =
         serde_json::from_value(body.unwrap()).unwrap();
@@ -528,7 +532,7 @@ async fn owner_statistics_read_answers_known_and_404s_unknown() {
         (r.items[0].element_id.as_str(), r.items[0].active),
         ("t", 1)
     );
-    assert_eq!(server.read_by_key_local(kind, 99).0, 404);
+    assert_eq!(server.read_by_key_local(kind, 99, &mut None).0, 404);
 }
 
 /// #3206 review: an owner's statistics answer maps to a result only on 200
@@ -539,10 +543,10 @@ fn owner_statistics_answer_fails_closed() {
     let ok = serde_json::json!({"items": [
         {"elementId": "t", "active": 1, "canceled": 0, "incidents": 0, "completed": 2}
     ]});
-    let r = instance_statistics_from_owner(2, 200, Some(ok)).unwrap();
+    let r = instance_statistics_from_owner(2, 200, Some(ok), &ReadScope::All).unwrap();
     assert_eq!((r.items[0].active, r.items[0].completed), (1, 2));
     assert!(
-        instance_statistics_from_owner(2, 404, None)
+        instance_statistics_from_owner(2, 404, None, &ReadScope::All)
             .unwrap()
             .items
             .is_empty()
@@ -554,7 +558,7 @@ fn owner_statistics_answer_fails_closed() {
         (200, Some(serde_json::json!({"items": 3}))),
     ] {
         assert!(
-            instance_statistics_from_owner(2, status, body.clone()).is_err(),
+            instance_statistics_from_owner(2, status, body.clone(), &ReadScope::All).is_err(),
             "{status} {body:?}"
         );
     }
@@ -577,7 +581,8 @@ async fn call_hierarchy_owner_answer_keeps_the_parent_and_fails_closed() {
         *parent_process_instance_key = Some(7);
     }
     shard.export(&[&child]).unwrap();
-    let (status, body) = server.read_by_key_local(crate::falcon::ReadKind::ProcessInstance, 30);
+    let (status, body) =
+        server.read_by_key_local(crate::falcon::ReadKind::ProcessInstance, 30, &mut None);
     assert_eq!(status, 200);
     assert_eq!(
         call_hierarchy_node_from_owner(2, status, body).unwrap(),
@@ -723,4 +728,102 @@ fn wait_state_scope_walks_the_root_tree() {
         scope(serde_json::json!({"rootProcessInstanceKey": {"$neq": "1"}})),
         None
     );
+}
+
+fn ei_row(key: u64, pid: &str, element: &str, completed: bool) -> readstore::ElementInstanceRow {
+    readstore::ElementInstanceRow {
+        element_instance_key: key,
+        instance_key: 20,
+        process_definition_id: pid.to_string(),
+        process_definition_key: "1".to_string(),
+        element_id: element.to_string(),
+        element_name: None,
+        element_type: "SERVICE_TASK".to_string(),
+        state: if completed {
+            readstore::ElementInstanceState::Completed
+        } else {
+            readstore::ElementInstanceState::Active
+        },
+        start_date_ms: 0,
+        end_date_ms: None,
+        scope_key: 0,
+        incident_key: None,
+        has_incident: false,
+        tenant_id: "<default>".to_string(),
+    }
+}
+
+fn only(pid: &str) -> ReadScope {
+    ReadScope::Only([pid.to_string()].into_iter().collect())
+}
+
+/// #2704 review: an instance migrated from process `a` to `b` keeps its
+/// completed `a` element rows. Statistics count each row by its own
+/// process, so a `b`-only reader never sees `a`'s elements and an
+/// `a`-only reader never sees `b`'s — on the local path and on the owner
+/// path, judged on the owner's snapshot rather than a separate preflight.
+#[test]
+fn instance_statistics_scope_each_row_by_its_own_process() {
+    let rows = vec![
+        ei_row(1, "a", "old", true),
+        ei_row(2, "b", "new", false),
+        ei_row(3, "b", "new", true),
+    ];
+    let ids = |s: &[models::ProcessElementStatisticsResult]| {
+        s.iter().map(|i| i.element_id.clone()).collect::<Vec<_>>()
+    };
+    // Local path.
+    assert_eq!(ids(&scoped_element_statistics(&rows, &only("b"))), ["new"]);
+    assert_eq!(ids(&scoped_element_statistics(&rows, &only("a"))), ["old"]);
+    assert!(scoped_element_statistics(&rows, &ReadScope::none()).is_empty());
+    // Owner path: the owner's body carries the per-process split.
+    let body = instance_statistics_body(&rows).unwrap();
+    let b = instance_statistics_from_owner(2, 200, Some(body.clone()), &only("b")).unwrap();
+    assert_eq!(ids(&b.items), ["new"]);
+    assert_eq!((b.items[0].active, b.items[0].completed), (1, 1));
+    let a = instance_statistics_from_owner(2, 200, Some(body.clone()), &only("a")).unwrap();
+    assert_eq!(ids(&a.items), ["old"]);
+    let all = instance_statistics_from_owner(2, 200, Some(body), &ReadScope::All).unwrap();
+    assert_eq!(ids(&all.items), ["new", "old"]);
+    // An owner without the split (older peer) cannot be scoped: fail closed.
+    let legacy = serde_json::json!({"items": [
+        {"elementId": "old", "active": 0, "canceled": 0, "incidents": 0, "completed": 1}
+    ]});
+    assert!(instance_statistics_from_owner(2, 200, Some(legacy), &only("b")).is_err());
+}
+
+fn taken<F>(flow: F, pid: &str) -> readstore::TakenFlow<F> {
+    readstore::TakenFlow {
+        flow,
+        process_definition_id: pid.to_string(),
+    }
+}
+
+/// #2704 review: each taken flow is visible by the process it was taken
+/// under; one of unknown origin (a row from before the stamp) only to a
+/// caller who may read every process.
+#[test]
+fn taken_flows_are_scoped_by_their_own_process() {
+    let ids = || {
+        vec![
+            taken("fa".to_string(), "a"),
+            taken("fb".to_string(), "b"),
+            taken("f_unknown".to_string(), ""),
+        ]
+    };
+    let pairs = || vec![taken(("s".to_string(), "t".to_string()), "a")];
+    let (i, p) = visible_taken_flows(&only("b"), ids(), pairs());
+    assert_eq!(
+        (i.into_iter().map(|t| t.flow).collect::<Vec<_>>(), p.len()),
+        (vec!["fb".to_string()], 0)
+    );
+    let (i, p) = visible_taken_flows(&only("a"), ids(), pairs());
+    assert_eq!(
+        (i.into_iter().map(|t| t.flow).collect::<Vec<_>>(), p.len()),
+        (vec!["fa".to_string()], 1)
+    );
+    let (i, p) = visible_taken_flows(&ReadScope::All, ids(), pairs());
+    assert_eq!((i.len(), p.len()), (3, 1));
+    let (i, p) = visible_taken_flows(&ReadScope::none(), ids(), pairs());
+    assert!(i.is_empty() && p.is_empty());
 }

@@ -30,6 +30,22 @@ use nanobpm_console_api::types::Nullable;
 
 use crate::ServerImpl;
 
+/// `listInstances`: the page, a 400 for one that is too deep to read, a 500
+/// for a failed read.
+fn instance_page_response(
+    page: Result<nano_server_console::InstancePage, nanobpmn_search::process_instance::PageError>,
+) -> Result<apis::instances::ListInstancesResponse, ()> {
+    use apis::instances::ListInstancesResponse as Resp;
+    match page {
+        Ok(page) => Ok(Resp::Status200_OnePageOfProcessInstances(from_dto(page))),
+        Err(e) if e.is_client_error() => Ok(Resp::Status400_InvalidRequest(e.detail())),
+        Err(e) => {
+            tracing::error!("console: reading process instances failed: {}", e.detail());
+            Err(())
+        }
+    }
+}
+
 /// Maps a console `state` filter string onto the REST state filter the shared
 /// search layer applies (#2169). Accepts exactly the spec's enum values
 /// (`Active` / `Suspended` / `Completed` / `Terminated`) — the names the
@@ -503,11 +519,7 @@ impl apis::instances::Instances for ServerImpl {
                 },
             )
             .await;
-            return Ok(
-                apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
-                    from_dto(dto),
-                ),
-            );
+            return instance_page_response(dto);
         }
         let dto = nano_server_console::instances(page, page_size, |offset, limit| {
             nanobpmn_search::process_instance::process_instance_rows_page(
@@ -517,11 +529,7 @@ impl apis::instances::Instances for ServerImpl {
                 limit,
             )
         });
-        Ok(
-            apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(from_dto(
-                dto,
-            )),
-        )
+        instance_page_response(dto)
     }
 
     async fn list_process_definitions(
@@ -531,9 +539,13 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // One summary per process id, aggregated in SQL (#4309): the
+        // version rows are never materialised.
+        let groups = self.store.process_definition_groups().map_err(|e| {
+            tracing::error!(error = %e, "console: reading process definition groups failed");
+        })?;
         let dto = nano_server_console::process_definition_groups(
-            &rows,
+            &groups,
             query_params.page.map(i64::from).unwrap_or(0),
             query_params.page_size.map(i64::from).unwrap_or(50),
             query_params.search.as_deref(),
@@ -552,7 +564,15 @@ impl apis::instances::Instances for ServerImpl {
         _cookies: &CookieJar,
         query_params: &models::ListProcessDefinitionVersionsQueryParams,
     ) -> Result<apis::instances::ListProcessDefinitionVersionsResponse, ()> {
-        let rows = self.store.process_definitions();
+        // Only the requested id's versions, read keyed by process id (#4309).
+        let rows = self
+            .store
+            .process_definitions_by_process_ids(std::slice::from_ref(
+                &query_params.process_definition_id,
+            ))
+            .map_err(|e| {
+                tracing::error!(error = %e, "console: reading process definition versions failed");
+            })?;
         let dto = nano_server_console::process_definition_versions(
             &rows,
             &query_params.process_definition_id,
@@ -1282,8 +1302,14 @@ impl apis::projects::Projects for ServerImpl {
                     // deps/gen internally, so a non-Urban builtin starter is a
                     // cheap no-op, and a flaky install/gen only logs a warning —
                     // it never fails the create the maker already succeeded at.
-                    let outcome =
-                        nano_server_console::projects::finalize_after_update(&project).await;
+                    let outcome = nano_server_console::projects::finalize_after_update(
+                        &project,
+                        nano_server_console::projects::DepsRefresh::Auto,
+                    )
+                    .await;
+                    if let Some(error) = &outcome.error {
+                        tracing::warn!(project = %project, error = %error, "post-create dependency install failed");
+                    }
                     for warning in &outcome.warnings {
                         tracing::warn!(project = %project, warning = %warning, "post-create refresh");
                     }
@@ -1533,11 +1559,18 @@ impl apis::projects::Projects for ServerImpl {
             Ok(Ok(mut plan)) => {
                 // On a clean apply, refresh the project (npm install + `urban gen`)
                 // so it runs without the maker manually re-installing deps and
-                // regenerating artifacts after a pack update. Best-effort: any
-                // problem is reported as a warning on the plan, not a failure.
+                // regenerating artifacts after a pack update. A failed install
+                // is reported as `postUpdate.ok: false` + `error` (the files are
+                // written but the app cannot boot, #4427); a failed gen is a
+                // warning.
                 if apply && plan.applied && plan.conflicts.is_empty() {
-                    plan.post_update =
-                        Some(nano_server_console::projects::finalize_after_update(&name).await);
+                    plan.post_update = Some(
+                        nano_server_console::projects::finalize_after_update(
+                            &name,
+                            plan.deps_refresh(),
+                        )
+                        .await,
+                    );
                 }
                 #[allow(
                     clippy::expect_used,
@@ -2090,6 +2123,22 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         &self.store
     }
 
+    fn change_signal(&self) -> &std::sync::Arc<crate::readstore::ReadModel> {
+        // The reads cover every partition then (`voter_route`, #4808).
+        self.voter_reads.as_ref().map_or(&self.store, |v| v.view())
+    }
+
+    fn archive_partitions(&self) -> Option<std::collections::BTreeSet<u64>> {
+        use nano_server_storage::history_cold::ColdSource;
+        // Only a partition's owner writes its segments to a directory, but a
+        // read of the voter stores covers every partition.
+        (self.local_reads && matches!(self.history_cold, ColdSource::Dir(_))).then(|| {
+            (0..self.engine.topology().num_partitions)
+                .filter(|p| self.engine.local_for_partition(*p).is_some())
+                .collect()
+        })
+    }
+
     fn trace_store(&self) -> &nano_trace_store::TraceStore {
         self.trace_store.as_ref()
     }
@@ -2110,6 +2159,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         crate::raft_enabled()
     }
 
+    fn active_backlog(&self) -> i64 {
+        ServerImpl::active_backlog(self)
+    }
+
     fn recovery_counts(&self) -> crate::cluster::RecoveryCounts {
         crate::recovery_counts(self)
     }
@@ -2117,8 +2170,8 @@ impl nano_server_console::ConsoleServer for ServerImpl {
     fn raft_partition_metrics(&self, partition: u64) -> Option<(Option<u32>, u64)> {
         use openraft::async_runtime::WatchReceiver as _;
         let part = self.raft_registry().get(partition)?;
-        let m = part.raft.metrics().borrow_watched().clone();
-        Some((m.current_leader.map(|id| id as u32), m.current_term))
+        let term = part.raft.metrics().borrow_watched().current_term;
+        Some((part.current_leader().map(|id| id as u32), term))
     }
 
     fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64> {
@@ -2162,6 +2215,40 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4434: the conflict explanations and the lockfile warning flag survive
+    /// the generated wire model, which drops fields the spec does not declare.
+    #[test]
+    fn update_plan_conflict_details_round_trip_through_the_wire_model() {
+        use nano_server_console::projects::{ConflictDetail, ConflictReason, UpdatePlan};
+        let reasons = [
+            (ConflictReason::Diverged, "diverged"),
+            (ConflictReason::LockfileMismatch, "lockfile-mismatch"),
+            (ConflictReason::Symlink, "symlink"),
+            (ConflictReason::Unreadable, "unreadable"),
+        ];
+        let plan = UpdatePlan {
+            lockfile_mismatch: true,
+            conflict_details: reasons
+                .iter()
+                .map(|(reason, _)| ConflictDetail {
+                    path: "f".into(),
+                    reason: *reason,
+                    message: "why".into(),
+                    can_take_upstream: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let sent = serde_json::to_value(&plan).unwrap();
+        let wire: models::UpdatePlan = from_val(sent.clone());
+        let wire = serde_json::to_value(wire).unwrap();
+        assert_eq!(wire["lockfileMismatch"], true);
+        assert_eq!(wire["conflictDetails"], sent["conflictDetails"]);
+        for (i, (_, name)) in reasons.iter().enumerate() {
+            assert_eq!(wire["conflictDetails"][i]["reason"], *name);
+        }
+    }
 
     /// #3085: serialises every test here that points the process-global
     /// `NANOBPMN_PROJECTS_DIR` at its own fixture, so in-process `cargo test`
@@ -2352,6 +2439,15 @@ mod tests {
                     "key": key + 1, "instance_key": key, "scope_key": key, "name": "orderId",
                     "value": "\"o-1\"", "process_definition_id": "order",
                     "process_definition_key": "4"
+                }],
+                "element_instances": [{
+                    "element_instance_key": key + 2, "instance_key": key,
+                    "process_definition_id": "order", "process_definition_key": "4",
+                    "element_id": "review", "element_name": "Review PR",
+                    "element_type": "SERVICE_TASK", "state": 1,
+                    "start_date_ms": 1_700_000_000_500u64, "end_date_ms": 1_700_000_000_900u64,
+                    "scope_key": key, "incident_key": null, "has_incident": 0,
+                    "tenant_id": "<default>"
                 }]
             }
         })
@@ -2400,6 +2496,12 @@ mod tests {
                 assert!(a.segment.starts_with("history-p1-"));
                 assert_eq!(a.archived_at.timestamp_millis(), 1_700_000_100_000);
                 assert_eq!(d.variables[0].name, "orderId");
+                // Archived runs still map variable scopes to elements (#4583).
+                assert_eq!(d.element_instances_total, Some(1));
+                let runs = d.element_instances.unwrap();
+                assert_eq!(runs[0].key, (key + 2).to_string());
+                assert_eq!(runs[0].element_id, "review");
+                assert_eq!(runs[0].state, "Completed");
             }
             other => panic!("expected 200, got {other:?}"),
         }
@@ -2432,6 +2534,7 @@ mod tests {
                     apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
                         p,
                     ) => p,
+                    other => panic!("{other:?}"),
                 }
             }
         };
@@ -2479,6 +2582,7 @@ mod tests {
                     apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(
                         p,
                     ) => p.total,
+                    other => panic!("{other:?}"),
                 }
             }
         };
@@ -2602,7 +2706,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
         assert_eq!(keys, vec![kept.to_string()]);
         assert_eq!(page.total, 1);
@@ -2648,12 +2755,102 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         assert!(page.items.is_empty());
         assert_eq!(page.total, 0);
         let notice = page.archive.unwrap();
         assert!(!notice.available && !notice.complete);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #4808: a read of the voter stores covers every partition, but a
+    /// directory holds only the archives of the partitions this node owns. What
+    /// it does not list is unknown, not absent: 503 by key, an incomplete list.
+    #[tokio::test]
+    async fn an_archive_held_by_another_owner_is_unavailable_not_empty() {
+        use nano_server_storage::history_cold::ColdSource;
+        use nanobpmn_engine_core::compose_key;
+
+        use crate::cluster::{ClusterSettings, Topology};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Node 0 of two owns partition 0.
+        let topology = Topology::genesis(ClusterSettings {
+            node_id: 0,
+            peers: vec!["localhost:1".into(), "localhost:2".into()],
+            ..ClusterSettings::single(2)
+        });
+        let mut srv =
+            crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(0)], topology);
+        let voters = nano_server_storage::readstore::ReadModel::in_memory_partitions(&[0, 1]);
+        srv.store = std::sync::Arc::new(voters);
+        srv.local_reads = true;
+        srv.history_cold = ColdSource::Dir(dir.path().to_path_buf());
+        let gone = compose_key(1, 78);
+        let (_, remote) = srv.store.shards().remove(1);
+        remote
+            .export(&[
+                &nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted { instance_key: gone },
+            ])
+            .unwrap();
+
+        // Nothing was archived here, and then only this node's partition.
+        for archived in [false, true] {
+            if archived {
+                let line = serde_json::json!({
+                    "format": 1, "instanceKey": compose_key(0, 77),
+                    "tables": {"process_instances": [{
+                        "key": compose_key(0, 77), "process_id": "order",
+                        "process_definition_id": "order", "process_definition_key": "4",
+                        "version": 2, "state": 1, "start_date_ms": 1_700_000_000_000u64,
+                        "has_incident": 0, "tags": "", "business_id": null,
+                        "parent_process_instance_key": null,
+                        "parent_element_instance_key": null, "suspended_date_ms": null
+                    }]}
+                });
+                nano_server_storage::history_archive::DirArchive::open(dir.path(), 0, 1 << 20)
+                    .unwrap()
+                    .append(&[line.to_string()], 1_700_000_100_000)
+                    .unwrap();
+            }
+            let look = |key: u64| {
+                let srv = &srv;
+                async move { nano_server_console::instance_detail(srv, &key.to_string()).await }
+            };
+            // Another owner's archive may hold it.
+            let unknown = look(compose_key(1, 77)).await;
+            assert!(unknown.is_err(), "archived {archived}");
+            // Deleted, whatever the archive holds; never archived; no such
+            // partition.
+            for key in [gone, compose_key(0, 79), compose_key(9, 1)] {
+                assert!(matches!(look(key).await, Ok(None)), "{key}");
+            }
+            assert_eq!(
+                matches!(look(compose_key(0, 77)).await, Ok(Some(_))),
+                archived
+            );
+            let page = nano_server_console::instances_with_archive(
+                &srv,
+                0,
+                50,
+                None,
+                None,
+                |_| true,
+                |_, _| Ok::<_, std::convert::Infallible>((Vec::new(), 0)),
+            )
+            .await
+            .unwrap();
+            let page = serde_json::to_value(page).unwrap();
+            assert_eq!(page["total"], u64::from(archived), "{page}");
+            let notice = &page["archive"];
+            assert_eq!(notice["complete"], false, "{notice}");
+            let missing = notice["unavailable"].as_array().unwrap();
+            assert_eq!(missing.len(), 1, "{notice}");
+            assert_eq!(missing[0]["file"], "manifest-p1.ndjson", "{notice}");
+        }
     }
 
     /// #2715 regression: a warm v31->v32 read-model upgrade creates the
@@ -2786,7 +2983,10 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("no page");
+        };
         let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
         assert_eq!(keys, vec![new.to_string()]);
         assert!(!page.archive.unwrap().complete);

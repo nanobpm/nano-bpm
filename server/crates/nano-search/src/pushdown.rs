@@ -23,6 +23,8 @@ pub fn process_instance_pushdown(f: &models::ProcessInstanceFilter) -> RowPushdo
         instance_keys: None,
         definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
         states: process_instance_state_pushdown(&f.state),
+        element_ids: None,
+        element_states: None,
     }
 }
 
@@ -61,6 +63,8 @@ pub fn incident_pushdown(f: &models::IncidentFilter) -> RowPushdown {
         )),
         definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
         states: None,
+        element_ids: None,
+        element_states: None,
     }
 }
 

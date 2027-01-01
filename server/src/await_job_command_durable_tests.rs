@@ -223,11 +223,12 @@ async fn settled_job_proposal_yields_a_droppable_receipt_after_its_effects() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&ran);
-    let effects: super::JobEffects = Box::new(move |_| {
+    let effects: super::JobEffects = Box::new(move |_, _| {
         seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
     let task = tokio::spawn(super::settle_job_proposal(
         Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        None,
         Some(effects),
     ));
     tokio::task::yield_now().await;
@@ -244,9 +245,10 @@ async fn settled_job_proposal_yields_a_droppable_receipt_after_its_effects() {
 async fn unacknowledged_job_proposal_is_a_503_without_effects() {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     drop(tx);
-    let effects: super::JobEffects = Box::new(|_| panic!("effects must not run"));
+    let effects: super::JobEffects = Box::new(|_, _| panic!("effects must not run"));
     let out = super::settle_job_proposal(
         Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        None,
         Some(effects),
     )
     .await;
@@ -496,23 +498,24 @@ async fn panicking_effects_do_not_unmake_a_durable_write() {
 /// bounded admission. Both ingress points (the REST middleware and the Falcon
 /// frame handler) must mark their work as a client command, or the queues in
 /// front of the engine would treat it as never-shed engine work.
-#[test]
-fn every_ingress_marks_its_work_as_a_client_command() {
-    let rest = include_str!("security_gate.rs");
-    assert!(
-        rest.contains("nano_server_raft::caller::ingress(caller, next.run(req))"),
-        "the REST middleware must run requests as client commands"
-    );
-    let falcon = include_str!("falcon.rs");
-    let frame = concat!(
-        "nano_server_raft::caller::ingress(\n                    caller,\n",
-        "                    handle_client_frame("
-    );
-    assert!(
-        falcon.contains(frame),
-        "the Falcon frame handler must run frames as client commands"
-    );
+#[tokio::test]
+async fn every_ingress_marks_its_work_as_a_client_command() {
+    assert_rest_requests_run_as_client_commands().await;
+    assert_only_cluster_marks_change_how_a_frame_runs().await;
     let main = include_str!("main.rs");
+    // #4043: a detached owner restores the whole captured context; `scope`
+    // alone would restore the caller and silently bypass admission.
+    assert!(
+        !main.contains("caller_scope::scope("),
+        "use caller_scope::capture() and Captured::run in main.rs"
+    );
+    // Handlers moved out of `main.rs` (#3380) stay under the scan.
+    for (name, area) in crate::rest::AREA_SOURCES {
+        assert!(
+            !area.contains("caller_scope::scope("),
+            "use caller_scope::capture() and Captured::run in rest/{name}"
+        );
+    }
     let owner = concat!("\n    async fn apply_job_command_direct", "_with<");
     let start = main.find(owner).unwrap();
     let rest_of = &main[start + owner.len()..];
@@ -521,4 +524,134 @@ fn every_ingress_marks_its_work_as_a_client_command() {
         body.contains(".try_with_admitted("),
         "the direct job apply must go through bounded admission"
     );
+}
+
+/// A request through the REST middleware reaches its handler as a client
+/// command and never as a continuation, whatever it claims.
+async fn assert_rest_requests_run_as_client_commands() {
+    use tower::ServiceExt as _;
+    let app = axum::Router::new()
+        .route(
+            "/kind",
+            axum::routing::get(|| async {
+                use nano_server_storage::caller_scope::{is_client_command, is_continuation};
+                format!("{} {}", is_client_command(), is_continuation())
+            }),
+        )
+        .layer(axum::middleware::from_fn(
+            crate::security_gate::scope_rest_caller,
+        ));
+    let request = axum::extract::Request::get("/kind?internalWork=true")
+        .header("internalWork", "true")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 64)
+        .await
+        .unwrap();
+    assert_eq!(
+        &body[..],
+        b"true false",
+        "the REST middleware must run requests as client commands"
+    );
+}
+
+/// Sends frames over real `/falcon` and `/cluster` sockets and observes, inside
+/// the frame handler, how each one runs. On `/falcon` every frame is a client
+/// command and nothing else, whatever it claims. On `/cluster` only a literal
+/// `"internalOrigin": true` stops a client-command frame from being one
+/// (#4043), and only a literal `"internalWork": true` on a non-Raft frame makes
+/// it a continuation (#4575); neither mark, nor `operatorOrigin`, implies the
+/// other.
+async fn assert_only_cluster_marks_change_how_a_frame_runs() {
+    use futures_util::SinkExt as _;
+    use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+
+    use crate::clustered_startup_tests::{serve_router, versioned_cluster_request};
+
+    let server = super::build_server_in_memory(
+        vec![super::Journal::in_memory()],
+        crate::cluster::Topology::single(1),
+    );
+    let (probe, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    *server.frame_work_kind_for_test.lock().unwrap() = Some(probe);
+    let registry = crate::falcon::Registry::new();
+    let app = crate::falcon::router(server.clone(), registry.clone())
+        .merge(crate::falcon::cluster_router(server, registry, None));
+    let (_, port) = serve_router(app).await;
+
+    let public = [
+        ("heartbeat", json!({"type": "heartbeat"})),
+        (
+            "create_instance",
+            json!({"type": "createInstance", "corr": 1, "processDefinitionId": "missing"}),
+        ),
+        (
+            "complete_job",
+            json!({"type": "completeJob", "corr": 2, "jobKey": "42"}),
+        ),
+    ];
+    let peer_only = [
+        (
+            "update_job",
+            json!({"type": "updateJob", "corr": 3, "jobKey": "42"}),
+        ),
+        (
+            "raft",
+            json!({"type": "raft", "corr": 4, "partition": 0, "rpc": ""}),
+        ),
+    ];
+    let marks = [
+        None,
+        Some(json!(true)),
+        Some(json!(false)),
+        Some(json!("true")),
+        Some(json!(1)),
+        Some(Value::Null),
+    ];
+    for cluster in [false, true] {
+        let request = if cluster {
+            versioned_cluster_request(&format!("ws://127.0.0.1:{port}/cluster"))
+        } else {
+            format!("ws://127.0.0.1:{port}/falcon")
+                .into_client_request()
+                .unwrap()
+        };
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let frames = public.iter().chain(peer_only.iter().filter(|_| cluster));
+        for (frame_type, frame) in frames {
+            for (origin, work, operator) in marks.iter().flat_map(|origin| {
+                marks
+                    .iter()
+                    .flat_map(move |work| [(origin, work, false), (origin, work, true)])
+            }) {
+                let mut frame = frame.clone();
+                if let Some(origin) = origin {
+                    frame["internalOrigin"] = origin.clone();
+                }
+                if let Some(work) = work {
+                    frame["internalWork"] = work.clone();
+                }
+                if operator {
+                    frame["operatorOrigin"] = json!(true);
+                }
+                let text = frame.to_string();
+                ws.send(Message::text(text.clone())).await.unwrap();
+                let ran = tokio::time::timeout(std::time::Duration::from_secs(10), seen.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("frame never reached the handler: {text}"))
+                    .unwrap();
+                let set = |mark: &Option<Value>| *mark == Some(json!(true));
+                let raft = *frame_type == "raft";
+                let client = !cluster || !(raft || set(origin));
+                let continuation = cluster && !raft && set(work);
+                assert_eq!(
+                    ran,
+                    (*frame_type, client, continuation),
+                    "(frame type, client command, continuation); cluster={cluster} {text}"
+                );
+            }
+        }
+    }
 }

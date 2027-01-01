@@ -972,7 +972,7 @@ fn cancel_budgets_call_activity_descendants_and_halts_them_from_chunk_one() {
         assert_eq!(
             count(&log, |e| matches!(
                 e,
-                Event::ProcessInstanceTerminated { instance_key } if instance_key == k
+                Event::ProcessInstanceTerminated { instance_key, .. } if instance_key == k
             )),
             1
         );
@@ -1644,8 +1644,10 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 /// the pre-#3455 v8 slot; only the downgrade fence selects v12.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
+    use crate::PRE_CAPABILITY_ACTIVATION_SNAPSHOT_FORMAT_VERSION as V17;
     use crate::{
-        snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
+        snapshot_format_version as v, PRE_ADHOC_CONTAINER_OUTPUTS_SNAPSHOT_FORMAT_VERSION as V16,
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as V12,
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V13,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
@@ -1655,11 +1657,13 @@ fn snapshot_format_version_orders_the_latches() {
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
         PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION as V14,
         PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION as V15,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V16,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V18,
     };
-    for mask in 0u16..2048 {
+    for mask in 0u16..8192 {
+        let activated = mask & 4096 != 0;
         let staged = mask & 512 != 0;
         let output = mask & 1024 != 0;
+        let adhoc = mask & 2048 != 0;
         let (sda, fanout, policy, revision, script, teardown, boundary, fenced, config) = (
             mask & 1 != 0,
             mask & 2 != 0,
@@ -1671,7 +1675,11 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 128 != 0,
             mask & 256 != 0,
         );
-        let expected = if output {
+        let expected = if activated {
+            V18
+        } else if adhoc {
+            V17
+        } else if output {
             V16
         } else if staged {
             V15
@@ -1698,9 +1706,9 @@ fn snapshot_format_version_orders_the_latches() {
         };
         let got = v(
             sda, fanout, policy, revision, script, teardown, boundary, fenced, config, staged,
-            output,
+            output, adhoc, activated,
         );
-        assert_eq!(got, expected, "{mask:011b}");
+        assert_eq!(got, expected, "{mask:013b}");
     }
     const {
         assert!(
@@ -1715,6 +1723,8 @@ fn snapshot_format_version_orders_the_latches() {
                 && V13 < V14
                 && V14 < V15
                 && V15 < V16
+                && V16 < V17
+                && V17 < V18
         )
     };
 }
@@ -1864,6 +1874,7 @@ fn descendant_teardown_iter_matches_discard_events() {
     let mut full = engine.discard_instance_token_events(child);
     full.push(Event::ProcessInstanceTerminated {
         instance_key: child,
+        terminated_at: 0,
     });
     // Every phase is non-empty, so a predicate or ordering drift in any of
     // them fails the equivalence below.
@@ -2890,7 +2901,7 @@ fn scope_teardown_announcement_index_tracks_pending_continuations() {
         );
         assert_eq!(
             state.scope_teardown_announced,
-            state.derive_scope_teardown_announced()
+            state.derive_scope_teardown_indexes().0
         );
     };
     let mut state = State::default();
@@ -2911,7 +2922,7 @@ fn scope_teardown_announcement_index_tracks_pending_continuations() {
     );
     assert_eq!(
         state.scope_teardown_announced,
-        state.derive_scope_teardown_announced()
+        state.derive_scope_teardown_indexes().0
     );
     assert!(!state.scope_teardown_has_announced(1, 11));
     assert!(!state.scope_teardown_has_announced(1, 12));

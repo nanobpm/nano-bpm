@@ -66,6 +66,7 @@ fn gateway_subscriptions_open_then_clear_on_trigger_and_on_gateway_end() {
             instance_key: inst,
             element_instance_key: 9002,
             element_id: "gw".to_string(),
+            ended_at: 0,
         },
     );
     assert!(!state.instances[&inst]
@@ -178,7 +179,10 @@ fn latched_refusal_survives_serde() {
 fn gateway_subscriptions_clear_on_whole_instance_teardown() {
     for terminal in [
         (|k| Event::ProcessInstanceCompleted { instance_key: k }) as fn(Key) -> Event,
-        |k| Event::ProcessInstanceTerminated { instance_key: k },
+        |k| Event::ProcessInstanceTerminated {
+            instance_key: k,
+            terminated_at: 0,
+        },
     ] {
         let mut engine = Engine::new();
         engine
@@ -242,6 +246,7 @@ fn replayed_legacy_journal_tail_is_detected() {
             element_id: "onM1".to_string(),
             scope: 0,
             race,
+            started_at: 0,
         });
         assert_eq!(
             Engine::replay(tail)

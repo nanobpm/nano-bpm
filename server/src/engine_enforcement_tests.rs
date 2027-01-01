@@ -221,8 +221,20 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
     }))
     .expect("a cancel frame");
     let alice = CallerClaims::user("alice");
-    let client = encode_forwarded_frame(&cancel, Some(&alice), false).expect("encodes");
-    let operator = encode_forwarded_frame(&cancel, None, true).expect("encodes");
+    let client = encode_forwarded_frame(&cancel, Some(&alice), false, false).expect("encodes");
+    let operator = encode_forwarded_frame(&cancel, None, true, false).expect("encodes");
+    let encode = |internal, continuation| {
+        nano_falcon_protocol::encode_forwarded_work(
+            &cancel,
+            Some(&alice),
+            false,
+            internal,
+            continuation,
+        )
+        .expect("encodes")
+    };
+    let origin_only = encode(true, false);
+    let continuation = encode(true, true);
     let admits =
         |channel, text: &str| crate::falcon::strict_admits_on(server, channel, text, &cancel);
     assert_eq!(
@@ -238,6 +250,20 @@ fn assert_forwarded_operator_exemption(server: &ServerImpl, holding: bool) {
         admits(Channel::Client, &operator),
         !holding,
         "client cannot claim operator"
+    );
+    assert_eq!(
+        admits(Channel::Cluster, &origin_only),
+        !holding,
+        "`internalOrigin` alone only stops shedding (R9356)"
+    );
+    assert!(
+        admits(Channel::Cluster, &continuation),
+        "accepted continuation (#4575)"
+    );
+    assert_eq!(
+        admits(Channel::Client, &continuation),
+        !holding,
+        "client cannot claim internal work"
     );
 }
 
@@ -408,7 +434,7 @@ async fn the_guarded_policy_waits_for_every_peer() {
         FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD, LOCAL_CLUSTER_FEATURES,
     };
     use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -417,7 +443,7 @@ async fn the_guarded_policy_waits_for_every_peer() {
         num_partitions: 1,
         replication_factor: 2,
         observers: Vec::new(),
-    };
+    });
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
         .copied()
@@ -478,5 +504,68 @@ fn every_console_mutation_core_runs_with_operator_origin() {
     assert!(
         checked >= 5,
         "expected the five console mutations, found {checked}"
+    );
+}
+
+/// #3519 / #3954 case 2: once the gateway delegates commands to the engine,
+/// a peer that does not retain callers (an older release, voter or observer)
+/// must be fenced in BOTH directions. The outbound fence drops cached links
+/// to it; `/cluster` admission must refuse it too, or an older member could
+/// still dial in and carry commands the gateway no longer checks.
+#[tokio::test]
+async fn the_caller_retention_fence_holds_inbound_and_outbound_for_observers_too() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_AUTHZ_CALLER_RETENTION as RETENTION, LOCAL_CLUSTER_FEATURES,
+    };
+    const OBSERVER: u32 = 3;
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+            "http://127.0.0.1:4".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+        observers: vec![OBSERVER],
+    });
+    let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != RETENTION)
+        .collect();
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology);
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(node, LOCAL_CLUSTER_FEATURES)
+            .await;
+    }
+    server
+        .peers
+        .seed_link_with_features(OBSERVER, &legacy)
+        .await;
+    // An observer never leads or proposes, so it does not hold the latch back.
+    assert!(server.peers.all_peers_support(RETENTION).await);
+    assert!(
+        !server
+            .required_cluster_features()
+            .await
+            .is_some_and(|f| f.contains(&RETENTION)),
+        "precondition: not latched"
+    );
+    // What the enforcement watch does before it latches the bypass.
+    server.peers.require_feature(RETENTION).await;
+    assert!(
+        server.peers.link(OBSERVER).await.is_err(),
+        "the observer's legacy link must no longer be usable"
+    );
+    assert!(
+        server
+            .required_cluster_features()
+            .await
+            .is_some_and(|f| f.contains(&RETENTION)),
+        "`/cluster` admission must refuse a peer that does not retain callers"
     );
 }

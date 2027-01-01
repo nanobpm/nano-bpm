@@ -111,6 +111,7 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for entry in entries {
+                ReplicatedBatch::note_log_id(&entry);
                 inner.log.insert(entry.log_id.index, entry);
             }
         }

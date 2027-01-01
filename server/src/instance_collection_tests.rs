@@ -260,7 +260,7 @@ async fn collection_rejects_an_older_peer() {
 /// closed instead of returning a partial answer.
 #[tokio::test]
 async fn collection_fails_closed() {
-    let topology = cluster::Topology {
+    let topology = cluster::Topology::genesis(cluster::ClusterSettings {
         node_id: 0,
         peers: vec![
             "http://127.0.0.1:1".to_string(),
@@ -269,7 +269,7 @@ async fn collection_fails_closed() {
         num_partitions: 2,
         replication_factor: 1,
         observers: Vec::new(),
-    };
+    });
     let journals: Vec<Journal> = topology
         .local_partitions()
         .iter()
@@ -492,7 +492,7 @@ async fn statistics_metadata_is_cluster_wide() {
         );
         let body: models::IncidentProcessInstanceStatisticsByDefinitionQuery =
             serde_json::from_value(serde_json::json!({
-                "filter": {"errorHashCode": java_string_hash(&incident_message)}
+                "filter": {"errorHashCode": crate::rest::java_string_hash(&incident_message)}
             }))
             .expect("valid query");
         let apis::incident::GetProcessInstanceStatisticsByDefinitionResponse::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(r) = gateway
@@ -672,4 +672,54 @@ async fn fence_using_collections_do_not_block_the_peer_reader() {
     for p in parked {
         p.abort();
     }
+}
+
+/// #4308: the keyed definition-instance listing (definition + state index)
+/// returns exactly every owner's instances of the definition in the asked
+/// state, and nothing for another state or an unknown definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn definition_instance_keys_are_keyed_by_definition_and_state() {
+    let (n0, n1) = two_node_cluster().await;
+    let keys = parked_instances(&n0, &n1, 6).await;
+    let def_key: u64 = n0
+        .store
+        .process_instances_matching(&readstore::RowPushdown {
+            keys: Some(keys.iter().copied().collect()),
+            ..readstore::RowPushdown::default()
+        })
+        .into_iter()
+        .chain(
+            n1.store
+                .process_instances_matching(&readstore::RowPushdown {
+                    keys: Some(keys.iter().copied().collect()),
+                    ..readstore::RowPushdown::default()
+                }),
+        )
+        .next()
+        .expect("an instance row")
+        .process_definition_key
+        .parse()
+        .expect("numeric definition key");
+    let mut listed = std::collections::BTreeSet::new();
+    for node in [&n0, &n1] {
+        listed.extend(
+            node.local_definition_instance_keys_blocking(
+                vec![def_key, def_key],
+                ProcessInstanceState::Active,
+            )
+            .await
+            .expect("listing"),
+        );
+        assert!(
+            node.local_definition_instance_keys(&[def_key], ProcessInstanceState::Suspended)
+                .is_empty(),
+            "no suspended instance"
+        );
+        assert!(
+            node.local_definition_instance_keys(&[def_key + 1], ProcessInstanceState::Active)
+                .is_empty(),
+            "another definition lists nothing"
+        );
+    }
+    assert_eq!(listed, keys);
 }

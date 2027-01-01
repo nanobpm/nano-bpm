@@ -208,7 +208,8 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             // decisions) is one evaluated decision instance (Zeebe's EDI).
             if failure.is_none() {
                 for _ in evaluated_decisions.iter() {
-                    state.usage.record(
+                    crate::state::usage::fold(
+                        state,
                         Some(*evaluated_at),
                         crate::cluster_vars::DEFAULT_TENANT,
                         crate::state::usage::UsageRecord::DecisionInstance,
@@ -231,6 +232,8 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             // state effect), never journaled. Idempotent for absent keys.
             let victims = state.resident_instance_tree(*instance_key);
             state.purge_instance_tree(&victims);
+            // Not part of the purge: evicting an ended instance keeps them.
+            state.ended_elements.delete_instances(&victims);
         }
 
         // Cluster variables (#1657): replicated configuration state, folded

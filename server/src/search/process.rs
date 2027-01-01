@@ -9,13 +9,14 @@
 //! incident predicates, range operators, multi-field sorts, offsets) falls
 //! back to the in-memory matcher, which stays the reference.
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+use nanobpmn_search::process_instance::PageError;
 use nanobpmn_search::readstore::query::resources::process::{
     PROCESS_DEFINITIONS, PROCESS_INSTANCES,
 };
 use nanobpmn_search::readstore::query::{
     self as qx, Cursor, PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Sort, Value,
 };
-use nanobpmn_search::source::ReadSource as _;
 
 #[allow(
     unused_imports,
@@ -59,6 +60,30 @@ fn fetch_selected<R>(
         rows.push(row);
     }
     Some(rows)
+}
+
+/// The page, or the 400 of a request that no retry can serve. A failed read
+/// is a 500.
+macro_rules! instance_page {
+    ($page:expr) => {
+        match $page {
+            Ok(page) => page,
+            Err(e) if e.is_client_error() => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    e.detail(),
+                )));
+            }
+            Err(e) => {
+                tracing::error!(
+                    route = "searchProcessInstances",
+                    "search failed: {}",
+                    e.detail()
+                );
+                return Err(());
+            }
+        }
+    };
 }
 
 fn key_of(k: i64) -> u64 {
@@ -317,54 +342,88 @@ fn keyset_request(
 
 /// One layer-paged result: the page's keys, whether rows follow it, and the
 /// `(totalItems, hasMoreTotalItems)` the keyset read can state.
-struct KeyPage {
-    keys: Vec<u64>,
+pub(super) struct KeyPage {
+    pub(super) keys: Vec<u64>,
     /// Each key's sort value as selected (the key itself in key order).
     sort_values: Vec<Value>,
     total: i64,
     has_more_total: bool,
 }
 
-impl ServerImpl {
-    /// Runs one compiled keyset read. `Ok(None)` when the layer refused the
-    /// spec (or its budget), so the caller answers from the reference.
-    fn process_key_page(
-        &self,
-        route: &str,
-        resource: &qx::ResourceDecl,
-        mut spec: QuerySpec,
-        cursor: Option<Cursor>,
-    ) -> Option<KeyPage> {
-        let after_cursor = cursor.is_some();
-        spec.cursor = cursor;
-        let opts = ReadOptions {
-            budget: RowBudget(spec.limit.saturating_add(1)),
-            explain: false,
-        };
-        let started = std::time::Instant::now();
-        let (page, stats) = self
-            .read_source()
-            .select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))
-            .ok()?;
-        super::observe_query(route, &stats, started.elapsed());
-        let seen = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
-        // Exact only when the page holds every match; otherwise the matches
-        // seen are a lower bound, flagged by `hasMoreTotalItems`.
-        let inexact = page.has_more || after_cursor;
-        Some(KeyPage {
-            keys: page.items.into_iter().map(key_of).collect(),
-            sort_values: page.rows.into_iter().map(|c| c.sort_value).collect(),
-            total: seen.saturating_add(i64::from(page.has_more)),
-            has_more_total: inexact,
-        })
-    }
+/// Runs one compiled keyset read. `Ok(None)` when the layer refused the spec
+/// (or its budget), so the caller answers from the reference. Over the budget
+/// of a split store is an error: the reference would read the whole history.
+pub(super) fn process_key_page(
+    source: &impl nanobpmn_search::source::ReadSource,
+    route: &str,
+    resource: &qx::ResourceDecl,
+    mut spec: QuerySpec,
+    cursor: Option<Cursor>,
+) -> Result<Option<KeyPage>, PageError> {
+    let after_cursor = cursor.is_some();
+    spec.cursor = cursor;
+    let opts = ReadOptions {
+        budget: RowBudget(spec.limit.saturating_add(1)),
+        explain: false,
+        split: Some(qx::Allowance::for_files(spec.limit.saturating_add(1))),
+    };
+    let started = std::time::Instant::now();
+    let (page, stats) = match source.select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true)) {
+        Ok(read) => read,
+        Err(e @ qx::ReadModelError::RowBudgetExceeded { .. }) if source.is_split() => {
+            return Err(PageError::Read(e));
+        }
+        Err(_) => return Ok(None),
+    };
+    super::observe_query(route, &stats, started.elapsed());
+    let seen = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
+    // Exact only when the page holds every match; otherwise the matches
+    // seen are a lower bound, flagged by `hasMoreTotalItems`.
+    let inexact = page.has_more || after_cursor;
+    Ok(Some(KeyPage {
+        keys: page.items.into_iter().map(key_of).collect(),
+        sort_values: page
+            .rows
+            .into_iter()
+            .map(|c| c.sort_values.into_iter().next().unwrap_or(Value::Null))
+            .collect(),
+        total: seen.saturating_add(i64::from(page.has_more)),
+        has_more_total: inexact,
+    }))
+}
 
+impl ServerImpl {
     pub(crate) async fn search_process_instances_impl(
         &self,
         body: &Option<models::ProcessInstanceSearchQuery>,
     ) -> Result<apis::process_instance::SearchProcessInstancesResponse, ()> {
         use apis::process_instance::SearchProcessInstancesResponse as Resp;
         let query_body = body.as_ref();
+        // #2704: a caller restricted to some processes is answered by the
+        // reference pipeline with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all() {
+            // A restricted search may walk the whole table: scan admission on
+            // a blocking worker, never a Tokio worker (#4392), unless an index
+            // narrows it to a few rows.
+            let selective = process_instance_fallback_is_selective(query_body);
+            let server = self.clone();
+            let body = body.clone();
+            return super::read_blocking(selective, move || {
+                Ok(Resp::Status200_TheProcessInstanceSearchResult(
+                    instance_page!(
+                        nanobpmn_search::process_instance::search_process_instances_visible(
+                            &server.read_source(),
+                            body.as_ref(),
+                            &visible,
+                        )
+                    ),
+                ))
+            })
+            .await?;
+        }
         let filter = query_body.and_then(|q| q.filter.as_ref());
         let unfiltered = filter.is_none_or(|f| *f == models::ProcessInstanceFilter::new());
         let page_request = query_body.and_then(|q| q.page.as_ref());
@@ -410,6 +469,8 @@ impl ServerImpl {
             })
         };
         if let Some(((cursor_key, direction, limit), predicates, sort)) = plan {
+            // One snapshot over the selection and the rows (ADR 0075, Q5).
+            let _snapshot = self.store.pin();
             let cursor = match cursor_key {
                 None => None,
                 Some(k) => {
@@ -418,40 +479,59 @@ impl ServerImpl {
                     } else {
                         "after"
                     };
-                    // As in the reference, a cursor must name a row this
-                    // search matches.
-                    let row = self.store.process_instance(k).filter(instance_matches);
-                    let Some(row) = row else {
-                        return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                            ProblemKind::InvalidArgument,
-                            query::InvalidCursor { field }.detail(),
-                        )));
-                    };
-                    let sort_value = match &sort {
-                        Some(s) => instance_sort_value(&row, &s.field),
-                        None => Some(Value::Int(key_value(row.key))),
-                    };
-                    sort_value.map(|sort_value| Cursor {
-                        sort_value,
-                        key: key_value(row.key),
+                    // Seek from the sort value the previous page read
+                    // (#4235), not the row's current one: a boundary row
+                    // whose sort value changed since would move the seek
+                    // and skip or repeat the rows in between.
+                    let pinned = query::pinned_values(
+                        page_request,
+                        &sort_keys,
+                        nanobpmn_search::process_instance::process_instance_sort_field,
+                    )
+                    .map(|sort_values| Cursor {
+                        sort_values,
+                        key: key_value(k),
                     })
+                    .and_then(|c| query::seekable(&PROCESS_INSTANCES, sort.as_slice(), c));
+                    if pinned.is_some() {
+                        pinned
+                    } else {
+                        // As in the reference, a key-only cursor must name a
+                        // row this search matches.
+                        let row = self.store.process_instance(k).filter(instance_matches);
+                        let Some(row) = row else {
+                            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                                ProblemKind::InvalidArgument,
+                                query::InvalidCursor { field }.detail(),
+                            )));
+                        };
+                        let sort_value = match &sort {
+                            Some(s) => instance_sort_value(&row, &s.field),
+                            None => Some(Value::Int(key_value(row.key))),
+                        };
+                        sort_value.map(|sort_value| Cursor {
+                            sort_values: vec![sort_value],
+                            key: key_value(row.key),
+                        })
+                    }
                 }
             };
             let sort_field = sort.as_ref().map(|s| s.field.clone());
             let spec = QuerySpec {
                 predicates,
-                sort,
+                sort: sort.into_iter().collect(),
                 cursor: None,
                 direction,
                 limit,
             };
             if (cursor_key.is_none() || cursor.is_some())
-                && let Some(page) = self.process_key_page(
+                && let Some(page) = instance_page!(process_key_page(
+                    &self.read_source(),
                     "searchProcessInstances",
                     &PROCESS_INSTANCES,
                     spec,
                     cursor,
-                )
+                ))
                 && let Some(rows) = fetch_selected(
                     &page.keys,
                     &page.sort_values,
@@ -464,10 +544,15 @@ impl ServerImpl {
                 )
             {
                 let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-                let mut response = query::page_response(
+                // Pins the sort value in the cursors (#4235); `fetch_selected`
+                // kept only rows still holding the value they were selected by.
+                let mut response = query::pinned_page_response(
                     page.total,
-                    rows.first().map(|r| r.key),
-                    rows.last().map(|r| r.key),
+                    &sort_keys,
+                    "processInstanceKey",
+                    &rows,
+                    |r| r.key,
+                    nanobpmn_search::process_instance::process_instance_sort_val,
                 );
                 response.has_more_total_items = page.has_more_total;
                 let items = rows
@@ -479,15 +564,25 @@ impl ServerImpl {
                 ));
             }
         }
-        Ok(Resp::Status200_TheProcessInstanceSearchResult(
-            page_or_400!(
-                nanobpmn_search::process_instance::search_process_instances(
-                    &self.read_source(),
-                    query_body,
+        // The whole-table fallback: scan admission on a blocking worker
+        // (#4392). Every page the unfiltered key-ordered fast path serves
+        // (an indexed page plus the O(1) count, at any offset) and a
+        // key-narrowed filter never walk the table, so they skip it.
+        let selective = unrestricted_instance_fallback_is_selective(query_body);
+        let server = self.clone();
+        let body = body.clone();
+        super::read_blocking(selective, move || {
+            Ok(Resp::Status200_TheProcessInstanceSearchResult(
+                instance_page!(
+                    nanobpmn_search::process_instance::search_process_instances_visible(
+                        &server.read_source(),
+                        body.as_ref(),
+                        &visible,
+                    )
                 ),
-                Resp
-            ),
-        ))
+            ))
+        })
+        .await?
     }
 
     /// Searches deployed process definitions. Every deployed version of each
@@ -497,6 +592,17 @@ impl ServerImpl {
     pub(crate) async fn search_process_definitions_impl(
         &self,
         body: &Option<models::ProcessDefinitionSearchQuery>,
+    ) -> Result<apis::process_definition::SearchProcessDefinitionsResponse, ()> {
+        self.search_process_definitions_windowed(body, DEFINITION_WINDOW)
+            .await
+    }
+
+    /// [`Self::search_process_definitions_impl`] with the unrestricted
+    /// fallback's definition window as a parameter (tests shrink it).
+    async fn search_process_definitions_windowed(
+        &self,
+        body: &Option<models::ProcessDefinitionSearchQuery>,
+        window: usize,
     ) -> Result<apis::process_definition::SearchProcessDefinitionsResponse, ()> {
         use apis::process_definition::SearchProcessDefinitionsResponse as Resp;
 
@@ -517,7 +623,16 @@ impl ServerImpl {
             |r: &models::ProcessDefinitionSearchQuerySortRequest| (r.field.clone(), r.order),
         );
         let page_request = body.as_ref().and_then(|q| q.page.as_ref());
-        if let Some(result) = self.process_definitions_on_layer(filter, &sort, page_request) {
+        // #2704: a caller restricted to some processes is answered by the
+        // in-memory pipeline with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
+            .await;
+        if let Some(result) = visible
+            .is_all()
+            .then(|| self.process_definitions_on_layer(filter, &sort, page_request))
+            .flatten()
+        {
             return Ok(match result {
                 Ok(r) => Resp::Status200_TheProcessDefinitionSearchResult(r),
                 Err(e) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
@@ -526,9 +641,39 @@ impl ServerImpl {
                 )),
             });
         }
-        let definitions = self.store.process_definitions();
+        // A restricted caller sees only its granted process ids: read just
+        // those, keyed by process id (#4309). An unrestricted request the
+        // layer cannot express reads a bounded window of definitions (#4325):
+        // never more than the window's rows, and a deployment past it is
+        // asked to narrow the request rather than loading the whole table.
+        let definitions = match &visible {
+            ReadScope::Only(ids) => {
+                let ids: Vec<String> = ids.iter().cloned().collect();
+                match self.store.process_definitions_by_process_ids(&ids) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        tracing::error!(error = %e, "searchProcessDefinitions: keyed read failed");
+                        return Err(());
+                    }
+                }
+            }
+            ReadScope::All => match self.store.process_definitions_within(window) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        definition_window_exceeded(window),
+                    )));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "searchProcessDefinitions: windowed read failed");
+                    return Err(());
+                }
+            },
+        };
         let mut matched: Vec<&readstore::ProcessDefinitionRow> = definitions
             .iter()
+            .filter(|d| visible.admits(&d.process_id))
             .filter(|d| filter.is_none_or(|f| definition_matches(f, d)))
             .collect();
         query::sort_items(&mut matched, &sort, definition_sort_val, |d| d.key);
@@ -561,6 +706,7 @@ impl ServerImpl {
         if self.store.shard_count() == 0 {
             return None;
         }
+        let _snapshot = self.store.pin();
         let (cursor_key, direction, limit) = match keyset_request(page_request) {
             Err(e) => return Some(Err(e)),
             Ok(w) => w?,
@@ -590,7 +736,7 @@ impl ServerImpl {
                     None => Value::Int(key_value(row.key)),
                 };
                 Some(Cursor {
-                    sort_value,
+                    sort_values: vec![sort_value],
                     key: key_value(row.key),
                 })
             }
@@ -598,17 +744,21 @@ impl ServerImpl {
         let sort_field = sort.as_ref().map(|s| s.field.clone());
         let spec = QuerySpec {
             predicates,
-            sort,
+            sort: sort.into_iter().collect(),
             cursor: None,
             direction,
             limit,
         };
-        let page = self.process_key_page(
+        // Definitions are never in the files of a split store, so no page of
+        // them runs out of its allowance.
+        let page = process_key_page(
+            &self.read_source(),
             "searchProcessDefinitions",
             &PROCESS_DEFINITIONS,
             spec,
             cursor,
-        )?;
+        )
+        .ok()??;
         // The layer selects from every shard's projection but the fetch reads
         // the canonical (deduplicated) copy; under projection lag the two can
         // disagree. The reference dedups before filtering, so any fetched row
@@ -634,6 +784,23 @@ impl ServerImpl {
             response, items,
         )))
     }
+}
+
+/// Most definitions the in-memory definition search reads for a request the
+/// query layer cannot express (#4325): the shared capped-total window.
+const DEFINITION_WINDOW: usize = crate::search::remaining::layer::TOTAL_CAP;
+
+/// The rejection detail when the deployed definitions exceed
+/// the fallback window for a request the query layer cannot serve.
+fn definition_window_exceeded(window: usize) -> String {
+    format!(
+        "more than {window} process definitions are deployed; this search \
+         (offset paging, isLatestVersion, or a filter or sort the query layer does not \
+         support) cannot be served over them. Send the request to a node that owns \
+         partitions, using cursor paging and only the filters and sorts the query \
+         layer supports (processDefinitionId, processDefinitionKey, version or state); \
+         a shard-less observer always serves this search from the bounded window"
+    )
 }
 
 /// The reference definition sort projection (every spec sort field).
@@ -737,3 +904,22 @@ fn definition_predicates(f: &models::ProcessDefinitionFilter) -> Option<Vec<Pred
 #[cfg(test)]
 #[path = "process/tests.rs"]
 mod tests;
+
+/// [`process_instance_fallback_is_selective`] for an unrestricted caller:
+/// also every request the unfiltered key-ordered fast path serves, by that
+/// path's own eligibility check (#4392), unless its offset is deep enough
+/// that walking the skipped rows is itself a scan.
+fn unrestricted_instance_fallback_is_selective(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> bool {
+    nanobpmn_search::process_instance::is_bounded_unfiltered_store_page(body)
+        || process_instance_fallback_is_selective(body)
+}
+
+/// Whether the process-instance fallback reads a few rows, by the decision the
+/// search picks its connection with (#4392).
+fn process_instance_fallback_is_selective(
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> bool {
+    nanobpmn_search::process_instance::filter_is_selective(body.and_then(|q| q.filter.as_ref()))
+}
