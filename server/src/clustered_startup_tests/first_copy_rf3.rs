@@ -754,11 +754,16 @@ async fn a_newer_lineage_of_the_same_leader_does_not_relabel_the_old_log() {
             "caught_up": true,
             "gave_up": {"Lost": 9},
         }}});
+        // Node 1 asks for the announcement again, which cannot get through: it
+        // would adopt the real one in the next round, once the register is
+        // gone.
+        node.peers.fail_node(0).await;
         let view = node.lineage_view().await.expect("the gate applies");
         node.track_lineage(0, Some(0), &view.with_report(0, newer))
             .await;
         let after = node.replica_lineage_report(None).await["partitions"]["0"].clone();
         assert_eq!(after, before, "announced: {announced}");
+        node.peers.heal_node(0).await;
     }
     c.end().await;
 }

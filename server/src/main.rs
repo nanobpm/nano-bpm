@@ -7264,8 +7264,7 @@ pub(crate) struct RebuildDepthProbe {
     pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
     /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
     pub(crate) lead_from_empty: Arc<std::sync::atomic::AtomicBool>,
-    /// The partition whose copy becomes one of another lineage, which gave
-    /// nothing up, while this node reads what it reports (#5100).
+    /// The partition that joins a whole lineage while its report is read (#5100).
     pub(crate) adopt_during_report: Arc<std::sync::Mutex<Option<u64>>>,
     /// The disk refuses to commit a promoted lineage (#4684).
     pub(crate) fail_lineage_commit: Arc<std::sync::atomic::AtomicBool>,
@@ -20195,10 +20194,7 @@ impl ServerImpl {
         // predecessor engine is reconstructed from durable state instead of
         // reusing a handle whose mailbox is never drained (which would hang the
         // rebuild) or whose journal refuses every apply (#1405).
-        if !require_seeded {
-            self.carry_lineage(p);
-        }
-        let partial = require_seeded && self.promotes_partial_copy(p).await;
+        let partial = self.promotes_partial_copy(p, require_seeded).await;
         let Some(engine) = self
             .retire_and_resolve_engine(p, RebuildEngineMode::Promote)
             .await
@@ -20261,12 +20257,7 @@ impl ServerImpl {
         if require_seeded || self.lineage_gated() {
             part.hold_proposals();
         }
-        // #5100: on record before it leads. Its log was created in an empty
-        // directory, so not earlier than this.
-        if partial && !self.record_observer_loss(p).await {
-            self_promotion_server::retire_uninstalled_member(&part).await;
-            return None;
-        }
+        self.record_partial_promotion(p, partial, &part).await?;
         let mut members = std::collections::BTreeMap::new();
         members.insert(
             me,

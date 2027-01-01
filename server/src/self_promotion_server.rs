@@ -2327,15 +2327,36 @@ impl ServerImpl {
         Ok(Some(dir))
     }
 
-    /// Manual observer promotion, before the predecessor is retired: whether
-    /// the copy of `p` it starts from may lack work ([`may_lack_work`]). No
-    /// voter answers then, so no peer vouches for it, and a copy that cannot
-    /// be read counts as one that does.
-    pub(crate) async fn promotes_partial_copy(&self, p: u64) -> bool {
+    /// Before a promotion retires the predecessor: whether a manual observer
+    /// promotion (`manual`) starts from a copy of `p` that may lack work
+    /// ([`may_lack_work`]). No voter answers then, so no peer vouches for it,
+    /// and a copy that cannot be read counts as one that does. Any other
+    /// promotion carries its lineage on ([`Self::carry_lineage`]).
+    pub(crate) async fn promotes_partial_copy(&self, p: u64, manual: bool) -> bool {
+        if !manual {
+            self.carry_lineage(p);
+            return false;
+        }
         self.losses_tracked()
             && self.local_copy(p).await.map_or(true, |copy| {
                 may_lack_work(copy.history, copy.partial.is_none(), &[])
             })
+    }
+
+    /// Puts a manual promotion of a `partial` copy on record before its new
+    /// member `part` leads. Not earlier: its log was created in an empty
+    /// directory. `None`: not durable, so `part` is retired.
+    pub(crate) async fn record_partial_promotion(
+        &self,
+        p: u64,
+        partial: bool,
+        part: &RaftPartition,
+    ) -> Option<()> {
+        if partial && !self.record_observer_loss(p).await {
+            retire_uninstalled_member(part).await;
+            return None;
+        }
+        Some(())
     }
 
     /// Manual observer promotion of a copy that may lack work: durably records
@@ -2343,7 +2364,7 @@ impl ServerImpl {
     /// The promotion's commit publishes it ([`Self::follow_recorded_loss`]), and
     /// a rollback deletes it with the directory. `false`: not durable, so the
     /// member must not lead.
-    pub(crate) async fn record_observer_loss(&self, p: u64) -> bool {
+    async fn record_observer_loss(&self, p: u64) -> bool {
         let Some(dir) = self.raft_member_dir(p) else {
             return true;
         };
