@@ -9,6 +9,8 @@
 //! averaged about 80 events, so they show the limit costs nothing at that rate,
 //! not how it behaves when the projection is far behind or with the split on.
 
+use std::collections::VecDeque;
+
 use nano_server_storage::journal::ExportBatch;
 use nanobpmn_engine_core::Event;
 
@@ -21,7 +23,7 @@ use crate::exporting_gate::events_bytes;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limit {
     pub(crate) events: usize,
-    /// Encoded bytes, for events with large payloads.
+    /// Encoded bytes before compression, for events with large payloads.
     pub(crate) bytes: u64,
 }
 
@@ -32,25 +34,68 @@ impl Limit {
         bytes: 4 * 1024 * 1024,
     };
 
-    /// How many of the leading `events` make one full batch: all of them when
-    /// they stay below the limit, and at least one if there are any. A Raft
-    /// entry is never cut, because its last record dates its events (#4603).
-    pub(crate) fn full_batch_len<'a>(self, events: impl IntoIterator<Item = &'a Event>) -> usize {
+    /// Cuts `events`, read back from the journal, into batches: the length of
+    /// each, in order. A Raft entry is never cut, because its last record dates
+    /// its events (#4603); behind the last entry, a cut may fall anywhere.
+    /// Looks at each event once, so call it once per chunk.
+    pub(crate) fn cut(self, events: &[Event]) -> VecDeque<usize> {
         let ends_entry = |event: &Event| matches!(event, Event::RaftEntryApplied { .. });
+        let in_entries = events.iter().rposition(ends_entry).map_or(0, |i| i + 1);
+        let mut batches = VecDeque::new();
         let mut fill = Fill::new(self);
-        let mut events = events.into_iter();
-        for event in events.by_ref() {
-            fill.add_sized(1, events_bytes(std::slice::from_ref(event)));
-            if fill.is_full() {
-                if ends_entry(event) {
-                    return fill.events;
-                }
-                break;
+        // What must stay together and is not in a batch yet.
+        let mut unit = Size::default();
+        for (i, event) in events.iter().enumerate() {
+            unit = unit.plus(Size {
+                events: 1,
+                bytes: events_bytes(std::slice::from_ref(event)),
+            });
+            if i < in_entries && !ends_entry(event) {
+                continue;
+            }
+            let whole = std::mem::take(&mut unit);
+            if !fill.take_size(whole) {
+                batches.push_back(fill.size.events);
+                fill = Fill::new(self);
+                // An empty batch takes anything.
+                fill.take_size(whole);
             }
         }
-        // Up to the end of the entry the limit fell into, if there is one.
-        let rest = events.position(ends_entry).map_or(0, |i| i + 1);
-        fill.events.saturating_add(rest)
+        if fill.size.events > 0 {
+            batches.push_back(fill.size.events);
+        }
+        batches
+    }
+
+    fn reached_by(self, size: Size) -> bool {
+        size.events >= self.events || size.bytes >= self.bytes
+    }
+}
+
+/// How much something adds to a batch.
+#[derive(Debug, Clone, Copy, Default)]
+struct Size {
+    events: usize,
+    bytes: u64,
+}
+
+impl Size {
+    /// The size of `batch` before any compression: its queue charge
+    /// ([`ExportBatch::bytes`]) may be compressed, or missing.
+    fn of(batch: &ExportBatch) -> Self {
+        Self {
+            events: batch.events.len(),
+            bytes: batch
+                .encoded_bytes
+                .unwrap_or_else(|| events_bytes(&batch.events)),
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            events: self.events.saturating_add(other.events),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
     }
 }
 
@@ -58,8 +103,7 @@ impl Limit {
 #[derive(Debug)]
 pub(crate) struct Fill {
     limit: Limit,
-    events: usize,
-    bytes: u64,
+    size: Size,
 }
 
 impl Fill {
@@ -67,30 +111,29 @@ impl Fill {
     pub(crate) fn new(limit: Limit) -> Self {
         Self {
             limit,
-            events: 0,
-            bytes: 0,
+            size: Size::default(),
         }
     }
 
-    /// Counts `batch`. Not every producer charges its bytes to the exporter
-    /// queue; what is not charged is measured.
-    pub(crate) fn add(&mut self, batch: &ExportBatch) {
-        let bytes = match batch.bytes {
-            0 => events_bytes(&batch.events),
-            charged => u64::from(charged),
-        };
-        self.add_sized(batch.events.len(), bytes);
+    /// Counts `next` if this batch takes it, and says whether it does. The
+    /// events of one command stay together, so the last command may exceed the
+    /// limit; one that reaches the limit alone is a batch of its own. A batch
+    /// without events takes anything.
+    pub(crate) fn take(&mut self, next: &ExportBatch) -> bool {
+        self.take_size(Size::of(next))
     }
 
-    fn add_sized(&mut self, events: usize, bytes: u64) {
-        self.events = self.events.saturating_add(events);
-        self.bytes = self.bytes.saturating_add(bytes);
+    fn take_size(&mut self, next: Size) -> bool {
+        let takes = self.size.events == 0 || !(self.is_full() || self.limit.reached_by(next));
+        if takes {
+            self.size = self.size.plus(next);
+        }
+        takes
     }
 
-    /// Whether the batch takes no more. The events of one command stay
-    /// together, so the last command may exceed the limit.
+    /// Whether the batch takes no more events.
     pub(crate) fn is_full(&self) -> bool {
-        self.events >= self.limit.events || self.bytes >= self.limit.bytes
+        self.limit.reached_by(self.size)
     }
 }
 
@@ -130,23 +173,60 @@ mod tests {
             (usize::MAX, u64::MAX, true),
         ] {
             let mut fill = Fill::new(LIMIT);
-            fill.add_sized(events, bytes);
-            fill.add_sized(0, 0);
+            assert!(fill.take_size(Size { events, bytes }));
             assert_eq!(fill.is_full(), full, "{events} events, {bytes} bytes");
+            let next = Size {
+                events: 1,
+                bytes: 1,
+            };
+            assert_eq!(fill.take_size(next), !full);
         }
     }
 
-    /// A batch without a queue charge is measured, a charged one is not.
+    /// What reaches a limit alone is a batch of its own.
     #[test]
-    fn uncharged_bytes_are_measured() {
-        let large = Arc::new(vec![event(LIMIT.bytes as usize)]);
-        for (batch, full) in [
-            (ExportBatch::events(Arc::clone(&large), 0), true),
-            (ExportBatch::events(large, 10), false),
+    fn an_oversized_command_is_not_added_to_a_batch() {
+        for (events, bytes, oversized) in [
+            (LIMIT.events - 1, LIMIT.bytes - 1, false),
+            (LIMIT.events, 1, true),
+            (1, LIMIT.bytes, true),
         ] {
+            let next = Size { events, bytes };
             let mut fill = Fill::new(LIMIT);
-            fill.add(&batch);
-            assert_eq!(fill.is_full(), full);
+            // An empty marker does not make it a second command.
+            assert!(fill.take_size(Size::default()));
+            assert!(fill.take_size(next), "a batch without events takes it");
+            let mut fill = Fill::new(LIMIT);
+            assert!(fill.take_size(Size {
+                events: 1,
+                bytes: 1,
+            }));
+            assert_eq!(fill.take_size(next), !oversized);
+            let taken = if oversized { 1 } else { 1 + events };
+            assert_eq!(fill.size.events, taken, "what is refused is not counted");
+        }
+    }
+
+    /// The queue charge can be the compressed size, or missing: the limit goes
+    /// by the size before compression.
+    #[test]
+    fn the_queue_charge_does_not_count() {
+        let large = Arc::new(vec![event(LIMIT.bytes as usize)]);
+        for (charge, encoded, full) in [
+            (0, None, true),
+            (10, None, true),
+            (10, Some(LIMIT.bytes), true),
+            (u32::MAX, Some(LIMIT.bytes - 1), false),
+        ] {
+            let mut batch = ExportBatch::events(Arc::clone(&large), charge);
+            batch.encoded_bytes = encoded;
+            let mut fill = Fill::new(LIMIT);
+            assert!(fill.take(&batch));
+            assert_eq!(
+                fill.is_full(),
+                full,
+                "charged {charge}, encoded {encoded:?}"
+            );
         }
     }
 
@@ -156,11 +236,12 @@ mod tests {
             bytes: u64::MAX,
             ..LIMIT
         };
-        assert_eq!(LIMIT.full_batch_len(&[]), 0);
-        assert_eq!(LIMIT.full_batch_len(&vec![event(1); 10]), 10);
-        assert_eq!(wide.full_batch_len(&vec![event(1); 101]), 100);
-        let large = vec![event(LIMIT.bytes as usize); 2];
-        assert_eq!(LIMIT.full_batch_len(&large), 1);
+        assert!(LIMIT.cut(&[]).is_empty());
+        assert_eq!(LIMIT.cut(&vec![event(1); 10]), [10]);
+        assert_eq!(wide.cut(&vec![event(1); 100]), [100]);
+        assert_eq!(wide.cut(&vec![event(1); 201]), [100, 100, 1]);
+        let large = event(LIMIT.bytes as usize);
+        assert_eq!(LIMIT.cut(&[event(1), large.clone(), large]), [1, 1, 1]);
     }
 
     /// #4603: the last record of a Raft entry dates its events, so a run is only
@@ -180,11 +261,12 @@ mod tests {
         };
         let entry = |events| [vec![event(1); events], vec![end()]].concat();
         let run = |sizes: &[usize]| sizes.iter().copied().flat_map(entry).collect::<Vec<_>>();
-        assert_eq!(wide.full_batch_len(&run(&[60, 60, 60])), 122);
-        assert_eq!(wide.full_batch_len(&run(&[99, 60])), 100);
-        assert_eq!(wide.full_batch_len(&run(&[500, 60])), 501);
+        assert_eq!(wide.cut(&run(&[60, 60, 60])), [122, 61]);
+        assert_eq!(wide.cut(&run(&[99, 60])), [100, 61]);
+        // An oversized entry is a batch of its own.
+        assert_eq!(wide.cut(&run(&[60, 500, 60])), [61, 501, 61]);
         let open = [run(&[10]), vec![event(1); 300]].concat();
-        assert_eq!(wide.full_batch_len(&open), 100);
+        assert_eq!(wide.cut(&open), [100, 100, 100, 11]);
     }
 
     /// The byte limit is for large payloads: it must not end a batch of
@@ -192,6 +274,6 @@ mod tests {
     #[test]
     fn ordinary_events_reach_the_event_limit() {
         let run = vec![event(700); Limit::EXPORT.events + 1];
-        assert_eq!(Limit::EXPORT.full_batch_len(&run), Limit::EXPORT.events);
+        assert_eq!(Limit::EXPORT.cut(&run), [Limit::EXPORT.events, 1]);
     }
 }

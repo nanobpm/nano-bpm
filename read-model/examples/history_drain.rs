@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
@@ -225,7 +225,7 @@ fn complete_all(engine: &mut Engine) -> Vec<Event> {
 }
 
 /// Projects the queued `events` of `n` completed instances, `batch` at a time.
-fn backlog(store: &ReadStore, n: usize, events: &[Event], batch: usize) {
+fn backlog(store: &Arc<ReadStore>, n: usize, events: &[Event], batch: usize) {
     let batch = if batch == 0 { events.len() } else { batch };
     let encoded: usize = events
         .iter()
@@ -234,10 +234,16 @@ fn backlog(store: &ReadStore, n: usize, events: &[Event], batch: usize) {
     let (cpu, start) = (thread_cpu(), Instant::now());
     let mut longest = Duration::ZERO;
     let mut sum = ExportStages::default();
-    let mut capture = Duration::ZERO;
+    // Archives beside the projection, as in the server (#4495).
+    let captured = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&captured);
+    let worker = store
+        .start_capture_worker(Box::new(move |took| {
+            observed.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        }))
+        .unwrap();
     let mut left = events.len();
     for part in events.chunks(batch) {
-        // As the server's exporter does it, archive capture included.
         let refs: Vec<_> = part.iter().collect();
         store.export_at_deferring_capture(None, &refs).unwrap();
         let stages = store.last_export_stages();
@@ -247,11 +253,11 @@ fn backlog(store: &ReadStore, n: usize, events: &[Event], batch: usize) {
         sum.after += stages.after;
         longest = longest.max(stages.apply + stages.commit + stages.after);
         left -= part.len();
-        let captured = Instant::now();
-        store.pace_terminal_captures(left > 0).unwrap();
-        capture += captured.elapsed();
+        store.set_projection_behind(left > 0);
     }
     let (took, cpu) = (start.elapsed(), thread_cpu().saturating_sub(cpu));
+    let capture = Duration::from_nanos(captured.load(Ordering::Relaxed));
+    drop(worker);
     // Read before the mover can go on with what is left.
     let moved = n.saturating_sub(store.instance_count());
     let secs = took.as_secs_f64();

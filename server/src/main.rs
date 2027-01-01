@@ -5719,6 +5719,7 @@ fn spawn_exporter(
             // #2589: a snapshot-adoption reseed marker drained mid-batch is
             // carried into the NEXT batch, so the events queued ahead of it are
             // projected before the reseed and the ones after it on top of it.
+            // #4974: so is a command that is a batch of its own.
             let mut carried: Option<ExportBatch> = None;
             // #4571: per-stage projection timings, so one failing run names
             // the stage a lagging partition waits in.
@@ -5756,7 +5757,7 @@ fn spawn_exporter(
             loop {
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
-                    Some(marker) => marker,
+                    Some(first) => first,
                     None => match gate.recv(&rx, store.as_ref()) {
                         Some(exporting_gate::GateItem::Batch(first)) => first,
                         Some(exporting_gate::GateItem::Boot(tail)) => {
@@ -5784,16 +5785,16 @@ fn spawn_exporter(
                 // #4974: limited, so that the other writers of the read model
                 // do not wait longer the further behind the projection is.
                 let mut fill = export_limit::Fill::new(export_limit::Limit::EXPORT);
-                fill.add(&first);
+                // The first is always taken.
+                fill.take(&first);
                 let mut batch = vec![first];
                 while !fill.is_full()
                     && let Some(next) = gate.try_recv_batch(&rx, store.as_ref())
                 {
-                    if next.adopted_state.is_some() {
+                    if next.adopted_state.is_some() || !fill.take(&next) {
                         carried = Some(next);
                         break;
                     }
-                    fill.add(&next);
                     batch.push(next);
                 }
                 // #4571: how long each command's events waited to be taken.

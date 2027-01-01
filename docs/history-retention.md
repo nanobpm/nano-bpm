@@ -146,9 +146,11 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
   shrink the read model's file. The move never uses the reserve.
 - The move shares the read model's write lock with the projection. The lock is
   first come, first served, and one projected batch takes about 4000 events or
-  4 MiB at most (a single command's events stay together). After the projection
-  had to wait, the move rests for three times as long, at most 5 s at a time. So
-  the move goes on while the projection is behind, but slowly.
+  4 MiB at most, before journal compression (a single command's events stay
+  together, and a command that reaches the limit alone is a batch of its own).
+  After the projection had to wait, the move rests for three times as long, at
+  most 5 s at a time. So the move goes on while the projection is behind, but
+  slowly.
 - The batch limit applies with the split off as well: there the capture worker
   competes for the write lock. In sustained runs at 300 instances/s with the
   split off, the projection kept up with flat latency both with the limit and

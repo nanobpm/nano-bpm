@@ -453,6 +453,41 @@ async fn the_exporter_limits_its_batches_for_every_sink() {
     );
 }
 
+/// #4974: a command that reaches the limit alone is exported alone, between
+/// the commands queued before and after it.
+#[tokio::test]
+async fn the_exporter_projects_an_oversized_command_alone() {
+    let small = tail().len();
+    let large: Vec<Event> = std::iter::repeat_with(tail)
+        .take(5_000 / small)
+        .flatten()
+        .collect();
+    let large_len = large.len();
+    let (steps, seen) = mpsc::channel();
+    let (sizes, exports) = mpsc::channel();
+    let mut end = 0;
+    let batches = [tail(), tail(), large, tail(), tail()].map(|events| {
+        end += events.len();
+        let mut batch = ExportBatch::events(Arc::new(events), 1);
+        batch.position = Some(end as u64);
+        batch
+    });
+    let sink = SizeSink {
+        steps: StepSink { steps },
+        sizes,
+    };
+    metrics_after_exporting(4975, Arc::new(sink), &seen, batches.into());
+    let before = 2 * small;
+    assert_eq!(
+        exports.try_iter().collect::<Vec<_>>(),
+        [
+            (Some(0), before),
+            (Some(before as u64), large_len),
+            (Some((before + large_len) as u64), before),
+        ]
+    );
+}
+
 /// The value of the metric line `name` (with its labels), if there is one.
 fn metric(metrics: &str, name: &str) -> Option<f64> {
     metrics

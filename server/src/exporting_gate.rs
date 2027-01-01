@@ -184,6 +184,8 @@ pub(crate) struct ExportingGate {
     /// What is left of the last chunk read for the run at the front of
     /// `ready`: a chunk can be larger than one export may be (#4974).
     chunk: VecDeque<Event>,
+    /// The lengths of the batches `chunk` is still handed out in.
+    cuts: VecDeque<usize>,
     /// Whether the current pause may still drop batches in favour of the
     /// journal: cleared by a snapshot adoption marker held in the pause.
     journal_backed: bool,
@@ -255,6 +257,7 @@ impl ExportingGate {
             held: VecDeque::new(),
             reader: None,
             chunk: VecDeque::new(),
+            cuts: VecDeque::new(),
             journal_backed: true,
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
@@ -571,9 +574,11 @@ impl ExportingGate {
             && self.chunk.is_empty()
             && run.from < run.to
         {
-            self.chunk = read_chunk(reader.as_ref(), run.from, run.to).into();
+            let chunk = read_chunk(reader.as_ref(), run.from, run.to);
+            self.cuts = Limit::EXPORT.cut(&chunk);
+            self.chunk = chunk.into();
         }
-        let len = Limit::EXPORT.full_batch_len(&self.chunk);
+        let len = self.cuts.pop_front().unwrap_or(self.chunk.len());
         let events: Vec<Event> = self.chunk.drain(..len).collect();
         run.from = if events.is_empty() {
             // Nothing left to read: release the queue charge only.
@@ -1693,6 +1698,8 @@ mod tests {
                 assert_eq!(*e, marker(next));
                 next += 1;
             }
+            // Cut once, not searched again for every batch.
+            assert_eq!(gate.cuts.len(), 2 - batches.len());
             batches.push((b.events.len() as u64, b.position, b.bytes));
         }
         assert_eq!(
