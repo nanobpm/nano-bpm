@@ -15,14 +15,12 @@
 //! a message could be lost, and nodes other than the two involved read the
 //! register too (another observer's promotion, a replica's self-promotion).
 //!
-//! Accepted limit (ADR 0072): in-memory nodes only. A disk-backed returning
-//! voter keeps a durable adoption record that would make it discard its log
-//! at the next restart although it had become the sole voter, and a
-//! disk-backed observer keeps a durable promotion marker. Moving the vote
-//! safely there needs the durable hand-off reservation protocol
-//! (https://github.com/nanobpm/nano-bpm/issues/4673), so the preflight
-//! refuses, before anything changes, when this node or a selected returning
-//! voter is disk-backed or does not say whether it is.
+//! A disk-backed returning voter takes the vote through the durable hand-off
+//! protocol ([`crate::observer_hand_back_durable`], #4673), and a disk-backed
+//! observer retires its promotion marker once the vote has moved
+//! ([`ServerImpl::follow_moved_vote`]). The preflight refuses, before anything
+//! changes, to move a vote from disk to memory, and a returning voter that
+//! does not say where its log is or cannot take it durably.
 
 use std::sync::Arc;
 
@@ -51,9 +49,13 @@ pub(crate) enum ObserverHandBackError {
     /// to take its vote (HTTP 409); nothing changed. Wait for the returning
     /// voter to catch up and retry.
     NoCaughtUpVoter { partition: u64 },
-    /// This node or a selected returning voter (`node`) keeps its Raft log on
-    /// disk (HTTP 409); nothing changed. Not retryable: see the module docs.
-    DiskBacked { node: u64 },
+    /// This node keeps its Raft log on disk and selected returning voter
+    /// `node` keeps it in memory (HTTP 409); nothing changed.
+    VolatileVoter { node: u64 },
+    /// Selected returning voter `node` keeps its Raft log on disk but runs a
+    /// version that would discard it at its next restart (HTTP 409); nothing
+    /// changed.
+    OlderVersion { node: u64 },
     /// Selected returning voter `node` did not report whether its Raft log is
     /// on disk (HTTP 409); nothing changed.
     StorageUnknown { node: u64 },
@@ -65,10 +67,6 @@ pub(crate) enum ObserverHandBackError {
         reason: String,
     },
 }
-
-/// The documented recovery path a disk-backed refusal points to.
-const REFORM_THE_CLUSTER: &str = "voting stays with the promoted observer, which keeps serving, \
-     until you re-form the cluster (ADR 0072, \"Manual promotion for disaster recovery\")";
 
 impl std::fmt::Display for ObserverHandBackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,19 +88,22 @@ impl std::fmt::Display for ObserverHandBackError {
                  (a non-observer learner that has acknowledged the whole log); nothing changed, \
                  retry once the returning voters have caught up"
             ),
-            Self::DiskBacked { node } => write!(
+            Self::VolatileVoter { node } => write!(
                 f,
-                "hand-back refused: node {node} keeps its Raft log on disk, and handing the vote \
-                 back on disk-backed nodes is not supported: a returning voter would discard its \
-                 log at its next restart. Nothing changed; {REFORM_THE_CLUSTER}"
+                "hand-back refused: this observer keeps its Raft log on disk but returning voter \
+                 {node} keeps it in memory, so its next restart would lose the partition. \
+                 Nothing changed; give node {node} a data directory (NANOBPMN_DATA_DIR) and retry"
+            ),
+            Self::OlderVersion { node } => write!(
+                f,
+                "hand-back refused: returning voter {node} runs an older version that would \
+                 discard its Raft log at its next restart. Nothing changed; upgrade it and retry"
             ),
             Self::StorageUnknown { node } => write!(
                 f,
                 "hand-back refused: cannot determine whether returning voter {node} keeps its \
                  Raft log on disk (it is unreachable, still recovering, or runs an older \
-                 version), and handing the vote back on disk-backed nodes is not supported. \
-                 Nothing changed; retry once every node is up and on this version. If the node \
-                 has a data directory, {REFORM_THE_CLUSTER}"
+                 version). Nothing changed; retry once every node is up and on this version"
             ),
             Self::Failed {
                 partition,
@@ -118,15 +119,12 @@ impl std::fmt::Display for ObserverHandBackError {
 }
 
 /// The pure decision of a hand-back (#4104): `led[p]` is whether this node
-/// leads `p` through a published manual promotion, `disk_backed` whether this
-/// node `me` keeps its Raft log on disk, `has_target[p]` whether `p` has a
-/// caught-up returning voter. All-or-nothing: refused when nothing is led,
-/// when this node is disk-backed (before asking for a caught-up voter, which
-/// waiting for would not help), or when ANY led partition lacks a target.
-/// Otherwise the led partitions, in order. Total.
+/// leads `p` through a published manual promotion, `has_target[p]` whether `p`
+/// has a caught-up returning voter. All-or-nothing: refused when nothing is
+/// led, or when ANY led partition lacks a target. Otherwise the led
+/// partitions, in order. Total.
 pub(crate) fn plan_hand_back(
     led: &[bool],
-    (me, disk_backed): (u64, bool),
     has_target: &[bool],
 ) -> Result<Vec<u64>, ObserverHandBackError> {
     let mut out = Vec::new();
@@ -144,25 +142,29 @@ pub(crate) fn plan_hand_back(
     if out.is_empty() {
         return Err(ObserverHandBackError::NotPromoted);
     }
-    if disk_backed {
-        return Err(ObserverHandBackError::DiskBacked { node: me });
-    }
     match missing {
         Some(partition) => Err(ObserverHandBackError::NoCaughtUpVoter { partition }),
         None => Ok(out),
     }
 }
 
-/// Whether returning voter `node` may take a vote, given its answer to "is
-/// your Raft log on disk?" (`None`: it did not say, so refuse). Pure.
+/// Whether returning voter `node` takes the vote through the durable hand-off
+/// (`Ok(true)`) or directly, given whether this observer's Raft log is on disk
+/// (`from_disk`), the voter's answer to "is your Raft log on disk?" (`None`:
+/// it did not say, so refuse) and whether it `supports` the durable hand-back.
+/// Pure.
 pub(crate) fn admit_returning_voter(
     node: u64,
-    disk_backed: Option<bool>,
-) -> Result<(), ObserverHandBackError> {
-    match disk_backed {
-        Some(false) => Ok(()),
-        Some(true) => Err(ObserverHandBackError::DiskBacked { node }),
+    from_disk: bool,
+    to_disk: Option<bool>,
+    supports: bool,
+) -> Result<bool, ObserverHandBackError> {
+    match to_disk {
         None => Err(ObserverHandBackError::StorageUnknown { node }),
+        Some(true) if supports => Ok(true),
+        Some(true) => Err(ObserverHandBackError::OlderVersion { node }),
+        Some(false) if from_disk => Err(ObserverHandBackError::VolatileVoter { node }),
+        Some(false) => Ok(false),
     }
 }
 
@@ -256,13 +258,16 @@ pub(crate) fn promoted_fence_step(holds_epoch: bool, leads: bool, votes: bool) -
 /// What a hand-back still has to do for one partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferStep {
-    /// Not promoted here, or its vote provably moved already.
+    /// Not promoted here, or handed back already.
     Nothing,
     /// This node still votes: change the voters.
     ChangeVoters,
     /// The final membership, without this node, is in the log but not proven
     /// committed (an earlier attempt timed out): only its commit is missing.
     AwaitCommit,
+    /// The vote provably moved, but this node still holds the promotion (its
+    /// marker could not be retired): only that is missing.
+    RetireOnly,
 }
 
 /// Pure decision for [`TransferStep`]. `published`: the promotion register
@@ -276,8 +281,10 @@ pub(crate) fn transfer_step(
     committed_votes: Option<bool>,
     effective_votes: bool,
 ) -> TransferStep {
-    if !published || committed_votes == Some(false) {
+    if !published {
         TransferStep::Nothing
+    } else if committed_votes == Some(false) {
+        TransferStep::RetireOnly
     } else if effective_votes {
         TransferStep::ChangeVoters
     } else {
@@ -291,7 +298,10 @@ type Transfer = (Arc<crate::raft::RaftPartition>, Vec<u64>, TransferStep);
 
 /// Bound on one partition's membership change, so a returning voter that
 /// went away again cannot wedge the command.
-const HAND_BACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longer in tests: they run many clusters at once on few cores, where a live
+/// voter can take more than 10 s to answer.
+pub(crate) const HAND_BACK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 
 impl ServerImpl {
     /// The epoch this node claims for a FRESH log over `register`: the one
@@ -323,6 +333,14 @@ impl ServerImpl {
         let topology = self.engine.topology();
         let me = u64::from(topology.node_id);
         let is_observer = |n: u64| u32::try_from(n).is_ok_and(|n| topology.is_observer(n));
+        // This node's own promotion marker, if it is the one handing back. The
+        // marker lock comes before the register's, and is taken before the
+        // register is looked at: boot seeds the register under it, so the
+        // register cannot name this node without the marker being held here.
+        let own_marker = is_observer(me)
+            .then(|| self.observer_promotion_root())
+            .flatten()
+            .map(|root| (crate::promoted_lineage::marker_lock(), root));
         let mut map = self
             .promotion_epoch
             .lock()
@@ -366,14 +384,27 @@ impl ServerImpl {
         ) else {
             return;
         };
+        // Durable before the register moves, and repeated by a retry.
         let recorded = if voter == me {
             self.note_assigned_promotion_epoch(p, epoch).is_ok()
+        } else if register.1 == me {
+            // Also when a failed attempt already retired the marker: that one
+            // recorded whom this node follows, and only the barrier is owed.
+            own_marker
+                .as_ref()
+                .is_none_or(|(guard, root)| self.retire_own_promotion(guard, root, p, epoch, voter))
         } else {
             // A disk-backed follower must restart following the new voter.
             self.persist_adopted_lineage(p, epoch, voter)
         };
         if !recorded {
             return;
+        }
+        if register.1 == me {
+            // After the marker, whose lineage boot checks against this epoch.
+            if self.note_assigned_promotion_epoch(p, epoch).is_err() {
+                return;
+            }
         }
         if voter != me {
             // Before the register moves, so the sender guard never lapses: an
@@ -389,9 +420,20 @@ impl ServerImpl {
             register.1
         );
         if voter == me {
-            self.spawn_promoted_observer_fence(vec![(p, epoch)]);
-            self.spawn_compaction_past_hand_back(p, epoch);
+            self.start_handed_back_lineage(p, epoch);
         }
+    }
+
+    /// Whether `node` is a configured observer.
+    pub(crate) fn is_observer_node(&self, node: u64) -> bool {
+        u32::try_from(node).is_ok_and(|n| self.engine.topology().is_observer(n))
+    }
+
+    /// What the new voter of a handed-back `p` runs at `epoch`: the step-down
+    /// fence of its lineage and the compaction past the hand-back.
+    pub(crate) fn start_handed_back_lineage(&self, p: u64, epoch: u64) {
+        self.spawn_promoted_observer_fence(vec![(p, epoch)]);
+        self.spawn_compaction_past_hand_back(p, epoch);
     }
 
     /// Compacts the new voter's member of `p` past the committed hand-back.
@@ -405,7 +447,17 @@ impl ServerImpl {
         let me = u64::from(self.engine.topology().node_id);
         tokio::spawn(async move {
             while server.current_app_epoch(p) == epoch {
+                #[cfg(test)]
+                if server
+                    .rebuild_depth_probe
+                    .hold_hand_back_compaction
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                // A stopped member has nothing to compact; its replacement may.
                 if let Some(part) = server.raft.get(p)
+                    && !part.is_shutdown()
                     && sole_voter_of(part.applied_membership().membership()) == Some(me)
                 {
                     match part
@@ -487,16 +539,55 @@ impl ServerImpl {
         }
     }
 
+    /// Follows the moved vote of `p` until this node no longer holds its
+    /// promotion. The committed final membership may take a moment to apply.
+    /// Fails, naming the partitions already handed back (`done`), if it still
+    /// holds it after [`HAND_BACK_TIMEOUT`].
+    async fn finish_moved_vote(
+        &self,
+        p: u64,
+        done: &[ObserverHandBack],
+    ) -> Result<(), ObserverHandBackError> {
+        let deadline = tokio::time::Instant::now() + HAND_BACK_TIMEOUT;
+        loop {
+            self.follow_moved_vote(p);
+            if self.current_app_epoch(p) == 0 {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ObserverHandBackError::Failed {
+                    partition: p,
+                    handed_back: done.iter().map(|r| r.partition).collect(),
+                    reason: "the vote moved, but this node could not retire its promotion"
+                        .to_string(),
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Whether the promotion identity of every partition of the completed
+    /// promotion `report` moved to a voter by a hand-back.
+    fn handed_back(&self, report: &[crate::ObserverPromotion]) -> bool {
+        report.iter().all(|r| {
+            self.promotion_register(r.partition)
+                .is_some_and(|(epoch, leader)| {
+                    crate::fence::hand_back_epoch(r.epoch) == Some(epoch)
+                        && !self.is_observer_node(leader)
+                })
+        })
+    }
+
     /// Operator hand-back (#4104): run on a manually promoted observer, hands
     /// every partition whose published promotion it still holds back to the
     /// most caught-up returning voter ([`voters_without_observers`]), the only
     /// path that bypasses the automatic-path guard. Preflights every promoted
-    /// partition first (all-or-nothing refusal, including every disk-backed
-    /// node: see the module docs); then changes the voters partition by
+    /// partition first (all-or-nothing refusal: see the module docs); then changes the voters partition by
     /// partition. A transfer an earlier attempt left uncommitted is still owed
     /// ([`transfer_step`]) and is waited for. Serialized with [`Self::promote_observer`]; on success the
     /// completed promotion record is dropped, so a later promotion starts
-    /// afresh.
+    /// afresh. A retry that finds only finished transfers succeeds with an empty
+    /// list; repeating a hand-back that succeeded is refused.
     pub(crate) async fn hand_back_observer_promotion(
         &self,
     ) -> Result<Vec<ObserverHandBack>, ObserverHandBackError> {
@@ -507,6 +598,7 @@ impl ServerImpl {
         let n = topology.num_partitions;
         let me = u64::from(topology.node_id);
         let mut led = Vec::new();
+        let mut retired = false;
         let mut targets: Vec<Option<Transfer>> = Vec::new();
         for p in 0..n {
             let part = self.raft.get(p);
@@ -525,10 +617,16 @@ impl ServerImpl {
             let committed_votes =
                 crate::promoted_lineage_server::voting_role_evidence(&part, me).await;
             let (voters, learners, last_log) = observer_voting_view(&part);
-            let step = transfer_step(published, committed_votes, voters.contains(&me));
+            let mut step = transfer_step(published, committed_votes, voters.contains(&me));
+            if step == TransferStep::RetireOnly {
+                // A vote that moved since the last attempt is not reported again.
+                self.finish_moved_vote(p, &[]).await?;
+                retired = true;
+                step = TransferStep::Nothing;
+            }
             led.push(step != TransferStep::Nothing);
             targets.push(match step {
-                TransferStep::Nothing => None,
+                TransferStep::Nothing | TransferStep::RetireOnly => None,
                 TransferStep::ChangeVoters => {
                     voters_without_observers(&voters, &learners, last_log, &topology.observers)
                         .map(|keep| (part, keep, step))
@@ -536,9 +634,17 @@ impl ServerImpl {
                 TransferStep::AwaitCommit => Some((part, voters, step)),
             });
         }
+        // An earlier attempt moved the last vote but could not retire its
+        // marker. Whether this command or a reconciliation tick retired it
+        // since, the hand-back is complete.
+        if !led.contains(&true)
+            && (retired || done.as_ref().is_some_and(|d| self.handed_back(&d.report)))
+        {
+            *done = None;
+            return Ok(Vec::new());
+        }
         let has_target: Vec<bool> = targets.iter().map(Option::is_some).collect();
-        let disk_backed = self.observer_promotion_root().is_some();
-        let plan = plan_hand_back(&led, (me, disk_backed), &has_target)?;
+        let plan = plan_hand_back(&led, &has_target)?;
         // Ask every selected returning voter before the first vote moves. One
         // whose transfer only awaits its commit was admitted before that
         // membership was proposed.
@@ -548,8 +654,14 @@ impl ServerImpl {
             .filter(|(_, _, step)| *step == TransferStep::ChangeVoters)
             .flat_map(|(_, keep, _)| keep.iter().copied())
             .collect();
+        let from_disk = self.observer_promotion_root().is_some();
+        let mut durable = std::collections::BTreeSet::new();
         for node in returning {
-            admit_returning_voter(node, self.peer_raft_log_on_disk(node).await)?;
+            let to_disk = self.peer_raft_log_on_disk(node).await;
+            let supports = self.supports_durable_hand_back(node).await;
+            if admit_returning_voter(node, from_disk, to_disk, supports)? {
+                durable.insert(node);
+            }
         }
         let mut out: Vec<ObserverHandBack> = Vec::new();
         for p in plan {
@@ -560,15 +672,27 @@ impl ServerImpl {
             else {
                 continue;
             };
-            let changed = tokio::time::timeout(HAND_BACK_TIMEOUT, async {
-                if step == TransferStep::AwaitCommit {
-                    self.vote_moved(&part).await;
-                    return Ok(());
-                }
-                part.change_voters_to(voters.clone()).await
-            })
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {HAND_BACK_TIMEOUT:?}")));
+            let durable_target = voters.first().copied().filter(|v| durable.contains(v));
+            let changed = if step == TransferStep::ChangeVoters
+                && let Some(target) = durable_target
+            {
+                self.hand_back_durably(p, &part, target, HAND_BACK_TIMEOUT)
+                    .await
+                    .map_err(anyhow::Error::msg)
+            } else {
+                tokio::time::timeout(HAND_BACK_TIMEOUT, async {
+                    match step {
+                        TransferStep::AwaitCommit => self.vote_moved(&part).await,
+                        TransferStep::Nothing | TransferStep::RetireOnly => {}
+                        TransferStep::ChangeVoters => {
+                            part.change_voters_to(voters.clone()).await?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {HAND_BACK_TIMEOUT:?}")))
+            };
             if let Err(e) = changed {
                 // A timed-out or errored change may still have committed: only
                 // when the COMMITTED membership provably excludes this node
@@ -588,7 +712,7 @@ impl ServerImpl {
                      node {me} no longer votes; treating the vote as moved"
                 );
             }
-            self.follow_moved_vote(p);
+            self.finish_moved_vote(p, &out).await?;
             tracing::warn!(
                 "observer hand-back: node {me} handed partition {p}'s vote to {voters:?} by \
                  operator command (#4104)"
@@ -638,7 +762,8 @@ pub(crate) async fn observer_hand_back_handler(server: ServerImpl) -> axum::resp
             e @ (E::NotPromoted
             | E::InProgress
             | E::NoCaughtUpVoter { .. }
-            | E::DiskBacked { .. }
+            | E::VolatileVoter { .. }
+            | E::OlderVersion { .. }
             | E::StorageUnknown { .. }),
         ) => (
             axum::http::StatusCode::CONFLICT,
@@ -725,7 +850,7 @@ mod tests {
             }
             assert_eq!(
                 transfer_step(true, Some(false), effective),
-                TransferStep::Nothing
+                TransferStep::RetireOnly
             );
         }
         for committed in [None, Some(true)] {
@@ -739,9 +864,6 @@ mod tests {
             );
         }
     }
-
-    const MEM: (u64, bool) = (3, false);
-    const DISK: (u64, bool) = (3, true);
 
     #[test]
     fn the_promotion_identity_moves_with_the_vote() {
@@ -786,13 +908,9 @@ mod tests {
 
     #[test]
     fn nothing_promoted_is_refused() {
-        for me in [MEM, DISK] {
+        for led in [&[false, false][..], &[]] {
             assert_eq!(
-                plan_hand_back(&[false, false], me, &[true, true]),
-                Err(ObserverHandBackError::NotPromoted)
-            );
-            assert_eq!(
-                plan_hand_back(&[], me, &[]),
+                plan_hand_back(led, &[true, true]),
                 Err(ObserverHandBackError::NotPromoted)
             );
         }
@@ -801,11 +919,11 @@ mod tests {
     #[test]
     fn any_promoted_partition_without_a_voter_refuses_all() {
         assert_eq!(
-            plan_hand_back(&[true, true, true], MEM, &[true, false, true]),
+            plan_hand_back(&[true, true, true], &[true, false, true]),
             Err(ObserverHandBackError::NoCaughtUpVoter { partition: 1 })
         );
         assert_eq!(
-            plan_hand_back(&[true], MEM, &[]),
+            plan_hand_back(&[true], &[]),
             Err(ObserverHandBackError::NoCaughtUpVoter { partition: 0 })
         );
     }
@@ -813,44 +931,39 @@ mod tests {
     #[test]
     fn only_promoted_partitions_are_handed_back() {
         assert_eq!(
-            plan_hand_back(&[true, false, true], MEM, &[true, false, true]),
+            plan_hand_back(&[true, false, true], &[true, false, true]),
             Ok(vec![0, 2])
         );
     }
 
-    /// Whether or not a voter has caught up: waiting for one does not help.
     #[test]
-    fn a_disk_backed_promoted_observer_is_refused() {
-        for has_target in [true, false] {
+    fn a_vote_never_moves_from_disk_to_memory_or_to_an_unknown_log() {
+        use ObserverHandBackError::{OlderVersion, StorageUnknown, VolatileVoter};
+        for supports in [false, true] {
             assert_eq!(
-                plan_hand_back(&[true], DISK, &[has_target]),
-                Err(ObserverHandBackError::DiskBacked { node: 3 })
+                admit_returning_voter(1, false, Some(false), supports),
+                Ok(false)
             );
+            assert_eq!(
+                admit_returning_voter(1, true, Some(false), supports),
+                Err(VolatileVoter { node: 1 })
+            );
+            for from_disk in [false, true] {
+                assert_eq!(
+                    admit_returning_voter(1, from_disk, None, supports),
+                    Err(StorageUnknown { node: 1 })
+                );
+            }
         }
-    }
-
-    #[test]
-    fn only_a_returning_voter_known_to_be_in_memory_is_admitted() {
-        assert_eq!(admit_returning_voter(1, Some(false)), Ok(()));
-        assert_eq!(
-            admit_returning_voter(1, Some(true)),
-            Err(ObserverHandBackError::DiskBacked { node: 1 })
-        );
-        assert_eq!(
-            admit_returning_voter(1, None),
-            Err(ObserverHandBackError::StorageUnknown { node: 1 })
-        );
-    }
-
-    #[test]
-    fn storage_refusals_say_why_and_name_the_recovery_path() {
-        for e in [
-            ObserverHandBackError::DiskBacked { node: 1 },
-            ObserverHandBackError::StorageUnknown { node: 1 },
-        ] {
-            let m = e.to_string();
-            assert!(m.contains("Raft log on disk"), "{m}");
-            assert!(m.contains("re-form the cluster (ADR 0072"), "{m}");
+        for from_disk in [false, true] {
+            assert_eq!(
+                admit_returning_voter(1, from_disk, Some(true), true),
+                Ok(true)
+            );
+            assert_eq!(
+                admit_returning_voter(1, from_disk, Some(true), false),
+                Err(OlderVersion { node: 1 })
+            );
         }
     }
 }
