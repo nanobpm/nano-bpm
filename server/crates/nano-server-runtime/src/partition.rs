@@ -30,7 +30,7 @@ use nanobpmn_engine_core::{Key, partition_of};
 
 use crate::activation::RotationCursor;
 use crate::cluster::Topology;
-use crate::deepthi::DeepthiHandle;
+use crate::deepthi::{DeepthiHandle, WeakDeepthiHandle};
 
 /// Identifies a partition by its id — the value encoded in the high bits of
 /// every [`Key`] it mints (see [`nanobpmn_engine_core::partition_of`]).
@@ -203,6 +203,27 @@ struct ExporterBackpressure {
     steer: AtomicUsize,
 }
 
+/// The engine actors this node owns, reachable without keeping them running
+/// (#5177). See [`WeakDeepthiHandle`].
+#[derive(Clone)]
+pub struct WeakPartitions {
+    /// By global partition id.
+    local: Vec<(u64, WeakDeepthiHandle)>,
+    single: bool,
+}
+
+impl WeakPartitions {
+    /// See [`Partitions::local_for_partition`].
+    pub fn local_for_partition(&self, p: u64) -> Option<&WeakDeepthiHandle> {
+        (self.local.iter().find(|(id, _)| *id == p)).map(|(_, h)| h)
+    }
+
+    /// The only engine, when the cluster has a single partition and it is here.
+    pub fn only(&self) -> Option<&WeakDeepthiHandle> {
+        self.local.first().filter(|_| self.single).map(|(_, h)| h)
+    }
+}
+
 /// A cloneable router over one engine actor per partition.
 ///
 /// Cheap to clone (it shares the underlying [`PartitionRouter`] and the
@@ -284,6 +305,16 @@ impl Partitions {
         match self.router.resolve(PartitionId(p)) {
             Location::Local(h) => Some(h),
             Location::Remote(_) => None,
+        }
+    }
+
+    /// The local engines, for a thread they feed: it must not keep them running.
+    pub fn downgrade(&self) -> WeakPartitions {
+        WeakPartitions {
+            local: (0..self.router.partition_count() as u64)
+                .filter_map(|p| Some((p, self.local_for_partition(p)?.downgrade())))
+                .collect(),
+            single: self.is_single(),
         }
     }
 

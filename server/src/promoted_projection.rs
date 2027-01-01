@@ -229,7 +229,7 @@ impl ServerImpl {
             sink,
             queued,
             ShardRetention::Off,
-            self.engine.clone(),
+            self.engine.downgrade(),
             self.instances_changed.clone(),
             self.inflight.clone(),
             Some(gauge),
@@ -243,7 +243,7 @@ impl ServerImpl {
             boot_pause_revision,
             None,
             // Terminal keys evict through the promoted engine (#3732 review).
-            Some((p, part.sm_engine().clone())),
+            Some((p, part.sm_engine().downgrade())),
             capture_worker,
             #[cfg(feature = "console")]
             self.trace_store.clone(),
@@ -564,8 +564,8 @@ pub(crate) fn apply_inflight(inflight: &AtomicUsize, fence: Option<&PromotedGaug
 pub(crate) fn retire_terminal_keys(
     completed: Vec<u64>,
     retirements: Option<&RetirementBuffer>,
-    engine: &Partitions,
-    promoted: Option<&(u64, DeepthiHandle)>,
+    engine: &WeakPartitions,
+    promoted: Option<&(u64, WeakDeepthiHandle)>,
 ) {
     if completed.is_empty() {
         return;
@@ -590,7 +590,7 @@ pub(crate) fn retire_terminal_keys(
     // Each instance lives on the partition that minted its key, so
     // route the eviction there. Fire-and-forget: the exporter has
     // no reply to wait for.
-    if let Some(only) = engine.all().first().filter(|_| engine.is_single()) {
+    if let Some(only) = engine.only() {
         only.spawn_job(move |journal| {
             journal.evict_instances(&completed);
         });
@@ -604,8 +604,7 @@ pub(crate) fn retire_terminal_keys(
                 .push(key);
         }
         for (idx, keys) in by_partition {
-            // Route by GLOBAL partition id: `all()` is the compacted
-            // slice of owned handles, so it cannot be indexed by id.
+            // Route by GLOBAL partition id.
             // A completed instance is always owned locally (it came
             // from this node's read-store export), so this resolves.
             if let Some(handle) = eviction_handle(engine, promoted, idx as u64) {
@@ -638,8 +637,8 @@ pub(crate) fn acknowledge_projected_entry(
     entry: Option<RaftEntryId>,
     sink: &dyn ProjectionSink,
     partition: u64,
-    engine: &Partitions,
-    promoted: Option<&(u64, DeepthiHandle)>,
+    engine: &WeakPartitions,
+    promoted: Option<&(u64, WeakDeepthiHandle)>,
 ) {
     if let Some(entry) = entry
         && let Some(handle) = eviction_handle(engine, promoted, partition).cloned()
@@ -657,10 +656,10 @@ pub(crate) fn acknowledge_projected_entry(
 /// eviction on the leader, so without the fallback completed instances and
 /// their jobs would accumulate in the promoted engine.
 fn eviction_handle<'a>(
-    engine: &'a Partitions,
-    promoted: Option<&'a (u64, DeepthiHandle)>,
+    engine: &'a WeakPartitions,
+    promoted: Option<&'a (u64, WeakDeepthiHandle)>,
     p: u64,
-) -> Option<&'a DeepthiHandle> {
+) -> Option<&'a WeakDeepthiHandle> {
     engine
         .local_for_partition(p)
         .or_else(|| promoted.filter(|(pp, _)| *pp == p).map(|(_, h)| h))
@@ -977,9 +976,20 @@ mod tests {
         })
     }
 
+    /// Counts one Active row of the static partition 0, in a shard no exporter
+    /// feeds. The exporter thread the server started publishes its gate's held
+    /// signal whenever it first runs, so on a loaded host it could clear the one
+    /// a test has just set.
     fn counted_static_row(server: &crate::ServerImpl) -> u64 {
         let key = nanobpmn_engine_core::compose_key(0, 1);
-        let shard = server.store.shard_for_partition(0).unwrap();
+        let shard = Arc::new(ReadStore::open(None).unwrap());
+        assert!(server.store.replace_shard(0, Arc::clone(&shard)).is_some());
+        let signals = server.store.export_signals(0).unwrap();
+        assert_eq!(
+            Arc::strong_count(&signals),
+            2,
+            "only the model and this test hold the signals, no exporter"
+        );
         shard.export(&[&created(key)]).unwrap();
         server.inflight.fetch_add(1, Ordering::AcqRel);
         key

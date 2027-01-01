@@ -14,9 +14,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** The ceiling: main.rs's line count after the last move, plus a little room for
+/** The ceiling: main.rs's line count after the last move, plus any room left for
  * PRs already in the merge queue with it. Only lower it. */
-export const MAX_LINES = 41060;
+export const MAX_LINES = 40225;
 
 /** How far below the ceiling main.rs may drop before the ceiling must follow. */
 export const SLACK = 250;

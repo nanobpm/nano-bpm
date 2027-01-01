@@ -3380,6 +3380,7 @@ async fn a_routed_search_sees_an_attributed_correlation_of_a_voter_store() {
         Arc::downgrade(&f.server.store),
         Some(Arc::downgrade(voter.view())),
         std::time::Duration::from_millis(5),
+        f.server.maintenance.pause(),
     );
     for _ in 0..2000 {
         let (status, page) = search().await;

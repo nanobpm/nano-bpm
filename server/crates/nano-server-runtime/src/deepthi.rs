@@ -156,6 +156,10 @@ pub const MAX_QUEUED_BOUNDED_JOBS: usize = 1024;
 /// hold (#4819).
 const MAX_QUEUED_LIVENESS_PROBES: usize = 4;
 
+/// How many [`DeepthiHandle::try_diagnostic_within`] jobs one engine mailbox
+/// may hold (#4995).
+const MAX_QUEUED_DIAGNOSTICS: usize = 8;
+
 /// The places in an engine's mailbox for jobs whose caller may give up. A job
 /// owns its permit, so it is released when the job leaves the queue, not when
 /// its caller gives up.
@@ -171,6 +175,10 @@ struct JobAllowances {
     /// [`DeepthiHandle::try_liveness_probe`] (#4819): never used up by other
     /// callers, whose abandoned jobs would make a busy engine look dead.
     liveness: Arc<Semaphore>,
+    /// [`DeepthiHandle::try_diagnostic_within`] (#4995), which waits for one.
+    /// Apart from the others, so debug requests that pile up on a busy engine
+    /// never get a client's read refused.
+    diagnostics: Arc<Semaphore>,
 }
 
 impl JobAllowances {
@@ -181,6 +189,7 @@ impl JobAllowances {
             high: of(MAX_QUEUED_BOUNDED_JOBS),
             low: of(MAX_QUEUED_BOUNDED_JOBS),
             liveness: of(MAX_QUEUED_LIVENESS_PROBES),
+            diagnostics: of(MAX_QUEUED_DIAGNOSTICS),
         }
     }
 }
@@ -215,9 +224,13 @@ pub enum Priority {
     High,
     /// Instance creation. Yields to any pending completion work.
     Low,
+    /// Debug dumps (#4995). They yield to all other work, and count towards
+    /// neither its depth nor its latency, so they cannot get it refused. On an
+    /// engine that never runs out of work, a dump gives up at its bound.
+    Diagnostic,
 }
 
-/// The engine actor's priority mailbox: a two-tier intake drained High-before-Low
+/// The engine actor's priority mailbox: an intake drained in [`Priority`] order
 /// by the single engine thread. The mutex is held only for the O(1) push/pop of a
 /// boxed closure (never across the engine work itself), so — unlike the old
 /// `RwLock<Journal>` — it never parks a tokio worker on a contended lock.
@@ -238,7 +251,8 @@ struct MailboxInner {
     /// can publish each lane's observed queue wait (#4020).
     hi: VecDeque<(Instant, Job)>,
     lo: VecDeque<(Instant, Job)>,
-    /// Live [`DeepthiHandle`] count. When it hits zero with both queues drained,
+    diagnostics: VecDeque<Job>,
+    /// Live [`DeepthiHandle`] count. When it hits zero with all queues drained,
     /// the consumer loop exits (mirrors an mpsc channel disconnect).
     producers: usize,
     /// Set (under this mutex) by [`Mailbox::fail_pending`] when the engine
@@ -256,6 +270,7 @@ impl Mailbox {
             inner: Mutex::new(MailboxInner {
                 hi: VecDeque::new(),
                 lo: VecDeque::new(),
+                diagnostics: VecDeque::new(),
                 producers: 1,
                 closed: false,
             }),
@@ -284,20 +299,22 @@ impl Mailbox {
         admission: Option<crate::command_admission::CommandAdmission>,
     ) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(policy) = admission {
-            let (depth, last_wait) = match priority {
-                Priority::High => (g.hi.len(), &self.stats.hi_last_wait_ms),
-                Priority::Low => (g.lo.len(), &self.stats.lo_last_wait_ms),
-            };
-            if !crate::command_admission::admit_on_enqueue(
+        let client_lane = match priority {
+            Priority::High => Some((g.hi.len(), &self.stats.hi_last_wait_ms)),
+            Priority::Low => Some((g.lo.len(), &self.stats.lo_last_wait_ms)),
+            // Never a client command; its places bound it.
+            Priority::Diagnostic => None,
+        };
+        if let (Some(policy), Some((depth, last_wait))) = (admission, client_lane)
+            && !crate::command_admission::admit_on_enqueue(
                 depth,
                 last_wait.load(Ordering::Relaxed),
                 policy,
-            ) {
-                drop(g);
-                drop(job);
-                return false;
-            }
+            )
+        {
+            drop(g);
+            drop(job);
+            return false;
         }
         if g.closed {
             drop(g);
@@ -313,17 +330,18 @@ impl Mailbox {
                 g.lo.push_back((Instant::now(), job));
                 self.stats.lo_depth.store(g.lo.len(), Ordering::Relaxed);
             }
+            Priority::Diagnostic => g.diagnostics.push_back(job),
         }
         drop(g);
         self.signal.notify_one();
         true
     }
 
-    /// Blocks until a job is available, returning High-priority work first.
+    /// Blocks until a job is available, returning it in [`Priority`] order.
     /// Returns the job together with the [`Priority`] queue it came from (so the
     /// latency instrumentation can attribute the sample to its command class —
     /// creates vs completions). Returns `None` once every producer handle is gone
-    /// and both queues are empty (clean shutdown).
+    /// and all queues are empty (clean shutdown).
     fn pop(&self) -> Option<(Job, Priority)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -340,6 +358,9 @@ impl Mailbox {
                     .lo_last_wait_ms
                     .store(queued.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return Some((job, Priority::Low));
+            }
+            if let Some(job) = g.diagnostics.pop_front() {
+                return Some((job, Priority::Diagnostic));
             }
             if g.producers == 0 {
                 return None;
@@ -364,11 +385,13 @@ impl Mailbox {
         // held would self-deadlock the death handler (#1473 review).
         let hi = std::mem::take(&mut g.hi);
         let lo = std::mem::take(&mut g.lo);
+        let diagnostics = std::mem::take(&mut g.diagnostics);
         self.stats.hi_depth.store(0, Ordering::Relaxed);
         self.stats.lo_depth.store(0, Ordering::Relaxed);
         drop(g);
         drop(hi);
         drop(lo);
+        drop(diagnostics);
     }
 }
 
@@ -466,11 +489,34 @@ impl Drop for DeepthiHandle {
     }
 }
 
+/// Reaches an engine actor without keeping it running (#5177).
+///
+/// The engine's journal owns the sending side of its exporter's queue, so an
+/// exporter with a [`DeepthiHandle`] waits for an engine that waits for the
+/// exporter: neither thread ever ends. Whatever an engine feeds must hold this
+/// instead. It can only submit jobs nobody waits for: once the last handle is
+/// gone the engine ends, and later jobs are dropped with it.
+#[derive(Clone)]
+pub struct WeakDeepthiHandle {
+    mb: Arc<Mailbox>,
+}
+
+impl WeakDeepthiHandle {
+    /// [`DeepthiHandle::spawn_job`], or nothing when the engine has ended.
+    pub fn spawn_job<F>(&self, f: F)
+    where
+        F: FnOnce(&mut Journal) + Send + 'static,
+    {
+        self.mb.push(Priority::High, Box::new(f));
+    }
+}
+
 /// Fires when the engine thread's command loop unwinds — whether by clean
 /// shutdown or (the case we hunt) a **panic inside a command**. Closes and
 /// drains the mailbox, then clears the [`ActorStats::alive`] flag and logs
 /// loudly so a silently-dead single writer can never again masquerade as a
-/// mysterious completion-freeze. The panic's payload/location is captured
+/// mysterious completion-freeze. A clean shutdown is logged at debug level only.
+/// The panic's payload/location is captured
 /// separately by the process-wide panic hook installed in `main`.
 ///
 /// It also DRAINS every still-queued request ([`Mailbox::fail_pending`]): a
@@ -498,13 +544,24 @@ impl Drop for AliveGuard {
         self.mb.fail_pending();
         self.stats.alive.store(false, Ordering::Relaxed);
         let panicking = thread::panicking();
+        let jobs = self.stats.jobs.load(Ordering::Relaxed);
+        if !panicking {
+            // The loop returns only once no handle is left: nobody can reach
+            // this engine, so nothing is down (#5177).
+            tracing::debug!(
+                partition = self.stats.partition,
+                jobs,
+                "engine actor thread ended: its last handle was dropped"
+            );
+            return;
+        }
         tracing::error!(
             partition = self.stats.partition,
-            jobs = self.stats.jobs.load(Ordering::Relaxed),
+            jobs,
             panicking,
             "engine actor thread exited: the single writer for this partition is \
              DOWN — every subsequent create/complete on it will hang forever \
-             (completion-freeze). See the panic hook for the cause if panicking=true."
+             (completion-freeze). See the panic hook for the cause."
         );
     }
 }
@@ -568,6 +625,13 @@ impl DeepthiHandle {
         Self { mb, ended }
     }
 
+    /// A handle that does not keep the engine running.
+    pub fn downgrade(&self) -> WeakDeepthiHandle {
+        WeakDeepthiHandle {
+            mb: Arc::clone(&self.mb),
+        }
+    }
+
     /// Keeps every instance end this engine records from now on until the hold
     /// is dropped (#4716). Takes no engine turn.
     pub fn hold_instance_ends(&self) -> EndsHold {
@@ -620,8 +684,10 @@ impl DeepthiHandle {
             // drive the create-processing concurrency limiter, completion-side
             // (`High`) drives the worker governor. The admission-backlog cap is
             // driven separately by the monitor-stepped backlog governor off e2e
-            // job sojourn, not from here.
-            if let Some(c) = controller.as_mut() {
+            // job sojourn, not from here. A diagnostic is of neither class.
+            if let Some(c) = controller.as_mut()
+                && prio != Priority::Diagnostic
+            {
                 let is_create = prio == Priority::Low;
                 c.record(job_time, is_create);
             }
@@ -800,6 +866,24 @@ impl DeepthiHandle {
         R: Send + 'static,
     {
         tokio::time::timeout(bound, self.try_with_within(bound, &Arc::new(()), f))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A read-only `f` for a debug route (#4995): `None` when the actor is dead
+    /// or has not finished `f` within `bound`, the wait for a place included.
+    /// It has a few places in a lane of its own, behind all other work
+    /// ([`Priority::Diagnostic`]), so debug requests cannot keep other jobs out.
+    /// Only for an `f` without effects: one that started runs to its end, one
+    /// still queued at the bound is withdrawn.
+    pub async fn try_diagnostic_within<R, F>(&self, bound: std::time::Duration, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let places = &self.mb.allowances.diagnostics;
+        tokio::time::timeout(bound, self.try_with_place(places, Priority::Diagnostic, f))
             .await
             .ok()
             .flatten()
@@ -1155,6 +1239,28 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// #5177: a weak handle reaches a running engine, and does not keep it
+    /// running.
+    #[test]
+    fn a_weak_handle_does_not_keep_the_engine_running() {
+        let handle = DeepthiHandle::spawn(Journal::in_memory(), 0, None);
+        let weak = handle.downgrade();
+        let (ran, seen) = std::sync::mpsc::channel();
+        let again = ran.clone();
+        weak.spawn_job(move |_| ran.send(()).unwrap());
+        seen.recv_timeout(Duration::from_secs(30)).unwrap();
+        let stats = Arc::clone(handle.stats());
+        drop(handle);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while stats.alive.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "the engine thread still runs");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Dropped, not queued for ever: its sender goes with it.
+        weak.spawn_job(move |_| again.send(()).unwrap());
+        assert!(seen.recv().is_err());
+    }
     use crate::journal::Journal;
 
     /// #4020: drives client commands into a saturated actor (each command
@@ -1510,6 +1616,97 @@ mod tests {
             h.try_probe_within(Duration::from_secs(5), |_j| 7).await,
             Some(7)
         );
+    }
+
+    /// #4995 review: debug requests given up on a stalled actor take none of the
+    /// places of the client reads, and only a few in the queue. None of them
+    /// runs late, and their places come back.
+    #[tokio::test]
+    async fn abandoned_diagnostics_do_not_keep_a_bounded_read_out() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        in_rx.recv().expect("the actor is stalled in a job");
+        let ran = Arc::new(AtomicBool::new(false));
+        for _ in 0..MAX_QUEUED_BOUNDED_JOBS + 10 {
+            let ran = Arc::clone(&ran);
+            let given_up = h.try_diagnostic_within(Duration::ZERO, move |_j| {
+                ran.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(given_up.await, None);
+        }
+        let queued = h.mb.inner.lock().expect("mailbox").diagnostics.len();
+        assert_eq!(stats.hi_depth.load(Ordering::Relaxed), 0);
+        let lease = Arc::new(());
+        let mut read = std::pin::pin!(h.try_with_within(Duration::from_secs(30), &lease, |_j| 7));
+        let refused = futures_util::FutureExt::now_or_never(read.as_mut());
+        gate_tx.send(()).expect("release gate");
+        assert_eq!(refused, None, "the read is queued, not refused");
+        assert_eq!(read.await, Some(7));
+        assert_eq!(queued, MAX_QUEUED_DIAGNOSTICS);
+        assert!(!ran.load(Ordering::SeqCst), "a withdrawn one must not run");
+        assert_eq!(
+            h.try_diagnostic_within(Duration::from_secs(30), |_j| 7)
+                .await,
+            Some(7),
+            "a drained queue admits again"
+        );
+    }
+
+    /// #4995 review: queued debug requests are not client work. They use up
+    /// nothing of its depth cap, and run after it in both lanes, though they
+    /// were queued first.
+    #[tokio::test]
+    async fn queued_diagnostics_neither_refuse_nor_delay_a_client_command() {
+        use nano_server_storage::caller_scope;
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        in_rx.recv().expect("the actor is stalled in a job");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let note = |what: &'static str| {
+            let order = Arc::clone(&order);
+            move |_: &mut Journal| order.lock().expect("order").push(what)
+        };
+        let bound = Duration::from_secs(30);
+        let mut dumps: Vec<_> = (0..MAX_QUEUED_DIAGNOSTICS)
+            .map(|_| Box::pin(h.try_diagnostic_within(bound, note("dump"))))
+            .collect();
+        for dump in &mut dumps {
+            assert_eq!(futures_util::FutureExt::now_or_never(dump.as_mut()), None);
+        }
+        let policy = crate::command_admission::CommandAdmission {
+            max_wait_ms: 0,
+            max_depth: 1,
+        };
+        let create = h.try_with_admitted_by(Priority::Low, policy, None, note("create"));
+        // The cap applies to what a client sent.
+        let mut create = std::pin::pin!(caller_scope::ingress(None, create));
+        let cancel = h.try_with_admitted_by(Priority::High, policy, None, note("cancel"));
+        let mut cancel = std::pin::pin!(caller_scope::ingress(None, cancel));
+        let refused = [
+            futures_util::FutureExt::now_or_never(create.as_mut()),
+            futures_util::FutureExt::now_or_never(cancel.as_mut()),
+        ];
+        gate_tx.send(()).expect("release gate");
+        assert_eq!(refused, [None, None], "both are queued, not refused");
+        assert_eq!(create.await, Admitted::Ran(()));
+        assert_eq!(cancel.await, Admitted::Ran(()));
+        for dump in dumps {
+            assert_eq!(dump.await, Some(()));
+        }
+        let order = order.lock().expect("order");
+        assert_eq!(order[..2], ["cancel", "create"]);
+        assert_eq!(order.len(), 2 + MAX_QUEUED_DIAGNOSTICS);
     }
 
     /// #3723 review: aborting the caller while its job is queued behind a

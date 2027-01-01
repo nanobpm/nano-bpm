@@ -2,18 +2,69 @@
 //! built: the archived-correlation orphan GC (#2291), the cold-job archiver
 //! (#3979) and the correlation attribution (#4692).
 
+use std::sync::{Arc, Condvar, Mutex};
+
 use crate::readstore::{CorrelationAttribution, ReadModel};
 
+/// Held by the server. When its last clone is dropped, every [`Pause`] ends at
+/// once: a thread that slept out its interval would outlive the server by
+/// minutes (#5177).
+#[derive(Clone, Default)]
+pub(crate) struct Running(Arc<Ends>);
+
+#[derive(Default)]
+struct Ends(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.1.notify_all();
+    }
+}
+
+impl Running {
+    /// How a thread of this server waits between its passes.
+    pub(crate) fn pause(&self) -> Pause {
+        Pause(Arc::clone(&self.0.0))
+    }
+
+    /// Dead once the server and every thread that got a [`Pause`] ended.
+    #[cfg(test)]
+    pub(crate) fn threads(&self) -> std::sync::Weak<impl Sized + use<>> {
+        Arc::downgrade(&self.0.0)
+    }
+}
+
+/// See [`Running::pause`].
+pub(crate) struct Pause(Arc<(Mutex<bool>, Condvar)>);
+
+impl Pause {
+    /// Waits for `interval`. `false`, at once, when the server is gone.
+    pub(crate) fn wait(&self, interval: std::time::Duration) -> bool {
+        let ended = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (ended, _) = (self.0.1)
+            .wait_timeout_while(ended, interval, |ended| !*ended)
+            .unwrap_or_else(|e| e.into_inner());
+        !*ended
+    }
+}
+
 /// Starts every maintenance thread. Each holds only a weak reference to the
-/// read model and exits once it is dropped. `voter` is the view over the
+/// read model and exits once the server is dropped. `voter` is the view over the
 /// stores this node keeps as a voter (#4603), when it has one.
-pub(crate) fn spawn(store: std::sync::Weak<ReadModel>, voter: Option<std::sync::Weak<ReadModel>>) {
-    spawn_cold_job_archiver(store.clone());
+pub(crate) fn spawn(
+    store: &Arc<ReadModel>,
+    voter: Option<std::sync::Weak<ReadModel>>,
+    running: &Running,
+) {
+    spawn_cold_job_archiver(Arc::downgrade(store), running.pause());
     match correlation_attribution_interval() {
-        Some(interval) => spawn_correlation_attribution(store.clone(), voter, interval),
+        Some(interval) => {
+            spawn_correlation_attribution(Arc::downgrade(store), voter, interval, running.pause())
+        }
         None => tracing::info!("correlation attribution: disabled"),
     }
-    spawn_correlation_orphan_gc(store);
+    spawn_correlation_orphan_gc(Arc::downgrade(store), running.pause());
 }
 
 /// Cold-job batches moved per shard per archiver pass (#3979): a pass moves
@@ -58,7 +109,7 @@ fn interval_from(raw: Option<&str>, default_secs: u64) -> Option<std::time::Dura
 /// completed / canceled jobs that ended more than the retention window ago
 /// out of the hot jobs table ([`ReadModel::archive_cold_jobs`]), in bounded
 /// batches.
-fn spawn_cold_job_archiver(store: std::sync::Weak<ReadModel>) {
+fn spawn_cold_job_archiver(store: std::sync::Weak<ReadModel>, pause: Pause) {
     let Some(interval) = cold_job_interval() else {
         tracing::info!("cold-job archiver: disabled");
         return;
@@ -68,8 +119,7 @@ fn spawn_cold_job_archiver(store: std::sync::Weak<ReadModel>) {
         .name("nanobpmn-cold-jobs".into())
         .spawn(move || {
             let mut drain = BacklogDrain::default();
-            loop {
-                std::thread::sleep(interval);
+            while pause.wait(interval) {
                 let Some(store) = store.upgrade() else { break };
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -178,13 +228,13 @@ pub(crate) fn spawn_correlation_attribution(
     store: std::sync::Weak<ReadModel>,
     voter: Option<std::sync::Weak<ReadModel>>,
     interval: std::time::Duration,
+    pause: Pause,
 ) {
     let spawned = std::thread::Builder::new()
         .name("nanobpmn-corr-attr".into())
         .spawn(move || {
             let mut attribution = CorrelationAttribution::default();
-            loop {
-                std::thread::sleep(interval);
+            while pause.wait(interval) {
                 let Some(store) = store.upgrade() else { break };
                 let voter = voter.as_ref().and_then(std::sync::Weak::upgrade);
                 let models: Vec<&ReadModel> = voter.iter().chain([&store]).map(|m| &**m).collect();
@@ -226,8 +276,8 @@ fn correlation_gc_interval() -> Option<std::time::Duration> {
 /// up to [`CORRELATION_GC_MAX_PAGES`] pages of at most [`CORRELATION_GC_BATCH`]
 /// archived instances per shard are checked against its owning shard and provably orphaned rows are deleted
 /// ([`ReadModel::gc_orphaned_archived_correlations`]). The thread holds only a
-/// weak reference and exits once the read model is dropped.
-fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
+/// weak reference and exits once the server is dropped.
+fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>, pause: Pause) {
     let Some(interval) = correlation_gc_interval() else {
         tracing::info!("archived-correlation orphan GC: disabled");
         return;
@@ -242,8 +292,7 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
         .name("nanobpmn-corr-gc".into())
         .spawn(move || {
             let mut cursors = Vec::new();
-            loop {
-                std::thread::sleep(interval);
+            while pause.wait(interval) {
                 let Some(store) = store.upgrade() else { break };
                 let deleted = store.gc_orphaned_archived_correlations(
                     &mut cursors,
@@ -265,7 +314,24 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BacklogDrain, BacklogEvent, interval_from};
+    use super::{BacklogDrain, BacklogEvent, Running, interval_from};
+
+    /// #5177: a pause lasts its interval while a clone of the server is left,
+    /// and ends at once with the last one, also when it starts after that.
+    #[test]
+    fn a_pause_ends_with_the_last_server() {
+        let server = Running::default();
+        let clone = server.clone();
+        let pause = server.pause();
+        drop(server);
+        assert!(pause.wait(std::time::Duration::from_millis(1)));
+        let hour = std::time::Duration::from_secs(3600);
+        let started = std::time::Instant::now();
+        let waiting = std::thread::spawn(move || (pause.wait(hour), pause.wait(hour)));
+        drop(clone);
+        assert_eq!(waiting.join().unwrap(), (false, false));
+        assert!(started.elapsed() < hour);
+    }
 
     /// #4322: one line when a backlog move starts and one, with the row
     /// count, when it ends; ordinary passes log nothing.
@@ -344,10 +410,12 @@ mod tests {
                 Ok(())
             })
             .expect("a consumption");
+        let server = Running::default();
         super::spawn_correlation_attribution(
             Arc::downgrade(&base),
             Some(Arc::downgrade(&view)),
             std::time::Duration::from_millis(5),
+            server.pause(),
         );
         let filled = |store: &ReadStore| {
             let rows = store.correlated_message_subscriptions();
