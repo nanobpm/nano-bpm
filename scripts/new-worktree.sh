@@ -170,4 +170,4 @@ wait "$seed_pid"
 
 echo
 echo "Worktree ready: $wt (branch $branch)"
-echo "  make -C $wt server-test-build"
+printf '  make -C %q server-test-build\n' "$wt"

@@ -22,17 +22,18 @@ SHELL := /usr/bin/env bash
 # — unlike $(abspath)/$(dir)/$(lastword $(MAKEFILE_LIST)), which word-split a
 # checkout path containing a space (make lists are whitespace-separated). The
 # supported invocation is `make -C <dir>` / `cd <dir> && make`, which chdir
-# into the checkout so $(CURDIR) IS the project root. (`make -f <spaced
-# path>/Makefile` from a space-free cwd is NOT a supported workflow: GNU make
-# cannot express a spaced path in a prerequisite, so the codegen file targets
-# already cannot work from a spaced checkout — see the note below.)
+# into the checkout so $(CURDIR) IS the project root. (`make -f
+# <path>/Makefile` from another directory is NOT a supported workflow.)
 PROJECT_ROOT := $(CURDIR)
-GENERATED_DIR := $(PROJECT_ROOT)/generated
-CONSOLE_GENERATED_DIR := $(PROJECT_ROOT)/generated-console
-STUB_IMPLS := $(PROJECT_ROOT)/server/src/stub_impls.rs
+# Files that rules name as targets or prerequisites are RELATIVE to the checkout:
+# GNU make splits those lists at whitespace, so an absolute path breaks in a
+# checkout whose path contains a space (#1716). Use them before any `cd`.
+GENERATED_DIR := generated
+CONSOLE_GENERATED_DIR := generated-console
+STUB_IMPLS := server/src/stub_impls.rs
 # Spec-generated response-contract bundle (issue #1011); git-ignored like the
 # stub, regenerated from spec/ by scripts/gen-response-contract.py.
-RESPONSE_CONTRACT := $(PROJECT_ROOT)/server/src/response_contract_schema.json
+RESPONSE_CONTRACT := server/src/response_contract_schema.json
 ENGINE_DIR := $(PROJECT_ROOT)/engine-core
 CONSOLE_DIR := $(PROJECT_ROOT)/console
 WASM_DIR := $(PROJECT_ROOT)/engine-wasm
@@ -49,15 +50,15 @@ UV := uv
 # treats it as up to date forever and a spec change silently leaves the crate
 # stale (e.g. new endpoints added to spec-console/console-api.yaml fail the
 # release build with "cannot find type ...PathParams").
-REST_SPEC_SRCS := $(wildcard $(PROJECT_ROOT)/spec/*.yaml) \
-	$(wildcard $(PROJECT_ROOT)/spec-patches/*.yaml) \
-	$(PROJECT_ROOT)/openapi-generator-config.yaml \
-	$(PROJECT_ROOT)/scripts/generate.sh \
-	$(PROJECT_ROOT)/scripts/lib-openapi-generator.sh
-CONSOLE_SPEC_SRCS := $(PROJECT_ROOT)/spec-console/console-api.yaml \
-	$(PROJECT_ROOT)/openapi-generator-config-console.yaml \
-	$(PROJECT_ROOT)/scripts/generate-console.sh \
-	$(PROJECT_ROOT)/scripts/lib-openapi-generator.sh
+REST_SPEC_SRCS := $(wildcard spec/*.yaml) \
+	$(wildcard spec-patches/*.yaml) \
+	openapi-generator-config.yaml \
+	scripts/generate.sh \
+	scripts/lib-openapi-generator.sh
+CONSOLE_SPEC_SRCS := spec-console/console-api.yaml \
+	openapi-generator-config-console.yaml \
+	scripts/generate-console.sh \
+	scripts/lib-openapi-generator.sh
 
 # Canonical formatter: pinned nightly rustfmt. The repo's rustfmt.toml uses
 # unstable options (group_imports), which stable `cargo fmt` silently ignores —
@@ -104,14 +105,11 @@ FMT_CRATES := $(call encode,$(ENGINE_DIR)) $(call encode,$(PROJECT_ROOT)/server)
 #    engine-core/target. An explicit CARGO_TARGET_DIR that is relative or has a
 #    space fails fast with a clear message instead of an autoconf error that
 #    looks like a toolchain bug.
-# 2. GNU make cannot express a prerequisite whose path contains a space
-#    (whitespace is the prerequisite separator and backslash-escaping is not
-#    honored on target/prerequisite lines), so the file-target rules for the
-#    codegen artifacts ($(GENERATED_DIR)/Cargo.toml et al.) cannot work from
-#    a spaced checkout. The phony targets agents run — `make fmt`,
-#    `make fmt-check`, `make console-wasm`, `make generate` — carry no such
-#    prerequisites and work; anything needing the codegen file targets must
-#    build from a space-free checkout (scripts/new-worktree.sh) instead.
+# 2. GNU make cannot express a target or prerequisite whose path contains a
+#    space (whitespace is the separator and backslash-escaping is not honored
+#    there), so the rules name the codegen artifacts and their inputs relative
+#    to the checkout (see GENERATED_DIR above). scripts/server-test-build.test.mjs
+#    resolves every target that needs them from a spaced checkout.
 #
 # Guarded by scripts/spaced-path-guard.sh.
 ifneq ($(findstring $(SPACE),$(PROJECT_ROOT)),)
@@ -465,8 +463,8 @@ run: $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Run the stub server (PORT overrides t
 # Compile the server test suite one gateway rustc at a time (#5236). The suite
 # needs the gateway crate twice: the plain binary the e2e tests spawn, and its
 # unit-test binary. Those take about 6 and 9 GB of rustc memory, and a single
-# `cargo nextest run` compiles both at once. So: the integration tests (which pull in the plain
-# binary), then the library crates' tests, then the rest (the gateway's unit
+# `cargo nextest run` compiles both at once. So: the integration tests (which
+# pull in the plain binary), then the library crates' tests, then the rest (the gateway's unit
 # tests). Each step reuses what the one before it built; that is guarded by
 # scripts/server-test-build.test.mjs.
 .PHONY: server-test-build
