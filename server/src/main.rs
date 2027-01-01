@@ -92,6 +92,7 @@ mod documents;
 mod engine_forbidden;
 mod granted_job;
 use granted_job::{GrantedJob, HeldJobs};
+mod awaiting_projection;
 mod handed_over_log;
 mod handoff_requester;
 mod handoff_reservation;
@@ -29372,6 +29373,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     let mut body = metrics::gather();
     body.push_str(&metrics::active_backlog_text(server.active_backlog()));
     body.push_str(&server.voter_read_metrics());
+    body.push_str(&server.awaiting_projection_metrics().await);
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
     // (reclaimable), not live data — the key signal for diagnosing RSS balloons.

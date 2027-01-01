@@ -140,6 +140,8 @@ Every replica now keeps the shell until the instance is projected:
 - Adopting a snapshot, or rebuilding the engine, evicts ended shells only on a member that
   projects the partition.
 
+The gauge `nanobpm_instances_awaiting_projection{partition}` counts them on each replica.
+
 While the projecting member is down, the survivors hold one control-only shell (no variables) per
 instance that ends, and reap them once it is back and has projected them. During a rolling
 upgrade, a mark from an older member carries no index; its per-key digest still reaps.

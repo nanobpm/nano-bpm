@@ -65,6 +65,12 @@ impl ProjectionLedger {
         }
     }
 
+    /// How many ended instances await projection. An instance that left the
+    /// engine by another route counts until the next [`prune`](Self::prune).
+    pub fn pending(&self) -> usize {
+        self.ended_at.len()
+    }
+
     /// Whether enough entries accumulated for a [`prune`](Self::prune); keeps
     /// its cost amortized over the entries recorded.
     pub fn prune_due(&self) -> bool {
@@ -126,8 +132,10 @@ mod tests {
         assert_eq!(l.projected_through(9), Some(6));
         l.projected(&[30]);
         assert_eq!(l.projected_through(9), Some(6), "entry 7 is half projected");
+        assert_eq!(l.pending(), 1);
         l.projected(&[31]);
         assert_eq!(l.projected_through(9), Some(9));
+        assert_eq!(l.pending(), 0);
     }
 
     #[test]

@@ -5252,6 +5252,14 @@ impl Journal {
             .map(|instances| instances.min(elements))
     }
 
+    /// How many ended instances this member keeps until they are projected
+    /// (#4734); `None` before it tracked any.
+    pub fn awaiting_projection(&self) -> Option<usize> {
+        self.projection_ledger
+            .as_ref()
+            .map(ProjectionLedger::pending)
+    }
+
     /// Replica-side reaping for the projecting member's retirement mark (#4517):
     /// drops the ended instances whose ending Raft entry `projected` covers, then
     /// sweeps below `low_water` ([`retire_below`](Self::retire_below)) without

@@ -133,6 +133,11 @@ async fn the_third_replica_reaps_projected_instances_after_a_handoff() {
     );
     for replica in [&node1, &node2] {
         assert!(holds(replica, unprojected).await, "not projected yet");
+        let metrics = metrics_body(replica).await;
+        assert!(
+            metrics.contains("nanobpm_instances_awaiting_projection{partition=\"0\"} 1\n"),
+            "the gauge counts the one instance kept: {metrics}"
+        );
     }
     assert!(
         Arc::ptr_eq(&member, &node2.raft_registry().get(0).expect("hosted")),
