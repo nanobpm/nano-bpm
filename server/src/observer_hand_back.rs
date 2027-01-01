@@ -191,6 +191,45 @@ pub(crate) fn moved_vote_register(
     Some((crate::fence::hand_back_epoch(epoch)?, voter))
 }
 
+/// The epoch `reserved` that returning voter `voter` durably reserved to take
+/// over the lineage this observer promoted at epoch `promoted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandBackReservation {
+    pub(crate) promoted: u64,
+    pub(crate) voter: u64,
+    pub(crate) reserved: u64,
+}
+
+/// Whether the hand-back of the lineage this observer promoted at epoch
+/// `promoted` is complete, given its register `(epoch, leader)`.
+///
+/// `moved` is the promotion epoch this observer gave up because the committed
+/// membership showed the vote at a voter. That proves the hand-back whatever
+/// epoch and voter the lineage has reached since. Without it (an announcement
+/// overtook that membership) the register must name the inherited log.
+///
+/// A higher epoch alone proves nothing: a fresh self-promoted log skips only
+/// [`crate::fence::hand_back_epoch`], so it can get the epoch a voter's second
+/// reservation gets too. An inherited log has the hand-back epoch, or exactly
+/// the epoch the voter confirmed to this observer (`reservation`): a fresh log
+/// of that voter always starts past every epoch it reserved. Total.
+pub(crate) fn hand_back_completed(
+    promoted: u64,
+    register: (u64, u64),
+    leader_is_observer: bool,
+    moved: Option<u64>,
+    reservation: Option<HandBackReservation>,
+) -> bool {
+    let (epoch, leader) = register;
+    if leader_is_observer {
+        return false;
+    }
+    moved == Some(promoted)
+        || crate::fence::hand_back_epoch(promoted) == Some(epoch)
+        || reservation
+            .is_some_and(|r| r.promoted == promoted && r.voter == leader && r.reserved == epoch)
+}
+
 /// The sole voter node `me` may act on, from the only voter (if exactly one)
 /// of its latest LOGGED membership (`effective_sole`) and of its COMMITTED
 /// one (`committed_sole`).
@@ -405,6 +444,15 @@ impl ServerImpl {
             // (none in memory) fences nothing this lifetime.
             self.pin_followed_lineage(p, (epoch, voter));
         }
+        if register.1 == me {
+            // With the register's lock held: whoever sees the register moved
+            // also sees the proof ([`Self::handed_back`]).
+            self.lineage
+                .moved_votes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, register.0);
+        }
         map.insert(p, (epoch, voter));
         drop(map);
         tracing::warn!(
@@ -559,15 +607,45 @@ impl ServerImpl {
         }
     }
 
+    /// Remembers the epoch a returning voter reserved for `p`, so that the
+    /// lineage is recognised at that epoch too ([`Self::handed_back`]).
+    pub(crate) fn note_hand_back_reservation(&self, p: u64, reservation: HandBackReservation) {
+        self.lineage
+            .hand_back_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, reservation);
+    }
+
     /// Whether the promotion identity of every partition of the completed
-    /// promotion `report` moved to a voter by a hand-back.
+    /// promotion `report` moved to a voter by a hand-back
+    /// ([`hand_back_completed`]). The register's lock is held while the proof is
+    /// read, so an announcement cannot move the register on in between.
     fn handed_back(&self, report: &[crate::ObserverPromotion]) -> bool {
+        let registers = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let moved = self
+            .lineage
+            .moved_votes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reservations = self
+            .lineage
+            .hand_back_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         report.iter().all(|r| {
-            self.promotion_register(r.partition)
-                .is_some_and(|(epoch, leader)| {
-                    crate::fence::hand_back_epoch(r.epoch) == Some(epoch)
-                        && !self.is_observer_node(leader)
-                })
+            registers.get(&r.partition).is_some_and(|&register| {
+                hand_back_completed(
+                    r.epoch,
+                    register,
+                    self.is_observer_node(register.1),
+                    moved.get(&r.partition).copied(),
+                    reservations.get(&r.partition).copied(),
+                )
+            })
         })
     }
 
@@ -897,6 +975,43 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// #5244: epoch 9 is both a second reservation and a fresh log's claim.
+    #[test]
+    fn a_later_epoch_needs_proof_of_the_hand_back() {
+        let reserved = |promoted, voter, reserved| {
+            Some(HandBackReservation {
+                promoted,
+                voter,
+                reserved,
+            })
+        };
+        let names = |register, r| hand_back_completed(7, register, false, None, r);
+        // The hand-back epoch never names a fresh log.
+        assert!(names((8, 0), None));
+        assert!(names((8, 0), reserved(7, 0, 9)));
+        assert!(names((9, 0), reserved(7, 0, 9)));
+        for (register, r) in [
+            ((9, 0), None),
+            ((9, 0), reserved(7, 0, 8)), // reserved one epoch, leads another
+            ((9, 1), reserved(7, 0, 9)), // another voter
+            ((10, 0), reserved(7, 0, 9)), // a later, fresh log
+            ((9, 0), reserved(5, 0, 9)), // reserved for an earlier promotion
+            ((7, 0), None),
+        ] {
+            assert!(!names(register, r), "{register:?} {r:?}");
+        }
+        for epoch in [8, 9] {
+            let r = reserved(7, 4, 9);
+            assert!(!hand_back_completed(7, (epoch, 4), true, Some(7), r));
+        }
+        assert!(!hand_back_completed(u64::MAX, (0, 0), false, None, None));
+        // A vote seen to move proves it at any later epoch, for its promotion.
+        for register in [(8, 0), (9, 1), (12, 2)] {
+            assert!(hand_back_completed(7, register, false, Some(7), None));
+        }
+        assert!(!hand_back_completed(7, (9, 1), false, Some(5), None));
     }
 
     #[test]
