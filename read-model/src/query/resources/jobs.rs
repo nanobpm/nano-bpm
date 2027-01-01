@@ -548,6 +548,21 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["error_message", "(key < 0)", "key"],
         where_clause: Some("error_message IS NOT NULL"),
     },
+    // The other side of the two above (#4194): `$exists: false` reads the jobs
+    // without the text in key order and never walks the ones that have it.
+    // Key-leading, so no other filter's equality seek loses to them.
+    IndexDecl {
+        name: "qx_jobs_no_error_code",
+        table: "jobs",
+        columns: &["(key < 0)", "key"],
+        where_clause: Some("error_code IS NULL"),
+    },
+    IndexDecl {
+        name: "qx_jobs_no_error_message",
+        table: "jobs",
+        columns: &["(key < 0)", "key"],
+        where_clause: Some("error_message IS NULL"),
+    },
     IndexDecl {
         name: "qx_jobs_retries_left",
         table: "jobs",
@@ -992,48 +1007,6 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
 pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter lastUpdateTime IsNotNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter deadline IsNotNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter priority IsNotNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorCode IsNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorCode IsNotNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorMessage IsNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter errorMessage IsNotNull",
-        reason: "no index seeks the predicate: the page and the count walk every job",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4194",
-    },
     crate::query::cost_scaling::CostGap {
         resource: "jobs",
         shape: "filter state Eq",
