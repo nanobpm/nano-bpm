@@ -421,9 +421,7 @@ impl ReadStore {
             split.step("archived, not recorded")?;
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::durably(&mut conn, |tx| {
-                Ok(hot::set_archived(tx, segment.id, upto)?)
-            })?;
+            hot::durably(&mut conn, |tx| Ok(hot::set_archived(tx, segment.id, upto)?))?;
         }
     }
 
