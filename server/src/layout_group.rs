@@ -363,17 +363,29 @@ fn check_first_grow(root: &Path, db: Option<&Path>, node_id: u32) -> Result<(), 
     }
 }
 
-/// The size of all files below `dir`. One that vanishes meanwhile counts as empty.
-fn size_of(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
+/// The size of all files below `dir`. What vanishes meanwhile counts as empty. So
+/// does a directory below it that this process may not read, such as `lost+found`:
+/// it holds none of its data.
+fn size_of(dir: &Path) -> std::io::Result<u64> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == NotFound => return Ok(0),
+        entries => entries?,
     };
-    let sizes = entries.flatten().map(|entry| match entry.metadata() {
-        Ok(m) if m.is_dir() => size_of(&entry.path()),
-        Ok(m) => m.len(),
-        Err(_) => 0,
-    });
-    sizes.fold(0, u64::saturating_add)
+    let mut size = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let below = match entry.metadata() {
+            Ok(m) if m.is_dir() => match size_of(&entry.path()) {
+                Err(e) if e.kind() == PermissionDenied => 0,
+                below => below?,
+            },
+            Err(e) if e.kind() == NotFound => 0,
+            file => file?.len(),
+        };
+        size = size.saturating_add(below);
+    }
+    Ok(size)
 }
 
 fn documents_of(directory_id: Result<Option<String>, impl Into<String>>) -> Documents {
@@ -384,8 +396,9 @@ fn documents_of(directory_id: Result<Option<String>, impl Into<String>>) -> Docu
     }
 }
 
-/// What this node has for the copies of a grow (S1).
-fn resources(dirs: &[PathBuf]) -> Resources {
+/// What this node has for the copies of a grow (S1). It looks at every file, so it
+/// blocks.
+fn resources(dirs: &[PathBuf]) -> Result<Resources, String> {
     let directory_id = crate::documents::store().directory_id();
     let documents = documents_of(directory_id.map_err(|e| format!("{e:?}")));
     // One data directory may be inside another.
@@ -394,15 +407,20 @@ fn resources(dirs: &[PathBuf]) -> Resources {
             .iter()
             .any(|o| directory(o) != *d && d.starts_with(directory(o)))
     });
-    Resources {
+    let mut data_bytes = 0u64;
+    for dir in outer {
+        let size = size_of(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        data_bytes = data_bytes.saturating_add(size);
+    }
+    Ok(Resources {
         documents,
         free_bytes: dirs
             .iter()
             .filter_map(|d| crate::disk_space_bytes(directory(d)))
             .map(|(free, _)| free)
             .min(),
-        data_bytes: outer.map(size_of).fold(0, u64::saturating_add),
-    }
+        data_bytes,
+    })
 }
 
 /// Checks the identity of the data directories at start, and opens the layout
@@ -868,9 +886,21 @@ mod tests {
         std::fs::create_dir(&inner).unwrap();
         std::fs::write(dir.path().join("a"), [0; 10]).unwrap();
         std::fs::write(inner.join("b"), [0; 5]).unwrap();
-        let r = resources(&[inner, dir.path().to_path_buf()]);
+        let r = resources(&[inner, dir.path().to_path_buf()]).unwrap();
         assert_eq!((r.data_bytes, r.documents), (15, Documents::InMemory));
         assert_eq!(r.free_bytes.is_some(), cfg!(unix));
+    }
+
+    /// Data that cannot be read must not count as no data.
+    #[test]
+    fn a_data_directory_that_cannot_be_read_has_no_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let e = resources(&[file]).unwrap_err();
+        assert!(e.contains("cannot read"), "{e}");
+        let missing = resources(&[dir.path().join("missing")]).unwrap();
+        assert_eq!(missing.data_bytes, 0);
     }
 
     /// Two nodes with the same read error must not look like two with one directory.

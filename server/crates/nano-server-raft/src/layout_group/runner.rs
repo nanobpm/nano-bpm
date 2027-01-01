@@ -230,7 +230,7 @@ impl LayoutGroup {
             .settings
             .draft()
             .ok_or("these settings describe no layout")?;
-        let own = self.hello();
+        let own = self.measured_hello().await;
         let mut source = None;
         let mut members = Vec::new();
         // Member 0 comes first.
@@ -255,6 +255,9 @@ impl LayoutGroup {
                     "member {id} has other settings: {}",
                     draft.differences(other).join(", ")
                 )));
+            }
+            if let Some(reason) = offer.resources.missing() {
+                return Err(format!("member {id}: {reason}").into());
             }
             let Some(source) = source else {
                 source = Some(&offer.resources);

@@ -149,6 +149,7 @@ take over when it is lost, but the load is not spread.
 | `has … bytes of free disk space, and the data of member 0 needs …` | Free or add disk space |
 | `needs a data directory` | Set `NANOBPMN_DATA_DIR` on that node |
 | `has no data of a single node` | Node 0 must be the existing node, with its own data directory |
+| `member 0: its data is not measured: …` | Nothing if the measurement has not finished yet. For any other reason, make the data directory of that node readable. It measures again after 30 seconds |
 | `cannot read the id of its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
 | `a cluster reads only …journal.jsonl, not the journal …` | The node ran with an unsegmented journal under another name. Rename that file as the message says, or move it away if it is out of date |
 | `NANOBPMN_PARTITIONS is …, but the data in … has …` | Set the number of partitions the existing node has, on all three nodes |

@@ -1,6 +1,7 @@
 //! The runner of a grow (#4337) with real layout groups and simulated partitions.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nano_server_runtime::cluster_layout::MemberState;
 use nano_server_runtime::layout_change::GrowStep;
@@ -453,7 +454,7 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
             } else {
                 first.clone()
             };
-            s.resources = Arc::new(move || own.clone());
+            s.resources = Arc::new(move || Ok(own.clone()));
             g.start(s);
         }
         g.cluster
@@ -466,21 +467,164 @@ async fn a_member_that_cannot_hold_a_copy_is_not_added() {
     assert_eq!(has(None, Some(100)).refusal(&has(None, None)), None);
 }
 
+/// Starts members 0 and 1 without steps of their own, and takes the steps of member
+/// 0 until only member 2 is missing.
+async fn with_one_missing(g: &Growing, settings_of: impl Fn(u32) -> LayoutSettings) {
+    for m in [1, 0] {
+        let partitions = Arc::new(Member(g.world.clone(), m));
+        g.cluster.open_with(settings_of(m), Some(partitions));
+    }
+    let first = g.cluster.group(0);
+    let missing = async {
+        while !first
+            .step()
+            .await
+            .is_err_and(|w| w.reason.contains("member 2 has not answered"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), missing)
+        .await
+        .unwrap();
+}
+
+/// The measurement looks at every file, so passes and answers share one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_and_answers_share_one_measurement() {
+    let counts: [Arc<AtomicU64>; 2] = Default::default();
+    let g = Growing::new();
+    with_one_missing(&g, |m| {
+        let mut s = growing(m);
+        let count = counts[m as usize].clone();
+        s.resources = Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(Resources::default())
+        });
+        s
+    })
+    .await;
+    let first = g.cluster.group(0);
+    for _ in 0..5 {
+        assert!(first.step().await.is_err());
+        let asks = (0..5).map(|_| first.handle(g.cluster.hello_of(1)));
+        for answer in futures_util::future::join_all(asks).await {
+            let hello: Hello = serde_json::from_value(answer.unwrap()).unwrap();
+            assert_eq!(hello.grow.unwrap().resources, Resources::default());
+        }
+    }
+    assert_eq!(counts.map(|c| c.load(Ordering::Relaxed)), [1, 1]);
+}
+
+/// A measurement is used for a limited time, and a failed one too.
+#[tokio::test(start_paused = true)]
+async fn an_old_measurement_is_made_again() {
+    let count = Arc::new(AtomicU64::new(0));
+    let of_ask = count.clone();
+    let ask: AskResources = Arc::new(move || match of_ask.fetch_add(1, Ordering::Relaxed) {
+        0 => Err("denied".into()),
+        _ => Ok(Resources::default()),
+    });
+    let measurement = Measurement::default();
+    for _ in 0..3 {
+        assert_eq!(measurement.get(&ask).await, Err("denied".into()));
+    }
+    tokio::time::advance(measure::REUSE).await;
+    for _ in 0..3 {
+        assert_eq!(measurement.get(&ask).await, Ok(Resources::default()));
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+}
+
+/// Other tasks go on while the measurement blocks. Until it is done the member
+/// offers nothing that passes a check.
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_measurement_stops_no_other_task() {
+    let (release, waits) = std::sync::mpsc::channel::<()>();
+    let waits = Mutex::new(waits);
+    let count = Arc::new(AtomicU64::new(0));
+    let of_ask = count.clone();
+    let mut s = growing(0);
+    s.resources = Arc::new(move || {
+        of_ask.fetch_add(1, Ordering::Relaxed);
+        let waited = waits.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        waited.map_err(|_| "no other task ran".to_string())?;
+        Ok(Resources::default())
+    });
+    let g = Growing::new();
+    let group = g.cluster.open(s);
+    let hello = g.cluster.hello_of(0);
+    let offered = async || {
+        let answer = group.handle(hello.clone()).await.unwrap();
+        let hello: Hello = serde_json::from_value(answer).unwrap();
+        hello.grow.unwrap().resources
+    };
+    for _ in 0..2 {
+        let early = offered().await;
+        assert!(early.missing().is_some(), "{early:?}");
+        assert!(early.refusal(&Resources::default()).is_some());
+        assert!(Resources::default().refusal(&early).is_some());
+    }
+    let other = tokio::spawn(async move { release.send(()).unwrap() });
+    other.await.unwrap();
+    while offered().await.missing().is_some() {}
+    assert_eq!(offered().await, Resources::default());
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
+/// A member whose data is not measured must not count as one without data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_measurement_does_not_start_the_grow() {
+    let fails: fn() -> Result<Resources, String> = || Err("denied".into());
+    let panics: fn() -> Result<Resources, String> = || panic!("broken");
+    for (failing, ask, reason) in [
+        (0, fails, "member 0: its data is not measured: denied"),
+        (2, fails, "member 2: its data is not measured: denied"),
+        (2, panics, "the measurement panicked"),
+    ] {
+        let mut g = Growing::new();
+        let broken = Arc::new(AtomicBool::new(true));
+        for m in 0..3 {
+            let mut s = growing(m);
+            let broken = broken.clone();
+            s.resources = Arc::new(
+                move || match m == failing && broken.load(Ordering::Relaxed) {
+                    true => ask(),
+                    false => Ok(Resources::default()),
+                },
+            );
+            g.start(s);
+        }
+        g.cluster
+            .wait("the reason is reported", |c| {
+                c.group(0).status().to_string().contains(reason)
+            })
+            .await;
+        assert_eq!(g.layout(0).unwrap().version, 1);
+        // It waits for a good measurement only.
+        broken.store(false, Ordering::Relaxed);
+        g.cluster.group(failing).measurement.forget();
+        g.cluster.wait("it grew", |_| g.grown(&[0, 1, 2])).await;
+    }
+}
+
 /// After a cancel another member can lead the layout group. It starts the grow
 /// again too, and the data it asks room for is still that of member 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_layout_leader_starts_a_cancelled_grow_again() {
-    let data = Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let data = Arc::new(AtomicU64::new(100));
     let settings_of = |m: u32| {
         let mut s = growing(m);
         let data = data.clone();
-        s.resources = Arc::new(move || Resources {
-            documents: Documents::Directory("shared".into()),
-            free_bytes: Some(100),
-            data_bytes: match m {
-                0 => data.load(std::sync::atomic::Ordering::Relaxed),
-                _ => 0,
-            },
+        s.resources = Arc::new(move || {
+            Ok(Resources {
+                documents: Documents::Directory("shared".into()),
+                free_bytes: Some(100),
+                data_bytes: match m {
+                    0 => data.load(Ordering::Relaxed),
+                    _ => 0,
+                },
+            })
         });
         s
     };
@@ -509,12 +653,15 @@ async fn another_layout_leader_starts_a_cancelled_grow_again() {
     g.start(settings_of(0));
     g.world.lagging.lock().unwrap().clear();
     let first = leader(&g.cluster).unwrap();
-    data.store(101, std::sync::atomic::Ordering::Relaxed);
+    data.store(101, Ordering::Relaxed);
     // The leader answers only when nothing is under way, and members still come back.
     let ask = async || loop {
+        for m in 0..3 {
+            g.cluster.group(m).measurement.forget();
+        }
         let answer = g.cluster.group(first).request(ChangeRequest::Grow).await;
         match answer {
-            Err(e) if e.contains("not committed yet") => {
+            Err(e) if e.contains("not committed yet") || e.contains(UNMEASURED) => {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             answer => return answer,
@@ -522,7 +669,7 @@ async fn another_layout_leader_starts_a_cancelled_grow_again() {
     };
     let refused = ask().await.unwrap_err();
     assert!(refused.contains("member 0 needs 101"), "{refused}");
-    data.store(100, std::sync::atomic::Ordering::Relaxed);
+    data.store(100, Ordering::Relaxed);
     ask().await.unwrap();
     g.cluster.wait("it grew", |_| g.grown(&[0, 1, 2])).await;
     g.assert_grown(first);

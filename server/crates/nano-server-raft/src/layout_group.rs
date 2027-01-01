@@ -82,12 +82,14 @@ use crate::raft_net::{
 };
 
 mod change;
+mod measure;
 mod origin;
 mod runner;
 mod store;
 
 use change::GROWN_VOTERS;
 pub use change::{Copies, LayoutChange, StartedStep};
+use measure::Measurement;
 use origin::Origin;
 pub use origin::OriginWatch;
 pub use runner::{
@@ -376,8 +378,9 @@ impl ClusterLayout {
 /// Says why version 1 must not be made now, if so.
 pub type Blocked = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// What this member has for the copies of a grow.
-pub type AskResources = Arc<dyn Fn() -> Resources + Send + Sync>;
+/// Measures what this member has for the copies of a grow, or says why it cannot. It
+/// may block.
+pub type AskResources = Arc<dyn Fn() -> Result<Resources, String> + Send + Sync>;
 
 /// This member and the settings version 1 is computed from.
 #[derive(Clone)]
@@ -495,7 +498,8 @@ impl LayoutSettings {
         }
     }
 
-    /// What this member says about itself when it holds `record`.
+    /// What this member says about itself when it holds `record`. Its resources are
+    /// not measured.
     fn hello(&self, record: Option<Genesis>, layout: Option<&ClusterLayout>) -> Hello {
         let founders = record.as_ref().map_or(usize::MAX, |r| r.members.len());
         let joined = layout.map_or(&[][..], |l| l.members.get(founders..).unwrap_or_default());
@@ -515,7 +519,7 @@ impl LayoutSettings {
                 .collect(),
             grow: (self.growing && layout.is_none_or(ClusterLayout::can_grow)).then(|| GrowOffer {
                 searchable: self.searchable,
-                resources: (self.resources)(),
+                resources: Resources::unmeasured("nobody asked for it"),
             }),
         }
     }
@@ -610,7 +614,28 @@ pub struct Resources {
     pub data_bytes: u64,
 }
 
+/// Begins the reason in [`Documents::Unknown`] when nothing of a member is known.
+const UNMEASURED: &str = "its data is not measured: ";
+
 impl Resources {
+    /// What a member offers that has no measurement, for the reason `why`. Nothing
+    /// fits it, so it can never pass a check as a member without data.
+    fn unmeasured(why: &str) -> Self {
+        Self {
+            documents: Documents::Unknown(format!("{UNMEASURED}{why}")),
+            free_bytes: Some(0),
+            data_bytes: u64::MAX,
+        }
+    }
+
+    /// Why there is no measurement, if so.
+    fn missing(&self) -> Option<&str> {
+        match &self.documents {
+            Documents::Unknown(e) if e.starts_with(UNMEASURED) => Some(e),
+            _ => None,
+        }
+    }
+
     /// Why a member with `self` cannot get a copy of all data of `source`.
     fn refusal(&self, source: &Self) -> Option<String> {
         if let Documents::Unknown(e) = &self.documents {
@@ -926,6 +951,7 @@ pub struct LayoutGroup {
     /// The members known to hold the record.
     holders: Mutex<BTreeSet<u32>>,
     origin: Origin,
+    measurement: Measurement,
     /// What the group waits for, for the log and the status.
     waiting: Mutex<Option<String>>,
 }
@@ -945,6 +971,7 @@ impl LayoutGroup {
             raft: OnceCell::new(),
             holders: Mutex::default(),
             origin: Origin::default(),
+            measurement: Measurement::default(),
             waiting: Mutex::default(),
         }
     }
@@ -1005,9 +1032,20 @@ impl LayoutGroup {
         self.settings.topology.node_id
     }
 
+    /// What this member says about itself, without its resources.
     fn hello(&self) -> Hello {
         self.settings
             .hello(self.store.record(), self.store.layout().as_ref())
+    }
+
+    /// The same with its resources, for the member that checks them.
+    async fn measured_hello(&self) -> Hello {
+        let mut hello = self.hello();
+        if let Some(offer) = &mut hello.grow {
+            let measured = self.measurement.get(&self.settings.resources).await;
+            offer.resources = measured.unwrap_or_else(|e| Resources::unmeasured(&e));
+        }
+        hello
     }
 
     /// Does what is possible now. `Err` says what the group still waits for.
@@ -1053,7 +1091,8 @@ impl LayoutGroup {
         self.ask_hellos(&known).await
     }
 
-    /// Asks every other member that is not in `known`, at the same time.
+    /// Asks every other member that is not in `known`, at the same time. Only an
+    /// answer needs the resources.
     async fn ask_hellos(&self, known: &BTreeSet<u32>) -> Result<Vec<Hello>, String> {
         let others = (0u32..)
             .take(self.settings.topology.peers.len())
@@ -1244,7 +1283,7 @@ impl LayoutGroup {
                 // An objection is not an error here: this member still says who
                 // it is, and its own next step reports the objection.
                 let _ = self.agree(&hello).await;
-                return to_wire(&self.hello());
+                return to_wire(&self.measured_hello().await);
             }
             LayoutRequest::Raft { group, message } => (group, message),
             LayoutRequest::View { partition } => {
