@@ -714,7 +714,10 @@ async fn a_leader_without_quorum_proposes_the_first_layout_once() {
     c.stop(0).await;
     c.open(settings(3, &[], 0));
     c.group(0).raft(&r).await.unwrap();
-    // openraft 0.10 has a restarted leader campaign again, so it cannot lead.
+    // It waits for its election timer: another member may lead by now (#4156).
+    let raft = c.group(0).raft.get().unwrap().clone();
+    let started = raft.with_raft_state(|s| s.vote_ref().leader_id.term).await;
+    assert_eq!(started.unwrap(), term, "campaigned as it started");
     c.wait("0 campaigns again", |c| {
         c.group(0).status()["term"].as_u64() > Some(term)
     })

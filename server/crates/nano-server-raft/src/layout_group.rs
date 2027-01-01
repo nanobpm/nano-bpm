@@ -924,6 +924,8 @@ impl LayoutGroup {
                     election_timeout_max: 6_000,
                     // The log has a few entries per change. Keep all of them.
                     snapshot_policy: SnapshotPolicy::Never,
+                    // A restarted leader must not depose its successor (#4156).
+                    enable_leader_restore: Some(false),
                     ..Config::default()
                 }
                 .validate()
