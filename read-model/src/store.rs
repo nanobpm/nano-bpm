@@ -17225,14 +17225,19 @@ fn reconcile_retained_instances(
              WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
-        // A terminal instance carries its end instant; a running one none.
+        // A terminal instance carries its end instant; a running one none. The
+        // snapshot's instant replaces a stored date, which may be the fallback
+        // an earlier snapshot without the instant left (#5222 review).
         tx.cexecute(
-            "UPDATE process_instances SET end_date_ms = CASE WHEN ?2 \
-             THEN COALESCE(end_date_ms, MAX(?3, start_date_ms)) ELSE NULL END WHERE key = ?1",
+            "UPDATE process_instances SET end_date_ms = CASE \
+             WHEN NOT ?2 THEN NULL \
+             WHEN ?3 IS NOT NULL THEN MAX(?3, start_date_ms) \
+             ELSE COALESCE(end_date_ms, MAX(?4, start_date_ms)) END WHERE key = ?1",
             params![
                 inst.key as i64,
                 is_terminal_instance(inst.state),
-                inst.ended_at.unwrap_or(now_ms) as i64
+                inst.ended_at.map(|t| t as i64),
+                now_ms as i64
             ],
         )?;
         settle_sweep_resolved_incidents(tx, inst.key as i64)?;

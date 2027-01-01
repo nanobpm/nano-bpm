@@ -276,4 +276,65 @@ mod tests {
             projected
         );
     }
+
+    /// #5222 review: a snapshot without the end instant (from a member on the
+    /// previous release) dates the row with the reconciliation time. A later
+    /// snapshot that has the instant must replace that date, and one without it
+    /// must not undo it.
+    #[test]
+    fn a_dated_snapshot_replaces_the_fallback_end_date_of_an_undated_one() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        let process = ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("work", "work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid process");
+        let mut engine = Engine::new();
+        for (command, now) in [
+            (Command::DeployProcess(process), 1_000),
+            (Command::create_instance("p"), 2_000),
+        ] {
+            engine.apply_command_at(command, now).expect("applies");
+        }
+        let key = *engine.state().instances.keys().next().expect("created");
+        let store = ReadStore::open(None).expect("opens");
+        let reconciled = |state: &nanobpmn_engine_core::State| {
+            store.reconcile_from_engine_state(state).expect("adopts");
+            store.process_instance(key).expect("row").end_date_ms
+        };
+        assert_eq!(reconciled(engine.state()), None, "a running instance");
+
+        engine
+            .apply_command_at(Command::cancel_instance(key), 3_000)
+            .expect("applies");
+        let with_end = |ended_at: Option<u64>| {
+            let mut state = engine.state().clone();
+            state
+                .instances
+                .get_mut(&key)
+                .expect("the ended instance is retained")
+                .ended_at = ended_at;
+            state
+        };
+        let undated = with_end(None);
+        let dated = with_end(Some(3_005));
+
+        let fallback = reconciled(&undated).expect("a terminal row has an end date");
+        assert!(fallback > 3_005, "dated by the clock: {fallback}");
+        assert_eq!(reconciled(&undated), Some(fallback), "the date is kept");
+
+        assert_eq!(reconciled(&dated), Some(3_005));
+        assert_eq!(
+            crate::store::process_instance_row_from_state(&dated, key)
+                .expect("row")
+                .end_date_ms,
+            Some(3_005),
+            "a member answering from its engine agrees"
+        );
+        assert_eq!(reconciled(&undated), Some(3_005));
+    }
 }
