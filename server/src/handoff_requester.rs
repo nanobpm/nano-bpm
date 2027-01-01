@@ -283,7 +283,10 @@ impl ServerImpl {
             .map(|(epoch, _)| epoch)
             .or(handoff.map(|o| o.offered.saturating_sub(1)));
         let gave_up = match led_at {
-            Some(epoch) => Some(self.learn_what_was_given_up(p, leader_node, epoch).await),
+            Some(epoch) => match self.learn_what_was_given_up(p, leader_node, epoch).await {
+                Some(gave_up) => Some(gave_up),
+                None => return false,
+            },
             None => None,
         };
         if let Some((epoch, _)) = expected

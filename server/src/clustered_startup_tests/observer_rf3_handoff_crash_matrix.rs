@@ -475,6 +475,53 @@ fn kept_copies(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// #5100: a hand-off moved the vote to node 1, whose first recovery tick has
+/// not come yet, so what it holds is not on record. Another lineage is
+/// announced or handed over: the copy is kept all the same, also when only its
+/// stamp cannot be read at first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_over_copy_is_kept_before_the_first_tick() {
+    for announced in [true, false] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let observer = u64::from(OBSERVER);
+        assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+        drive_to(node, p, 99, CrashPoint::Released)
+            .await
+            .expect("the vote moved");
+        let dir = node.raft_member_dir(p).expect("dir");
+        let stamp = dir.join("lineage.json");
+        let stamped = std::fs::read(&stamp).expect("the receiver was stamped");
+        assert_eq!(node.known_disk_copy(p), None, "no tick recorded it");
+        // The observer does not lead at epoch 200, so it cannot vouch for it.
+        let replaced = async || {
+            if announced {
+                node.handle_promotion(p, 200, observer).await
+            } else {
+                node.keep_copy_before_handoff(p, Some(observer), 200).await
+            }
+        };
+
+        std::fs::remove_file(&stamp).expect("removed");
+        std::fs::create_dir(&stamp).expect("block the stamp");
+        assert!(!replaced().await, "announced: {announced}");
+        std::fs::remove_dir(&stamp).expect("unblock");
+        std::fs::write(&stamp, stamped).expect("the stamp is back");
+
+        assert!(replaced().await, "announced: {announced}");
+        if !announced {
+            assert!(dir.with_extension("keep.json").exists(), "it is marked");
+            crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+        }
+        let kept = kept_copies(&dir);
+        assert!(
+            matches!(&kept[..], [one] if one.contains(".diverged-100-")),
+            "announced: {announced}, {kept:?}"
+        );
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
 /// Leaves node 1 crashed with its hand-off of `p` still reserved and a
 /// published snapshot in its directory, which is returned.
 async fn crash_with_a_seeded_reservation(node: &ServerImpl, p: u64) -> std::path::PathBuf {

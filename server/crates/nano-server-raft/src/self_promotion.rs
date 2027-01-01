@@ -59,7 +59,8 @@ impl GaveUp {
     }
 
     /// `self`, or `other` when that is all there is.
-    fn or(self, other: Self) -> Self {
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
         match self {
             Self::Unknown => other,
             known => known,
@@ -380,17 +381,24 @@ pub fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
         roll_back(dir)?;
     }
     forget_attempt(dir)?;
+    let (stamped, gave_up) = recorded(dir)?;
+    Ok(LocalLineage {
+        history: tip(dir, stamped.unwrap_or_default())?,
+        kind: if stamped.is_some() {
+            LocalKind::Stamped
+        } else {
+            LocalKind::Original
+        },
+        gave_up,
+    })
+}
+
+/// The stamped epoch of the log in `dir`, if it has one, and what its lineage
+/// gave up. Only reads, so a live member may be using `dir`.
+pub fn recorded(dir: &Path) -> Result<(Option<u64>, GaveUp)> {
     Ok(match read_json::<Stamp>(&stamp_path(dir))? {
-        Some(Stamp { epoch, gave_up }) => LocalLineage {
-            history: tip(dir, epoch)?,
-            kind: LocalKind::Stamped,
-            gave_up,
-        },
-        None => LocalLineage {
-            history: tip(dir, 0)?,
-            kind: LocalKind::Original,
-            gave_up: read_json(&loss_path(dir))?.unwrap_or(GaveUp::Nothing),
-        },
+        Some(Stamp { epoch, gave_up }) => (Some(epoch), gave_up),
+        None => (None, read_json(&loss_path(dir))?.unwrap_or(GaveUp::Nothing)),
     })
 }
 
