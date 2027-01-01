@@ -2,7 +2,15 @@
 //! without separate history files (ADR 0075,
 //! <https://github.com/nanobpm/nano-bpm/issues/4593>).
 //!
-//! `cargo run --release --example history_drain -- <instances> <off|split> [batch]`
+//! `cargo run --release --example history_drain -- <instances> <off|split> [batch|rate=<n>]`
+//!
+//! With `rate=<n>`, `n` instances are created and completed each second until
+//! there were `instances` of them (#4975). The result says whether the mover
+//! keeps up (`waiting` is what was completed and had not moved at the end),
+//! and how late the projection was.
+//!
+//! Every result with the split says how long the mover held the store's locks
+//! per instance it moved.
 //!
 //! With `batch`, the projection is behind from the start (#4974): instances are
 //! created and completed first, then all their events are projected in batches
@@ -69,6 +77,24 @@ fn open(path: &Path, split: bool) -> ReadStore {
     ReadStore::open(Some(path)).unwrap()
 }
 
+/// What the mover held the locks for, per instance it moved.
+fn locked(store: &ReadStore) -> String {
+    // BEGIN split
+    if let Some(s) = store.mover_stats() {
+        let per = s.locked.as_secs_f64() * 1e3 / s.moved.max(1) as f64;
+        return format!("locked-ms/moved={per:.3}");
+    }
+    // END split
+    let _ = store;
+    "locked-ms/moved=-".to_string()
+}
+
+/// The argument of `rate=<n>`.
+fn steady_rate() -> Option<usize> {
+    let arg = std::env::args().nth(3)?;
+    Some(arg.strip_prefix("rate=")?.parse().unwrap())
+}
+
 /// Moves what is completed until nothing is left and `done` is set. When the
 /// projection is what is measured (`batch` is given), `done` alone ends it.
 /// Adds what it moves to `total`.
@@ -125,7 +151,8 @@ fn main() {
         let command = Command::create_instance_with("bench", variables.clone());
         engine.apply_command_at(command, 1_000).unwrap()
     };
-    let behind = std::env::args().nth(3).map(|batch| {
+    let behind = std::env::args().nth(3).filter(|_| steady_rate().is_none());
+    let behind = behind.map(|batch| {
         let mut queued = Vec::new();
         for i in 1..=n {
             queued.extend(create(&mut engine));
@@ -137,7 +164,8 @@ fn main() {
     });
     let mut events = Vec::new();
     let began = Instant::now();
-    for i in 1..=if behind.is_none() { n } else { 0 } {
+    let up_front = behind.is_none() && steady_rate().is_none();
+    for i in 1..=if up_front { n } else { 0 } {
         events.extend(create(&mut engine));
         if i % BATCH == 0 || i == n {
             export(&store, &events);
@@ -156,6 +184,16 @@ fn main() {
     });
     if let Some((events, batch)) = behind {
         backlog(&store, &total_moved, &events, batch);
+        done.store(true, Ordering::Release);
+        if let Some(t) = thread {
+            t.join().unwrap();
+        }
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    if let Some(rate) = steady_rate() {
+        steady(&store, &total_moved, &mut engine, &create, n, rate);
         done.store(true, Ordering::Release);
         if let Some(t) = thread {
             t.join().unwrap();
@@ -202,13 +240,14 @@ fn main() {
     let rate = |d: Duration| n as f64 / d.as_secs_f64();
     println!(
         "n={n} split={split} drain/s={:.0} slowest-tenth/s={slowest:.0} export-only/s={:.0} \
-         all-moved/s={:.0} written-B/instance={} main-MiB={} history-MiB={}",
+         all-moved/s={:.0} written-B/instance={} main-MiB={} history-MiB={} {}",
         rate(drained),
         rate(exporting),
         rate(moved),
         (written() - before) / n as u64,
         size(&dir, false) >> 20,
         size(&dir, true) >> 20,
+        locked(&store),
     );
     drop(store);
     if std::env::var_os("KEEP").is_none() {
@@ -274,7 +313,7 @@ fn backlog(store: &Arc<ReadStore>, total_moved: &AtomicUsize, events: &[Event], 
     println!(
         "events={} bytes/event={} batch={batch} events/s={:.0} waited={:.1}% \
          longest-hold={longest:.2?} moved/s={:.0} ms/event: cpu={:.4} apply={:.4} \
-         commit={:.4} after={:.4} capture={:.4}",
+         commit={:.4} after={:.4} capture={:.4} {}",
         events.len(),
         encoded / events.len(),
         events.len() as f64 / secs,
@@ -285,6 +324,64 @@ fn backlog(store: &Arc<ReadStore>, total_moved: &AtomicUsize, events: &[Event], 
         per_event(sum.commit),
         per_event(sum.after),
         per_event(capture),
+        locked(store),
+    );
+}
+
+/// Creates and completes `rate` instances a second until there were `n`, with
+/// one export for all that is due, at most every [`TICK`].
+fn steady(
+    store: &Arc<ReadStore>,
+    total_moved: &AtomicUsize,
+    engine: &mut Engine,
+    create: &dyn Fn(&mut Engine) -> Vec<Event>,
+    n: usize,
+    rate: usize,
+) {
+    const TICK: Duration = Duration::from_millis(20);
+    let worker = store.start_capture_worker(Box::new(|_| {})).unwrap();
+    let (start, mut completed) = (Instant::now(), 0);
+    let (mut lags, mut lock_wait) = (Vec::new(), Duration::ZERO);
+    let mut half = 0;
+    while completed < n {
+        let due = ((start.elapsed().as_secs_f64() * rate as f64) as usize).min(n);
+        if due == completed {
+            std::thread::sleep(TICK);
+            continue;
+        }
+        // When the oldest of them was due.
+        let oldest = Duration::from_secs_f64((completed + 1) as f64 / rate as f64);
+        let mut events = Vec::new();
+        for _ in completed..due {
+            events.extend(create(engine));
+        }
+        events.extend(complete_all(engine));
+        store
+            .export_at_deferring_capture(None, &events.iter().collect::<Vec<_>>())
+            .unwrap();
+        lock_wait += store.last_export_stages().lock_wait;
+        lags.push(start.elapsed().saturating_sub(oldest));
+        completed = due;
+        if completed < n / 2 {
+            half = completed - total_moved.load(Ordering::Relaxed).min(completed);
+        }
+        std::thread::sleep(TICK);
+    }
+    let moved = total_moved.load(Ordering::Relaxed);
+    let secs = start.elapsed().as_secs_f64();
+    drop(worker);
+    lags.sort_unstable();
+    println!(
+        "rate={rate} projected/s={:.0} moved/s={:.0} waiting: half-way={half} end={} \
+         lag: p50={:.1?} p99={:.1?} max={:.1?} projection-waited={:.1}% {}",
+        n as f64 / secs,
+        moved as f64 / secs,
+        n - moved.min(n),
+        lags[lags.len() / 2],
+        lags[lags.len() * 99 / 100],
+        lags[lags.len() - 1],
+        100.0 * lock_wait.as_secs_f64() / secs,
+        locked(store),
     );
 }
 

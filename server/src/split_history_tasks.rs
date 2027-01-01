@@ -364,6 +364,15 @@ fn pass(
     moved
 }
 
+/// Publishes how many completed instances `store` still has to move.
+fn report_backlog(store: &ReadStore, partition: u64) {
+    match store.split_backlog() {
+        Ok(Some(waiting)) => metrics::set_history_waiting_instances(partition, waiting),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(partition, "the history backlog is unknown: {e}"),
+    }
+}
+
 /// Starts the thread that moves and expires the history of one shard. It ends
 /// when the store is dropped. With an archive, nothing is deleted before `open`
 /// worked and the archive acknowledged it.
@@ -395,6 +404,8 @@ pub(crate) fn spawn_worker(
                     pending = None;
                 }
                 let mut result = pass(&store, partition, archive.as_mut());
+                // Also after a failure: that is when it grows.
+                report_backlog(&store, partition);
                 if let Ok(backlog) = result
                     && mirrored.elapsed() >= MIRROR
                 {
@@ -643,6 +654,36 @@ mod tests {
         for backlog in [true, true, true, false] {
             assert_eq!(move_backlog(&store, Duration::ZERO).unwrap(), backlog);
         }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An operator sees what waits to be moved, also when moving fails, and that
+    /// it is gone when it has moved.
+    #[test]
+    fn the_worker_reports_the_backlog() {
+        const PARTITION: u64 = 4_975;
+        let (dir, store) = completed("split-backlog-metric");
+        let store = Arc::new(store);
+        let waiting = || {
+            let name = format!("nanobpm_history_waiting_instances{{partition=\"{PARTITION}\"}} ");
+            let metrics = metrics::gather();
+            let line = metrics.lines().find_map(|l| l.strip_prefix(&name));
+            line.map(|v| v.parse::<u64>().unwrap())
+        };
+        assert_eq!(waiting(), None);
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing = Arc::clone(&fail);
+        store.on_split_step(Box::new(move |_| {
+            if failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HistoryError::Blocked("for the test".to_string()));
+            }
+            Ok(())
+        }));
+        spawn_worker(Arc::clone(&store), PARTITION, None).unwrap();
+        wait_until("the backlog is reported", || waiting() == Some(3));
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        wait_until("the backlog has moved", || waiting() == Some(0));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
