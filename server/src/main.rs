@@ -34125,22 +34125,13 @@ async fn async_main() {
     install_panic_hook();
     // Document store (#2905): an invalid NANOBPM_DOCUMENT_* config refuses to start.
     if let Err(e) = documents::install_from_env() {
-        tracing::error!("{e}");
-        eprintln!("nanobpm: refusing to start: {e}");
-        std::process::exit(2);
+        refuse_to_start(&e);
     }
     // Security config file (epic #2533): `--config <file.toml>` or
     // NANOBPM_CONFIG; absent = today's env-only behaviour. Installs the
     // cluster secret set and TLS paths before anything reads them.
-    let security_config =
-        match crate::config_file::boot(&std::env::args().skip(1).collect::<Vec<_>>()) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("{e}");
-                eprintln!("nanobpm: refusing to start: {e}");
-                std::process::exit(2);
-            }
-        };
+    let security_config = crate::config_file::boot(&std::env::args().skip(1).collect::<Vec<_>>())
+        .unwrap_or_else(|e| refuse_to_start(&e));
     // Runtime observability config (ADR 0035): resolves whether the Prometheus
     // `/metrics` endpoint is served, from CLI flag > config file > env var >
     // default. Resolved once here; used when assembling the router below.
@@ -34252,9 +34243,7 @@ async fn async_main() {
     let topology = cluster.topology;
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {
-        tracing::error!("{e}");
-        eprintln!("nanobpm: refusing to start: {e}");
-        std::process::exit(2);
+        refuse_to_start(&e);
     }
 
     let server = match journal_path {
