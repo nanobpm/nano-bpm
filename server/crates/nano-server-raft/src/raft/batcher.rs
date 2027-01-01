@@ -373,6 +373,9 @@ pub(super) fn claim_for_proposal(
 pub(super) struct LatchableGates {
     open: [bool; LATCHABLE_FEATURES.len()],
     due: Vec<&'static str>,
+    /// Whether this partition has staged a signal output (#4052): one-way, in
+    /// the applied state, and refused by members that cannot decode it.
+    signal_output_staging_latched: bool,
     /// The leadership term the verdicts were gathered for (`None`: not
     /// leader at gather time); a proposal is refused unless still bound.
     term: Option<u64>,
@@ -387,8 +390,13 @@ impl LatchableGates {
         engine: &DeepthiHandle,
     ) -> Self {
         let term = wait_for_current_term_applied(raft).await;
-        let latched: [bool; LATCHABLE_FEATURES.len()] = engine
-            .with(|journal| LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)))
+        let (latched, signal_output_staging_latched) = engine
+            .with(|journal| {
+                (
+                    LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)),
+                    journal.engine().signal_output_staging_required(),
+                )
+            })
             .await;
         let mut live = [false; LATCHABLE_FEATURES.len()];
         for (i, feature) in LATCHABLE_FEATURES.iter().enumerate() {
@@ -419,7 +427,12 @@ impl LatchableGates {
         for i in 0..open.len() {
             open[i] = latched[i] || live[i];
         }
-        Self { open, due, term }
+        Self {
+            open,
+            due,
+            signal_output_staging_latched,
+            term,
+        }
     }
 
     /// Whether these verdicts may still gate a proposal from this node.
@@ -858,19 +871,24 @@ impl Batcher {
                 {
                     stamp_commands(&subs, ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
-                // #4237 audit: not latched. A false close delivers count-capped
-                // chunks only (and, below, the recipient output whole); the
-                // delivered result is the same.
+                // #4237 audit: a false close delivers count-capped chunks only
+                // (and, below, the recipient output whole); the delivered
+                // result is the same. Not so once an output is staged: an
+                // unbounded chunk would deliver its recipient whole and orphan
+                // the staging, which halts the instance for good. So the
+                // staging latch keeps the bound on. Every member that decodes
+                // a staged record (`CLUSTER_VERSION` 21) splits by bytes.
                 // Rolling-upgrade boundary of the #2584 fan-out emitted-bytes
                 // bound (`CLUSTER_VERSION` 9): a broadcast is split by bytes
                 // only once every member splits it too. Until then every
                 // replica delivers it in count-capped chunks only.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS,
-                )
-                .await
+                if latchable.signal_output_staging_latched
+                    || cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS,
+                    )
+                    .await
                 {
                     stamp_commands(&subs, ReplicatedCommand::enable_fanout_byte_bounds);
                     // Rolling-upgrade boundary of the #3611 staged signal

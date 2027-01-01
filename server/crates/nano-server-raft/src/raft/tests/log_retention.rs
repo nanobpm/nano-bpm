@@ -5,8 +5,10 @@
 //! next entry is the first retained one catching up by log, and a follower
 //! behind the purge point falling back to a snapshot install.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
-use crate::raft_net::LocalCluster;
+use crate::raft_net::{BoxFuture, LocalCluster, RaftRpcRequest, RaftRpcResponse, TransportError};
 
 /// A partition id no other test uses, so the per-partition retention override
 /// cannot leak into a concurrently running test.
@@ -17,6 +19,50 @@ const RETAIN: u64 = 10;
 const WINDOW: u64 = KEEP + RETAIN;
 /// openraft purges only once this many entries are eligible.
 const BATCH: u64 = 8;
+
+/// Delays and loses the first answer to an append that carries entry `at` to
+/// learner 1, and every answer to an empty append there: the learner holds the
+/// entry well before the leader knows. Counts the snapshots sent to learner 1.
+struct LateAck {
+    cluster: LocalCluster,
+    at: u64,
+    lost: AtomicU64,
+    snapshots: AtomicU64,
+}
+
+impl RaftTransport for LateAck {
+    fn send<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: RaftRpcRequest,
+    ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+        let (mut empty, mut carries) = (false, false);
+        if target == 1 {
+            match &req {
+                RaftRpcRequest::AppendEntries(r) => {
+                    empty = r.entries.is_empty();
+                    carries = r.entries.iter().any(|e| e.log_id.index == self.at);
+                }
+                RaftRpcRequest::InstallSnapshot(_) => {
+                    self.snapshots.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+        Box::pin(async move {
+            let answer = self.cluster.send(target, partition, req).await;
+            let first = carries && self.lost.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            if first || empty {
+                return Err(TransportError("the answer was lost".into()));
+            }
+            answer
+        })
+    }
+}
 
 /// Clears the override even when the test panics.
 struct RetentionOverride(u64);
@@ -33,6 +79,13 @@ fn metrics(p: &RaftPartition) -> openraft::RaftMetrics<RaftConfig> {
 
 fn last_log(p: &RaftPartition) -> u64 {
     metrics(p).last_log_index.unwrap_or(0)
+}
+
+/// Whether the leader knows that every target holds its log through `at`.
+fn level_at(leader: &RaftPartition, at: u64) -> bool {
+    metrics(leader)
+        .replication
+        .is_some_and(|r| r.values().all(|m| m.as_ref().map(|l| l.index) == Some(at)))
 }
 
 fn purged(p: &RaftPartition) -> Option<u64> {
@@ -123,7 +176,14 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
         .map(|n| unique_log_dir(&format!("3404-retention-{n}")))
         .collect();
     let cluster = LocalCluster::default();
-    let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+    let stop_at: u64 = 10;
+    let late_ack = Arc::new(LateAck {
+        cluster: cluster.clone(),
+        at: stop_at,
+        lost: AtomicU64::new(0),
+        snapshots: AtomicU64::new(0),
+    });
+    let transport: Arc<dyn RaftTransport> = late_ack.clone();
 
     let leader = boot(0, &dirs[0], &transport, &cluster).await;
     let mut members = BTreeMap::new();
@@ -146,7 +206,12 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
     }
 
     // Both learners hold the log through `stop_at`, then go down.
-    let stop_at: u64 = 10;
+    grow_to(&leader, stop_at - 1).await;
+    assert!(
+        wait_until(10_000, || level_at(&leader, stop_at - 1)).await,
+        "level at {}",
+        stop_at - 1
+    );
     grow_to(&leader, stop_at).await;
     for l in &lagging {
         assert!(
@@ -154,6 +219,12 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
             "learner replicated through {stop_at}"
         );
     }
+    // The leader must know it too. It counts a learner whose answer it never
+    // got as behind the purge point below, and rightly sends it a snapshot.
+    assert!(
+        wait_until(10_000, || level_at(&leader, stop_at)).await,
+        "the leader knows that the learners hold {stop_at}"
+    );
     for l in lagging {
         l.raft.shutdown().await.ok();
     }
@@ -190,10 +261,12 @@ async fn the_retention_window_purges_in_batches_and_serves_a_follower_at_its_bou
         wait_until(15_000, || last_log(&caught_up) == boundary).await,
         "the learner at the boundary catches up by log"
     );
+    // Counted on the wire: the learner's metrics show an installed snapshot only
+    // some time after its log index.
     assert_eq!(
-        metrics(&caught_up).snapshot,
-        None,
-        "a learner within the window must not install a snapshot"
+        late_ack.snapshots.load(Ordering::SeqCst),
+        0,
+        "a learner within the window must not be sent a snapshot"
     );
 
     // 4. Snapshot fallback: purge past learner 2's log (a second full batch),
@@ -257,12 +330,6 @@ async fn the_lagging_tail_is_kept_only_while_a_target_is_behind() {
         .add_learner(1, BasicNode::new("local-1"))
         .await
         .expect("add learner");
-
-    let level_at = |p: &RaftPartition, at: u64| {
-        metrics(p)
-            .replication
-            .is_some_and(|r| r.values().all(|m| m.as_ref().map(|l| l.index) == Some(at)))
-    };
 
     // 1. Every target is level: only `keep` entries stay below the snapshot.
     grow_to(&leader, 20).await;

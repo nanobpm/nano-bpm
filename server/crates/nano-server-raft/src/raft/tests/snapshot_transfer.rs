@@ -51,6 +51,8 @@ enum Fault {
     /// Hold every final (`done`) chunk RPC for this long before delivering it
     /// (a slow final install).
     DelayFinal(Duration),
+    /// Deliver the final chunk RPC at once, but hold its answer for this long.
+    DelayFinalAnswer(Duration),
 }
 
 /// An in-process transport that records every `InstallSnapshot` chunk and
@@ -97,6 +99,11 @@ impl RaftTransport for Faulty {
                 _ => {}
             }
             let resp = self.inner.send(target, partition, req).await;
+            if let Fault::DelayFinalAnswer(d) = self.fault
+                && self.sent.lock().unwrap_or_else(|e| e.into_inner())[n].done
+            {
+                tokio::time::sleep(d).await;
+            }
             if matches!(self.fault, Fault::DropAnswer(k) if k == n) {
                 return Err(lost());
             }
@@ -289,6 +296,17 @@ async fn run(fault: Fault) -> Vec<SentChunk> {
     let transport: Arc<dyn RaftTransport> = faulty.clone();
     let (leader, applied) = compacted_leader(&cluster, transport.clone()).await;
     let learner = learner_catches_up(&cluster, transport, &leader, applied).await;
+    // The learner reports the installed snapshot before its answer to the final
+    // chunk is back at the leader; stopping it in between loses that answer.
+    assert!(
+        wait_until(10_000, || faulty
+            .chunks()
+            .last()
+            .is_some_and(|c| c.done && c.answered))
+        .await,
+        "the final chunk is answered: {:?}",
+        faulty.chunks()
+    );
     shutdown([&leader, &learner]).await;
     faulty.chunks()
 }
@@ -329,6 +347,17 @@ async fn a_slow_final_install_completes_within_the_scaled_deadline() {
         t[0].len() >= 3,
         "the snapshot spans several chunks: {chunks:?}"
     );
+    assert_complete(&t[0]);
+}
+
+/// The learner reports the snapshot installed before the leader has the answer
+/// to the final chunk: the scenario must wait for that answer, or it stops the
+/// group first and sees the transfer as incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_final_answer_still_completes_the_transfer() {
+    let chunks = run(Fault::DelayFinalAnswer(Duration::from_millis(500))).await;
+    let t = transfers(&chunks);
+    assert_eq!(t.len(), 1, "one transfer: {chunks:?}");
     assert_complete(&t[0]);
 }
 
