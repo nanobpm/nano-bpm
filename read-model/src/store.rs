@@ -16606,9 +16606,10 @@ fn deployed_identity(
 /// with the same mapping the snapshot seed projects (`process_definition_id`
 /// is the process id, suspension from `suspended_at`). Serves a by-key read
 /// from a Raft replica's engine while the partition's projecting owner is
-/// unreachable (#4165). Engine state records no completion instant, so a
-/// terminal instance reports no `end_date_ms` rather than a per-request time
-/// that would change on every read and disagree with the owner's projection.
+/// unreachable (#4165). The end date is the one the owner projects: the instant
+/// of the Raft entry that ended the instance (#4791). An instance whose end the
+/// log does not date reports none, rather than a per-request time that would
+/// change on every read and disagree with the owner's projection.
 pub fn process_instance_row_from_state(
     state: &nanobpmn_engine_core::State,
     key: Key,
@@ -16644,7 +16645,7 @@ pub fn process_instance_row_from_instance(
         parent_process_instance_key: inst.parent_process_instance_key,
         parent_element_instance_key: inst.parent_element_instance_key,
         suspended_date_ms: inst.suspended_at,
-        end_date_ms: None,
+        end_date_ms: inst.ended_at,
     })
 }
 
@@ -17239,13 +17240,18 @@ fn reconcile_retained_instances(
              WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
-        // A terminal instance carries its end instant; a running one none.
+        // A terminal instance carries its end instant; a running one none. The
+        // snapshot's instant replaces a stored date, which may be the fallback
+        // an earlier snapshot without the instant left (#5222 review).
         tx.cexecute(
-            "UPDATE process_instances SET end_date_ms = CASE WHEN ?2 \
-             THEN COALESCE(end_date_ms, MAX(?3, start_date_ms)) ELSE NULL END WHERE key = ?1",
+            "UPDATE process_instances SET end_date_ms = CASE \
+             WHEN NOT ?2 THEN NULL \
+             WHEN ?3 IS NOT NULL THEN MAX(?3, start_date_ms) \
+             ELSE COALESCE(end_date_ms, MAX(?4, start_date_ms)) END WHERE key = ?1",
             params![
                 inst.key as i64,
                 is_terminal_instance(inst.state),
+                inst.ended_at.map(|t| t as i64),
                 now_ms as i64
             ],
         )?;
@@ -18387,7 +18393,8 @@ fn project_engine_state_rows(
                 inst.parent_process_instance_key.map(|k| k as i64),
                 inst.parent_element_instance_key.map(|k| k as i64),
                 inst.suspended_at.map(|t| t as i64),
-                is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at) as i64),
+                is_terminal_instance(inst.state)
+                    .then(|| inst.ended_at.unwrap_or(now_ms).max(inst.created_at) as i64),
             ],
         )?;
         // Process-level variables (scope == instance key), then each nested scope.
@@ -24455,6 +24462,7 @@ pub(crate) mod writability_tests {
             state: nanobpmn_engine_core::ProcessInstanceState::Active,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -26449,7 +26457,7 @@ mod definition_xml_tests {
             .build()
             .unwrap();
         let mut engine = Engine::new();
-        engine.set_raft_applied(1, String::new());
+        engine.set_raft_applied(1, String::new(), 0);
         let mut events: Vec<Event> = Vec::new();
         let run = |engine: &mut Engine, events: &mut Vec<Event>, c: Command, at: u64| {
             let new = engine.apply_command_at(c, at).unwrap();
@@ -27802,6 +27810,7 @@ mod definition_xml_tests {
             state: st,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -27859,6 +27868,15 @@ mod definition_xml_tests {
         assert_eq!(first, Some(None));
         assert_eq!(first, again);
 
+        // Dated by the log (#4791), it reports that instant.
+        let mut dated = mk(5, None, ProcessInstanceState::Completed);
+        dated.ended_at = Some(70);
+        state.instances.insert(5, dated);
+        assert_eq!(
+            process_instance_row_from_state(&state, 5).and_then(|r| r.end_date_ms),
+            Some(70)
+        );
+
         // A self-parent cycle terminates.
         state
             .instances
@@ -27879,6 +27897,7 @@ mod definition_xml_tests {
             state: nanobpmn_engine_core::ProcessInstanceState::Active,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -28154,6 +28173,7 @@ mod definition_xml_tests {
             state: nanobpmn_engine_core::ProcessInstanceState::Active,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,

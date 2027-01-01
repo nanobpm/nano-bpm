@@ -1506,7 +1506,7 @@ fn prev_release_gate_erases_listed_root_state_fields() {
     // head side, absent on the prev side, reconciles when listed; a
     // NON-listed divergence still fails.
     let mut engine = Engine::new();
-    engine.set_raft_applied(7, "opaque".to_owned());
+    engine.set_raft_applied(7, "opaque".to_owned(), 0);
     let head_state = serde_json::to_value(engine.snapshot()).unwrap();
     assert!(head_state.get("raft_applied").is_some());
     let mut prev_state = head_state.clone();

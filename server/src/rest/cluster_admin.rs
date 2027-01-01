@@ -1034,7 +1034,7 @@ impl ServerImpl {
             let deadline = tokio::time::Instant::now() + write_forward_timeout();
             let probes = pending.iter().map(|&(idx, p, leader)| async move {
                 let ok = matches!(
-                    tokio::time::timeout_at(
+                    crate::store_read::within_at(
                         deadline,
                         self.leader_quorum_confirmed(p, leader, me, deadline)
                     )

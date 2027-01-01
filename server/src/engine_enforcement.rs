@@ -338,7 +338,7 @@ impl crate::ServerImpl {
                 cluster.push(None);
                 continue;
             };
-            let on = tokio::time::timeout(
+            let on = crate::store_read::within(
                 crate::ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     journal

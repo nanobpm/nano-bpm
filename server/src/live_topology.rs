@@ -273,7 +273,8 @@ impl ServerImpl {
     /// Asks `node` for its replicas. A peer that does not answer keeps its last
     /// view until [`STATUS_TTL`] ends it.
     pub(crate) async fn refresh_peer_status(&self, node: u32) {
-        let Ok(Ok(link)) = tokio::time::timeout(REFRESH_BUDGET, self.peers.raft_link(node)).await
+        let Ok(Ok(link)) =
+            crate::store_read::within(REFRESH_BUDGET, self.peers.raft_link(node)).await
         else {
             return;
         };
@@ -285,7 +286,7 @@ impl ServerImpl {
             return;
         }
         let answer =
-            tokio::time::timeout(REFRESH_BUDGET, link.replica_status(REFRESH_BUDGET)).await;
+            crate::store_read::within(REFRESH_BUDGET, link.replica_status(REFRESH_BUDGET)).await;
         if let Ok(Ok(answer)) = answer
             && answer.status == 200
             && let Some(status) = answer

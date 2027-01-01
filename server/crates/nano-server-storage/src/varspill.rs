@@ -3080,6 +3080,7 @@ mod tests {
                 parent_process_instance_key: None,
                 parent_element_instance_key: None,
                 suspended_at: None,
+                ended_at: None,
                 terminated_epoch: 0,
                 active: BTreeMap::new(),
                 scopes: BTreeMap::new(),

@@ -31,3 +31,10 @@ every member supports `element-lifecycle-instants-v1`, through the one-way latch
 described in [cluster version 23](cluster-version-23.md). Until then its records
 keep the shape the previous release writes. A single node without replication
 records them at once.
+
+**Process instances (#4791)**
+
+A replica now also keeps the `endDate` of a process instance that ended, so a
+member that answers for an unreachable owner reports the same date as the owner.
+Before, it reported `null` until it had evicted the instance. Instances that a
+member saw end before its upgrade keep `null` in such an answer.
