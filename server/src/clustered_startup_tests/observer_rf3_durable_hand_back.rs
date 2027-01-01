@@ -676,6 +676,22 @@ async fn a_voter_crash_in_the_joint_membership_is_finished(mode: ReplicationMode
 /// and the observer no longer votes, so the observer must campaign to finish
 /// the move. No operator command is needed.
 async fn a_crash_before_the_final_membership_commits_is_finished(mode: ReplicationMode) {
+    finishes_the_uncommitted_final_membership(mode, std::time::Duration::ZERO).await;
+}
+
+/// The same crash with a voter whose answers to vote requests arrive within the
+/// RPC timeout (the shortest election timeout, 500 ms) but take longer than the
+/// 100 ms between the observer's ticks. Red before the fix: each tick replaced
+/// the candidate whose answer was on its way, so the hand-back never finished.
+async fn slow_votes_still_finish_the_hand_back(mode: ReplicationMode) {
+    let delay = std::time::Duration::from_millis(300);
+    finishes_the_uncommitted_final_membership(mode, delay).await;
+}
+
+async fn finishes_the_uncommitted_final_membership(
+    mode: ReplicationMode,
+    vote_delay: std::time::Duration,
+) {
     use openraft::storage::RaftLogStorageExt;
     type Entry = openraft::Entry<crate::raft::RaftConfig>;
     let mut t = DurableHandBack::start(mode).await;
@@ -717,6 +733,8 @@ async fn a_crash_before_the_final_membership_commits_is_finished(mode: Replicati
         let dir = observer.raft_member_dir(p).expect("a data directory");
         unfinished.push((dir, vec![joint, entry(last.index + 2, &[0])]));
     }
+    let delays = &t.node(0).rebuild_depth_probe.delay_vote_answers;
+    *delays.lock().expect("delay") = vote_delay;
     // Voter 0 campaigns, so the observer cannot resume its old leadership. Red
     // before the fix: openraft ignored the observer's election.
     assert!(
@@ -739,6 +757,9 @@ async fn a_crash_before_the_final_membership_commits_is_finished(mode: Replicati
         });
     })
     .await;
+    let election = t.observer().raft_registry().get(0).expect("member");
+    let rpc_timeout = u128::from(election.raft.config().election_timeout_min);
+    assert!(vote_delay.as_millis() < rpc_timeout, "answers in time");
     t.finishes(false, "after the uncommitted final membership")
         .await;
     t.stop().await;
@@ -1001,6 +1022,9 @@ in_both_modes! {
     a_crash_before_the_final_membership_commits_is_finished:
         a_durable_hand_back_uncommitted_crash_quorum,
         a_durable_hand_back_uncommitted_crash_leader_durable;
+    slow_votes_still_finish_the_hand_back:
+        a_durable_hand_back_slow_votes_quorum,
+        a_durable_hand_back_slow_votes_leader_durable;
     a_crash_before_the_marker_retires_is_finished:
         a_durable_hand_back_marker_crash_quorum,
         a_durable_hand_back_marker_crash_leader_durable;

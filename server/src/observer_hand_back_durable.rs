@@ -55,15 +55,32 @@ pub(crate) fn resumes_handed_back(me: u64, durable: &[u64], configured: &[u64]) 
 ///
 /// Once this node won that election it `leads`, although Raft names no leader
 /// that its latest membership excludes. Another election would depose it while
-/// its entries are on their way to the new voter.
+/// its entries are on their way to the new voter. Nor does it campaign again
+/// while its last candidacy is still [`campaigning`].
 pub(crate) fn must_finish_commit(
     promoted: bool,
     votes: bool,
     committed_votes: Option<bool>,
     leads: bool,
+    campaigning: bool,
     has_leader: bool,
 ) -> bool {
-    promoted && !votes && committed_votes != Some(false) && !leads && !has_leader
+    promoted && !votes && committed_votes != Some(false) && !leads && !campaigning && !has_leader
+}
+
+/// Whether node `me`, whose Raft vote has been `vote` for `age`, is a candidate
+/// that may still win. Pure. A new election replaces the candidate, and openraft
+/// then drops the answers to the old one, so campaigning faster than the voters
+/// answer never elects anybody. `timeout` is the longest election timeout; no
+/// vote request outlives it. A vote for itself reloaded at boot counts as well,
+/// which delays the first election by at most `timeout`.
+pub(crate) fn campaigning(
+    me: u64,
+    vote: &openraft::Vote<u64>,
+    age: Duration,
+    timeout: Duration,
+) -> bool {
+    vote.leader_id.voted_for() == Some(me) && !vote.committed && age < timeout
 }
 
 /// What a restarted node does with the durable copy it received from an
@@ -215,13 +232,21 @@ impl ServerImpl {
                 return;
             }
             let committed = voting_role_evidence(&part, me).await;
-            let (leads, has_leader) = {
-                let metrics = part.raft.metrics();
-                let m = metrics.borrow();
-                let leads = m.state == openraft::ServerState::Leader;
-                (leads, m.current_leader.is_some())
+            // One read of the core: a candidate that wins in between must not
+            // look like neither a candidate nor a leader.
+            let timeout = Duration::from_millis(part.raft.config().election_timeout_max);
+            let role = part.raft.with_raft_state(move |s| {
+                let age = s
+                    .vote_last_modified()
+                    .map_or(Duration::MAX, |t| t.elapsed());
+                let leads = s.server_state == openraft::ServerState::Leader;
+                (leads, campaigning(me, s.vote_ref(), age, timeout))
+            });
+            let Ok((leads, campaigns)) = role.await else {
+                return; // The core stopped: it cannot campaign.
             };
-            if must_finish_commit(promoted, votes, committed, leads, has_leader) {
+            let has_leader = part.raft.metrics().borrow().current_leader.is_some();
+            if must_finish_commit(promoted, votes, committed, leads, campaigns, has_leader) {
                 tracing::warn!(
                     partition = p,
                     "observer hand-back: campaigning to finish the vote's move"
@@ -613,14 +638,31 @@ mod tests {
 
     #[test]
     fn an_observer_campaigns_only_to_finish_an_uncommitted_hand_back() {
+        let finish = must_finish_commit;
         for committed in [None, Some(true)] {
-            assert!(must_finish_commit(true, false, committed, false, false));
-            assert!(!must_finish_commit(true, false, committed, false, true));
+            assert!(finish(true, false, committed, false, false, false));
+            assert!(!finish(true, false, committed, false, false, true));
             // Red before the fix: it campaigned again and deposed itself.
-            assert!(!must_finish_commit(true, false, committed, true, false));
-            assert!(!must_finish_commit(true, true, committed, false, false));
-            assert!(!must_finish_commit(false, false, committed, false, false));
+            assert!(!finish(true, false, committed, true, false, false));
+            // Red before the fix: it replaced a candidacy that could still win.
+            assert!(!finish(true, false, committed, false, true, false));
+            assert!(!finish(true, true, committed, false, false, false));
+            assert!(!finish(false, false, committed, false, false, false));
         }
-        assert!(!must_finish_commit(true, false, Some(false), false, false));
+        assert!(!finish(true, false, Some(false), false, false, false));
+    }
+
+    #[test]
+    fn a_candidacy_lasts_until_its_election_deadline() {
+        let timeout = Duration::from_secs(8);
+        let just_before = timeout - Duration::from_millis(1);
+        let own = openraft::Vote::new(5, 3);
+        assert!(campaigning(3, &own, Duration::ZERO, timeout));
+        assert!(campaigning(3, &own, just_before, timeout));
+        assert!(!campaigning(3, &own, timeout, timeout));
+        // A vote for another candidate, or one that was won.
+        assert!(!campaigning(0, &own, Duration::ZERO, timeout));
+        let won = openraft::Vote::new_committed(5, 3);
+        assert!(!campaigning(3, &won, Duration::ZERO, timeout));
     }
 }

@@ -4406,12 +4406,23 @@ impl ServerImpl {
             None => crate::raft::Cut::Nothing,
         };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
+        #[cfg(test)]
+        let is_vote = matches!(req, crate::raft_net::RaftRpcRequest::Vote(_));
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
             crate::raft_net::dispatch(&part.raft, req)
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
+        #[cfg(test)]
+        if is_vote {
+            let delay = *self
+                .rebuild_depth_probe
+                .delay_vote_answers
+                .lock()
+                .expect("delay");
+            tokio::time::sleep(delay).await;
+        }
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
@@ -7263,6 +7274,8 @@ pub(crate) struct RebuildDepthProbe {
     /// loses every log entry past the first `entries`, and once accepted its
     /// sender gets an error, so a first copy stays incomplete (#4878).
     pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// How long this node holds back each answer to a vote request (#4673).
+    pub(crate) delay_vote_answers: Arc<std::sync::Mutex<std::time::Duration>>,
     /// Holds the compaction past an observer's hand-back (#4673).
     pub(crate) hold_hand_back_compaction: Arc<std::sync::atomic::AtomicBool>,
     /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
