@@ -121,7 +121,7 @@ pub(crate) fn open_history_archive(
             .map(|a| {
                 a.with_max_body(history_archive_max_body())
                     .with_owner_check(owner_check)
-                    .with_boundary_sink(exporter_deletion_coverage_sink(store, partition))
+                    .with_boundary_sink(exporter_deletion_coverage_sink(store.clone(), partition))
             })
             .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
     }
@@ -241,8 +241,15 @@ pub(crate) fn limits(
     }
 }
 
-/// Says at startup what the age limit does under `retention`.
-pub(crate) fn report_age_limit(retention: &crate::ShardRetention, archive: bool, max_age_ms: u64) {
+/// Says at startup what the age limit, if there is one, does under `retention`.
+pub(crate) fn report_age_limit(
+    retention: &crate::ShardRetention,
+    archive: bool,
+    max_age_ms: Option<u64>,
+) {
+    let Some(max_age_ms) = max_age_ms else {
+        return;
+    };
     let hours = max_age_ms as f64 / 3_600_000.0;
     match retention {
         crate::ShardRetention::Off => tracing::warn!(
@@ -270,7 +277,7 @@ const MOVE_BUDGET: Duration = Duration::from_secs(1);
 fn move_backlog(store: &ReadStore, budget: Duration) -> Result<bool, HistoryError> {
     let started = Instant::now();
     loop {
-        if store.move_completed()?.moved == 0 {
+        if store.move_completed_sharing()?.moved == 0 {
             return Ok(false);
         }
         if started.elapsed() >= budget {

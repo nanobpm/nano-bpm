@@ -25,10 +25,61 @@ use serde::{Deserialize, Serialize};
 
 use crate::lineage_gate::History;
 
+/// Whether a lineage, or one it continues, began without data that a node which
+/// comes back may hold (#5100): the operator gave a silent node up, or an empty
+/// one answered in its place. A copy that
+/// does not name the same loss is not part of the lineage, whatever the epochs
+/// are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GaveUp {
+    /// Nobody said, e.g. a build that predates the record. Never read it as
+    /// [`Self::Nothing`]: a copy it is compared with must be kept.
+    #[default]
+    Unknown,
+    Nothing,
+    /// The random id of the last time that happened.
+    Lost(u64),
+}
+
+impl GaveUp {
+    /// A new loss.
+    pub fn new_loss() -> Self {
+        Self::Lost(uuid::Uuid::new_v4().as_u64_pair().1)
+    }
+
+    /// What a lineage records that this node is about to lead. Not knowing
+    /// whether something was given up counts as a loss of its own, so the next
+    /// leaders do know, and every copy from before it is kept.
+    #[must_use]
+    pub fn settled(self) -> Self {
+        match self {
+            Self::Unknown => Self::new_loss(),
+            known => known,
+        }
+    }
+
+    /// `self`, or `other` when that is all there is.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        match self {
+            Self::Unknown => other,
+            known => known,
+        }
+    }
+}
+
 /// `lineage.json` inside a member directory: the promotion epoch of the log
 /// beside it. A directory without one holds the partition's first lineage.
 #[derive(Serialize, Deserialize)]
 struct Stamp {
+    epoch: u64,
+    #[serde(default)]
+    gave_up: GaveUp,
+}
+
+/// `p<N>.keep.json`: the lineage of the copy to set aside.
+#[derive(Serialize, Deserialize)]
+struct Keep {
     epoch: u64,
 }
 
@@ -38,6 +89,8 @@ struct Stamp {
 struct Intent {
     epoch: u64,
     from: History,
+    #[serde(default)]
+    gave_up: GaveUp,
 }
 
 /// What a member directory is good for at boot.
@@ -57,6 +110,7 @@ pub enum LocalKind {
 pub struct LocalLineage {
     pub history: History,
     pub kind: LocalKind,
+    pub gave_up: GaveUp,
 }
 
 fn sibling(dir: &Path, suffix: &str) -> PathBuf {
@@ -83,6 +137,25 @@ fn stamp_path(dir: &Path) -> PathBuf {
     dir.join("lineage.json")
 }
 
+/// `gave-up.json` inside a member directory without a stamp: what the
+/// partition's first lineage gave up ([`record_loss`]).
+fn loss_path(dir: &Path) -> PathBuf {
+    dir.join(LOSS_FILE)
+}
+
+const LOSS_FILE: &str = "gave-up.json";
+
+/// Whether the member directory `dir` holds a member's state, not only what
+/// [`record_loss`] wrote before the first one was hosted.
+pub fn holds_state(dir: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_name() != LOSS_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn sync_parent(dir: &Path) -> Result<()> {
     dir.parent().map_or(Ok(()), sync_dir_if_present)
 }
@@ -105,29 +178,64 @@ pub fn stamped_epoch(dir: &Path) -> Result<Option<u64>> {
 /// Durably records that the log in `dir` belongs to promotion `epoch`. Never
 /// lowers a stamp: one log only ever moves to newer epochs, and a new lineage
 /// starts in an empty directory.
-pub fn stamp(dir: &Path, epoch: u64) -> Result<()> {
-    let epoch = stamped_epoch(dir)?.map_or(epoch, |seen| seen.max(epoch));
-    let bytes = serde_json::to_vec(&Stamp { epoch }).map_err(Error::other)?;
-    write_atomic(&stamp_path(dir), &bytes)
+/// An unknown `gave_up` keeps what the stamp says. Returns what it says now.
+pub fn stamp(dir: &Path, epoch: u64, gave_up: GaveUp) -> Result<GaveUp> {
+    let seen = read_json::<Stamp>(&stamp_path(dir))?;
+    let stamp = Stamp {
+        epoch: seen.as_ref().map_or(epoch, |s| s.epoch.max(epoch)),
+        gave_up: gave_up.or(seen.map_or(GaveUp::Unknown, |s| s.gave_up)),
+    };
+    let bytes = serde_json::to_vec(&stamp).map_err(Error::other)?;
+    write_atomic(&stamp_path(dir), &bytes)?;
+    Ok(stamp.gave_up)
+}
+
+fn write_loss(dir: &Path, gave_up: GaveUp) -> Result<()> {
+    let bytes = serde_json::to_vec(&gave_up).map_err(Error::other)?;
+    write_atomic(&loss_path(dir), &bytes)
+}
+
+/// Durably records that the lineage in `dir` goes on without what a silent node
+/// holds, before this node leads from the copy there. The copy stays of the
+/// kind it is. Returns the new [`GaveUp`].
+pub fn record_loss(dir: &Path) -> Result<GaveUp> {
+    let loss = GaveUp::new_loss();
+    if let Some(epoch) = stamped_epoch(dir)? {
+        return stamp(dir, epoch, loss);
+    }
+    create_members_dir(dir)?;
+    std::fs::create_dir_all(dir)?;
+    sync_parent(dir)?;
+    write_loss(dir, loss)?;
+    Ok(loss)
 }
 
 /// Withdraws the stamp of a lineage a newer one replaced, so this node no
 /// longer resumes it after a restart.
 pub fn unstamp(dir: &Path) -> Result<()> {
+    // What it gave up stays on record for as long as the copy is here.
+    if let Some(stamp) = read_json::<Stamp>(&stamp_path(dir))? {
+        write_loss(dir, stamp.gave_up)?;
+    }
     remove_file_if_present(&stamp_path(dir))?;
     sync_dir_if_present(dir)
 }
 
 /// Step 1: makes `dir` free for the lineage of `epoch`, keeping what it held.
 /// `from` is the history the promotion carries over. Safe to repeat.
-pub fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
+pub fn begin(dir: &Path, epoch: u64, from: History, gave_up: GaveUp) -> Result<()> {
     create_members_dir(dir)?;
     let kept = superseded_dir(dir);
     if stamped_epoch(dir)?.is_some() {
         // A committed promotion whose cleanup was cut short.
         remove_dir_if_present(&kept)?;
     }
-    let intent = serde_json::to_vec(&Intent { epoch, from }).map_err(Error::other)?;
+    let intent = serde_json::to_vec(&Intent {
+        epoch,
+        from,
+        gave_up,
+    })
+    .map_err(Error::other)?;
     write_atomic(&intent_path(dir), &intent)?;
     if kept.try_exists()? {
         // An earlier attempt never committed: only `kept` holds history.
@@ -142,11 +250,14 @@ pub fn begin(dir: &Path, epoch: u64, from: History) -> Result<()> {
 }
 
 /// Step 3: the lineage in `dir` is complete and durable from here on.
-pub fn commit(dir: &Path, epoch: u64) -> Result<()> {
-    stamp(dir, epoch)?;
+/// Returns what it gave up.
+pub fn commit(dir: &Path, epoch: u64) -> Result<GaveUp> {
+    let intent = read_json::<Intent>(&intent_path(dir))?;
+    let gave_up = stamp(dir, epoch, intent.map_or(GaveUp::Unknown, |i| i.gave_up))?;
     sync_parent(dir)?;
     forget_attempt(dir)?;
-    forget_keep(dir)
+    forget_keep(dir)?;
+    Ok(gave_up)
 }
 
 fn forget_keep(dir: &Path) -> Result<()> {
@@ -159,18 +270,18 @@ fn forget_keep(dir: &Path) -> Result<()> {
 /// directory: whoever discards it then finishes the archival
 /// ([`discard_or_keep`]).
 pub fn keep_on_discard(dir: &Path, epoch: u64) -> Result<()> {
-    let bytes = serde_json::to_vec(&Stamp { epoch }).map_err(Error::other)?;
+    let bytes = serde_json::to_vec(&Keep { epoch }).map_err(Error::other)?;
     write_atomic(&keep_path(dir), &bytes)
 }
 
 /// Discards the superseded log in `dir`, unless [`keep_on_discard`] asked for
 /// it to be set aside.
 pub fn discard_or_keep(dir: &Path) -> Result<()> {
-    if let Some(keep) = read_json::<Stamp>(&keep_path(dir))? {
+    if let Some(keep) = read_json::<Keep>(&keep_path(dir))? {
         if let Some(kept) = set_aside(dir, keep.epoch)? {
             tracing::error!(
-                "leader-durable: this node's superseded copy reached further than the lineage \
-                 that replaced it; it is kept in {} (#4684)",
+                "leader-durable: this node's superseded copy may hold work that the lineage \
+                 that replaced it does not; it is kept in {} (#4684)",
                 kept.display()
             );
         }
@@ -264,20 +375,30 @@ pub fn inspect(dir: &Path, owned: bool) -> Result<LocalLineage> {
             return Ok(LocalLineage {
                 history: intent.from,
                 kind: LocalKind::Forming,
+                gave_up: intent.gave_up,
             });
         }
         roll_back(dir)?;
     }
     forget_attempt(dir)?;
-    Ok(match stamped_epoch(dir)? {
-        Some(epoch) => LocalLineage {
-            history: tip(dir, epoch)?,
-            kind: LocalKind::Stamped,
+    let (stamped, gave_up) = recorded(dir)?;
+    Ok(LocalLineage {
+        history: tip(dir, stamped.unwrap_or_default())?,
+        kind: if stamped.is_some() {
+            LocalKind::Stamped
+        } else {
+            LocalKind::Original
         },
-        None => LocalLineage {
-            history: tip(dir, 0)?,
-            kind: LocalKind::Original,
-        },
+        gave_up,
+    })
+}
+
+/// The stamped epoch of the log in `dir`, if it has one, and what its lineage
+/// gave up. Only reads, so a live member may be using `dir`.
+pub fn recorded(dir: &Path) -> Result<(Option<u64>, GaveUp)> {
+    Ok(match read_json::<Stamp>(&stamp_path(dir))? {
+        Some(Stamp { epoch, gave_up }) => (Some(epoch), gave_up),
+        None => (None, read_json(&loss_path(dir))?.unwrap_or(GaveUp::Nothing)),
     })
 }
 
@@ -311,11 +432,48 @@ mod tests {
         assert!(!intent_path(dir).exists());
     }
 
+    /// A record from a build that did not know of losses says "unknown", which
+    /// a promotion settles as a loss of its own.
+    #[test]
+    fn an_absent_record_of_a_loss_is_unknown_not_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_with(root.path(), "old");
+        std::fs::write(stamp_path(&dir), br#"{"epoch":4}"#).unwrap();
+        assert_eq!(inspect(&dir, false).unwrap().gave_up, GaveUp::Unknown);
+        assert!(matches!(GaveUp::Unknown.settled(), GaveUp::Lost(_)));
+        assert_eq!(GaveUp::Nothing.settled(), GaveUp::Nothing);
+        assert_eq!(GaveUp::Lost(7).settled(), GaveUp::Lost(7));
+    }
+
+    /// The loss is on record before the copy leads, and changes neither its
+    /// kind nor its epoch.
+    #[test]
+    fn a_recorded_loss_survives_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = root.path().join("raft").join("p1");
+        let loss = record_loss(&empty).unwrap();
+        assert!(!holds_state(&empty).unwrap(), "a record is not a copy");
+        let found = inspect(&empty, true).unwrap();
+        assert_eq!((found.kind, found.gave_up), (LocalKind::Original, loss));
+
+        let dir = dir_with(root.path(), "old");
+        stamp(&dir, 4, GaveUp::Nothing).unwrap();
+        let loss = record_loss(&dir).unwrap();
+        assert!(holds_state(&dir).unwrap());
+        let found = inspect(&dir, false).unwrap();
+        assert_eq!((found.kind, found.gave_up), (LocalKind::Stamped, loss));
+        assert_eq!(stamped_epoch(&dir).unwrap(), Some(4));
+        assert_eq!(content(&dir).as_deref(), Some("old"));
+        unstamp(&dir).unwrap();
+        let found = inspect(&dir, false).unwrap();
+        assert_eq!((found.kind, found.gave_up), (LocalKind::Original, loss));
+    }
+
     #[test]
     fn a_committed_lineage_replaces_the_old_directory() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(0, 9)).unwrap();
+        begin(&dir, 3, history(0, 9), GaveUp::Nothing).unwrap();
         assert!(!dir.exists(), "the new lineage starts empty");
         dir_with(root.path(), "new");
         commit(&dir, 3).unwrap();
@@ -329,11 +487,11 @@ mod tests {
     fn a_crash_before_the_stamp_restores_the_old_directory() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        stamp(&dir, 2).unwrap();
-        begin(&dir, 3, history(2, 9)).unwrap();
+        stamp(&dir, 2, GaveUp::Unknown).unwrap();
+        begin(&dir, 3, history(2, 9), GaveUp::Nothing).unwrap();
         dir_with(root.path(), "partial");
         // A second attempt in the same process keeps the original too.
-        begin(&dir, 4, history(2, 9)).unwrap();
+        begin(&dir, 4, history(2, 9), GaveUp::Nothing).unwrap();
         dir_with(root.path(), "partial again");
         let found = inspect(&dir, false).unwrap();
         assert_eq!(found.kind, LocalKind::Stamped);
@@ -348,6 +506,7 @@ mod tests {
         let intent = serde_json::to_vec(&Intent {
             epoch: 3,
             from: history(0, 9),
+            gave_up: GaveUp::Nothing,
         })
         .unwrap();
         write_atomic(&intent_path(&dir), &intent).unwrap();
@@ -360,9 +519,9 @@ mod tests {
     fn a_crash_between_the_stamp_and_the_cleanup_keeps_the_new_lineage() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(0, 9)).unwrap();
+        begin(&dir, 3, history(0, 9), GaveUp::Nothing).unwrap();
         dir_with(root.path(), "new");
-        stamp(&dir, 3).unwrap();
+        stamp(&dir, 3, GaveUp::Unknown).unwrap();
         assert_eq!(inspect(&dir, true).unwrap().kind, LocalKind::Stamped);
         assert_eq!(content(&dir).as_deref(), Some("new"));
         assert_no_leftovers(&dir);
@@ -372,7 +531,7 @@ mod tests {
     fn a_first_lineage_that_never_committed_leaves_nothing() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("raft").join("p0");
-        begin(&dir, 1, history(0, 9)).unwrap();
+        begin(&dir, 1, history(0, 9), GaveUp::Nothing).unwrap();
         dir_with(root.path(), "partial");
         let found = inspect(&dir, false).unwrap();
         assert_eq!(found.kind, LocalKind::Original);
@@ -384,7 +543,7 @@ mod tests {
     fn an_owner_forms_an_interrupted_lineage_again_from_its_journal() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(2, 9)).unwrap();
+        begin(&dir, 3, history(2, 9), GaveUp::Nothing).unwrap();
         let found = inspect(&dir, true).unwrap();
         assert_eq!(found.kind, LocalKind::Forming);
         assert_eq!(found.history, history(2, 9));
@@ -396,9 +555,37 @@ mod tests {
     fn a_stamp_is_never_lowered() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "log");
-        stamp(&dir, 11).unwrap();
-        stamp(&dir, 2).unwrap();
+        stamp(&dir, 11, GaveUp::Unknown).unwrap();
+        stamp(&dir, 2, GaveUp::Unknown).unwrap();
         assert_eq!(stamped_epoch(&dir).unwrap(), Some(11));
+    }
+
+    /// #5100: what a lineage gave up outlives later stamps of the same log, and
+    /// ends with the log. A stamp of an older build names nothing.
+    #[test]
+    fn a_lineage_that_gave_data_up_says_so_until_it_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_with(root.path(), "old");
+        let gave_up = |dir: &Path| inspect(dir, false).unwrap().gave_up;
+        begin(&dir, 3, history(0, 9), GaveUp::Lost(77)).unwrap();
+        // The owner goes on with the attempt, any other node takes it back.
+        assert_eq!(inspect(&dir, true).unwrap().gave_up, GaveUp::Lost(77));
+        assert_eq!(gave_up(&dir), GaveUp::Nothing);
+        begin(&dir, 3, history(0, 9), GaveUp::Lost(77)).unwrap();
+        dir_with(root.path(), "log");
+        assert_eq!(commit(&dir, 3).unwrap(), GaveUp::Lost(77));
+        stamp(&dir, 4, GaveUp::Unknown).unwrap();
+        assert_eq!(commit(&dir, 5).unwrap(), GaveUp::Lost(77));
+        assert_eq!(gave_up(&dir), GaveUp::Lost(77));
+
+        begin(&dir, 6, history(5, 9), GaveUp::Nothing).unwrap();
+        dir_with(root.path(), "new");
+        assert_eq!(commit(&dir, 6).unwrap(), GaveUp::Nothing);
+        assert_eq!(gave_up(&dir), GaveUp::Nothing);
+
+        std::fs::write(stamp_path(&dir), r#"{"epoch":7}"#).unwrap();
+        assert_eq!(gave_up(&dir), GaveUp::Unknown, "an older build's stamp");
+        assert_eq!(stamped_epoch(&dir).unwrap(), Some(7));
     }
 
     /// #4773 review: the copy of an interrupted promotion is what it moved
@@ -407,7 +594,7 @@ mod tests {
     fn setting_a_forming_lineage_aside_keeps_the_old_directory() {
         let root = tempfile::tempdir().unwrap();
         let dir = dir_with(root.path(), "old");
-        begin(&dir, 3, history(2, 9)).unwrap();
+        begin(&dir, 3, history(2, 9), GaveUp::Nothing).unwrap();
         dir_with(root.path(), "partial");
         let kept = set_aside(&dir, 2).unwrap().expect("a copy");
         assert_eq!(content(&kept).as_deref(), Some("old"));
@@ -577,9 +764,9 @@ mod tests {
     /// it replaced.
     fn commit_cut_short(dir: &Path) {
         fill(dir, "older");
-        begin(dir, 2, history(0, 9)).unwrap();
+        begin(dir, 2, history(0, 9), GaveUp::Nothing).unwrap();
         fill(dir, "old");
-        stamp(dir, 2).unwrap();
+        stamp(dir, 2, GaveUp::Unknown).unwrap();
     }
 
     fn boot(dir: &Path) -> Result<()> {
@@ -599,7 +786,7 @@ mod tests {
         let first = |dir: &Path| fill(dir, "old");
         let retried = |dir: &Path| {
             fill(dir, "old");
-            begin(dir, 2, history(0, 9)).unwrap();
+            begin(dir, 2, history(0, 9), GaveUp::Nothing).unwrap();
             fill(dir, "partial");
         };
         let cases: [(&str, Arrange<'_>); 3] = [
@@ -611,7 +798,7 @@ mod tests {
             Case {
                 name,
                 arrange,
-                act: &|dir| begin(dir, 3, history(0, 9)),
+                act: &|dir| begin(dir, 3, history(0, 9), GaveUp::Nothing),
                 restart: &boot,
                 check: &|root, _, at| {
                     assert_eq!(holding(root, "old"), ["p0"], "{at}");
@@ -630,10 +817,10 @@ mod tests {
         Case {
             name: "owner",
             arrange: &|dir| fill(dir, "old"),
-            act: &|dir| begin(dir, 3, history(0, 9)),
+            act: &|dir| begin(dir, 3, history(0, 9), GaveUp::Nothing),
             restart: &|dir| {
                 if inspect(dir, true)?.kind == LocalKind::Forming {
-                    begin(dir, 4, history(0, 9))?;
+                    begin(dir, 4, history(0, 9), GaveUp::Nothing)?;
                 }
                 Ok(())
             },
@@ -654,10 +841,10 @@ mod tests {
             name: "commit",
             arrange: &|dir| {
                 fill(dir, "old");
-                begin(dir, 3, history(0, 9)).unwrap();
+                begin(dir, 3, history(0, 9), GaveUp::Nothing).unwrap();
                 fill(dir, "new");
             },
-            act: &|dir| commit(dir, 3),
+            act: &|dir| commit(dir, 3).map(drop),
             restart: &boot,
             check: &|root, finished, at| {
                 let stamped = stamped_epoch(&root.join("raft").join("p0")).unwrap();
@@ -679,11 +866,11 @@ mod tests {
     fn a_copy_being_set_aside_survives_a_stop_anywhere() {
         let whole = |dir: &Path| {
             fill(dir, "old");
-            stamp(dir, 2).unwrap();
+            stamp(dir, 2, GaveUp::Unknown).unwrap();
         };
         let forming = |dir: &Path| {
             fill(dir, "old");
-            begin(dir, 3, history(0, 9)).unwrap();
+            begin(dir, 3, history(0, 9), GaveUp::Nothing).unwrap();
             fill(dir, "partial");
         };
         let cases: [(&str, Arrange<'_>); 3] = [
@@ -728,7 +915,7 @@ mod tests {
         };
         let forming = |dir: &Path| {
             fill(dir, "newer");
-            begin(dir, 3, history(0, 9)).unwrap();
+            begin(dir, 3, history(0, 9), GaveUp::Nothing).unwrap();
             fill(dir, "partial");
             keep_on_discard(dir, 900).unwrap();
         };
@@ -787,7 +974,7 @@ mod tests {
             name: "discard",
             arrange: &|dir| {
                 fill(dir, "old");
-                begin(dir, 3, history(0, 9)).unwrap();
+                begin(dir, 3, history(0, 9), GaveUp::Nothing).unwrap();
                 fill(dir, "partial");
             },
             act: &discard,

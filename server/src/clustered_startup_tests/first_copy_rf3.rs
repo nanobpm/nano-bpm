@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::received_progress_rf3::{
-    create, eventually, gate_lineages, holds_all, leads, progress, shut_down,
+    create, eventually, gate_lineages, holds_all, hosted_progress, leads, progress, shut_down,
 };
 use super::*;
+use crate::self_promotion::GaveUp;
 
 const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -68,11 +69,11 @@ impl Cluster {
         all.push(leader);
         for _ in 0..500 {
             self.tick(&all).await;
-            let has = progress(&self.nodes[leader]);
-            let mut whole = has.0 == has.1;
+            let has = hosted_progress(&self.nodes[leader]);
+            let mut whole = has.is_some_and(|has| has.0 == has.1);
             for &n in followers {
                 whole = whole
-                    && progress(&self.nodes[n]) == has
+                    && hosted_progress(&self.nodes[n]) == has
                     && holds_all(&self.nodes[n], &self.keys).await
                     && self.caught_up(n).await;
             }
@@ -113,6 +114,12 @@ impl Cluster {
         old.crash().await.expect("a crash");
         drop(old);
         node.raft_registry().remove_for_test(0);
+        self.host_empty(n).await;
+    }
+
+    /// Hosts an empty member on node `n`, as a boot does that holds nothing.
+    async fn host_empty(&self, n: usize) {
+        let node = &self.nodes[n];
         let engine = node.rebuild_engine_for_receiver(0).await.expect("engine");
         let transport = node.raft_transport_for_start().await;
         let part =
@@ -165,6 +172,7 @@ impl Cluster {
         let node = &self.nodes[n];
         node.raft_registry().remove_for_test(0);
         node.promotion_epoch.lock().expect("register").remove(&0);
+        node.receiver_adopted.lock().expect("adopted").remove(&0);
         node.restart_lineage_gate();
         for (other, node) in self.nodes.iter().enumerate() {
             if other != n {
@@ -172,6 +180,9 @@ impl Cluster {
             }
         }
         node.read_lineages_at_boot(|_| false).await;
+        if !node.lineage_held(0) {
+            self.host_empty(n).await;
+        }
         node.settle_lineage_peers();
     }
 
@@ -187,6 +198,18 @@ impl Cluster {
             "node {leader} does not lead: {}",
             self.nodes[leader].held_lineage_debug()
         );
+    }
+
+    /// Ticks until one of `running` leads, and returns it.
+    async fn wait_failover(&mut self, running: &[usize]) -> usize {
+        for _ in 0..500 {
+            self.tick(running).await;
+            if let Some(&n) = running.iter().find(|&&n| leads(&self.nodes[n], n as u64)) {
+                return n;
+            }
+            tokio::time::sleep(WAIT).await;
+        }
+        panic!("none of the nodes {running:?} leads");
     }
 
     async fn end(self) {
@@ -307,14 +330,24 @@ async fn the_override_on_the_only_running_node_leads_from_nothing() {
     c.end().await;
 }
 
+/// Moves all that the disk mounted at `from` holds to `to`.
+fn move_entries(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).expect("listing") {
+        let entry = entry.expect("an entry");
+        std::fs::rename(entry.path(), to.join(entry.file_name())).expect("moved");
+    }
+}
+
 /// The lost leader comes back without its disk, or an empty node replaces it:
 /// everybody answered, so the longest part leads and no survivor restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_empty_replacement_lets_the_longest_part_lead() {
     let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
     c.cut(1, None);
     c.cut(2, None);
-    std::fs::remove_dir_all(c.roots[0].path().join("raft")).expect("an emptied disk");
+    let original = tempfile::tempdir().expect("tempdir");
+    move_entries(c.roots[0].path(), original.path());
     c.start_again(0).await;
     c.wait_leads(1, &[0, 1, 2]).await;
     c.keys.truncate(1);
@@ -322,6 +355,14 @@ async fn an_empty_replacement_lets_the_longest_part_lead() {
         holds_all(&c.nodes[1], &c.keys).await,
         "it leads from its part"
     );
+
+    // #5100: the lost disk returns. The part began without what is on it.
+    c.stop(0).await;
+    let replacement = tempfile::tempdir().expect("tempdir");
+    move_entries(c.roots[0].path(), replacement.path());
+    move_entries(original.path(), c.roots[0].path());
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    c.assert_owner_kept(entries);
     c.end().await;
 }
 
@@ -428,6 +469,364 @@ async fn a_new_leader_starts_the_first_copy_over() {
     c.cut(1, None);
     c.wait_leads(2, &[1, 2]).await;
     c.catch_up(2, &[1]).await;
+    c.end().await;
+}
+
+impl Cluster {
+    /// Node 0 returns on the disk it left, as an owner whose first boot never
+    /// claimed an epoch: its log is not stamped, so any lineage a survivor
+    /// promoted is newer.
+    async fn return_owner_that_never_claimed(&mut self, running: &[usize]) {
+        let dir = self.nodes[0].raft_member_dir(0).expect("dir");
+        crate::self_promotion::unstamp(&dir).expect("unstamped");
+        self.start_again(0).await;
+        let copy = self.nodes[0].known_disk_copy(0).expect("a copy");
+        assert!(copy.0 == 0 && copy.1 > 0, "{copy:?}");
+        for n in [1, 2] {
+            self.cut(n, None);
+        }
+        let mut all = running.to_vec();
+        all.push(0);
+        for _ in 0..500 {
+            self.tick(&all).await;
+            if holds_all(&self.nodes[0], &self.keys).await && self.caught_up(0).await {
+                return;
+            }
+            tokio::time::sleep(WAIT).await;
+        }
+        panic!("the owner did not join the new lineage");
+    }
+
+    /// The copies of partition 0 that node 0 kept for the operator.
+    fn kept_by_owner(&self) -> Vec<std::path::PathBuf> {
+        let dir = self.nodes[0].raft_member_dir(0).expect("dir");
+        std::fs::read_dir(dir.parent().expect("raft dir"))
+            .expect("listing")
+            .map(|e| e.expect("an entry").path())
+            .filter(|p| p.to_string_lossy().contains(".diverged-"))
+            .collect()
+    }
+
+    /// Node 0 kept its copy once, with all `entries` of its log.
+    fn assert_owner_kept(&self, entries: u64) {
+        let kept = self.kept_by_owner();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let found = crate::self_promotion::inspect(&kept[0], false).expect("a copy");
+        assert_eq!(found.history.entries, entries, "{kept:?}");
+    }
+}
+
+/// #5100: the survivor led from nothing, then restarted, so what it tells the
+/// returning owner comes from its disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_keeps_its_copy_when_the_new_lineage_began_from_nothing() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.stop(2).await;
+    c.restart_with_override(1).await;
+    c.wait_leads(1, &[1]).await;
+    c.keys.clear();
+    c.stop(1).await;
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(false, SeqCst);
+    c.start_again(1).await;
+    c.wait_leads(1, &[1]).await;
+
+    c.return_owner_that_never_claimed(&[1]).await;
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// #5111: the survivor led from part of a first copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_keeps_its_copy_when_the_new_lineage_began_from_a_part() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.cut(2, None);
+    c.restart_with_override(1).await;
+    c.wait_leads(2, &[1, 2]).await;
+    c.keys.truncate(1);
+
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// The other side of the rule: a survivor that had caught up takes over, even
+/// with the override set, and the owner's older copy is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_ordinary_takeover_replaces_the_owners_copy() {
+    let mut c = Cluster::boot().await;
+    c.write(0, 3).await;
+    c.catch_up(0, &[1, 2]).await;
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(true, SeqCst);
+    c.stop(0).await;
+    c.wait_leads(1, &[1, 2]).await;
+
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    assert!(c.kept_by_owner().is_empty(), "{:?}", c.kept_by_owner());
+    c.end().await;
+}
+
+/// The survivor that gave the owner's data up is replaced by a follower of its
+/// lineage, in an ordinary takeover: the owner's copy is still not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_keeps_its_copy_when_a_follower_took_the_new_lineage_over() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.cut(2, None);
+    c.restart_with_override(1).await;
+    c.wait_leads(2, &[1, 2]).await;
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(false, SeqCst);
+    c.keys.truncate(1);
+    c.write(2, 1).await;
+    c.catch_up(2, &[1]).await;
+    c.stop(2).await;
+    c.wait_leads(1, &[1]).await;
+
+    c.return_owner_that_never_claimed(&[1]).await;
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// Its copy is kept once: a copy of the new lineage itself is an ordinary one,
+/// so the takeovers that follow replace it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_owner_that_joined_the_new_lineage_keeps_no_more_copies() {
+    let (mut c, _) = leader_lost_during_the_first_copy().await;
+    let entries = progress(&c.nodes[0]).0.expect("entries") + 1;
+    c.cut(1, None);
+    c.cut(2, None);
+    c.restart_with_override(1).await;
+    c.wait_leads(2, &[1, 2]).await;
+    // The takeovers below are ordinary ones.
+    c.nodes[1]
+        .rebuild_depth_probe
+        .lead_from_empty
+        .store(false, SeqCst);
+    c.keys.truncate(1);
+    c.return_owner_that_never_claimed(&[1, 2]).await;
+    for _ in 0..2 {
+        // The owner takes its partition back, so its copy is on disk.
+        c.wait_leads(0, &[0, 1, 2]).await;
+        c.catch_up(0, &[1, 2]).await;
+        c.stop(0).await;
+        let leader = c.wait_failover(&[1, 2]).await;
+        c.start_again(0).await;
+        let copy = c.nodes[0].known_disk_copy(0).expect("a copy");
+        assert!(copy.1 > 0, "{copy:?}");
+        c.catch_up(leader, &[0]).await;
+    }
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+impl Cluster {
+    /// What node `n` tells its peers that its lineage of partition 0 gave up.
+    async fn reported_loss(&self, n: usize) -> GaveUp {
+        let report = self.nodes[n].replica_lineage_report(None).await;
+        serde_json::from_value(report["partitions"]["0"]["gave_up"].clone()).expect("a loss")
+    }
+
+    /// What the directory of node `n` says that its lineage gave up.
+    fn stored_loss(&self, n: usize) -> GaveUp {
+        let dir = self.nodes[n].raft_member_dir(0).expect("dir");
+        crate::self_promotion::inspect(&dir, false)
+            .expect("a copy")
+            .gave_up
+    }
+}
+
+/// The reservation of a hand-off discards the directory, so a copy that must
+/// be kept is marked before it, not when the receiver is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_handoff_marks_the_copy_to_keep_before_it_is_reserved() {
+    let (c, _) = leader_lost_during_the_first_copy().await;
+    let dir = c.nodes[0].raft_member_dir(0).expect("dir");
+    crate::self_promotion::unstamp(&dir).expect("unstamped");
+    c.start_again(0).await;
+    // Node 1 does not lead at epoch 7, so it cannot vouch for that lineage.
+    let node = &c.nodes[0];
+    node.fail_handoff_reservation.store(true, SeqCst);
+    node.handle_handoff_ack(0, 7, true, Some(1)).await;
+    assert!(
+        dir.with_extension("keep.json").exists(),
+        "the copy is marked although nothing was reserved"
+    );
+    crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+    assert_eq!(c.kept_by_owner().len(), 1);
+    c.end().await;
+}
+
+/// A report never joins one lineage's leadership and history with what another
+/// one gave up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_report_read_across_an_adoption_says_nothing() {
+    let c = Cluster::boot().await;
+    c.nodes[0].follow_loss(0, GaveUp::Lost(7));
+    assert_eq!(c.reported_loss(0).await, GaveUp::Lost(7));
+    *c.nodes[0]
+        .rebuild_depth_probe
+        .adopt_during_report
+        .lock()
+        .expect("probe lock") = Some(0);
+    let report = c.nodes[0].replica_lineage_report(None).await;
+    let report = &report["partitions"]["0"];
+    assert!(report["history"].is_null(), "{report}");
+    assert_eq!(report["gave_up"], "Unknown");
+    c.end().await;
+}
+
+/// A node that booted empty and was sent a copy still answers its peers: the
+/// report takes no lock twice, or no partition of a new cluster gets a leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_node_that_received_its_first_copy_answers_its_peers() {
+    let c = Cluster::boot().await;
+    let node = c.nodes[1].clone();
+    node.received_onto_an_empty_disk(0);
+    // On a thread of its own: one that locks itself out can only be left behind.
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _ = answer.send(runtime.block_on(node.replica_lineage_report(None)));
+    });
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), answered)
+        .await
+        .expect("the report takes a lock that it holds")
+        .expect("a report");
+    let report = &report["partitions"]["0"];
+    assert!(!report["history"].is_null(), "{report}");
+    assert_eq!(report["gave_up"], "Unknown");
+    c.end().await;
+}
+
+/// A view that was read before the receiver was installed is about whatever
+/// this node followed then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_older_view_does_not_change_what_a_new_receiver_follows() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    let old = node.lineage_view().await.expect("the gate applies");
+    node.follow_loss(0, GaveUp::Lost(7));
+    node.track_lineage(0, Some(0), &old).await;
+    assert_eq!(c.reported_loss(1).await, GaveUp::Lost(7));
+    let new = node.lineage_view().await.expect("the gate applies");
+    node.track_lineage(0, Some(0), &new).await;
+    let told = c.reported_loss(0).await;
+    assert!(
+        !matches!(told, GaveUp::Unknown | GaveUp::Lost(7)),
+        "{told:?}"
+    );
+    assert_eq!(c.reported_loss(1).await, told);
+    c.end().await;
+}
+
+/// Node 1 still holds node 0's old log when node 0 reports a newer lineage: it
+/// calls that log neither newer nor one that gave the same up, whether it was
+/// installed for the old lineage or only heard of it in a report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_newer_lineage_of_the_same_leader_does_not_relabel_the_old_log() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    for announced in [true, false] {
+        if !announced {
+            node.promotion_epoch.lock().expect("register").remove(&0);
+        }
+        let view = node.lineage_view().await.expect("the gate applies");
+        node.track_lineage(0, Some(0), &view).await;
+        let before = node.replica_lineage_report(None).await["partitions"]["0"].clone();
+        assert_eq!(before["history"]["epoch"], 1, "{before}");
+
+        let newer = serde_json::json!({"partitions": {"0": {
+            "leads": true,
+            "history": {"epoch": 9, "term": 1, "entries": 3},
+            "caught_up": true,
+            "gave_up": {"Lost": 9},
+        }}});
+        // Node 1 asks for the announcement again, which cannot get through: it
+        // would adopt the real one in the next round, once the register is
+        // gone.
+        node.peers.fail_node(0).await;
+        let view = node.lineage_view().await.expect("the gate applies");
+        node.track_lineage(0, Some(0), &view.with_report(0, newer))
+            .await;
+        let after = node.replica_lineage_report(None).await["partitions"]["0"].clone();
+        assert_eq!(after, before, "announced: {announced}");
+        node.peers.heal_node(0).await;
+    }
+    c.end().await;
+}
+
+/// A fresh owner wrote before a recovery tick noted it, then another node's
+/// lineage is announced or handed over: its copy does not count as empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_copy_written_since_boot_is_kept_before_any_tick() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[0];
+    let dir = node.raft_member_dir(0).expect("dir");
+    let entries = progress(node).0.expect("entries") + 1;
+
+    node.received_onto_an_empty_disk(0);
+    assert!(node.keep_copy_before_handoff(0, Some(1), 7).await);
+    let mark = dir.with_extension("keep.json");
+    assert!(mark.exists(), "the hand-off marks it");
+    std::fs::remove_file(&mark).expect("unmarked");
+
+    // Node 1 does not lead at epoch 9, so it cannot vouch for that lineage.
+    node.received_onto_an_empty_disk(0);
+    assert!(node.handle_promotion(0, 9, 1).await, "adopted");
+    c.assert_owner_kept(entries);
+    c.end().await;
+}
+
+/// The leader did not say what its lineage gave up, and is lost before it does:
+/// the follower that takes over does not claim that it was nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_takeover_from_a_leader_that_did_not_say_counts_as_a_loss() {
+    let mut c = Cluster::boot().await;
+    c.stop(0).await;
+    c.nodes[1].follow_loss(0, GaveUp::Unknown);
+    c.wait_leads(1, &[1, 2]).await;
+    assert!(
+        eventually(|| matches!(c.stored_loss(1), GaveUp::Lost(_))).await,
+        "{:?}",
+        c.stored_loss(1)
+    );
+    c.end().await;
+}
+
+/// An owner that lost its disk leads from nothing with the override while both
+/// replicas are silent. It forms no new lineage, but records the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_empty_owner_that_leads_with_the_override_records_the_loss() {
+    let mut c = Cluster::boot().await;
+    for n in [0, 1, 2] {
+        c.stop(n).await;
+    }
+    std::fs::remove_dir_all(c.roots[0].path().join("raft")).expect("an emptied disk");
+    let node = &c.nodes[0];
+    node.raft_registry().remove_for_test(0);
+    node.promotion_epoch.lock().expect("register").remove(&0);
+    node.restart_lineage_gate();
+    node.rebuild_depth_probe.lead_from_empty.store(true, SeqCst);
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    c.states[0] = RecoveryState::default();
+    c.wait_leads(0, &[0]).await;
+    let loss = c.stored_loss(0);
+    assert!(matches!(loss, GaveUp::Lost(_)), "{loss:?}");
+    assert_eq!(c.reported_loss(0).await, loss);
     c.end().await;
 }
 
