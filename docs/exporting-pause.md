@@ -53,7 +53,8 @@ single- or multi-partition), each partition's exporter does **not** keep those b
 memory: the journal writer stamps every export batch with its position in the
 partition's log, and the paused exporter keeps only the position ranges. On
 resume it re-reads the ranges from the journal, one segment at a time, and
-exports them in their original order. The compaction hold recorded on the pause
+exports them in their original order, in batches within the projection's limit
+that never split a command. The compaction hold recorded on the pause
 keeps those segments on disk until they are exported, so a long pause costs
 disk (the uncompacted journal), not memory.
 
