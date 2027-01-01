@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::split::Split;
 use super::{HistoryError, Ownership, hot, recovery, sqlite};
 use crate::store::{
-    ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive,
+    ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive, recapture,
 };
 
 /// Where the incomplete records of the store at `base` are.
@@ -96,6 +96,9 @@ pub(super) fn set_archive_apart(
         // What the hot store holds is complete, or was restored and searchable
         // before: it moves like any other instance.
         let held = (|| -> rusqlite::Result<()> {
+            // The records are the archived rows, whatever is staged beside them
+            // (#4494).
+            recapture::settle_published(&conn)?;
             let keys: Vec<Key> = conn
                 .prepare(
                     "SELECT key FROM terminal_archive.process_instances \
