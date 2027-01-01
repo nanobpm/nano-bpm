@@ -198,8 +198,7 @@ impl ServerImpl {
             reserved,
             seen_register: seen,
             register: self.promotion_register(partition),
-            record_required: root.is_some()
-                && self.replication_mode == crate::ReplicationMode::LeaderDurable,
+            record_required: root.is_some() && self.handoff_lands_on_disk(incumbent_node),
             record,
             installed,
         };

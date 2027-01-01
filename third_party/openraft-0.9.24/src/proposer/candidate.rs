@@ -87,8 +87,13 @@ where
     }
 
     /// Grant the vote by a node.
+    ///
+    /// nanobpmn patch (nano-bpm#4673): a grant from outside the quorum set counts for nothing. That
+    /// is the local grant of a candidate that its own latest membership removes.
     pub(crate) fn grant_by(&mut self, target: &C::NodeId) -> bool {
-        let granted = *self.progress.update(target, true).expect("target not in quorum set");
+        let granted = match self.progress.update(target, true) {
+            Ok(granted) | Err(granted) => *granted,
+        };
 
         tracing::info!(voting = display(&self), "{}", func_name!());
 

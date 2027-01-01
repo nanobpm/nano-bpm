@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deepthi::DeepthiHandle;
 use crate::lineage_gate::{History, LineageVerdict, PeerLineage, decide};
+use crate::observer_hand_back_durable::{ObserverCopy, decide_observer_copy};
 use crate::raft::{HeldPartition, PartialCopy, RaftPartition};
 use crate::self_promotion::{self, LocalKind, LocalLineage};
 use crate::{P0Hosting, RebuildEngineMode, ReplicationMode, ServerImpl};
@@ -646,18 +647,16 @@ impl ServerImpl {
         (order, rank)
     }
 
-    /// Runs the gate for `p`: the verdict, and the reason not to lead.
-    fn lineage_verdict(
+    /// What each of `nodes` says about `p`, in their order.
+    fn lineage_answers(
         &self,
         p: u64,
-        copy: LocalCopy,
+        nodes: &[u32],
         view: &LineageView,
         reclaim_from_leader: bool,
-    ) -> (LineageVerdict, Option<PeerLineage>, String) {
-        let local = copy.history;
-        let (nodes, rank) = self.lineage_peers(p);
+    ) -> Vec<PeerLineage> {
         let register = self.promotion_register(p);
-        let peers: Vec<PeerLineage> = nodes
+        nodes
             .iter()
             .map(|&n| match view.of(n, p) {
                 // A peer that predates the report announced that it leads.
@@ -673,7 +672,20 @@ impl ServerImpl {
                 PeerLineage::Leads(h) if reclaim_from_leader => PeerLineage::Holds(h),
                 other => other,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Runs the gate for `p`: the verdict, and the reason not to lead.
+    fn lineage_verdict(
+        &self,
+        p: u64,
+        copy: LocalCopy,
+        view: &LineageView,
+        reclaim_from_leader: bool,
+    ) -> (LineageVerdict, Option<PeerLineage>, String) {
+        let local = copy.history;
+        let (nodes, rank) = self.lineage_peers(p);
+        let peers = self.lineage_answers(p, &nodes, view, reclaim_from_leader);
         let mut verdict = decide(local, copy.partial.is_none(), &peers, rank);
         // Nobody holds anything: the owner, which answers, forms the partition.
         if verdict == LineageVerdict::Lead
@@ -1071,8 +1083,24 @@ impl ServerImpl {
                 }
                 _ => false,
             };
-            if resumes {
+            let (nodes, rank) = self.lineage_peers(p);
+            let observers = decide_observer_copy(
+                self.is_observer_node(entry.leader),
+                local.history.epoch >= entry.offered_handoff_epoch(),
+                entry.incumbent_epoch(),
+                local.history,
+                &self.lineage_answers(p, &nodes, view, false),
+                rank,
+            );
+            if resumes || observers == ObserverCopy::Resume {
                 self.resume_reserved_handoff(p, entry, local).await;
+                return Some(verdict);
+            }
+            if observers == ObserverCopy::Hold {
+                let reason = "another voter holds a longer copy of the lineage an observer was \
+                              handing back; hand it back to that voter"
+                    .to_string();
+                self.hold_lineage(p, reason);
                 return Some(verdict);
             }
         }
@@ -1299,9 +1327,8 @@ impl ServerImpl {
                     .raft_member_dir(p)
                     .ok_or_else(|| anyhow::anyhow!("no data directory"))?;
                 let transport = self.raft_transport_for_start().await;
-                RaftPartition::bootstrap_handoff_target_member(me, p, engine, transport, dir)
+                self.resume_handoff_target(p, engine, transport, dir)
                     .await?
-                    .into()
             }
             _ => self
                 .host_owned_from_disk(p, engine)
@@ -1329,6 +1356,11 @@ impl ServerImpl {
             // An announcement may have suspended it since.
             not_suspended()?;
             return Ok(false);
+        }
+        if local.kind == LocalKind::Stamped && !self.engine.topology().observers.is_empty() {
+            // An observer may have handed this lineage back (#4673), and the
+            // previous process may have stopped before it compacted past that.
+            self.start_handed_back_lineage(p, local.history.epoch);
         }
         tracing::info!(
             partition = p,
@@ -1995,13 +2027,23 @@ impl ServerImpl {
             return;
         }
         let me = u64::from(self.engine.topology().node_id);
+        // Read before the register's lock, which is a leaf.
+        let from_observer = self
+            .handoff_source(p)
+            .is_some_and(|n| self.is_observer_node(n));
         let mut register = locked(&self.promotion_epoch);
         let (seen, leader) = register
             .get(&p)
             .copied()
             .unwrap_or((0, crate::fence::NO_LEADER));
-        if crate::fence::wins(seen, leader, epoch, me) {
-            register.insert(p, (epoch, me));
+        if !crate::fence::wins(seen, leader, epoch, me) {
+            return;
+        }
+        register.insert(p, (epoch, me));
+        drop(register);
+        if from_observer {
+            // The completion finds the register moved and starts nothing.
+            self.start_handed_back_lineage(p, epoch);
         }
     }
 }
