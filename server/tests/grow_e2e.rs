@@ -598,7 +598,7 @@ fn settings_that_a_cluster_refuses_leave_the_single_node_as_it_was() {
     let mut g = Grow::single_node_with_history();
     let owner = ("NANOBPMN_READ_MODEL_REPLICAS", "owner");
     let no_raft = "NANOBPMN_GROW needs NANOBPMN_RAFT=1";
-    let cases: [(&[(&str, &str)], &str); 11] = [
+    let cases: [(&[(&str, &str)], &str); 12] = [
         (&[owner, ("NANOBPMN_RAFT", "")], no_raft),
         (&[owner, ("NANOBPMN_RAFT", "off")], no_raft),
         (
@@ -627,6 +627,10 @@ fn settings_that_a_cluster_refuses_leave_the_single_node_as_it_was() {
         (
             &[("NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT", "1")],
             "NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT",
+        ),
+        (
+            &[("NANOBPMN_HISTORY_MAX_AGE", "30d")],
+            "NANOBPMN_HISTORY_MAX_AGE needs separate history files",
         ),
     ];
     for (changes, reason) in cases {

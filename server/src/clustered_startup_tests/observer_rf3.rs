@@ -215,6 +215,27 @@ async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster
 
 /// [`start_served_cluster_with_observers`] in replication `mode`.
 async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) -> ServedCluster {
+    start_served_cluster_replicated(observers, mode, 3).await
+}
+
+/// Builds a node. With one configured voter it is built in Raft mode, as
+/// production is: otherwise the owner folds a deployment differently from the
+/// observer's replica, which then stops on the divergence.
+fn build_node_as_a_process(journals: Vec<Journal>, topology: cluster::Topology) -> ServerImpl {
+    if topology.effective_rf() == 1 {
+        crate::build_in_raft_mode(|| build_server_in_memory(journals, topology))
+    } else {
+        build_server_in_memory(journals, topology)
+    }
+}
+
+/// [`start_served_cluster_in_mode`] with `replication_factor` 3, or 1: voter 0
+/// is then the only configured voter of every partition.
+async fn start_served_cluster_replicated(
+    observers: &[u32],
+    mode: ReplicationMode,
+    replication_factor: u32,
+) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -229,20 +250,26 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
         .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
-            node_id,
-            peers: peers.clone(),
-            num_partitions: 3,
-            replication_factor: 3,
-            observers: observers.to_vec(),
-        });
+        let is_observer: Vec<bool> = (0..count).map(|n| observers.contains(&n)).collect();
+        let mut layout = nano_server_runtime::cluster_layout::genesis_placement(
+            &is_observer,
+            3,
+            replication_factor,
+        )
+        .expect("a layout");
+        if replication_factor == 1 {
+            let on_voter_0 = layout.partitions[0].clone();
+            layout.partitions.fill(on_voter_0);
+        }
+        let topology =
+            cluster::Topology::from_layout(node_id, peers.clone(), replication_factor, layout);
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
         // `raft_bootstrap` reads the mode: set it before serving.
-        let mut node = build_server_in_memory(journals, topology);
+        let mut node = build_node_as_a_process(journals, topology);
         node.replication_mode = mode;
         node
     };
@@ -257,7 +284,7 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
     // On a starved host a missed heartbeat would depose that leader in between,
     // so each owner leads its partition and keeps the role. No test built on
     // this needs its voters to elect a successor.
-    for p in 0..3u64 {
+    for p in (0..3u64).filter(|_| replication_factor > 1) {
         let owner = nodes[0].engine.topology().owner_of(p) as usize;
         rf3_transfer_leadership([&nodes[0], &nodes[1], &nodes[2]], p, owner).await;
     }
@@ -2384,13 +2411,13 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         Some(crate::observer_hand_back::ObserverHandBackError::NotPromoted),
         "a node that is not the promoted observer refuses the hand-back"
     );
-    // Accepted limit (ADR 0072): a returning voter that is disk-backed, or
-    // that does not say, refuses the whole hand-back and nothing changes.
+    // A vote never moves from disk to memory (#4673), nor to a voter that does
+    // not say where its log is: the whole hand-back is refused, nothing changes.
     use crate::observer_hand_back::ObserverHandBackError;
     let disk = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(&nodes[0], disk.path());
-    assert_hand_back_refused(observer, ObserverHandBackError::DiskBacked { node: 0 }).await;
-    *nodes[0]
+    set_promotion_root(observer, disk.path());
+    assert_hand_back_refused(observer, ObserverHandBackError::VolatileVoter { node: 0 }).await;
+    *observer
         .rebuild_depth_probe
         .promotion_data_root
         .lock()
@@ -3012,8 +3039,8 @@ fn cluster_admin_cli_parses_hand_back() {
         ))
     );
     assert!(
-        crate::CLUSTER_ADMIN_USAGE.contains("Limit: in-memory nodes only"),
-        "the help states the accepted limit"
+        crate::CLUSTER_ADMIN_USAGE.contains("Works with and without data directories"),
+        "the help covers disk-backed nodes"
     );
     for bad in [
         &["cluster", "hand-back", "--url"][..],
@@ -3927,7 +3954,7 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
 }
 
 /// #4104: the promoted observer refuses the hand-back with `want`, as a 409
-/// naming the recovery path, and no membership, promotion marker or
+/// naming the way forward, and no membership, promotion marker or
 /// completed-promotion record changes.
 async fn assert_hand_back_refused(
     observer: &ServerImpl,
@@ -3941,9 +3968,9 @@ async fn assert_hand_back_refused(
                 (observer.i_lead_raft(p), membership)
             })
             .collect();
-        let marker = observer.observer_promotion_root().map(|root| {
-            std::fs::read(crate::promoted_lineage::marker_path(&root)).expect("promotion marker")
-        });
+        let marker = observer
+            .observer_promotion_root()
+            .map(|root| std::fs::read(crate::promoted_lineage::marker_path(&root)).ok());
         let completed = observer
             .observer_promotion
             .lock()
@@ -3964,7 +3991,9 @@ async fn assert_hand_back_refused(
         .await
         .expect("body");
     let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("re-form the cluster"), "{body}");
+    assert!(body.contains("hand-back refused"), "{body}");
+    assert!(body.to_lowercase().contains("nothing changed"), "{body}");
+    assert!(body.contains("retry"), "names the way forward: {body}");
     assert_eq!(state(observer).await, before, "a refusal changes nothing");
 }
 
@@ -4035,10 +4064,10 @@ async fn promoted_observer_lineage_survives_a_restart() {
         .expect("committed marker");
     assert_eq!(marker.node, u64::from(OBSERVER));
     assert_eq!(marker.generation, 1);
-    // #4104 accepted limit: a disk-backed promoted observer never hands back.
+    // No voter is back yet, so the operator hand-back changes nothing.
     assert_hand_back_refused(
         observer,
-        crate::observer_hand_back::ObserverHandBackError::DiskBacked { node: observer_id },
+        crate::observer_hand_back::ObserverHandBackError::NoCaughtUpVoter { partition: 0 },
     )
     .await;
     assert!(
@@ -5031,7 +5060,7 @@ fn restart_process(node: &ServerImpl) -> ServerImpl {
         .iter()
         .map(|p| Journal::in_memory_partition(*p))
         .collect();
-    build_server_in_memory(journals, topology)
+    build_node_as_a_process(journals, topology)
 }
 
 /// #3704: a returning voter that stepped down to a promoted observer's
@@ -8798,6 +8827,9 @@ mod gated_legacy_log;
 
 #[path = "observer_rf3_hand_back_failure.rs"]
 mod hand_back_failure;
+
+#[path = "observer_rf3_durable_hand_back.rs"]
+mod durable_hand_back;
 
 /// #5100: an observer learns what the lineage it copies gave up, and says so
 /// when the operator made it lead that lineage.

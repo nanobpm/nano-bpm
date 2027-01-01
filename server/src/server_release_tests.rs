@@ -184,3 +184,32 @@ async fn a_server_with_an_archive_directory_releases_its_tombstone_sweeper() {
     drop(server);
     started.assert_released().await;
 }
+
+/// A Raft member keeps its engine, and that the exporter and its shard. The
+/// history thread ends with the shard, so neither it nor the thread that opens
+/// its archive may hold the members. The tasks of the Raft member end with the
+/// runtime, threads do not.
+#[test]
+fn a_raft_server_releases_its_stores_while_its_archive_cannot_open() {
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let dir = tempfile::tempdir().expect("a directory");
+    // No directory can be made where a file is.
+    let target = dir.path().join("archive");
+    std::fs::write(&target, "in the way").expect("a file");
+    let started = runtime.block_on(async {
+        let (server, _) = falcon::undelivered_tests::raft_node_with_a_job().await;
+        let started = started_by(&server);
+        let (pid, shard) = server.store.shards().remove(0);
+        let open = split_history_tasks::archive_opener(
+            &shard,
+            pid,
+            ArchiveTarget::Dir(target),
+            Arc::new(split_history_tasks::leadership_check(&server, pid)),
+        );
+        split_history_tasks::spawn_worker(shard, pid, Some(open)).expect("the history thread");
+        started
+    });
+    drop(runtime);
+    let checker = tokio::runtime::Runtime::new().expect("a runtime");
+    checker.block_on(started.assert_released());
+}

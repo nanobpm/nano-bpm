@@ -24,7 +24,9 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{PageDirection, Predicate, QuerySpec, ROWID, Sort, compile};
+use super::compiler::{
+    PageDirection, Predicate, QuerySpec, ROWID, Sort, compile, is_presence_floor,
+};
 use super::field::{ColumnType, ExprSeed, FieldDecl, Op, ResourceDecl, Value};
 use super::negation::SPARSE_ROWS;
 use super::read::{
@@ -401,8 +403,8 @@ pub(crate) fn guard_sides(resource: &ResourceDecl, field: &str) -> Vec<(i64, i64
 /// when `op` is the one it uses: `> 0` over an absent value stored as `0`,
 /// `>= 0` over a NULL the column reads as a negative sentinel
 /// (`IFNULL(.., -1)`, #4577). Returns the stored absent cell. The compiler
-/// plans bounds `<= 0` without the range hint (#3983), so this plan gets its
-/// own fixture: fixed present rows over growing absent history.
+/// plans bounds `<= 0` without the selective range hint (#3983), so this plan
+/// gets its own fixture: fixed present rows over growing absent history.
 fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> {
     if !zero_floor_field(resource, field) {
         return None;
@@ -419,10 +421,10 @@ fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> 
 
 /// How many fixture variants `shape` is measured over: one per orientation
 /// of a guarded `$eq` side ([`guard_sides`]; a pair crosses both sides'),
-/// plus a dense one for a negation ([`dense_negation`]),
-/// two for a presence floor ([`presence_floor`]), two for a sort (distinct
-/// values, then two growing tie groups), one otherwise. A shape is flat only
-/// when every variant is.
+/// plus a dense one for a negation ([`dense_negation`]), up to two more for a
+/// range that can be a presence floor (sparse, [`presence_floor`], and dense,
+/// [`dense_floor`]), two for a sort (distinct values, then two growing tie
+/// groups), one otherwise. A shape is flat only when every variant is.
 pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
     match *shape {
         // An expression field: each of `1` and `0` as the matching side.
@@ -438,8 +440,11 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
             field,
             op: Op::Neq | Op::NotIn,
         } => guard_sides(resource, field).len().max(1).saturating_add(1),
-        CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => 2,
-        CostShape::Filter { .. } => 1,
+        CostShape::Filter { field, op } => {
+            let sparse = presence_floor(resource, field, op).is_some();
+            let dense = has_dense_floor(resource, field, op);
+            1 + usize::from(sparse) + usize::from(dense)
+        }
         // A seeded side is measured with each of `1` and `0` as its
         // matching value, crossed with every guard variant.
         CostShape::Pair { a, b } => {
@@ -468,6 +473,21 @@ fn zero_floor_field(resource: &ResourceDecl, field: &str) -> bool {
     resource
         .field(field)
         .is_some_and(|f| !matches!(f.ty, ColumnType::Text | ColumnType::Key))
+}
+
+/// Whether `field op 0` is planned as a presence floor, and so also measured
+/// over a growing matching set ([`dense_floor`]). `>= 0` is one on every
+/// integer field, not only where the gateway writes it for `$exists: true`.
+fn has_dense_floor(resource: &ResourceDecl, field: &str, op: Op) -> bool {
+    zero_floor_field(resource, field)
+        && resource
+            .field(field)
+            .is_some_and(|f| f.ops.contains(&op) && is_presence_floor(f, &floor(f.name, op)))
+}
+
+/// The predicate `field op 0`.
+fn floor(field: &str, op: Op) -> Predicate {
+    Predicate::new(field, op, vec![Value::Int(0)])
 }
 
 /// The fixture of a [`CostShape::Pair`].
@@ -693,6 +713,21 @@ fn dense_negation(resource: &ResourceDecl, f: &FieldDecl, op: Op, unique: bool, 
     }
 }
 
+/// The dense fixture of a presence floor (#5108): every row has a value and
+/// the set grows, as on a store whose rows nearly all carry the field. The
+/// page must stop at its `LIMIT` instead of sorting the matches, and the
+/// capped count at its cap. Values fall as keys rise, so reading the range in
+/// its own order never happens to give the page.
+fn dense_floor(f: &FieldDecl, op: Op, n: usize) -> Plan {
+    let n = n.saturating_add(DENSE_BASE);
+    Plan {
+        matching: (0..n).rev().map(|i| band(f.ty, false, i)).collect(),
+        non_matching: Vec::new(),
+        predicate: Some(floor(f.name, op)),
+        dense: true,
+    }
+}
+
 fn shape_plan(
     resource: &ResourceDecl,
     shape: &CostShape,
@@ -767,6 +802,12 @@ fn shape_plan(
             dense: false,
         });
     }
+    // The last variant of a range that can be a floor: growing matches.
+    if has_dense_floor(resource, field, op)
+        && variant.saturating_add(1) == variant_count(resource, shape)
+    {
+        return Ok(dense_floor(f, op, n));
+    }
     // The presence-floor variant: fixed present matches over growing absent
     // history (`$exists: true`).
     if variant == 1
@@ -775,7 +816,7 @@ fn shape_plan(
         return Ok(Plan {
             matching: (0..MATCHING).map(|i| band(ty, false, i)).collect(),
             non_matching: (0..n).map(|_| absent.clone()).collect(),
-            predicate: Some(Predicate::new(field, op, vec![Value::Int(0)])),
+            predicate: Some(floor(field, op)),
             dense: false,
         });
     }
@@ -1322,8 +1363,8 @@ pub fn measure_variant(
             op: Op::Neq | Op::NotIn | Op::Gt,
             ..
         } => n.max(TRIAL_HISTORY),
-        // Either floor variant (`> 0`, or `>= 0` over a sentinel column).
-        CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => {
+        // Every variant of a floor (`> 0` or `>= 0`).
+        CostShape::Filter { field, op } if has_dense_floor(resource, field, op) => {
             n.max(TRIAL_HISTORY)
         }
         _ => n,
@@ -1443,8 +1484,8 @@ mod tests {
         assert_ne!(picks[0], picks[1], "both sides matched: {picks:?}");
     }
 
-    /// #4202 review: `> 0` (a presence floor) is planned without the range
-    /// hint, so it is measured against growing zero-valued history too.
+    /// #4202 review: `> 0` (a presence floor) is planned without the selective
+    /// range hint, so it is measured against growing zero-valued history too.
     #[test]
     fn lower_bound_is_measured_as_a_zero_floor() {
         use crate::query::resources::jobs::JOBS;
@@ -1452,7 +1493,7 @@ mod tests {
             field: "creationTime",
             op: Op::Gt,
         };
-        assert_eq!(variant_count(&JOBS, &shape), 2);
+        assert_eq!(variant_count(&JOBS, &shape), 3);
         let target = Column {
             name: "x".into(),
             integer: true,
@@ -1544,6 +1585,87 @@ mod tests {
         assert_eq!(crossed, want);
     }
 
+    /// #5108: every range that can be a presence floor is also measured over
+    /// a growing matching set, `>= 0` on a field without a sentinel included.
+    #[test]
+    fn a_floor_is_measured_over_growing_matches() {
+        use crate::query::resources::decisions::DECISION_DEFINITIONS;
+        use crate::query::resources::jobs::JOBS;
+        for (r, field, op, variants) in [
+            (&JOBS, "creationTime", Op::Gt, 3),
+            (&JOBS, "creationTime", Op::Gte, 2),
+            (&JOBS, "endTime", Op::Gte, 3),
+            (&DECISION_DEFINITIONS, "version", Op::Gt, 3),
+        ] {
+            let shape = CostShape::Filter { field, op };
+            assert_eq!(variant_count(r, &shape), variants, "{field} {op:?}");
+            let target = Column {
+                name: "x".into(),
+                integer: true,
+                not_null: true,
+                has_default: false,
+                unique: false,
+                seed: None,
+            };
+            let rows = |n| {
+                let p = shape_plan(r, &shape, &target, n, variants - 1).unwrap();
+                assert!(p.dense && p.non_matching.is_empty());
+                assert_eq!(p.predicate, Some(floor(field, op)));
+                p.matching.len()
+            };
+            assert_eq!(rows(400) - rows(100), 300);
+            assert!(rows(0) as u64 >= SPARSE_ROWS);
+        }
+        for (field, op) in [("creationTime", Op::Lt), ("jobKey", Op::Gt)] {
+            let shape = CostShape::Filter { field, op };
+            assert_eq!(variant_count(&JOBS, &shape), 1, "{field} {op:?}");
+        }
+    }
+
+    /// #5108: no page size makes SQLite sort the matches of a presence floor.
+    /// Its choice depends on the bound `LIMIT`, and the guard reads one page
+    /// size only, so the plans of the others are checked here.
+    #[test]
+    fn no_page_size_sorts_the_matches_of_a_floor() {
+        use crate::query::read::explain;
+        use crate::query::resources::FAMILIES;
+        let store = crate::ReadStore::open(None).unwrap();
+        let mut floors = 0;
+        let mut sorted = Vec::new();
+        let resources = FAMILIES
+            .iter()
+            .flat_map(|f| f.resources.iter().chain(f.cost_twins.iter().map(|t| &t.1)));
+        for r in resources {
+            for shape in cost_shapes(r) {
+                let CostShape::Filter { field, op } = shape else {
+                    continue;
+                };
+                if !has_dense_floor(r, field, op) {
+                    continue;
+                }
+                floors += 1;
+                for direction in [PageDirection::After, PageDirection::Before] {
+                    for rows in (1..=51).chain([101, 1_001]) {
+                        let spec = QuerySpec {
+                            predicates: vec![floor(field, op)],
+                            direction,
+                            ..QuerySpec::default()
+                        };
+                        let q = compile(r, &spec, None, rows).unwrap();
+                        let plan = store
+                            .with_read_conn(|c| explain(c, &q.sql, &q.params))
+                            .unwrap();
+                        if plan.iter().any(|l| l.contains("TEMP B-TREE")) {
+                            sorted.push(format!("{} {} {direction:?} {rows}", r.name, shape.id()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(floors > 0);
+        assert!(sorted.is_empty(), "{}", sorted.join("\n"));
+    }
+
     /// #4664 review: `endTime >= 0` (its `$exists: true`) is measured over
     /// growing NULL-end history with a fixed set of present ends.
     #[test]
@@ -1553,7 +1675,7 @@ mod tests {
             field: "endTime",
             op: Op::Gte,
         };
-        assert_eq!(variant_count(&JOBS, &shape), 2);
+        assert_eq!(variant_count(&JOBS, &shape), 3);
         let target = Column {
             name: "end_ms".into(),
             integer: true,

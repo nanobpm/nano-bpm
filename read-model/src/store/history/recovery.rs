@@ -169,6 +169,7 @@ impl ReadStore {
                 }
                 // Mirrored below, and so before the archive is renamed.
                 hot::set(tx, hot::INCOMPLETE, i64::from(incomplete))?;
+                hot::settle_earlier_release(tx)?;
                 hot::mark_format(tx)?;
                 Ok(())
             })?;
@@ -186,7 +187,7 @@ impl ReadStore {
     /// interrupted. `false` when a running request may still read one, so that
     /// a file stays for the next pass.
     pub(super) fn sweep_unlisted(&self, split: &Split) -> Result<bool, HistoryError> {
-        let (own_id, version, listed): (i64, u64, Vec<u64>) = {
+        let (own_id, version, listed): (i64, u64, BTreeSet<u64>) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             (
                 hot::control(&conn, "store_id")?,
@@ -200,12 +201,7 @@ impl ReadStore {
                 continue;
             }
             if split.store.segment_owner(id)? == own_id {
-                if split.sources.readers_before(version) {
-                    gone = false;
-                    continue;
-                }
-                split.sources.retire(id);
-                split.store.drop_segment(id)?;
+                gone &= split.delete_unlisted(id, version)?;
             } else {
                 // Not a leftover of this pair, so not this pair's to delete.
                 return Err(unproven(format!(

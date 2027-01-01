@@ -477,7 +477,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              }
              RaftMsg::ExternalCoreRequest { req } => {
                  req(&self.engine.state);
-@@ -1193,7 +1349,13 @@
+@@ -1193,7 +1349,19 @@
  
                  match cmd {
                      ExternalCommand::Elect => {
@@ -488,11 +488,17 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
 +                            // caller that triggers faster than a vote is saved would keep a sole voter
 +                            // from ever leading.
 +                            tracing::debug!("ExternalCommand: an election is already starting");
-+                        } else if self.engine.state.membership_state.effective().is_voter(&self.id) {
++                        } else if self.engine.state.membership_state.effective().is_voter(&self.id)
++                            // nanobpmn patch (nano-bpm#4673): a node that its latest, uncommitted
++                            // membership removes may still have to lead to commit that membership
++                            // (Raft dissertation, 4.2.2): the voters that remain may lack the entry and
++                            // cannot win against its longer log. It needs their votes, not its own.
++                            || self.engine.state.membership_state.committed().is_voter(&self.id)
++                        {
                              // TODO: reject if it is already a leader?
                              self.engine.elect();
                              tracing::debug!("ExternalCommand: triggered election");
-@@ -1329,6 +1491,20 @@
+@@ -1329,6 +1497,20 @@
                          }
                      }
  
@@ -513,7 +519,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
                      replication::Response::StorageError { error } => {
                          tracing::error!(
                              error = display(&error),
-@@ -1450,6 +1626,12 @@
+@@ -1450,6 +1632,12 @@
                  tracing::debug!("skip election, single voter already has an active election in progress");
                  return;
              }
@@ -526,7 +532,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              tracing::debug!("this is the only voter, do election at once");
          } else {
              tracing::debug!("there are multiple voter, check election timeout");
-@@ -1482,6 +1664,19 @@
+@@ -1482,6 +1670,19 @@
                  return;
              }
  
@@ -546,7 +552,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
              tracing::info!("election timeout passed, check if it is a voter for election");
          }
  
-@@ -1686,7 +1881,12 @@
+@@ -1686,7 +1887,12 @@
                  self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
              }
              Command::Replicate { req, target } => {
@@ -560,7 +566,7 @@ diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft
  
                  match req {
                      Inflight::None => {
-@@ -1707,8 +1907,9 @@
+@@ -1707,8 +1913,9 @@
                  self.remove_all_replication().await;
  
                  for (target, matching) in targets.iter() {
@@ -684,21 +690,24 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
          let candidate = self.new_candidate(new_vote.clone());
  
          tracing::info!("{}, new candidate: {}", func_name!(), candidate);
-@@ -236,6 +251,13 @@
+@@ -236,6 +251,16 @@
          self.server_state_handler().update_server_state_if_changed();
      }
  
 +    /// Whether this node is a candidate that has not yet counted its own vote.
 +    ///
-+    /// The local grant is always delivered, unless a higher vote ends the candidacy first.
++    /// The local grant is always delivered, unless a higher vote ends the candidacy first. A
++    /// candidate that the membership it campaigns in removes has no vote of its own to wait for.
 +    pub(crate) fn is_own_vote_pending(&self) -> bool {
-+        self.candidate.as_ref().map_or(false, |c| !c.granters().any(|id| id == self.config.id))
++        self.candidate.as_ref().map_or(false, |c| {
++            c.progress().iter().any(|(id, granted)| *id == self.config.id && !*granted)
++        })
 +    }
 +
      pub(crate) fn candidate_ref(&self) -> Option<&Candidate<C, LeaderQuorumSet<C::NodeId>>> {
          self.candidate.as_ref()
      }
-@@ -429,7 +451,17 @@
+@@ -429,7 +454,17 @@
          let is_ok = res.is_ok();
  
          if let Some(tx) = tx {
@@ -717,7 +726,7 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
              self.output.push_command(Command::Respond {
                  when: None,
                  resp: Respond::new(Ok(resp), tx),
-@@ -466,6 +498,11 @@
+@@ -466,6 +501,11 @@
              func_name!()
          );
  
@@ -729,7 +738,7 @@ diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/open
          let mut fh = self.following_handler();
          fh.commit_entries(leader_committed);
      }
-@@ -566,11 +603,32 @@
+@@ -566,11 +606,32 @@
              return false;
          }
  
@@ -1439,6 +1448,24 @@ diff -ruN third_party/openraft-0.9.24/src/progress/inflight/tests.rs third_party
      }
  
      {
+diff -ruN third_party/openraft-0.9.24/src/proposer/candidate.rs third_party/openraft-0.9.24/src/proposer/candidate.rs
+--- third_party/openraft-0.9.24/src/proposer/candidate.rs
++++ third_party/openraft-0.9.24/src/proposer/candidate.rs
+@@ -87,8 +87,13 @@
+     }
+ 
+     /// Grant the vote by a node.
++    ///
++    /// nanobpmn patch (nano-bpm#4673): a grant from outside the quorum set counts for nothing. That
++    /// is the local grant of a candidate that its own latest membership removes.
+     pub(crate) fn grant_by(&mut self, target: &C::NodeId) -> bool {
+-        let granted = *self.progress.update(target, true).expect("target not in quorum set");
++        let granted = match self.progress.update(target, true) {
++            Ok(granted) | Err(granted) => *granted,
++        };
+ 
+         tracing::info!(voting = display(&self), "{}", func_name!());
+ 
 diff -ruN third_party/openraft-0.9.24/src/raft/impl_raft_blocking_write.rs third_party/openraft-0.9.24/src/raft/impl_raft_blocking_write.rs
 --- third_party/openraft-0.9.24/src/raft/impl_raft_blocking_write.rs
 +++ third_party/openraft-0.9.24/src/raft/impl_raft_blocking_write.rs
@@ -1696,7 +1723,7 @@ diff -ruN third_party/openraft-0.9.24/src/raft_state/mod.rs third_party/openraft
          }
      }
  }
-@@ -378,6 +383,33 @@
+@@ -378,6 +383,35 @@
          self.membership_state.contains(id) && self.vote.leader_id().voted_for().as_ref() == Some(id)
      }
  
@@ -1704,9 +1731,11 @@ diff -ruN third_party/openraft-0.9.24/src/raft_state/mod.rs third_party/openraft
 +    /// only voter is an old one, from the part of another leader's log received so far.
 +    ///
 +    /// While this node really is the only voter, nobody else can lead and nothing commits without
-+    /// it. So the membership is old if this node accepted logs from another leader that is newer
-+    /// than the leader that wrote it, or that committed logs this node does not have. A leader
-+    /// that hands the group to this node writes the membership itself, and does neither.
++    /// it. So the membership is old if this node accepted logs from another leader and does not have
++    /// that leader's own logs yet, or lacks logs it committed. A leader that hands the group to this
++    /// node does neither: it writes the membership itself, or, elected again before that committed
++    /// (nano-bpm#4673), writes its first log right after it. With that log and no later membership,
++    /// the leader was elected by this node's vote.
 +    ///
 +    /// The vote alone does not tell: a node that is the only voter can learn the higher vote of an
 +    /// unrelated leader. What was accepted is not persisted, so this is `false` after a restart
@@ -1723,8 +1752,8 @@ diff -ruN third_party/openraft-0.9.24/src/raft_state/mod.rs third_party/openraft
 +            return false;
 +        }
 +
-+        let written_by_older = effective.log_id().as_ref().map_or(false, |l| l.leader_id < source.to_committed());
-+        written_by_older || self.leader_committed.as_ref() > self.last_log_id()
++        let before_leader = self.last_log_id().map_or(false, |l| l.leader_id < source.to_committed());
++        before_leader || self.leader_committed.as_ref() > self.last_log_id()
 +    }
 +
      /// The node is leader

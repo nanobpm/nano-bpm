@@ -1,9 +1,9 @@
 //! #4104 with #4312: an operator hand-back seen by a disk-backed bystander
 //! whose adoption record cannot be written.
 //!
-//! The hand-back refuses a disk-backed observer and a disk-backed new voter,
-//! but not a disk-backed third replica: that one records the lineage it
-//! follows. Voter 1 is the bystander, voter 0 takes the vote, voter 2 never
+//! The observer and the new voter are in memory here (the disk-backed pair is
+//! `observer_rf3_durable_hand_back`), the third replica is not: it records the
+//! lineage it follows. Voter 1 is the bystander, voter 0 takes the vote, voter 2 never
 //! leaves the lost lineage.
 
 use super::adoption_failure_matrix::{RECORD_FAULTS, RecordFault};

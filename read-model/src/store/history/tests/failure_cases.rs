@@ -83,6 +83,7 @@ fn a_wipe_does_not_reuse_the_numbers_of_removed_batches() {
                 mode: RetentionMode::Drop,
                 max_bytes: 0,
                 max_instances: 0,
+                max_age_ms: 0,
             });
         rig.store().enforce_retention(None).unwrap();
         assert!(batches(rig.store()).is_empty());
