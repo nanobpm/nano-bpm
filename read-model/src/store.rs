@@ -3843,18 +3843,27 @@ fn rebuild_schema_queueing_retractions(
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
+        // #4692 review: the fallback wipes the cursor, and with it the trace of a
+        // journal that lost its end, but keeps the snapshots of any lost
+        // consumption. The other rebuilds know where their journal ends.
+        let replay_end: Option<i64> = match keep {
+            RebuildKeep::SettledDefinitions { end } => Some(end),
+            RebuildKeep::CorrelationSnapshots if table_exists(conn, "meta")? => conn.query_row(
+                "SELECT MAX(v) FROM meta WHERE k IN ('exported_position', ?1)",
+                params![CORRELATION_REPLAY_END_KEY],
+                |r| r.get(0),
+            )?,
+            _ => None,
+        };
         history::hot::before_wipe(conn)?;
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         if keep == RebuildKeep::ReseedState {
             persist_opening_business_ids(conn)?;
         }
-        restore_correlation_definition_snapshots(conn, &snapshots)?;
-        if let RebuildKeep::SettledDefinitions { end } = keep {
-            conn.execute(
-                "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
-                params![CORRELATION_REPLAY_END_KEY, end],
-            )?;
+        insert_correlation_definitions(conn, &snapshots)?;
+        if let Some(end) = replay_end {
+            record_replay_end(conn, end)?;
         }
         for (key, at) in &instance_tombstones {
             conn.execute(
@@ -4364,6 +4373,164 @@ fn consumption_keys(event: &Event) -> Option<(Key, Key, Key)> {
         )),
         _ => None,
     }
+}
+
+/// The furthest journal position this store is known to have seen (#4692
+/// review): its cursor, the end of its last rebuild, or a consumption-time
+/// definition, here or in the archive if `archived`. A wipe clears the first and
+/// an older store has only some of the last, so each alone can miss a loss.
+fn furthest_position(conn: &Connection, archived: bool) -> rusqlite::Result<i64> {
+    let furthest = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let mut position = furthest(&format!(
+        "SELECT COALESCE(MAX(v), 0) FROM main.meta \
+         WHERE k IN ('exported_position', '{CORRELATION_REPLAY_END_KEY}')"
+    ))?;
+    for schema in ["main", "terminal_archive"] {
+        if schema == "main" || archived {
+            position = position.max(furthest(&format!(
+                "SELECT COALESCE(MAX(event_position), 0) \
+                 FROM {schema}.message_correlation_definitions"
+            ))?);
+        }
+    }
+    Ok(position)
+}
+
+/// The body of [`ReadStore::settle_rewound_definitions`], for a journal that
+/// ends at `end`. With `archived`, the archive is attached.
+fn settle_definitions(
+    conn: &Connection,
+    archived: bool,
+    floor: u64,
+    surviving: &[&Event],
+    end: i64,
+) -> rusqlite::Result<()> {
+    let settle = |schema: &str, ahead: bool| -> rusqlite::Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = (|| -> rusqlite::Result<()> {
+            let mut place = conn.prepare(&format!(
+                "UPDATE {schema}.message_correlation_definitions SET event_position = ?4 \
+                 WHERE message_key = ?1 AND subscription_key = ?2 AND instance_key = ?3 \
+                 AND (event_position = 0 OR event_position > ?4)"
+            ))?;
+            for (event, position) in surviving.iter().zip(floor + 1..) {
+                if let Some((message, subscription, instance)) = consumption_keys(event) {
+                    place.execute(params![
+                        message as i64,
+                        subscription as i64,
+                        instance as i64,
+                        position as i64
+                    ])?;
+                }
+            }
+            conn.execute(
+                &format!(
+                    "DELETE FROM {schema}.message_correlation_definitions \
+                     WHERE event_position > ?1 OR (?2 AND event_position = 0)"
+                ),
+                params![end, ahead],
+            )?;
+            Ok(())
+        })();
+        commit_or_rollback(conn, body)
+    };
+    if archived {
+        recapture::settle_published(conn)?;
+    }
+    let furthest = furthest_position(conn, archived)?;
+    if furthest > end {
+        // The definitions beyond the end may be the only trace of the loss. Keep
+        // it, should this stop between the two files. The rebuild replaces it.
+        record_replay_end(conn, furthest)?;
+    }
+    settle("main", furthest > end)?;
+    if archived {
+        settle("terminal_archive", furthest > end)?;
+    }
+    Ok(())
+}
+
+/// Sets [`CORRELATION_REPLAY_END_KEY`].
+fn record_replay_end(conn: &Connection, end: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
+        params![CORRELATION_REPLAY_END_KEY, end],
+    )
+    .map(|_| ())
+}
+
+/// The definition the instance of each consumption in `events` ran at that time
+/// (#4692 review), as `(message, subscription, instance, definition, position)`.
+/// `events` is the end of a journal, after position `floor`, and `state` the
+/// engine state there. The events before a consumption say it, else what the
+/// instance runs in `state`, or ran before its only migration since. One that
+/// none of them says is left out.
+fn consumed_definitions(
+    state: &nanobpmn_engine_core::State,
+    floor: u64,
+    events: &[&Event],
+) -> Vec<CarriedDefinition> {
+    let mut later: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+    for event in events {
+        if let Event::ProcessInstanceMigrated { instance_key, .. } = event {
+            *later.entry(*instance_key).or_default() += 1;
+        }
+    }
+    let mut runs: std::collections::HashMap<Key, Key> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (event, position) in events.iter().zip(floor + 1..) {
+        match event {
+            // `0`: written before instances were pinned to a version.
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_definition_key,
+                ..
+            } if *process_definition_key != 0 => {
+                runs.insert(*instance_key, *process_definition_key);
+            }
+            Event::ProcessInstanceMigrated {
+                instance_key,
+                target_process_definition_key,
+                ..
+            } => {
+                runs.insert(*instance_key, *target_process_definition_key);
+                if let Some(later) = later.get_mut(instance_key) {
+                    *later = later.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        let Some((message, subscription, instance)) = consumption_keys(event) else {
+            continue;
+        };
+        let in_state = || {
+            let found = state.instances.get(&instance)?;
+            match later.get(&instance).copied().unwrap_or(0) {
+                0 => Some(found.process_definition_key),
+                // Before the last migration, whose entry the log always has.
+                1 => Some(found.migrations.last()?.source_process_definition_key),
+                // The log drops older entries, so it cannot tell.
+                _ => None,
+            }
+        };
+        let definition = match event {
+            Event::MessageStartEventCorrelated {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => runs.get(&instance).copied().or_else(in_state),
+        };
+        if let Some(definition) = definition.filter(|d| *d != 0) {
+            out.push((
+                message as i64,
+                subscription as i64,
+                instance as i64,
+                definition.to_string(),
+                position as i64,
+            ));
+        }
+    }
+    out
 }
 
 /// Every statement that reads or writes the parked tokens of one join in one
@@ -5347,17 +5514,18 @@ fn correlation_definition_snapshots(conn: &Connection) -> rusqlite::Result<Vec<C
     rows.collect()
 }
 
-/// Re-inserts snapshots read by [`correlation_definition_snapshots`] into the
-/// freshly created schema (first write wins, like projection).
-fn restore_correlation_definition_snapshots(
+/// Inserts consumption-time snapshots: those [`correlation_definition_snapshots`]
+/// read, into a freshly created schema, or those [`consumed_definitions`] found.
+/// They meet recorded ones as projected ones do.
+fn insert_correlation_definitions(
     conn: &Connection,
     snapshots: &[CarriedDefinition],
 ) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
          instance_key, process_definition_key, event_position) VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT(message_key, subscription_key) DO NOTHING",
-    )?;
+         {REPLACE_UNVERIFIED_DEFINITION}"
+    ))?;
     for (message_key, subscription_key, instance_key, definition_key, position) in snapshots {
         stmt.execute(params![
             message_key,
@@ -11346,20 +11514,26 @@ impl ReadStore {
         surviving: &[&Event],
     ) -> rusqlite::Result<()> {
         let end = floor.saturating_add(surviving.len() as u64);
-        let beyond: bool = {
+        let furthest = {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM meta WHERE k = ?1 AND v > ?2) \
-                 OR EXISTS (SELECT 1 FROM message_correlation_definitions \
-                            WHERE event_position > ?2)",
-                params![
-                    CORRELATION_REPLAY_END_KEY,
-                    i64::try_from(end).unwrap_or(i64::MAX)
-                ],
+            let cursor: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(v), 0) FROM meta WHERE k = 'exported_position'",
+                [],
                 |r| r.get(0),
-            )?
+            )?;
+            // A store that has its cursor needs no scan of the archive.
+            match self.archive_path.as_deref() {
+                Some(archive) if cursor == 0 && archive_present(archive)? => {
+                    attach_archive(&conn, archive)?;
+                    let furthest = furthest_position(&conn, true);
+                    detach_archive(&conn);
+                    furthest?
+                }
+                _ => furthest_position(&conn, false)?,
+            }
         };
-        if !beyond {
+        if furthest <= i64::try_from(end).unwrap_or(i64::MAX) {
             return Ok(());
         }
         self.settle_rewound_definitions(floor, surviving)?;
@@ -11372,9 +11546,9 @@ impl ReadStore {
     /// [`CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION`]) or unknown (an archive
     /// from before it), so a consumption the journal still has gives its
     /// definition the exact one. Then the definitions of lost consumptions go. If
-    /// the store is ahead of the journal, which then lost its end, so do those of
-    /// unknown position: their keys may be given out again, and the message's
-    /// partition would take them for the new consumption.
+    /// anything here is ahead of the journal ([`furthest_position`]), which then
+    /// lost its end, so do those of unknown position: their keys may be given out
+    /// again, and the message's partition would take them for the new consumption.
     ///
     /// Call it before the reset, which clears the cursor that shows the loss. An
     /// interrupted rebuild left the end it replays to instead
@@ -11389,51 +11563,17 @@ impl ReadStore {
         let end = i64::try_from(end).unwrap_or(i64::MAX);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let ahead: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM meta \
-             WHERE k IN ('exported_position', ?1) AND v > ?2)",
-            params![CORRELATION_REPLAY_END_KEY, end],
-            |r| r.get(0),
-        )?;
-        let settle = |schema: &str| -> rusqlite::Result<()> {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let body = (|| -> rusqlite::Result<()> {
-                let mut place = conn.prepare(&format!(
-                    "UPDATE {schema}.message_correlation_definitions SET event_position = ?4 \
-                     WHERE message_key = ?1 AND subscription_key = ?2 AND instance_key = ?3 \
-                     AND (event_position = 0 OR event_position > ?4)"
-                ))?;
-                for (event, position) in surviving.iter().zip(floor + 1..) {
-                    if let Some((message, subscription, instance)) = consumption_keys(event) {
-                        place.execute(params![
-                            message as i64,
-                            subscription as i64,
-                            instance as i64,
-                            position as i64
-                        ])?;
-                    }
-                }
-                conn.execute(
-                    &format!(
-                        "DELETE FROM {schema}.message_correlation_definitions \
-                         WHERE event_position > ?1 OR (?2 AND event_position = 0)"
-                    ),
-                    params![end, ahead],
-                )?;
-                Ok(())
-            })();
-            commit_or_rollback(&conn, body)
+        let archive = match self.archive_path.as_deref() {
+            Some(archive) if archive_present(archive)? => Some(archive),
+            _ => None,
         };
-        settle("main")?;
-        let Some(archive) = self.archive_path.as_deref() else {
-            return Ok(());
-        };
-        if !archive_present(archive)? {
-            return Ok(());
+        if let Some(archive) = archive {
+            attach_archive(&conn, archive)?;
         }
-        attach_archive(&conn, archive)?;
-        let body = recapture::settle_published(&conn).and_then(|()| settle("terminal_archive"));
-        detach_archive(&conn);
+        let body = settle_definitions(&conn, archive.is_some(), floor, surviving, end);
+        if archive.is_some() {
+            detach_archive(&conn);
+        }
         body
     }
 
@@ -12194,6 +12334,26 @@ impl ReadStore {
             }
             Ok(())
         })();
+        commit_or_rollback(&conn, body)
+    }
+
+    /// Records the consumption-time definitions of the surviving `events`, as
+    /// far as they and `state`, the engine state after the last of them, show
+    /// them ([`consumed_definitions`]). For a rebuild that does not project them,
+    /// or projects them before the instances that started below `floor`: else the
+    /// correlations of those would stay unattributed for good. One recorded at a
+    /// known position stays. Idempotent.
+    pub fn restore_surviving_definitions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        floor: u64,
+        events: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let definitions = consumed_definitions(state, floor, events);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = insert_correlation_definitions(&conn, &definitions);
         commit_or_rollback(&conn, body)
     }
 
