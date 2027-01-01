@@ -1011,16 +1011,19 @@ impl ServerImpl {
     /// member that runs, or ran, on that directory. The recovery tick does it
     /// too, but an announcement can come first, e.g. when this process was
     /// paused: a fresh owner's copy would then still count as empty, and one
-    /// that a hand-off brought here would have no record at all. An error: its
-    /// lineage cannot be read, so nothing may replace the copy.
-    fn refresh_disk_record(&self, p: u64) -> std::io::Result<()> {
+    /// that a hand-off brought here would have no record at all. `false`: the
+    /// record may be missing or outdated, so it cannot tell that there is no
+    /// copy to keep. An error: its lineage cannot be read, so nothing may
+    /// replace the copy.
+    fn refresh_disk_record(&self, p: u64) -> std::io::Result<bool> {
         // What a promotion under way formed is not durable: the record is
-        // still about the copy it set aside.
+        // still about the copy it set aside, if there is one.
         if self.lineage_forming(p) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(part) = self.raft.get(p) else {
-            return Ok(());
+            // Only boot reads the directory when no member runs on it.
+            return Ok(locked(&self.lineage.disk).contains_key(&p));
         };
         // No recovery tick maintains an observer's record, so none outlives
         // the member it was about.
@@ -1029,14 +1032,14 @@ impl ServerImpl {
             locked(&self.lineage.disk).remove(&p);
         }
         if !part.has_durable_log() {
-            return Ok(());
+            return Ok(true);
         }
         let metrics = part.raft.metrics().borrow().clone();
         let (term, index) = match (metrics.last_applied, metrics.last_log_index) {
             (Some(applied), _) => (applied.leader_id.term, applied.index),
             // It resumed its log and did not apply it yet.
             (None, Some(index)) if observer => (metrics.current_term, index),
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
         let known = locked(&self.lineage.disk).get(&p).copied();
         let mut disk = match known {
@@ -1049,7 +1052,7 @@ impl ServerImpl {
             entries: index.saturating_add(1),
         });
         locked(&self.lineage.disk).insert(p, disk);
-        Ok(())
+        Ok(true)
     }
 
     /// The epoch of the durable log a manual promotion formed here. It has no
@@ -1122,13 +1125,36 @@ impl ServerImpl {
 
     /// This node's copy of `p`, when the lineage at `epoch` does not supersede
     /// it: the copy is of a newer one, or that lineage began without it.
+    /// With no trusted, current record, a nonempty directory is a copy to
+    /// keep: missing information never leads to a deletion, at the cost of
+    /// keeping some copies longer than needed (#5100).
     fn copy_to_keep(&self, p: u64, epoch: u64) -> std::io::Result<Option<LocalLineage>> {
-        self.refresh_disk_record(p)?;
+        let current = self.refresh_disk_record(p)?;
         let not_carried = locked(&self.lineage.not_carried).contains(&p);
-        Ok(locked(&self.lineage.disk)
-            .get(&p)
-            .copied()
-            .filter(|l| l.history.entries > 0 && (not_carried || l.history.epoch > epoch)))
+        let record = locked(&self.lineage.disk).get(&p).copied();
+        let keep =
+            record.filter(|l| l.history.entries > 0 && (not_carried || l.history.epoch > epoch));
+        if current || keep.is_some() {
+            return Ok(keep);
+        }
+        let Some(dir) = self.raft_member_dir(p) else {
+            return Ok(None);
+        };
+        if !dir.try_exists()? || !self_promotion::holds_state(&dir)? {
+            return Ok(None);
+        }
+        let epoch = match record {
+            Some(l) => l.history.epoch,
+            None => self_promotion::stamped_epoch(&dir)?.unwrap_or_default(),
+        };
+        Ok(Some(LocalLineage {
+            history: History {
+                epoch,
+                ..History::default()
+            },
+            kind: LocalKind::Stamped,
+            gave_up: GaveUp::Unknown,
+        }))
     }
 
     /// What the lineage this node holds of `p` gave up.
