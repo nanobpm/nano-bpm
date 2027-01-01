@@ -1379,7 +1379,7 @@ async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, 
         .engine
         .deploy_partition()
         .with(|j| {
-            crate::select_definition_versions(
+            crate::rest::select_definition_versions(
                 j.engine().state(),
                 &nano_falcon_protocol::DefinitionSelection::Id {
                     process_definition_id: "suspendable".into(),

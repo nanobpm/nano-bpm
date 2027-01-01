@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 /** The ceiling: main.rs's line count after the last move, plus any room left for
  * PRs already in the merge queue with it. Only lower it. */
-export const MAX_LINES = 37607;
+export const MAX_LINES = 36522;
 
 /** How far below the ceiling main.rs may drop before the ceiling must follow. */
 export const SLACK = 250;
