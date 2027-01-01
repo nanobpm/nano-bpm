@@ -202,6 +202,14 @@ debug = "line-tables-only"
 [profile.dev.package.nanobpmn-read-model]
 debug = "line-tables-only"
 
+# Same value as `[profile.dev]`, stated explicitly (#5236). This crate is a build
+# dependency of the gateway: left implicit, Cargo drops its debuginfo unless the
+# same command also builds it as a normal library, so `--workspace --test '*'`
+# and plain `--workspace` would fingerprint it differently and the second would
+# rebuild the gateway binary that the first had just built.
+[profile.dev.package.nano-version-stamp]
+debug = "line-tables-only"
+
 # Optimized for a small production binary. `strip` removes ~8 MB of symbols;
 # fat LTO + a single codegen unit let the linker drop dead code across crate
 # boundaries. opt-level stays at 3 so request handling keeps its speed.

@@ -262,6 +262,22 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   server must release its threads and stores
   (`server/src/server_release_tests.rs`): a thread that an engine or the read
   model feeds holds a weak handle to it, never a strong one.
+- **Compile the gateway crate once at a time** (#5236). One `rustc` for
+  `nanobpm-gateway-rest-server` needs 6-9 GB, and the crate compiles twice for a
+  full test run: the plain binary the e2e tests spawn, and the unit-test binary.
+  `cargo test` / `cargo nextest run` with `--workspace` or
+  `-p nanobpm-gateway-rest-server` and no target selection compiles both at once;
+  a name filter does not change that. That takes 11 GB or more, and agent runs
+  are killed at 12 GB. Use:
+
+  | To | Run | Peak from a clean target |
+  |---|---|---|
+  | type-check / lint | `cargo check`, `cargo clippy` | 4 GB |
+  | build the binary | `cargo build -p nanobpm-gateway-rest-server` | 6.5 GB |
+  | run gateway unit tests | `cargo nextest run -p nanobpm-gateway-rest-server --bin nanobpm-gateway-rest-server <filter>` | 9 GB |
+  | run one gateway e2e file | `cargo nextest run -p nanobpm-gateway-rest-server --test <file> <filter>` | 6 GB |
+  | compile / run the full suite | `make server-test-build` / `make server-test` | 9 GB |
+  | optimized binary | `cargo build --release -p nanobpm-gateway-rest-server` | 10 GB |
 - **Keep the full log.** Write long output to a file and read the end
   (`cargo nextest run > /tmp/test.log 2>&1; echo "exit $?"; tail -40 /tmp/test.log`)
   rather than `| tail`, so a failure can be inspected without re-running.
@@ -273,14 +289,15 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   way, #1705). Benchmarks are long commands too: run them scoped, with a
   bounded iteration count.
 - **Scope tests to the changed crate and test:** `cargo test -p <crate> <filter>`
-  (or `cargo nextest run -p <crate> <filter>`), from the right workspace
+  (or `cargo nextest run -p <crate> <filter>`; for the gateway crate add `--bin` or
+  `--test`, see the table above), from the right workspace
   directory (see the crate table below). Exact package names matter — a guessed
   name fails with `package ID specification … did not match any packages`.
 - **Anything that may outlast the bash timeout (e.g. nano-coder's 1800 s) goes
   through the harness `process` tool, not one blocking bash call.** That covers
-  any full-workspace build or test (`cargo nextest run --workspace`, a cold `server`
+  any full-workspace build or test (`make server-test`, a cold `server`
   build, a full `cargo nextest run`). Start it with `process` `start`
-  (`cd server && cargo nextest run --workspace > /tmp/test.log 2>&1`), then poll with
+  (`make server-test > /tmp/test.log 2>&1`), then poll with
   `wait_for` (a short `interval`, e.g. `until` on the exit) or `process` `tail`
   — each poll produces output, so the idle watchdog stays fed, unlike a bare
   `sleep`. Read the log file at the end.
@@ -330,7 +347,8 @@ with `-p`. There is no `nano-server`, `nano-bpm-server` or `nanobpmn-server`.
 Canonical server commands (after `make bootstrap`):
 
 - Build: `cd server && cargo build -p nanobpm-gateway-rest-server`
-- Test one crate: `cd server && cargo test -p <package> <filter>`
+- Test one crate: `cd server && cargo test -p <package> <filter>` (the gateway
+  crate also needs `--bin nanobpm-gateway-rest-server` or `--test <file>`, #5236)
 - Test all (long — use `process`): `make server-test`
 - Run: `make run` (or `cd server && cargo run --bin nanobpm-gateway-rest-server`;
   `PORT` overrides the default 8080)
@@ -540,8 +558,7 @@ is barely smaller either: the clone itself is free, but our own crates' output,
 mostly their ~4.5 GB incremental cache, is written fresh in every worktree.
 
 The seed is only as warm as the main checkout. After pulling `main`, run
-`cargo test --workspace --no-run` in its `server/` so new worktrees inherit
-current dependencies. Never copy `generated/` between worktrees: copied files get
+`make server-test-build` in it so new worktrees inherit current dependencies. Never copy `generated/` between worktrees: copied files get
 fresh mtimes, so Make would skip regenerating them on a branch whose spec differs.
 
 ## Building from a fresh clone (agent workspaces)

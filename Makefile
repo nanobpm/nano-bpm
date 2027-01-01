@@ -462,10 +462,23 @@ console-dev: ## Run the console frontend dev server (Vite); proxies /console/api
 run: $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Run the stub server (PORT overrides the default 8080)
 	cd "$(PROJECT_ROOT)/server" && cargo run --bin nanobpm-gateway-rest-server
 
+# Compile the server test suite one gateway rustc at a time (#5236). The suite
+# needs the gateway crate twice: the plain binary the e2e tests spawn, and its
+# unit-test binary. Each rustc takes 6-7 GB, and a single `cargo nextest run`
+# compiles both at once. So: the integration tests (which pull in the plain
+# binary), then the library crates' tests, then the rest (the gateway's unit
+# tests). Each step reuses what the one before it built; that is guarded by
+# scripts/server-test-build.test.mjs.
+.PHONY: server-test-build
+server-test-build: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Compile the server test suite without running it, keeping peak memory below ~10 GB (#5236)
+	cd "$(PROJECT_ROOT)/server" && cargo nextest run --workspace --test '*' --no-run
+	cd "$(PROJECT_ROOT)/server" && cargo nextest run --workspace --lib --no-run
+	cd "$(PROJECT_ROOT)/server" && cargo nextest run --workspace --no-run
+
 # nextest, never one `cargo test` process: see AGENTS.md (#5177). It runs no
 # doctests, so those follow.
 .PHONY: server-test
-server-test: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Test the stub server (incl. journal-replay e2e tests)
+server-test: server-test-build ## Test the stub server (incl. journal-replay e2e tests)
 	cd "$(PROJECT_ROOT)/server" && cargo nextest run --workspace && cargo test --workspace --doc
 
 .PHONY: server-test-release

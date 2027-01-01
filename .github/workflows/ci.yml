@@ -802,6 +802,10 @@ jobs:
         # Stubs, console/dist placeholder and server/Cargo.lock are restored and
         # the exit status kept; the live cargo check runs in server (clippy).
         run: node --test scripts/with-codegen-stubs.test.mjs
+      - name: make server-test-build keeps the gateway's two compiles apart (#5236)
+        # One rustc for the gateway needs 6-7 GB; two at once exceed an agent
+        # run's 12 GB limit.
+        run: node --test scripts/server-test-build.test.mjs
       - name: Rust toolchain pin (every workflow uses rust-toolchain.toml)
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
