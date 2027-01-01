@@ -1015,9 +1015,9 @@ fn capped_count_is_exact_below_the_cap_and_flags_above_it() {
 }
 
 /// #4111: a sparse filter no index seeks (`state != COMPLETED` over a
-/// growing completed history) stays within the count's VM step budget, and a
-/// spent budget reports a lower bound with `capped`. Below the budget the
-/// count is exact.
+/// growing completed history) stays within the count's VM step budget, plus at
+/// most a quarter for choosing its plan (#5072), and a spent budget reports a
+/// lower bound with `capped`. Below the budget the count is exact.
 #[test]
 fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
     use crate::query::step_budget::{STEP_GRANULARITY, steps_for_rows};
@@ -1025,6 +1025,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
     let open = both_sides_dense();
     let cap = 100;
     let budget = steps_for_rows(cap);
+    let bound = budget + budget / 4 + STEP_GRANULARITY;
     let mut spent = Vec::new();
     for history in [100, 10_000, 60_000] {
         let store = ReadStore::open(None).unwrap();
@@ -1034,7 +1035,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
                 let exact = count_matching(c, &JOBS, &open)?;
                 assert_eq!(exact, 5);
                 let (n, capped, steps) = count_matching_capped_steps(c, &JOBS, &open, cap, budget)?;
-                assert!(steps <= budget + STEP_GRANULARITY, "{history}: {steps}");
+                assert!(steps <= bound, "{history}: {steps}");
                 if capped {
                     assert!(n <= exact, "a capped count is a lower bound");
                 } else {
@@ -1052,7 +1053,7 @@ fn capped_count_bounds_vm_steps_while_excluded_history_grows() {
             .unwrap();
     }
     // The bound holds however much history is excluded.
-    assert!(spent[2] <= budget + STEP_GRANULARITY);
+    assert!(spent[2] <= bound);
 }
 
 /// #4111: the page read is bounded the same way: a sparse SQL filter that
@@ -1453,12 +1454,15 @@ fn presence_floor_alone_does_not_scale_with_history() {
                 let mut out = Vec::new();
                 for range in ["creationTime", "lastUpdateTime", "endTime", "deadline"] {
                     for (op, v) in [(Op::Gt, 0), (Op::Gte, 0)] {
-                        let spec = QuerySpec {
-                            predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
-                            limit: 50,
-                            ..Default::default()
-                        };
-                        out.push(vm_steps(c, &spec));
+                        // SQLite weighs the page size (#5108).
+                        for limit in [1, 5, 10, 20, 50] {
+                            let spec = QuerySpec {
+                                predicates: vec![Predicate::new(range, op, vec![Value::Int(v)])],
+                                limit,
+                                ..Default::default()
+                            };
+                            out.push(vm_steps(c, &spec));
+                        }
                     }
                 }
                 Ok(out)
@@ -1485,7 +1489,7 @@ fn end_time_presence_does_not_scale_with_absent_history() {
     store
         .with_read_conn(|c| {
             for table in [&JOBS, &JOBS_COLD] {
-                assert_eq!(variant_count(table, &shape), 2, "the presence floor");
+                assert_eq!(variant_count(table, &shape), 3, "the presence floor");
                 let v = measure_variant(c, table, &shape, HISTORY, 1).unwrap();
                 assert!(v.is_flat(), "{}: {v:?}", table.name);
             }
@@ -1771,4 +1775,54 @@ fn reopening_an_older_store_adds_the_closed_time_indexes() {
         .unwrap();
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// #5072: when the probes find no sparse driver, the ordinary plan restarts
+/// with the whole budget. A page whose ordinary plan fits its budget must not
+/// fail because the abandoned trial and the probes spent part of it.
+#[test]
+fn a_probe_that_finds_no_driver_leaves_the_ordinary_plan_its_budget() {
+    use crate::query::step_budget::{STEP_GRANULARITY, STEPS_PER_ROW};
+    use crate::query::{ReadOptions, RowBudget, select_page};
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_split_history(c, 20_000)?;
+            let spec = QuerySpec {
+                predicates: both_sides_dense(),
+                limit: 5,
+                ..QuerySpec::default()
+            };
+            // What the ordinary plan alone spends on this page.
+            let q = compile(&JOBS, &spec, None, spec.limit + 1).unwrap();
+            let mut stmt = c.prepare(&q.sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
+            let mut want = Vec::new();
+            while let Some(r) = rows.next()? {
+                want.push(r.get::<_, i64>(0)?);
+            }
+            drop(rows);
+            let ordinary = u64::try_from(stmt.get_status(rusqlite::StatementStatus::VmStep))
+                .unwrap_or(u64::MAX);
+            want.truncate(spec.limit);
+            let budget = ordinary
+                .saturating_add(2 * STEP_GRANULARITY)
+                .div_ceil(STEPS_PER_ROW);
+            let (page, _) = select_page(
+                c,
+                &JOBS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(usize::try_from(budget).unwrap()),
+                    explain: false,
+                    split: None,
+                },
+                |_, _, _| Ok(true),
+                |_, k| Ok(k.to_vec()),
+            )
+            .unwrap();
+            assert_eq!(page.items, want, "{ordinary} ordinary steps");
+            Ok(())
+        })
+        .unwrap();
 }

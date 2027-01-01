@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 use super::split::Split;
 use super::{HistoryError, Ownership, hot, recovery, sqlite};
 use crate::store::{
-    ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive,
+    ReadStore, archive_present, attach_archive, delete_archived_history, detach_archive, recapture,
 };
 
 /// Where the incomplete records of the store at `base` are.
@@ -96,6 +96,9 @@ pub(super) fn set_archive_apart(
         // What the hot store holds is complete, or was restored and searchable
         // before: it moves like any other instance.
         let held = (|| -> rusqlite::Result<()> {
+            // The records are the archived rows, whatever is staged beside them
+            // (#4494).
+            recapture::settle_published(&conn)?;
             let keys: Vec<Key> = conn
                 .prepare(
                     "SELECT key FROM terminal_archive.process_instances \
@@ -252,6 +255,36 @@ impl ReadStore {
         Ok((count_in(&conn)?, bytes))
     }
 
+    /// The newest end among the incomplete records. A record that has none
+    /// counts as one that never ends.
+    pub(super) fn incomplete_end(&self) -> Result<Option<i64>, HistoryError> {
+        self.max_incomplete_end(i64::MAX)
+    }
+
+    /// The newest known end among the incomplete records.
+    pub(super) fn newest_incomplete_end(&self) -> Result<Option<i64>, HistoryError> {
+        Ok(self.max_incomplete_end(0)?.filter(|end| *end > 0))
+    }
+
+    /// The newest end, where a record without one counts as `undated`.
+    fn max_incomplete_end(&self, undated: i64) -> Result<Option<i64>, HistoryError> {
+        let Some(conn) = self.open_incomplete()? else {
+            return Ok(None);
+        };
+        let dated = conn
+            .prepare("SELECT 1 FROM pragma_table_info('process_instances') WHERE name = ?1")?
+            .exists(["end_date_ms"])?;
+        if !dated {
+            return Ok(Some(undated));
+        }
+        Ok(conn.query_row(
+            "SELECT MAX(CASE WHEN end_date_ms > 0 THEN end_date_ms ELSE ?1 END) \
+             FROM process_instances",
+            [undated],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Carries out user deletions in the incomplete records.
     pub(super) fn delete_incomplete(&self, split: &Split) -> Result<(), HistoryError> {
         let (_, path) = self.split_on()?;
@@ -290,6 +323,8 @@ impl ReadStore {
         } else if self.incomplete_expected()? {
             return Err(missing(&file));
         }
+        // What was learned about them may be of a record that is gone.
+        split.forget_incomplete_end();
         split.step("incomplete records deleted, not recorded")?;
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -297,8 +332,13 @@ impl ReadStore {
         Ok(())
     }
 
-    /// Expires the incomplete records, all at once. Returns how many.
-    pub(super) fn expire_incomplete(&self, split: &Split) -> Result<u64, HistoryError> {
+    /// Expires the incomplete records, all at once. `expired` takes how many,
+    /// as soon as they are gone: also when an error follows.
+    pub(super) fn expire_incomplete(
+        &self,
+        split: &Split,
+        expired: &mut dyn FnMut(u64),
+    ) -> Result<(), HistoryError> {
         let (_, path) = self.split_on()?;
         let file = path_beside(path);
         let n = count(&file)?;
@@ -318,7 +358,9 @@ impl ReadStore {
         self.confirm_split(split)?;
         split.step("incomplete records expired, not deleted")?;
         std::fs::remove_file(&file).map_err(|e| io_error("delete", &file, &e))?;
+        split.forget_incomplete_end();
+        expired(n);
         sqlite::sync_parent(&file)?;
-        Ok(n)
+        Ok(())
     }
 }

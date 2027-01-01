@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotResponse};
+use openraft::raft::AppendEntriesRequest;
+use openraft_legacy::network_v1::InstallSnapshotResponse;
 
-use crate::raft_net::{RaftRpcRequest, RaftRpcResponse};
+use crate::raft_net::{AppendEntriesResponse, RaftRpcRequest, RaftRpcResponse};
 
 /// Names a file of limits, separated by whitespace and read again for each
 /// message, so removing one lets the copy go on:
@@ -82,7 +83,9 @@ pub fn cut_copy(limit: u64, req: &mut RaftRpcRequest) -> Cut {
             });
             Cut::Snapshot
         }
-        RaftRpcRequest::InstallSnapshot(_) | RaftRpcRequest::Vote(_) => Cut::Nothing,
+        RaftRpcRequest::InstallSnapshot(_)
+        | RaftRpcRequest::Vote(_)
+        | RaftRpcRequest::PreVote(_) => Cut::Nothing,
     }
 }
 
@@ -108,13 +111,12 @@ impl Cut {
 
 #[cfg(test)]
 mod tests {
-    use openraft::raft::InstallSnapshotRequest;
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, SnapshotMeta, Vote};
-
     use super::*;
+    use crate::oraft::{Entry, EntryPayload, LogId, Vote, leader_id};
+    use crate::raft_net::{InstallSnapshotRequest, TransferMeta};
 
-    fn at(index: u64) -> LogId<u64> {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+    fn at(index: u64) -> LogId {
+        LogId::new(leader_id(1, 0), index)
     }
 
     #[test]
@@ -179,9 +181,10 @@ mod tests {
         let snapshot = |last| {
             RaftRpcRequest::InstallSnapshot(InstallSnapshotRequest {
                 vote,
-                meta: SnapshotMeta {
+                meta: TransferMeta {
                     last_log_id: Some(at(last)),
-                    ..SnapshotMeta::default()
+                    last_membership: crate::oraft::StoredMembership::default(),
+                    snapshot_id: String::new(),
                 },
                 offset: 0,
                 data: vec![0; 8],

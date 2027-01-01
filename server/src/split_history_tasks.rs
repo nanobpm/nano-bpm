@@ -3,7 +3,8 @@
 //! that moves completed instances and applies retention, and one task that
 //! exchanges remote correlations and deletions between partitions.
 
-use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use nano_server_storage::history_archive::{
@@ -12,15 +13,15 @@ use nano_server_storage::history_archive::{
 };
 use nano_server_storage::metrics;
 use nano_server_storage::readstore::{ReadModel, ReadStore};
-use nano_server_storage::split_history::LogRange;
-use nanobpmn_read_model::history::HistoryError;
+use nano_server_storage::split_history::{ENV_MAX_AGE, LogRange};
 use nanobpmn_read_model::history::exchange::PeerUpdate;
 use nanobpmn_read_model::history::split::{RetentionLimits, RetentionMode};
+use nanobpmn_read_model::history::{ArchiveTo, HistoryError, RetentionSummary};
 
 use crate::{
     ArchiveTarget, ReadExporterCfg, ServerImpl, archive_epoch_path,
     exporter_deletion_coverage_sink, falcon, history_archive_max_body, history_archive_timeout,
-    unix_now_ms,
+    raft_enabled, raft_leads, unix_now_ms,
 };
 
 /// How often each task looks for work.
@@ -81,15 +82,16 @@ pub(crate) fn history_footprint<'a>(
     (reusable, kept)
 }
 
-/// Opens the archive of one shard's history. `None`, logged, when it is not
-/// available: then nothing may be deleted.
+/// Opens the archive of one shard's history. Without one nothing may be deleted.
+/// Opening a directory on a hung mount can take forever, so no handle of the
+/// store is held meanwhile.
 pub(crate) fn open_history_archive(
-    store: &Arc<ReadStore>,
+    store: &Weak<ReadStore>,
     partition: u64,
     target: &ArchiveTarget,
     owner_check: OwnerCheck,
-) -> Option<BoundedArchive> {
-    let opened = match target {
+) -> std::io::Result<BoundedArchive> {
+    match target {
         ArchiveTarget::Dir(dir) => DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
             .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms)),
         ArchiveTarget::S3(cfg) => nano_server_storage::history_archive_s3::S3Archive::new(
@@ -98,7 +100,10 @@ pub(crate) fn open_history_archive(
             history_archive_timeout(),
         )
         .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-        ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
+        ArchiveTarget::Exporter(endpoint) => store
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("the read model is closed"))
+            .and_then(|s| archive_epoch_path(s.path()))
             .and_then(|p| GenerationSource::open(&p))
             .and_then(|generations| {
                 ExporterArchive::new(
@@ -116,26 +121,123 @@ pub(crate) fn open_history_archive(
             .map(|a| {
                 a.with_max_body(history_archive_max_body())
                     .with_owner_check(owner_check)
-                    .with_boundary_sink(exporter_deletion_coverage_sink(store, partition))
+                    .with_boundary_sink(exporter_deletion_coverage_sink(store.clone(), partition))
             })
             .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
-    };
-    match opened {
-        Ok(a) => Some(a),
-        Err(e) => {
+    }
+}
+
+/// Opens the archive for the caller that does not try again. `None`, logged,
+/// when it is not available.
+pub(crate) fn open_or_log(
+    store: &Arc<ReadStore>,
+    partition: u64,
+    target: &ArchiveTarget,
+    owner_check: OwnerCheck,
+) -> Option<BoundedArchive> {
+    open_history_archive(&Arc::downgrade(store), partition, target, owner_check)
+        .inspect_err(|e| {
             tracing::error!(
                 partition,
                 target = %target,
                 "history archive unavailable ({e}); retention disabled for this shard — \
                  nothing will be deleted"
             );
-            None
-        }
-    }
+        })
+        .ok()
+}
+
+/// Whether this node may write the archive of partition `p`: it leads it, or
+/// there is no Raft. The threads that ask end with their shard, which the
+/// members keep through their engines: so this does not keep the members.
+pub(crate) fn leadership_check(
+    server: &ServerImpl,
+    p: u64,
+) -> impl Fn() -> bool + Send + Sync + use<> {
+    let raft = Arc::downgrade(&server.raft);
+    let me = server.engine.topology().node_id as u64;
+    move || !raft_enabled() || raft.upgrade().is_some_and(|r| raft_leads(&r, me, p))
+}
+
+/// Opens the archive of a shard; called again when it failed.
+pub(crate) type ArchiveOpener = Box<dyn FnMut() -> std::io::Result<BoundedArchive> + Send>;
+
+/// The [`ArchiveOpener`] of `target`, for the node that `leads` the shard.
+pub(crate) fn archive_opener(
+    store: &Arc<ReadStore>,
+    partition: u64,
+    target: ArchiveTarget,
+    leads: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> ArchiveOpener {
+    let store = Arc::downgrade(store);
+    Box::new(move || {
+        let leads = Arc::clone(&leads);
+        open_history_archive(&store, partition, &target, Box::new(move || leads()))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{target}: {e}")))
+    })
+}
+
+/// Opens the archive on a thread of its own, as that can hang, and tries again
+/// until it works. The thread ends when the archive is open or the receiver of
+/// it is gone; `retry` is the first pause.
+fn open_in_background(
+    partition: u64,
+    mut open: ArchiveOpener,
+    retry: Duration,
+) -> std::io::Result<PendingArchive> {
+    let (found, archive) = mpsc::sync_channel(1);
+    let (alive, closed) = mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("nanobpmn-archive-open".into())
+        .spawn(move || {
+            let mut pause = retry;
+            let mut failing = false;
+            loop {
+                match open() {
+                    Ok(a) => {
+                        if failing {
+                            tracing::info!(partition, "the history archive is available again");
+                        }
+                        // Fails when the worker ended: that closes the archive.
+                        let _ = found.send(a);
+                        return;
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut failing, true) {
+                            tracing::error!(
+                                partition,
+                                "history archive unavailable, retrying: {e}; until it opens, \
+                                 nothing is deleted from this shard's history"
+                            );
+                        }
+                    }
+                }
+                // Nothing is ever sent: this waits, or the worker is gone.
+                if closed.recv_timeout(pause) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+                pause = pause.saturating_mul(2).min(MAX_PAUSE);
+            }
+        })?;
+    Ok(PendingArchive {
+        archive,
+        _alive: alive,
+    })
+}
+
+/// An archive that [`open_in_background`] opens.
+struct PendingArchive {
+    archive: mpsc::Receiver<BoundedArchive>,
+    /// Ends the thread when it goes.
+    _alive: mpsc::Sender<()>,
 }
 
 /// The limits of one shard's history for the resolved retention policy.
-pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> RetentionLimits {
+pub(crate) fn limits(
+    retention: crate::ShardRetention,
+    archive: bool,
+    max_age_ms: Option<u64>,
+) -> RetentionLimits {
     use crate::ShardRetention as R;
     let (mode, max_bytes, max_instances) = match retention {
         R::Off => (RetentionMode::Off, 0, 0),
@@ -147,6 +249,34 @@ pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> Retenti
         mode,
         max_bytes,
         max_instances,
+        max_age_ms: max_age_ms.unwrap_or(0),
+    }
+}
+
+/// Says at startup what the age limit, if there is one, does under `retention`.
+pub(crate) fn report_age_limit(
+    retention: &crate::ShardRetention,
+    archive: bool,
+    max_age_ms: Option<u64>,
+) {
+    let Some(max_age_ms) = max_age_ms else {
+        return;
+    };
+    let hours = max_age_ms as f64 / 3_600_000.0;
+    match retention {
+        crate::ShardRetention::Off => tracing::warn!(
+            "{ENV_MAX_AGE} is set ({hours:.2} h) but has NO EFFECT: history retention is off, so \
+             history is never removed. Set an archive target, or NANOBPMN_HISTORY_RETENTION=drop \
+             to delete old history without an archive"
+        ),
+        _ if archive => tracing::info!(
+            "history age limit: {hours:.2} h after an instance ended its history is removed, \
+             once it is archived"
+        ),
+        _ => tracing::warn!(
+            "history age limit: {hours:.2} h after an instance ended its history is DELETED \
+             without an archive"
+        ),
     }
 }
 
@@ -159,7 +289,7 @@ const MOVE_BUDGET: Duration = Duration::from_secs(1);
 fn move_backlog(store: &ReadStore, budget: Duration) -> Result<bool, HistoryError> {
     let started = Instant::now();
     loop {
-        if store.move_completed()?.moved == 0 {
+        if store.move_completed_sharing()?.moved == 0 {
             return Ok(false);
         }
         if started.elapsed() >= budget {
@@ -176,8 +306,10 @@ fn pass(
 ) -> Result<bool, HistoryError> {
     let moved = move_backlog(store, MOVE_BUDGET);
     // Retention also runs when moving failed: it is what makes room again.
+    let archived = archive.is_some();
+    let mut summary = RetentionSummary::default();
     let retained = match archive {
-        None => store.enforce_retention(None).map(|s| (s, false)),
+        None => store.enforce_retention_into(None, &mut summary),
         Some(a) => {
             if matches!(a.stalled(), Ok(true)) {
                 metrics::set_history_archive_stalled(partition, true);
@@ -187,16 +319,26 @@ fn pass(
             // archive.
             match a.begin_capture() {
                 Err(_) => return moved,
-                Ok(_capture) => store
-                    .enforce_retention(Some(&mut |lines| a.append(lines)))
-                    .map(|s| (s, true)),
+                Ok(_capture) => {
+                    let mut progress = std::mem::take(a.progress_mut());
+                    let to = ArchiveTo {
+                        sink: &mut |lines| a.append(lines),
+                        progress: &mut progress,
+                    };
+                    let done = store.enforce_retention_into(Some(to), &mut summary);
+                    *a.progress_mut() = progress;
+                    done
+                }
             }
         }
     };
-    let (summary, archived) = retained?;
+    // An error later in the pass does not undo what was done before it.
     if summary.archived > 0 {
         metrics::set_history_archive_stalled(partition, false);
         metrics::record_history_archive_success(unix_now_ms() / 1000);
+    }
+    if summary.aged_instances > 0 {
+        metrics::record_history_age_eviction(archived, summary.aged_instances);
     }
     if summary.segments > 0 {
         metrics::record_history_eviction(archived, summary.instances);
@@ -205,6 +347,7 @@ fn pass(
                 partition,
                 files = summary.segments,
                 instances = summary.instances,
+                files_past_age_limit = summary.aged_segments,
                 "history retention: dropped archived history files"
             );
         } else {
@@ -212,20 +355,28 @@ fn pass(
                 partition,
                 files = summary.segments,
                 instances = summary.instances,
+                files_past_age_limit = summary.aged_segments,
                 "history retention: DELETED history files without an archive"
             );
         }
     }
+    retained?;
     moved
 }
 
 /// Starts the thread that moves and expires the history of one shard. It ends
-/// when the store is dropped.
+/// when the store is dropped. With an archive, nothing is deleted before `open`
+/// worked and the archive acknowledged it.
 pub(crate) fn spawn_worker(
     store: Arc<ReadStore>,
     partition: u64,
-    mut archive: Option<BoundedArchive>,
+    open: Option<ArchiveOpener>,
 ) -> std::io::Result<()> {
+    let mut pending = match open {
+        Some(open) => Some(open_in_background(partition, open, WAKE)?),
+        None => None,
+    };
+    let mut archive = None;
     std::thread::Builder::new()
         .name("nanobpmn-history".into())
         .spawn(move || {
@@ -238,6 +389,10 @@ pub(crate) fn spawn_worker(
                 std::thread::sleep(pause);
                 if Arc::strong_count(&store) <= 1 {
                     return;
+                }
+                if let Some(opened) = pending.as_ref().and_then(|p| p.archive.try_recv().ok()) {
+                    archive = Some(opened);
+                    pending = None;
                 }
                 let mut result = pass(&store, partition, archive.as_mut());
                 if let Ok(backlog) = result
@@ -392,10 +547,22 @@ mod tests {
     /// A split store in a directory of its own with three completed instances,
     /// none of them moved.
     fn completed(name: &str) -> (std::path::PathBuf, ReadStore) {
+        completed_with(name, SplitConfig::default())
+    }
+
+    fn completed_with(name: &str, config: SplitConfig) -> (std::path::PathBuf, ReadStore) {
+        completed_count(name, config, 3)
+    }
+
+    fn completed_count(
+        name: &str,
+        config: SplitConfig,
+        count: u64,
+    ) -> (std::path::PathBuf, ReadStore) {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let events: Vec<Event> = (1..=3)
+        let events: Vec<Event> = (1..=count)
             .flat_map(|key| {
                 [
                     Event::ProcessInstanceCreated {
@@ -418,7 +585,7 @@ mod tests {
             &dir.join("read-model.sqlite"),
             SplitConfig {
                 batch_units: 1,
-                ..SplitConfig::default()
+                ..config
             },
             LogRange { floor: 0, end: 0 },
             0,
@@ -449,6 +616,7 @@ mod tests {
         store.set_split_limits(limits(
             crate::ShardRetention::Adaptive { high_bytes: budget },
             false,
+            None,
         ));
         assert_eq!(store.enforce_retention(None).unwrap().segments, 0);
 
@@ -492,6 +660,7 @@ mod tests {
         store.set_split_limits(limits(
             crate::ShardRetention::Adaptive { high_bytes: 0 },
             true,
+            None,
         ));
         let shown = || {
             let view = store.split_view(Scope::All).unwrap();
@@ -535,6 +704,175 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An archive that fails in the middle of a file goes on there in the next
+    /// pass. One that is opened later, in place of it, is sent the whole file.
+    #[test]
+    fn what_an_archive_took_counts_while_it_is_open() {
+        const COUNT: u64 = 150;
+        let (dir, store) = completed_count("split-archive-progress", SplitConfig::default(), COUNT);
+        while move_backlog(&store, Duration::ZERO).unwrap() {}
+        store.set_split_limits(limits(
+            crate::ShardRetention::Adaptive { high_bytes: 0 },
+            true,
+            None,
+        ));
+        // Fails at its second call only.
+        let open = || {
+            let taken = Arc::new(std::sync::Mutex::new((0, Vec::new())));
+            let seen = Arc::clone(&taken);
+            let archive = BoundedArchive::spawn(
+                Box::new(move |batch: &[String]| {
+                    let mut seen = seen.lock().unwrap();
+                    seen.0 += 1;
+                    if seen.0 == 2 {
+                        return Err(std::io::Error::other("no acknowledgement"));
+                    }
+                    seen.1.extend_from_slice(batch);
+                    Ok(())
+                }),
+                Duration::from_secs(60),
+            );
+            (archive.unwrap(), taken)
+        };
+        let (mut first, _) = open();
+        assert!(pass(&store, 0, Some(&mut first)).is_err());
+        drop(first);
+        let (mut second, taken) = open();
+        assert!(pass(&store, 0, Some(&mut second)).is_err());
+        pass(&store, 0, Some(&mut second)).unwrap();
+        assert_eq!(store.split_history_bytes(), 0);
+        let taken = &taken.lock().unwrap().1;
+        let different: std::collections::BTreeSet<_> = taken.iter().collect();
+        assert_eq!((taken.len(), different.len()), (150, 150));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// An archive that is away at the start is used once it is back. Until then
+    /// instances move and nothing is deleted, also while opening it hangs.
+    #[test]
+    fn an_archive_that_opens_late_is_used_from_then_on() {
+        let (dir, store) = completed("split-archive-late");
+        store.set_split_limits(limits(
+            crate::ShardRetention::Adaptive { high_bytes: 0 },
+            true,
+            None,
+        ));
+        let store = Arc::new(store);
+        let target = dir.join("archive");
+        // No directory can be made where a file is.
+        std::fs::write(&target, "in the way").unwrap();
+        let (resume, hang) = mpsc::channel::<()>();
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&tries);
+        let to = ArchiveTarget::Dir(target.clone());
+        let mut real = archive_opener(&store, 0, to, Arc::new(|| true));
+        let open: ArchiveOpener = Box::new(move || {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                let _ = hang.recv();
+            }
+            real()
+        });
+        spawn_worker(Arc::clone(&store), 0, Some(open)).unwrap();
+        let instances = || {
+            let view = store.split_view(Scope::All).unwrap();
+            view.instances().unwrap().len()
+        };
+        let unmoved = || {
+            let conn = rusqlite::Connection::open(dir.join("read-model.sqlite")).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM process_instances", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let tried = |n| tries.load(std::sync::atomic::Ordering::SeqCst) >= n;
+        wait_until("it is tried again", || tried(3));
+        wait_until("instances move while it hangs", || unmoved() == 0);
+        assert_eq!(instances(), 3);
+        std::fs::remove_file(&target).unwrap();
+        resume.send(()).unwrap();
+        wait_until("the archive takes the history", || instances() == 0);
+        assert!(std::fs::read_dir(&target).unwrap().count() > 0);
+
+        // The worker ends with the store.
+        let weak = Arc::downgrade(&store);
+        drop(store);
+        wait_until("the store is released", || weak.strong_count() == 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The thread does not wait out its pause once nobody wants the archive.
+    #[test]
+    fn opening_an_archive_ends_with_the_worker() {
+        let held = Arc::new(());
+        let mark = Arc::clone(&held);
+        let open: ArchiveOpener = Box::new(move || {
+            let _ = &mark;
+            Err(std::io::Error::other("away"))
+        });
+        let pending = open_in_background(0, open, Duration::from_secs(3_600)).unwrap();
+        drop(pending);
+        wait_until("the thread ends", || Arc::strong_count(&held) == 1);
+    }
+
+    /// A file that is gone is counted although the archive fails at a later
+    /// one: no later pass sees it.
+    #[test]
+    fn a_pass_that_fails_counts_what_it_removed_before() {
+        let (dir, store) = completed_with(
+            "split-pass-partial",
+            SplitConfig {
+                segment_instances: 1,
+                ..SplitConfig::default()
+            },
+        );
+        while move_backlog(&store, Duration::ZERO).unwrap() {}
+        let limit = |ms| {
+            let high_bytes = u64::MAX;
+            let retention = crate::ShardRetention::Adaptive { high_bytes };
+            store.set_split_limits(limits(retention, true, Some(ms)));
+        };
+        let mut taken = 0;
+        let mut archive = BoundedArchive::spawn(
+            Box::new(move |_: &[String]| {
+                taken += 1;
+                if taken > 1 {
+                    return Err(std::io::Error::other("no acknowledgement"));
+                }
+                Ok(())
+            }),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        // The first pass starts the clock.
+        limit(3_600_000);
+        pass(&store, 0, Some(&mut archive)).unwrap();
+        // Then all three get past the limit.
+        limit(1);
+        std::thread::sleep(Duration::from_millis(50));
+        let counted = || -> u64 {
+            let name = "nanobpm_history_age_evicted_instances_total{mode=\"archive\"} ";
+            let metrics = metrics::gather();
+            let line = metrics.lines().find_map(|l| l.strip_prefix(name));
+            line.map_or(0, |v| v.parse().unwrap())
+        };
+        let before = counted();
+        assert!(pass(&store, 0, Some(&mut archive)).is_err());
+        let view = store.split_view(Scope::All).unwrap();
+        assert_eq!(view.instances().unwrap().len(), 2);
+        assert_eq!(counted() - before, 1);
+        drop((view, store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[derive(Clone, Default)]
     struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -567,7 +905,7 @@ mod tests {
             )
             .unwrap();
             drop(conn);
-            store.set_split_limits(limits(retention, false));
+            store.set_split_limits(limits(retention, false, None));
             let log = Log::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt()

@@ -321,7 +321,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     let new_leader = leader_url(&req.new_leader).map_err(conflict)?;
     // Before anything is paused.
     RetentionSettings::configured()
-        .check(&req.retention)
+        .and_then(|own| own.check(&req.retention))
         .map_err(conflict)?;
     let (source, shard) = crate::base_copy_trigger::registered()?;
     let events = || {
@@ -378,7 +378,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     };
     // Without the lock, so the timer can end this drain while the journal's
     // writer stalls.
-    let durable = tokio::time::timeout(drain_timeout(), async {
+    let durable = crate::store_read::within(drain_timeout(), async {
         if handover::hooked("source-journal-slow") {
             tokio::time::sleep(DRAIN_TIMEOUT + Duration::from_secs(1)).await;
         }
@@ -393,7 +393,7 @@ async fn drain(req: DrainRequest) -> Result<Drained, Refusal> {
     // the same budget too, as another process may hold the store's lock.
     let settled = tokio::task::spawn_blocking(|| documents::store().settle());
     let left = drain_timeout().saturating_sub(began.elapsed());
-    let documents = match tokio::time::timeout(left, settled).await {
+    let documents = match crate::store_read::within(left, settled).await {
         Ok(Ok(Ok(documents))) => documents,
         failure => {
             abort(&attempt).await;
@@ -1017,6 +1017,7 @@ fn go_live(remote: &Remote, handle: &tokio::runtime::Handle, go: &GoLive) -> Res
     // these settings it must open the stores this go-live hands over. One
     // started later is checked again when it locks the directory.
     takes_documents(dir, &go.source).map_err(failed)?;
+    RetentionSettings::configured().map_err(|e| (2, format!("go-live refused: {e}")))?;
     let documents = documents::configured_dir().map_err(|e| (2, e))?;
     basecopy::check_layout(
         dir,
@@ -1165,6 +1166,18 @@ fn apply_through_fence(
     go: &GoLive,
 ) -> Result<FenceRequest, Stop> {
     let dir = go.data_dir.as_path();
+    // Before the read model opens, which would split the copy for good: the
+    // comparison could then never pass, also without the split.
+    if nano_server_storage::split_history::enabled() {
+        return Err((
+            2,
+            format!(
+                "go-live refused: it cannot compare a read model that is split; unset {} and \
+                 NANOBPMN_HISTORY_MAX_AGE on this node, and set them after the switch",
+                nano_server_storage::split_history::ENV_SPLIT
+            ),
+        ));
+    }
     let journal = check_takeover(dir, &go.source)?;
     let standby_id = uuid::Uuid::new_v4().simple().to_string();
     let mut ready_since: Option<Instant> = None;
@@ -1172,6 +1185,7 @@ fn apply_through_fence(
     let mut history = Vec::new();
     let mut comparison = Follower::new(remote, handle, journal.clone());
     let mut at_fence = State::default();
+    let retention = RetentionSettings::configured().map_err(|e| (2, e))?;
     // The position of this go-live's latest checkpoint.
     let mut checkpointed: Option<u64> = None;
     let mut stall = handover::hooked("standby-round-stalls");
@@ -1253,7 +1267,7 @@ fn apply_through_fence(
                     max_lag_events: go.max_lag_events,
                     comparison: compared,
                     documents: round.documents,
-                    retention: RetentionSettings::configured(),
+                    retention: retention.clone(),
                 },
                 drain_timeout().saturating_add(DRAIN_REPLY_MARGIN),
             );

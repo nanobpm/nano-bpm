@@ -211,6 +211,15 @@ impl GatedFile {
     }
 }
 
+#[cfg(test)]
+impl SnapshotFile {
+    /// A send-side snapshot handle over `path` (raft_net transfer tests).
+    pub(crate) async fn open_for_test(path: PathBuf) -> std::io::Result<Self> {
+        let file = tokio::fs::File::open(&path).await?;
+        Ok(Self::open(file, path, &Default::default()).await)
+    }
+}
+
 impl tokio::io::AsyncRead for SnapshotFile {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -258,19 +267,19 @@ impl tokio::io::AsyncSeek for SnapshotFile {
 /// of the state in RAM.
 #[derive(Debug, Clone)]
 pub(super) struct StoredSnapshot {
-    meta: SnapshotMeta<NodeId, BasicNode>,
+    meta: SnapshotMeta,
     path: PathBuf,
 }
 
 impl StoredSnapshot {
     /// Pairs a published snapshot's metadata with its on-disk body.
-    pub(crate) fn new(meta: SnapshotMeta<NodeId, BasicNode>, path: PathBuf) -> Self {
+    pub(crate) fn new(meta: SnapshotMeta, path: PathBuf) -> Self {
         Self { meta, path }
     }
 
     /// The snapshot's metadata (read-only: the published pointer never
     /// changes behind the publication lock).
-    pub(crate) fn meta(&self) -> &SnapshotMeta<NodeId, BasicNode> {
+    pub(crate) fn meta(&self) -> &SnapshotMeta {
         &self.meta
     }
 
@@ -280,7 +289,7 @@ impl StoredSnapshot {
     }
 
     /// Splits into `(meta, path)` by value.
-    pub(crate) fn into_parts(self) -> (SnapshotMeta<NodeId, BasicNode>, PathBuf) {
+    pub(crate) fn into_parts(self) -> (SnapshotMeta, PathBuf) {
         (self.meta, self.path)
     }
 }
@@ -308,10 +317,27 @@ impl StoredSnapshot {
 pub(super) struct PersistedSnapshotPtr {
     /// File name (not the full path) of the current snapshot `.bin`, resolved
     /// against the snapshot dir so the pointer survives a data-dir move.
-    file: String,
-    last_log_id: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
-    snapshot_id: String,
+    pub(super) file: String,
+    pub(super) last_log_id: Option<LogId>,
+    pub(super) last_membership: StoredMembership,
+    /// Informational only since openraft 0.10 dropped `SnapshotMeta::snapshot_id`
+    /// (#3399): still written so a pointer stays readable by an older build,
+    /// never read back.
+    #[serde(default)]
+    pub(super) snapshot_id: String,
+}
+
+/// The informational snapshot id recorded in the pointer:
+/// `<term>-<node>-<index>`, or `--` for an empty snapshot (the pre-0.10 id
+/// minus its build counter).
+pub(super) fn snapshot_id_of(meta: &SnapshotMeta) -> String {
+    match &meta.last_log_id {
+        Some(last) => format!(
+            "{}-{}-{}",
+            last.leader_id.term, last.leader_id.node_id, last.index
+        ),
+        None => "--".to_string(),
+    }
 }
 
 /// Re-serializes an installed snapshot body at `path` (fsync'd, replaced
@@ -657,7 +683,7 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
         file,
         last_log_id: stored.meta.last_log_id,
         last_membership: stored.meta.last_membership.clone(),
-        snapshot_id: stored.meta.snapshot_id.clone(),
+        snapshot_id: snapshot_id_of(&stored.meta),
     };
     let bytes = serde_json::to_vec(&ptr)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -677,13 +703,12 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
 /// Publishes a snapshot covering `last_log_id` in `dir` (a body file plus the
 /// durable pointer naming it), for tests outside the `raft` module (#4497).
 #[cfg(test)]
-pub(crate) fn publish_test_snapshot(dir: &Path, last_log_id: LogId<NodeId>) {
+pub(crate) fn publish_test_snapshot(dir: &Path, last_log_id: LogId) {
     let path = dir.join(format!("snap-{}.bin", last_log_id.index));
     std::fs::write(&path, b"x").expect("write snapshot body");
     let meta = SnapshotMeta {
         last_log_id: Some(last_log_id),
         last_membership: StoredMembership::default(),
-        snapshot_id: format!("test-snap-{}", last_log_id.index),
     };
     write_snapshot_ptr(dir, &StoredSnapshot::new(meta, path)).expect("write snapshot pointer");
 }
@@ -701,7 +726,6 @@ pub(super) fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
         meta: SnapshotMeta {
             last_log_id: ptr.last_log_id,
             last_membership: ptr.last_membership,
-            snapshot_id: ptr.snapshot_id,
         },
         path,
     })
@@ -721,7 +745,7 @@ pub(super) fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
 /// concurrent publish may have renamed the pointer without yet syncing the
 /// directory. The directory is synced after the read; a sync failure returns
 /// `None`, leaving the durable purge floor unchanged.
-pub(crate) fn published_snapshot_log_id(snapshot_dir: &Path) -> Option<LogId<NodeId>> {
+pub(crate) fn published_snapshot_log_id(snapshot_dir: &Path) -> Option<LogId> {
     let id = read_snapshot_ptr(snapshot_dir).and_then(|s| s.meta.last_log_id)?;
     sync_dir(snapshot_dir).ok()?;
     Some(id)
@@ -900,7 +924,7 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
 /// The last log id the member directory `log_dir` holds on disk, in its log or
 /// its published snapshot (#4684); `None` when it holds nothing. Read before
 /// the member is hosted, so a node can tell its peers what it has.
-pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId<NodeId>>> {
+pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId>> {
     if !log_dir.try_exists()? {
         return Ok(None);
     }
@@ -915,20 +939,32 @@ pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId<NodeId>>>
 /// only once the joint one before it committed, and nothing commits without
 /// `me` from there on. A learner's or a joint membership proves nothing.
 pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
-    if !log_dir.try_exists()? {
-        return Ok(false);
-    }
-    let sole = |m: &StoredMembership<NodeId, BasicNode>| {
+    Ok(durable_membership(log_dir)?.is_some_and(|m| {
         let configs = m.membership().get_joint_config();
         configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
-    };
+    }))
+}
+
+/// Every voter of the newest membership the member directory `log_dir` holds,
+/// of both halves of a joint one, in order. Empty without a membership.
+pub fn durable_voters(log_dir: &Path) -> std::io::Result<Vec<NodeId>> {
+    Ok(
+        durable_membership(log_dir)?
+            .map_or_else(Vec::new, |m| m.membership().voter_ids().collect()),
+    )
+}
+
+/// The newest membership in the log or the published snapshot of `log_dir`.
+fn durable_membership(log_dir: &Path) -> std::io::Result<Option<StoredMembership>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
     // An installed snapshot may be newer than the membership the log retains.
     let log = crate::raft_logstore::RaftLogStore::open(log_dir)?.last_membership()?;
     let snapshot = read_snapshot_ptr(&snapshot_dir_of(log_dir)).map(|s| s.meta.last_membership);
     Ok(match (log, snapshot) {
-        (Some(l), Some(s)) => sole(if l.log_id() >= s.log_id() { &l } else { &s }),
-        (Some(m), None) | (None, Some(m)) => sole(&m),
-        (None, None) => false,
+        (Some(l), Some(s)) => Some(if l.log_id() >= s.log_id() { l } else { s }),
+        (m, None) | (None, m) => m,
     })
 }
 
@@ -945,8 +981,8 @@ pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
 /// [`journaled_index`]. Additive in the same way.
 #[derive(Serialize, Deserialize)]
 pub(super) struct JournaledRaftState {
-    log_id: LogId<NodeId>,
-    membership: StoredMembership<NodeId, BasicNode>,
+    log_id: LogId,
+    membership: StoredMembership,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<EntryDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -955,12 +991,12 @@ pub(super) struct JournaledRaftState {
 
 impl JournaledRaftState {
     /// The last applied entry this record seeds.
-    pub(crate) fn log_id(&self) -> LogId<NodeId> {
+    pub(crate) fn log_id(&self) -> LogId {
         self.log_id
     }
 
     /// The membership as of that entry, by value.
-    pub(crate) fn into_membership(self) -> StoredMembership<NodeId, BasicNode> {
+    pub(crate) fn into_membership(self) -> StoredMembership {
         self.membership
     }
 
@@ -974,8 +1010,8 @@ impl JournaledRaftState {
 /// Serializes the [`JournaledRaftState`] for `log_id` + `membership` (+ the
 /// entry's chain digest, when the replica computed one).
 pub(super) fn journaled_raft_state(
-    log_id: LogId<NodeId>,
-    membership: &StoredMembership<NodeId, BasicNode>,
+    log_id: LogId,
+    membership: &StoredMembership,
     digest: Option<EntryDigest>,
 ) -> std::io::Result<String> {
     adopted_raft_state(log_id, membership, digest, None)
@@ -984,8 +1020,8 @@ pub(super) fn journaled_raft_state(
 /// [`journaled_raft_state`] of an adopted snapshot that covers `log_id`, whose
 /// last entry that is not blank is `journaled` (`None`: not known).
 pub(super) fn adopted_raft_state(
-    log_id: LogId<NodeId>,
-    membership: &StoredMembership<NodeId, BasicNode>,
+    log_id: LogId,
+    membership: &StoredMembership,
     digest: Option<EntryDigest>,
     journaled: Option<u64>,
 ) -> std::io::Result<String> {

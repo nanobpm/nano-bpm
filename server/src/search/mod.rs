@@ -137,8 +137,7 @@ pub(crate) static SCAN_PERMITS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(nanobpmn_read_model::query::conn::SCAN_POOL_SIZE);
 
 /// Runs a synchronous whole-table read on a blocking worker, after awaiting a
-/// [`SCAN_PERMITS`] permit. The permit moves into the closure, so a cancelled
-/// caller holds it until the blocking work really ends.
+/// [`SCAN_PERMITS`] permit ([`admitted_blocking`]).
 pub(crate) async fn scan_blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ()> {
@@ -174,7 +173,18 @@ async fn scan_blocking_with<T: Send + 'static>(
     permits: &'static tokio::sync::Semaphore,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ()> {
-    let permit = hold::waiting_for("a scan permit", permits.acquire())
+    admitted_blocking(permits, "a scan permit", f).await
+}
+
+/// Runs the synchronous read `f` on a blocking worker, after awaiting one of
+/// `permits` (reported as `what`). The permit moves into the closure, so a
+/// cancelled caller holds it until the blocking work really ends.
+pub(crate) async fn admitted_blocking<T: Send + 'static>(
+    permits: &'static tokio::sync::Semaphore,
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ()> {
+    let permit = hold::waiting_for(what, permits.acquire())
         .await
         .map_err(|_| ())?;
     tokio::task::spawn_blocking(hold::propagate(move || {
@@ -315,6 +325,7 @@ mod tests {
         QueryStats {
             rows_scanned: 21,
             vm_steps: 4_000,
+            planning_steps: 0,
             fullscan_steps: 300,
             rows_returned: 20,
             statements: 1,

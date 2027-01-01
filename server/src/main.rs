@@ -37,6 +37,7 @@ mod console_api;
 mod deploy_resources;
 mod ended_instances;
 mod engine_enforcement;
+mod export_limit;
 mod exporting_gate;
 mod forwarded_evaluation_dedupe;
 mod identity_api;
@@ -106,6 +107,7 @@ mod mark_origin;
 mod mcp;
 mod node_identity;
 mod observer_hand_back;
+mod observer_hand_back_durable;
 #[cfg(test)]
 mod optional_body_guard;
 mod orphan_sweep;
@@ -116,6 +118,7 @@ mod promotion_lineage_discovery;
 #[cfg(test)]
 mod promotion_stall_probe;
 mod self_promotion_server;
+mod store_read;
 use mark_origin::{PromotionRegister, promotion_lineage};
 use promoted_projection::{
     PromotedGauge, PromotedProjections, acknowledge_projected_entry, apply_inflight,
@@ -197,7 +200,7 @@ use nano_server_raft::job_error::JobErrorMeta;
 // unchanged. (The falcon wire frames live in `nano-falcon-protocol` and are
 // re-exported inside `falcon.rs` itself.)
 pub(crate) use nano_server_raft::{
-    fence, lineage_gate, peer, raft, raft_logstore, raft_net, self_promotion,
+    fence, lineage_gate, oraft, peer, raft, raft_logstore, raft_net, self_promotion,
 };
 use nano_server_runtime::command_admission::OVERLOADED_DETAIL;
 pub(crate) use nano_server_runtime::{
@@ -248,6 +251,7 @@ use nanobpmn_search::process_instance::{
 use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
+use openraft::async_runtime::WatchReceiver;
 
 use crate::applied_events::AppliedEvents;
 use crate::archive_target::{ArchiveTarget, archive_target_from_env, resolve_archive_target};
@@ -773,7 +777,7 @@ impl ServerImpl {
         query: instance_collection::InstanceFactQuery,
     ) -> Result<Vec<T>, (u16, String)> {
         let deadline = self.statistics_read_timeout();
-        tokio::time::timeout(deadline, self.cluster_instance_facts(query))
+        crate::store_read::within(deadline, self.cluster_instance_facts(query))
             .await
             .unwrap_or_else(|_| {
                 Err((
@@ -811,7 +815,7 @@ impl ServerImpl {
                     })
                     .collect::<Vec<_>>()
             });
-            let metas = tokio::time::timeout(deadline, read)
+            let metas = crate::store_read::within(deadline, read)
                 .await
                 .map_err(|_| {
                     format!(
@@ -4163,7 +4167,7 @@ async fn bounded_deletion_copy_with<F, T, E>(
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
-    match tokio::time::timeout(limit, attempt).await {
+    match crate::store_read::within(limit, attempt).await {
         Ok(outcome) => outcome,
         Err(_) => Err(timed_out((
             503,
@@ -4405,12 +4409,23 @@ impl ServerImpl {
             None => crate::raft::Cut::Nothing,
         };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
+        #[cfg(test)]
+        let is_vote = matches!(req, crate::raft_net::RaftRpcRequest::Vote(_));
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
             crate::raft_net::dispatch(&part.raft, req)
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
+        #[cfg(test)]
+        if is_vote {
+            let delay = *self
+                .rebuild_depth_probe
+                .delay_vote_answers
+                .lock()
+                .expect("delay");
+            tokio::time::sleep(delay).await;
+        }
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
@@ -4667,6 +4682,10 @@ fn open_sharded_read_model(
             "{} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off",
             split_history::ENV_SPLIT
         ));
+    }
+    // Before anything is written.
+    if let Err(e) = split_history::max_age_ms() {
+        refuse_to_start(&e);
     }
     // The history files grow only while this much of the disk stays free.
     let reserve = if split_history::enabled() {
@@ -5061,6 +5080,8 @@ fn build_server(
             }
         }
     };
+    let max_age_ms = split_history::max_age_ms().unwrap_or_else(|e| refuse_to_start(&e));
+    split_history_tasks::report_age_limit(&shard_retention, archive_target.is_some(), max_age_ms);
     match (&shard_retention, &archive_target) {
         (ShardRetention::Off, _) => tracing::info!(
             "read-model retention: off — history is never deleted; creates are rejected \
@@ -5206,24 +5227,20 @@ fn build_server(
             shard.set_split_limits(split_history_tasks::limits(
                 shard_retention,
                 archive_target.is_some(),
+                max_age_ms,
             ));
-            let raft = server.raft.clone();
-            let me = server.engine.topology().node_id as u64;
-            let owner_check: nano_server_storage::history_archive::OwnerCheck =
-                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
-            let archive = archive_target.as_ref().and_then(|target| {
-                split_history_tasks::open_history_archive(&shard, pid, target, owner_check)
+            let leads = split_history_tasks::leadership_check(&server, pid);
+            let open = archive_target.clone().map(|target| {
+                split_history_tasks::archive_opener(&shard, pid, target, Arc::new(leads))
             });
-            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
+            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, open) {
                 refuse_to_start(&format!("cannot start the history thread: {e}"));
             }
         } else if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             // #3507: after a 409 the archive re-confirms that this node still
             // leads the partition before it reserves another writer epoch.
-            let raft = server.raft.clone();
-            let me = server.engine.topology().node_id as u64;
             let owner_check: nano_server_storage::history_archive::OwnerCheck =
-                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
+                Box::new(split_history_tasks::leadership_check(&server, pid));
             spawn_adaptive_pruner(
                 shard.clone(),
                 pid,
@@ -5430,7 +5447,7 @@ async fn bounded_exporting_read<T, F>(
 where
     F: std::future::Future<Output = Option<Result<T, (u16, String)>>>,
 {
-    match tokio::time::timeout(bound, read).await {
+    match crate::store_read::within(bound, read).await {
         Ok(Some(r)) => r,
         Ok(None) => Err((
             503,
@@ -5718,6 +5735,7 @@ fn spawn_exporter(
             // #2589: a snapshot-adoption reseed marker drained mid-batch is
             // carried into the NEXT batch, so the events queued ahead of it are
             // projected before the reseed and the ones after it on top of it.
+            // #4974: so is a command that is a batch of its own.
             let mut carried: Option<ExportBatch> = None;
             // #4571: per-stage projection timings, so one failing run names
             // the stage a lagging partition waits in.
@@ -5755,7 +5773,7 @@ fn spawn_exporter(
             loop {
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
-                    Some(marker) => marker,
+                    Some(first) => first,
                     None => match gate.recv(&rx, store.as_ref()) {
                         Some(exporting_gate::GateItem::Batch(first)) => first,
                         Some(exporting_gate::GateItem::Boot(tail)) => {
@@ -5780,14 +5798,8 @@ fn spawn_exporter(
                     p_idle += before_recv.elapsed();
                 }
                 let before_batch = std::time::Instant::now();
-                let mut batch = vec![first];
-                while let Some(next) = gate.try_recv_batch(&rx, store.as_ref()) {
-                    if next.adopted_state.is_some() {
-                        carried = Some(next);
-                        break;
-                    }
-                    batch.push(next);
-                }
+                let (mut batch, next) = gate.fill_batch(first, &rx, store.as_ref());
+                carried = next;
                 // #4571: how long each command's events waited to be taken.
                 let taken = std::time::Instant::now();
                 for at in batch.iter().filter_map(|b| b.queued_at) {
@@ -6224,10 +6236,9 @@ fn record_deletion_coverage_boundary_with(
 /// boundary of an exporter archive; an exporter without the handshake leaves
 /// coverage pending.
 fn exporter_deletion_coverage_sink(
-    store: &Arc<ReadStore>,
+    store: std::sync::Weak<ReadStore>,
     partition: u64,
 ) -> nano_server_storage::history_archive::BoundarySink {
-    let store = Arc::downgrade(store);
     Box::new(move |entries| {
         record_deletion_coverage_boundary_with(&store, partition, || Ok(entries))
     })
@@ -6331,8 +6342,8 @@ fn raft_leads(registry: &crate::raft::RaftRegistry, me: u64, p: u64) -> bool {
     registry
         .get(p)
         .map(|part| {
-            let m = part.raft.metrics().borrow().clone();
-            m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
+            let m = part.raft.metrics().borrow_watched().clone();
+            m.state == openraft::ServerState::Leader && crate::raft::named_leader(&m) == Some(me)
         })
         .unwrap_or(false)
 }
@@ -6374,8 +6385,7 @@ fn spawn_adaptive_pruner(
         // Fail closed: no archive, no pruning. Disk-pressure degradation
         // bounds growth instead.
         Some(target) => {
-            match split_history_tasks::open_history_archive(&store, partition, target, owner_check)
-            {
+            match split_history_tasks::open_or_log(&store, partition, target, owner_check) {
                 Some(a) => Some(a),
                 None => return,
             }
@@ -6640,7 +6650,7 @@ async fn bound_job_proposal<T>(
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, proposal).await {
+    match crate::store_read::within(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
             503,
@@ -6698,7 +6708,7 @@ async fn bound_direct_job_round_trip(
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
     let started = std::time::Instant::now();
-    match tokio::time::timeout(limit, &mut rx.0).await {
+    match crate::store_read::within(limit, &mut rx.0).await {
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome))) => Ok(outcome),
         Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
             Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
@@ -7262,6 +7272,10 @@ pub(crate) struct RebuildDepthProbe {
     /// loses every log entry past the first `entries`, and once accepted its
     /// sender gets an error, so a first copy stays incomplete (#4878).
     pub(crate) cut_first_copy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// How long this node holds back each answer to a vote request (#4673).
+    pub(crate) delay_vote_answers: Arc<std::sync::Mutex<std::time::Duration>>,
+    /// Holds the compaction past an observer's hand-back (#4673).
+    pub(crate) hold_hand_back_compaction: Arc<std::sync::atomic::AtomicBool>,
     /// Stands for `NANOBPMN_LEAD_FROM_EMPTY=1` on this node only (#4878).
     pub(crate) lead_from_empty: Arc<std::sync::atomic::AtomicBool>,
     /// The partition that joins a whole lineage while its report is read (#5100).
@@ -7556,7 +7570,9 @@ const IN_FLIGHT_SCAN_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 /// barrier still pending at the bound, or one that failed, is `false`
 /// (fail closed: nothing derived from the unconfirmed state is exposed).
 async fn durable_within(durable: impl std::future::Future<Output = bool>, bound: Duration) -> bool {
-    tokio::time::timeout(bound, durable).await.unwrap_or(false)
+    crate::store_read::within(bound, durable)
+        .await
+        .unwrap_or(false)
 }
 
 /// Gates each partition's scanned events on its durability barrier: every
@@ -7605,7 +7621,7 @@ async fn warn_if_stalled<T>(
     fut: impl std::future::Future<Output = T>,
 ) -> (T, bool) {
     let mut fut = std::pin::pin!(fut);
-    match tokio::time::timeout(bound, &mut fut).await {
+    match crate::store_read::within(bound, &mut fut).await {
         Ok(out) => (out, false),
         Err(_) => {
             tracing::warn!(
@@ -7650,7 +7666,7 @@ async fn bounded_install(
     p: u64,
     attempt: impl std::future::Future<Output = Result<(), (u16, String)>>,
 ) -> Result<(), (u16, String)> {
-    match tokio::time::timeout(limit, attempt).await {
+    match crate::store_read::within(limit, attempt).await {
         Ok(r) => r,
         Err(_) => Err((
             503,
@@ -9271,605 +9287,6 @@ fn apply_create_instance_direct(
 /// Engine-backed implementations of selected operations. The stub generator
 /// (scripts/gen-stub-server.py) emits trait methods that delegate here.
 impl ServerImpl {
-    pub(crate) async fn create_process_instance_impl(
-        &self,
-        body: &models::ProcessInstanceCreationInstruction,
-    ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
-        self.create_process_instance_impl_placed(body, CreatePlacement::Cluster, "rest")
-            .await
-    }
-
-    /// [`Self::create_process_instance_impl`] with an explicit placement policy.
-    /// [`CreatePlacement::Local`] never forwards the create to a peer: a caller
-    /// that then waits on THIS node's read store (FALCON `awaitCompletion`,
-    /// #2619) needs the instance to live here.
-    pub(crate) async fn create_process_instance_impl_placed(
-        &self,
-        body: &models::ProcessInstanceCreationInstruction,
-        placement: CreatePlacement,
-        protocol: &'static str,
-    ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
-        use apis::process_instance::CreateProcessInstanceResponse as Resp;
-
-        // Backpressure (latency-preservation gate): reject new work once the
-        // engine's request-processing concurrency is at or above the current
-        // limit. The gated quantity is the number of creates being *applied right
-        // now* (the `processing` gauge), not the active backlog — so a no-drain
-        // burst is absorbed (it converges to client concurrency, like
-        // Zeebe/Camunda) and we shed only when the single engine thread genuinely
-        // can't keep up. Memory under a large backlog is bounded independently by
-        // the variable-spill tier. The 503 carries a `RESOURCE_EXHAUSTED` title
-        // that the client SDK reads as a backpressure signal and answers with a
-        // retry backoff. The limit is either a fixed watermark or an adaptive AIMD
-        // value sized from measured latency; reading it (and the gauge) is a
-        // relaxed atomic load, so this check costs no engine round-trip — a small
-        // race against concurrent creates is irrelevant for an approximate limit.
-        //
-        // Armed in BOTH SLA modes. This is an engine-overload guard, not a backlog
-        // bound: because creates and completions share the single writer, it sheds
-        // creates when create-*processing* concurrency saturates, protecting the
-        // writer thread. It does NOT bound the accumulated backlog (it keys off
-        // processing concurrency, which stays low even while completions fall
-        // behind), so under sustained overload the backlog grows to the
-        // memory-safety rails regardless — the active-backlog governor (latency
-        // mode only, in `admission_shed`) is the sole tight backlog bound. Keeping
-        // this guard armed in `admission` still pays off: measured ~+6% throughput
-        // and a ~40% tighter p90 tail vs suppressing it, at no cost (GCP 3-node
-        // fresh-journal A/B; see PERFORMANCE.md 2026-07-10 / ADR 0013 Addendum). So
-        // `admission` relaxes only the proactive backlog governor, not this guard.
-        //
-        // Then the active-backlog admission control (`admission_shed`). Both
-        // rails live in [`Self::create_admission_shed`], the single create
-        // admission policy every instance-creating endpoint shares.
-        if let Some(message) = self.create_admission_shed() {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "RESOURCE_EXHAUSTED",
-                503,
-                message,
-            )));
-        }
-
-        // Pull the await-completion controls (shared by both creation variants).
-        // When `awaitCompletion` is set, the request blocks until the instance
-        // reaches a terminal state or `requestTimeout` elapses.
-        let (await_completion, fetch_variables, request_timeout) = match body {
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
-                b,
-            ) => (
-                b.await_completion,
-                b.fetch_variables.as_ref(),
-                b.request_timeout,
-            ),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
-                b,
-            ) => (
-                b.await_completion,
-                b.fetch_variables.as_ref(),
-                b.request_timeout,
-            ),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
-                b,
-            ) => (
-                b.await_completion,
-                b.fetch_variables.as_ref(),
-                b.request_timeout,
-            ),
-        };
-        let await_completion = await_completion.unwrap_or(false);
-
-        // The caller's `operationReference` (#1602): both instruction variants
-        // carry it; it is threaded onto the command envelope so every record
-        // the create produces — locally, through Raft, or on a forwarded peer —
-        // is stamped with it (#1556's generic propagation).
-        let operation_reference = match body {
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
-                b,
-            ) => b.operation_reference,
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
-                b,
-            ) => b.operation_reference,
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
-                b,
-            ) => b.operation_reference,
-        };
-
-        // Decode the request variables off the engine thread so the 50 KB JSON →
-        // engine `Value` conversion runs in parallel rather than serially on the
-        // single command thread. The variables come from the request body and so
-        // are available for both creation variants without touching the engine.
-        let variables = match body {
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
-                b,
-            ) => b.variables.as_ref(),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
-                b,
-            ) => b.variables.as_ref(),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
-                b,
-            ) => b.variables.as_ref(),
-        }
-        .map(from_object_map)
-        .unwrap_or_default();
-
-        // Extract tags and business_id from the request body (both variants have
-        // these fields). Convert Option<Vec<Tag>> to Vec<String> for the engine.
-        let (tags, business_id) = match body {
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
-                b,
-            ) => (b.tags.clone(), b.business_id.clone()),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
-                b,
-            ) => (b.tags.clone(), b.business_id.clone()),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
-                b,
-            ) => (b.tags.clone(), b.business_id.clone()),
-        };
-        let tags_vec: Vec<String> = tags.unwrap_or_default().into_iter().map(|t| t.0).collect();
-        let business_id_str = business_id;
-
-        // Only the by-key variant needs the engine (to resolve a deployed key to a
-        // process id); capture the lookup inputs the engine thread will need. The
-        // by-id variant may pin an explicit `processDefinitionVersion` (Zeebe: the
-        // latest version is used when omitted); by-key already identifies the
-        // version through the key, so its `processDefinitionVersion` is ignored.
-        let (by_id, by_key, by_version) = match body {
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
-                b,
-            ) => (
-                Some(b.process_definition_id.clone()),
-                None,
-                b.process_definition_version.filter(|v| *v > 0),
-            ),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
-                b,
-            ) => (None, Some(b.process_definition_key.0.clone()), None),
-            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
-                b,
-            ) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid data",
-                    400,
-                    nanobpmn_search::convert::version_tag_create_rejection(
-                        &b.process_definition_id,
-                        &b.process_definition_version_tag,
-                    ),
-                )));
-            }
-        };
-
-        // The create-forwarding seam (`ForwardCreate`) carries no definition
-        // version, so a version-pinned create must never leave this node: a peer
-        // would resolve it with `by_version = None` and start the LATEST version
-        // (#2619).
-        let placement = placement.pinned_to(by_version);
-
-        // ADR-0020 Tier-1: shed if the engine's shared write path (raft-log fsync)
-        // is saturated — the global bottleneck that hits every definition at once,
-        // which per-definition Tier-2 cannot see. Checked first (cheaper, global).
-        if let Some(message) = self.tier1_should_shed() {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "RESOURCE_EXHAUSTED",
-                503,
-                message,
-            )));
-        }
-        // ADR-0020 Tier-2: shed this definition's create if it is accumulating
-        // in-flight backlog past its end-to-end latency budget (latency mode only),
-        // leaving healthy siblings — even ones sharing a job type — fully admitted.
-        if let Some(message) = self.tier2_should_shed(by_id.as_deref(), by_key.as_deref()) {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "RESOURCE_EXHAUSTED",
-                503,
-                message,
-            )));
-        }
-
-        // Under Raft (RF>=2) the create must be REPLICATED through a partition's
-        // Raft log and placed by *leadership*, not statically-owned round-robin:
-        // route through the shared Raft create core (leadership-following + leader
-        // forward) instead of the stage-1 direct-apply path below. This closes the
-        // durability gap where a locally-placed REST create was applied without a
-        // quorum and would be lost on this node's failure. The Raft-off path below
-        // is left untouched (byte-identical single-node / RF=1 behaviour).
-        if self.raft_replicated() {
-            let wire_vars = match body {
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
-                    b.variables.as_ref()
-                }
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
-                    b.variables.as_ref()
-                }
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
-                    b.variables.as_ref()
-                }
-            }
-            .and_then(|m| wire_variables(Some(m)));
-            // Cluster-wide create placement under Raft, mirroring the Raft-off
-            // path below: round-robin across EVERY partition in the cluster so a
-            // single gateway spreads creates over the whole cluster instead of
-            // concentrating them on the partitions THIS node leads. A placement
-            // that lands on a peer-owned partition is forwarded there; the peer's
-            // `create_forwarded` is Raft-aware and replicates it through its own
-            // partition leader's log (durability preserved). A local placement
-            // (`None`) falls through to `create_rest_via_raft`, which proposes on
-            // a led partition. Without this, a producer connected to one gateway
-            // placed every instance on that node's led partitions only, starving
-            // the rest of the cluster (RF>=2 create imbalance).
-            //
-            // With placement protection (ADR 0014) enabled the forward runs
-            // through the reroute loop: a saturated owner sheds the create back
-            // and it is re-placed onto an owner with headroom; `None` means fall
-            // through to a local Raft create.
-            if placement.may_forward() && self.placement_mode.protects() {
-                let first = if self.placement_mode.balances() {
-                    self.next_create_placement_weighted(&[])
-                } else {
-                    self.next_create_placement_leader_aware()
-                };
-                if let Some(resp) = self
-                    .forward_create_rerouting(
-                        first,
-                        by_id.clone(),
-                        by_key.clone(),
-                        wire_vars.clone(),
-                        tags_vec.clone(),
-                        business_id_str.clone(),
-                        await_completion,
-                        fetch_variables.cloned(),
-                        request_timeout,
-                        operation_reference,
-                        protocol,
-                    )
-                    .await
-                {
-                    return Ok(resp);
-                }
-            } else if placement.may_forward()
-                && let Some(node) = self.next_create_placement_leader_aware()
-            {
-                return Ok(self
-                    .forward_create(
-                        node,
-                        by_id,
-                        by_key,
-                        wire_vars,
-                        tags_vec,
-                        business_id_str,
-                        await_completion,
-                        fetch_variables.cloned(),
-                        request_timeout,
-                        operation_reference,
-                        protocol,
-                    )
-                    .await);
-            }
-            return Ok(self
-                .create_rest_via_raft(
-                    by_id,
-                    by_key,
-                    by_version,
-                    variables,
-                    wire_vars,
-                    tags_vec,
-                    business_id_str,
-                    await_completion,
-                    fetch_variables.cloned(),
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await);
-        }
-
-        // Run the command on the engine thread. The closure yields the success
-        // fields plus the commit to await, or a ready `Resp` for an error path
-        // (nothing written). Both arms produce `Send` values.
-        //
-        // The processing guard is held only across the engine round-trip (submit
-        // → applied), not the later `awaitCompletion` wait, so the backpressure
-        // gauge measures command-processing concurrency rather than how long a
-        // client chooses to block for completion.
-
-        // Cluster-wide create placement (stage 1): round-robin across EVERY
-        // partition in the cluster so a single gateway drives the whole cluster.
-        // When the chosen partition is owned by a peer, forward the create there
-        // and map its answer back; otherwise (always, on a single node) fall
-        // through to the in-process create below. Placement is decided after the
-        // node-local backpressure/admission gates above, which remain the
-        // admission point for the whole request.
-        //
-        // With placement protection (ADR 0014) enabled the forward runs through
-        // the reroute loop: a saturated owner sheds the create back and it is
-        // re-placed onto an owner with headroom (weighted by gossiped load in
-        // `balanced`); `None` falls through to the local in-process create.
-        if placement.may_forward() && self.placement_mode.protects() {
-            let wire_vars = match body {
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
-                    b.variables.as_ref()
-                }
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
-                    b.variables.as_ref()
-                }
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
-                    b.variables.as_ref()
-                }
-            }
-            .and_then(|m| wire_variables(Some(m)));
-            let first = if self.placement_mode.balances() {
-                self.next_create_placement_weighted(&[])
-            } else {
-                self.engine.next_create_placement()
-            };
-            if let Some(resp) = self
-                .forward_create_rerouting(
-                    first,
-                    by_id.clone(),
-                    by_key.clone(),
-                    wire_vars,
-                    tags_vec.clone(),
-                    business_id_str.clone(),
-                    await_completion,
-                    fetch_variables.cloned(),
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await
-            {
-                return Ok(resp);
-            }
-        } else if placement.may_forward()
-            && let Some(node) = self.engine.next_create_placement()
-        {
-            let wire_vars = match body {
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
-                    b.variables.as_ref()
-                }
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
-                    b.variables.as_ref()
-                }
-                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
-                    b.variables.as_ref()
-                }
-            }
-            .and_then(|m| wire_variables(Some(m)));
-            return Ok(self
-                .forward_create(
-                    node,
-                    by_id,
-                    by_key,
-                    wire_vars,
-                    tags_vec,
-                    business_id_str,
-                    await_completion,
-                    fetch_variables.cloned(),
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await);
-        }
-
-        // Clone tags and business_id for use in the response after the engine
-        // command completes (the closure moves them).
-        let tags_for_response = tags_vec.clone();
-        let business_id_for_response = business_id_str.clone();
-        // The actor round-trip, commit wait, and commit-gated routing all run
-        // inside ONE detached owner task (#1582): the engine actor executes a
-        // queued command even after its reply receiver is dropped, so awaiting
-        // the actor inline left a window where a cancelled caller persisted an
-        // instance whose cross-partition follow-ups nobody routed. The detached
-        // task owns the outcome end to end; awaiting the receiver here only
-        // OBSERVES it.
-        let created = {
-            let payload_bytes = engine_vars_bytes(&variables);
-            // The admission charge is TRANSFERRED into the detached owner
-            // (#1582): it stays charged until the actor finishes the create,
-            // even if this caller is cancelled first.
-            let accounting = CreateAccounting::enter(self, payload_bytes);
-            let rx = self.submit_create_detached(
-                accounting,
-                move |engine| {
-                    // Resolve the version selector to a concrete process id +
-                    // (key | version). A by-key request is matched across all
-                    // retained versions; an unknown key is a 400 (the create
-                    // endpoint has no 404 variant).
-                    let (process_id, sel_key, sel_ver) =
-                        resolve_create_selector(engine.state(), by_id, by_key, by_version)?;
-                    let created = apply_create_instance_direct(
-                        engine,
-                        Command::create_instance_versioned(
-                            process_id.clone(),
-                            variables,
-                            tags_vec,
-                            business_id_str,
-                            sel_key,
-                            sel_ver,
-                        ),
-                        operation_reference,
-                    )
-                    .map_err(|e| CreateRejection::from(e.problem()))?;
-                    Ok((process_id, created))
-                },
-                operation_reference,
-            );
-            Self::observe_create(rx).await
-        };
-
-        let (process_id, created) = match created {
-            Ok(fields) => fields,
-            Err(rejected) => return Ok(create_instance_rejection_response(rejected)),
-        };
-        let CreatedInstanceDirect {
-            instance_key,
-            definition_key,
-            version,
-            sync_completed,
-            ..
-        } = created;
-
-        // Record the create under the client's transport (#2619: a FALCON
-        // create carrying REST fields runs this path but is `stream` traffic).
-        crate::metrics::record_create(protocol);
-
-        // The detached owner blocked on durability before answering (#1582) and
-        // routes afterwards: a returned 200 means the create is fsynced, and a
-        // publish issued now waits on the publication gate (#1604) until its
-        // subscription is open (the create-then-publish ordering clients rely
-        // on); cancelling this handler at any point strands nothing.
-        self.signal_jobs_available();
-
-        // Resolve the final response. Without awaitCompletion we report whatever
-        // completion state held synchronously and return no variables. With it,
-        // we wait (off the engine lock) for the read model to show a terminal
-        // state, then return the root-scope variables; on timeout we still return
-        // 200 with the instance key and processCompleted=false (a deliberate
-        // deviation from Camunda's 504, so callers can poll by key).
-        let (variables_out, process_completed) = if await_completion {
-            // Not replicated: this node's own shard shows the end.
-            self.await_process_completion(
-                instance_key,
-                fetch_variables,
-                request_timeout,
-                HeldEnds::default(),
-            )
-            .await
-        } else {
-            (std::collections::HashMap::new(), sync_completed)
-        };
-
-        let result = models::CreateProcessInstanceResult::new(
-            process_id,
-            version,
-            "<default>".to_string(),
-            variables_out,
-            models::ProcessDefinitionKey(definition_key),
-            models::ProcessInstanceKey(instance_key.to_string()),
-            tags_for_response.into_iter().map(models::Tag).collect(),
-            business_id_for_response
-                .map(nanobpm_gateway_rest::types::Nullable::Present)
-                .unwrap_or(nanobpm_gateway_rest::types::Nullable::Null),
-            process_completed,
-        );
-        Ok(Resp::Status200_TheProcessInstanceWasCreated(result))
-    }
-
-    /// `POST /v2/process-instances/{processInstanceKey}/cancellation` — cancel a
-    /// running instance: discard every token (cancel pending jobs, disarm timers
-    /// and message subscriptions, close any active incident) and transition the
-    /// instance to `TERMINATED`. An unknown or already-finished instance is a 404.
-    async fn cancel_process_instance_impl(
-        &self,
-        path_params: &models::CancelProcessInstancePathParams,
-        body: &Option<models::CancelProcessInstanceRequest>,
-    ) -> Result<apis::process_instance::CancelProcessInstanceResponse, ()> {
-        use apis::process_instance::CancelProcessInstanceResponse as Resp;
-
-        let instance_key: u64 = match path_params.process_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!(
-                        "Process instance key '{}' is not a valid key.",
-                        path_params.process_instance_key
-                    ),
-                )));
-            }
-        };
-
-        // Camunda `CancelProcessInstanceRequest.operationReference` (#1606):
-        // stamped on every record the cancel produces.
-        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
-
-        let outcome = self
-            .cancel_instance_core(instance_key, operation_reference)
-            .await;
-        Ok(match outcome {
-            CancelInstanceOutcome::Canceled => Resp::Status204_TheProcessInstanceIsCanceled,
-            CancelInstanceOutcome::NotFound(detail) => {
-                Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                ))
-            }
-            CancelInstanceOutcome::Unavailable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                ))
-            }
-            CancelInstanceOutcome::Forbidden(detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                    ProblemKind::Forbidden,
-                    detail,
-                ))
-            }
-            CancelInstanceOutcome::Internal(detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                ))
-            }
-        })
-    }
-
-    /// `POST /v2/process-instances/{processInstanceKey}/deletion` (#1948):
-    /// deletes an ENDED instance's history. 404 for an unknown key, 409 for a
-    /// live (ACTIVE / SUSPENDED / TERMINATING) instance.
-    async fn delete_process_instance_impl(
-        &self,
-        path_params: &models::DeleteProcessInstancePathParams,
-        body: &Option<models::DeleteProcessInstanceRequest>,
-    ) -> Result<apis::process_instance::DeleteProcessInstanceResponse, ()> {
-        use apis::process_instance::DeleteProcessInstanceResponse as Resp;
-        let Ok(instance_key) = path_params.process_instance_key.parse::<u64>() else {
-            return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                ProblemKind::NotFound,
-                format!(
-                    "Process instance key '{}' is not a valid key.",
-                    path_params.process_instance_key
-                ),
-            )));
-        };
-        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
-        Ok(
-            match self
-                .delete_process_instance_history_core(instance_key, operation_reference)
-                .await
-            {
-                TransitionInstanceOutcome::Ok => Resp::Status204_TheProcessInstanceIsMarkedForDeletion,
-                TransitionInstanceOutcome::Conflict(d) => {
-                    Resp::Status409_TheProcessInstanceIsNotInACompletedOrTerminatedStateAndCannotBeDeleted(
-                        rejection(ProblemKind::InvalidState, d),
-                    )
-                }
-                TransitionInstanceOutcome::NotFound(d) => {
-                    Resp::Status404_TheProcessInstanceIsNotFound(rejection(ProblemKind::NotFound,
-                        d,
-                    ))
-                }
-                TransitionInstanceOutcome::Unavailable(d) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, d))
-                }
-                TransitionInstanceOutcome::Forbidden(d) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        d,
-                    ))
-                }
-                TransitionInstanceOutcome::Internal(d) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        d,
-                    ))
-                }
-            },
-        )
-    }
-
     /// Surface-independent core of "delete an ended process instance's history"
     /// (#1948), shared by the single-instance endpoint and the deletion batch.
     /// Rolling-upgrade gate first (503 while any peer does not advertise
@@ -10014,304 +9431,6 @@ impl ServerImpl {
                 format!("owner node {owner} returned status {s} resolving instance {instance_key}"),
             )),
         }
-    }
-
-    async fn suspend_process_instance_impl(
-        &self,
-        path_params: &models::SuspendProcessInstancePathParams,
-        body: &Option<models::SuspendProcessInstanceRequest>,
-    ) -> Result<apis::process_instance::SuspendProcessInstanceResponse, ()> {
-        use apis::process_instance::SuspendProcessInstanceResponse as Resp;
-
-        let instance_key: u64 = match path_params.process_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid data",
-                    400,
-                    format!(
-                        "Process instance key '{}' is not a valid key.",
-                        path_params.process_instance_key
-                    ),
-                )));
-            }
-        };
-
-        // Camunda `SuspendProcessInstanceRequest.operationReference` (#1606):
-        // stamped on every record the suspend produces.
-        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
-
-        let outcome = self
-            .suspend_instance_core(instance_key, operation_reference)
-            .await;
-        Ok(match outcome {
-            TransitionInstanceOutcome::Ok => Resp::Status204_TheProcessInstanceIsSuspended,
-            TransitionInstanceOutcome::Conflict(detail) => {
-                Resp::Status409_TheProcessInstanceIsNotInTheACTIVEStateAndCannotBeSuspended(
-                    rejection(ProblemKind::InvalidState, detail),
-                )
-            }
-            TransitionInstanceOutcome::NotFound(detail) => {
-                Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                ))
-            }
-            TransitionInstanceOutcome::Unavailable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                ))
-            }
-            TransitionInstanceOutcome::Forbidden(detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                    ProblemKind::Forbidden,
-                    detail,
-                ))
-            }
-            TransitionInstanceOutcome::Internal(detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                ))
-            }
-        })
-    }
-
-    async fn resume_process_instance_impl(
-        &self,
-        path_params: &models::ResumeProcessInstancePathParams,
-        body: &Option<models::ResumeProcessInstanceRequest>,
-    ) -> Result<apis::process_instance::ResumeProcessInstanceResponse, ()> {
-        use apis::process_instance::ResumeProcessInstanceResponse as Resp;
-
-        let instance_key: u64 = match path_params.process_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid data",
-                    400,
-                    format!(
-                        "Process instance key '{}' is not a valid key.",
-                        path_params.process_instance_key
-                    ),
-                )));
-            }
-        };
-
-        // Camunda `ResumeProcessInstanceRequest.operationReference` (#1606):
-        // stamped on every record the resume produces.
-        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
-
-        let outcome = self
-            .resume_instance_core(instance_key, operation_reference)
-            .await;
-        Ok(match outcome {
-            TransitionInstanceOutcome::Ok => Resp::Status204_TheProcessInstanceIsResumed,
-            TransitionInstanceOutcome::Conflict(detail) => {
-                Resp::Status409_TheProcessInstanceIsNotInTheSUSPENDEDStateAndCannotBeResumed(
-                    rejection(ProblemKind::InvalidState, detail),
-                )
-            }
-            TransitionInstanceOutcome::NotFound(detail) => {
-                Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                ))
-            }
-            TransitionInstanceOutcome::Unavailable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                ))
-            }
-            TransitionInstanceOutcome::Forbidden(detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                    ProblemKind::Forbidden,
-                    detail,
-                ))
-            }
-            TransitionInstanceOutcome::Internal(detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                ))
-            }
-        })
-    }
-
-    async fn migrate_process_instance_impl(
-        &self,
-        path_params: &models::MigrateProcessInstancePathParams,
-        body: &models::ProcessInstanceMigrationInstruction,
-    ) -> Result<apis::process_instance::MigrateProcessInstanceResponse, ()> {
-        use apis::process_instance::MigrateProcessInstanceResponse as Resp;
-
-        let instance_key: u64 = match path_params.process_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!(
-                        "Process instance key '{}' is not a valid key.",
-                        path_params.process_instance_key
-                    ),
-                )));
-            }
-        };
-
-        let target_process_definition_key: u64 = match crate::falcon::parse_migration_target_key(
-            &body.target_process_definition_key.0,
-        ) {
-            Ok(k) => k,
-            // A malformed body field is invalid input, not a missing
-            // resource: Zeebe parity returns 400 INVALID_ARGUMENT here and
-            // reserves 404 for well-formed keys that don't resolve. Shared
-            // with the intra-cluster frame handler so the two cannot drift.
-            Err((_status, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
-            }
-        };
-
-        let mapping_instructions: Vec<(String, String)> = body
-            .mapping_instructions
-            .iter()
-            .map(|m| (m.source_element_id.clone(), m.target_element_id.clone()))
-            .collect();
-
-        Ok(
-            match self
-                .migrate_instance_core(
-                    instance_key,
-                    target_process_definition_key,
-                    mapping_instructions,
-                )
-                .await
-            {
-                MigrateInstanceOutcome::Migrated => Resp::Status204_TheProcessInstanceIsMigrated,
-                MigrateInstanceOutcome::BadRequest(detail) => {
-                    Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        detail,
-                    ))
-                }
-                MigrateInstanceOutcome::NotFound(detail) => {
-                    // This 404 covers two distinct missing resources — the
-                    // process instance itself and the target process definition
-                    // (both map to 404 in `migrate_instance_local`). Use a neutral
-                    // title and let `detail` name the specific resource, rather
-                    // than hard-coding "Process instance not found" (misleading
-                    // when the target definition is what's missing).
-                    Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                        ProblemKind::NotFound,
-                        detail,
-                    ))
-                }
-                MigrateInstanceOutcome::Conflict(detail) => {
-                    Resp::Status409_TheProcessInstanceMigrationFailed(rejection(
-                        ProblemKind::InvalidState,
-                        detail,
-                    ))
-                }
-                MigrateInstanceOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        detail,
-                    ))
-                }
-                MigrateInstanceOutcome::Forbidden(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        detail,
-                    ))
-                }
-                MigrateInstanceOutcome::Internal(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        detail,
-                    ))
-                }
-            },
-        )
-    }
-
-    async fn modify_process_instance_impl(
-        &self,
-        path_params: &models::ModifyProcessInstancePathParams,
-        body: &models::ProcessInstanceModificationInstruction,
-    ) -> Result<apis::process_instance::ModifyProcessInstanceResponse, ()> {
-        use apis::process_instance::ModifyProcessInstanceResponse as Resp;
-
-        let instance_key: u64 = match path_params.process_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!(
-                        "Process instance key '{}' is not a valid key.",
-                        path_params.process_instance_key
-                    ),
-                )));
-            }
-        };
-
-        let instructions = match modify_instructions_from_rest(body) {
-            Ok(i) => i,
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
-            }
-        };
-
-        Ok(
-            match self.modify_instance_core(instance_key, instructions).await {
-                ModifyInstanceOutcome::Modified => Resp::Status204_TheProcessInstanceIsModified,
-                ModifyInstanceOutcome::BadRequest(detail) => {
-                    Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        detail,
-                    ))
-                }
-                ModifyInstanceOutcome::NotFound(detail) => {
-                    Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                        ProblemKind::NotFound,
-                        detail,
-                    ))
-                }
-                ModifyInstanceOutcome::Conflict(detail) => {
-                    Resp::Status409_TheProcessInstanceIsNotInAStateThatAllowsModification(
-                        rejection(ProblemKind::InvalidState, detail),
-                    )
-                }
-                ModifyInstanceOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        detail,
-                    ))
-                }
-                ModifyInstanceOutcome::Forbidden(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Forbidden,
-                        detail,
-                    ))
-                }
-                ModifyInstanceOutcome::Internal(detail) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        detail,
-                    ))
-                }
-            },
-        )
     }
 
     /// Surface-independent core of "cancel a running process instance". Mirrors
@@ -10492,157 +9611,6 @@ impl ServerImpl {
             .map(|_| ())
     }
 
-    /// Surface-independent core of "migrate a process instance": leader-forward
-    /// when this node is not the instance's leader, else apply
-    /// [`Command::MigrateInstance`] and wait for commit. Mirrors
-    /// [`Self::cancel_instance_core`] so the v2 REST handler maps a single
-    /// source of truth for the engine-command + clustering semantics.
-    pub(crate) async fn migrate_instance_core(
-        &self,
-        instance_key: u64,
-        target_process_definition_key: u64,
-        mapping_instructions: Vec<(String, String)>,
-    ) -> MigrateInstanceOutcome {
-        use MigrateInstanceOutcome as Out;
-
-        if let Some(node) = self.route_by_leader(instance_key) {
-            return match self.peer_link(node).await {
-                Ok(link) => match link
-                    .migrate_instance(
-                        instance_key.to_string(),
-                        target_process_definition_key.to_string(),
-                        mapping_instructions,
-                    )
-                    .await
-                {
-                    Ok(r) if is_ok_status(r.status) => Out::Migrated,
-                    Ok(r) if r.status == 400 => Out::BadRequest(peer_detail(&r)),
-                    Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
-                    Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
-                    Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
-                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
-                    Ok(r) => Out::Internal(peer_detail(&r)),
-                    // A migration is not deduplicated: re-applying mappings to
-                    // an already-migrated instance (e.g. `a→b, b→a`) can move
-                    // it again, so an unknown-outcome failure stays
-                    // non-retryable (#1931 review).
-                    Err(e) if e.write_http_status(false) == 503 => Out::Unavailable(e.to_string()),
-                    Err(e) => Out::Internal(e.to_string()),
-                },
-                Err((503, m)) => Out::Unavailable(m),
-                Err((s, m)) => Out::Internal(format!("peer error ({s}): {m}")),
-            };
-        }
-
-        match self
-            .migrate_instance_local(
-                instance_key,
-                target_process_definition_key,
-                mapping_instructions,
-            )
-            .await
-        {
-            Ok(()) => Out::Migrated,
-            Err((400, detail)) => Out::BadRequest(detail),
-            Err((404, detail)) => Out::NotFound(detail),
-            Err((409, detail)) => Out::Conflict(detail),
-            Err((503, detail)) => Out::Unavailable(detail),
-            Err((403, detail)) => Out::Forbidden(detail),
-            Err((_, detail)) => Out::Internal(detail),
-        }
-    }
-
-    /// Applies a migration on this node's owning partition. Returns
-    /// `Ok(())` on success, else `(status, detail)` where `status` is the
-    /// HTTP code the migration [`EngineError`] maps to (400 invalid mapping,
-    /// 404 unknown instance/target, 409 rejected migration, 500 otherwise) via
-    /// the shared [`crate::raft::engine_error_status`], or 503 when
-    /// [`Self::apply_partition_command`] rejects the write during a hand-off
-    /// completion-pause or leader transition (retryable).
-    pub(crate) async fn migrate_instance_local(
-        &self,
-        instance_key: u64,
-        target_process_definition_key: u64,
-        mapping_instructions: Vec<(String, String)>,
-    ) -> Result<(), (u16, String)> {
-        let command = Command::migrate_instance(
-            instance_key,
-            target_process_definition_key,
-            mapping_instructions,
-        );
-        let _ = self.apply_partition_command(instance_key, command).await?;
-        self.signal_jobs_available();
-        Ok(())
-    }
-
-    /// Surface-independent core of "modify a process instance": leader-forward
-    /// (as a [`falcon::ClientFrame::ModifyInstance`] frame) when this node is
-    /// not the instance's leader, else apply [`Command::ModifyInstance`] via
-    /// [`Self::modify_instance_local`] and wait for commit. The v2 REST handler
-    /// and the intra-cluster frame handler share this single implementation;
-    /// the instruction set is already mapped onto the engine's command fields
-    /// ([`modify_instructions_from_rest`]).
-    pub(crate) async fn modify_instance_core(
-        &self,
-        instance_key: u64,
-        instructions: falcon::ModifyInstanceInstructions,
-    ) -> ModifyInstanceOutcome {
-        use ModifyInstanceOutcome as Out;
-
-        if let Some(node) = self.route_by_leader(instance_key) {
-            return match self.peer_link(node).await {
-                Ok(link) => match link
-                    .modify_instance(instance_key.to_string(), instructions)
-                    .await
-                {
-                    Ok(r) if is_ok_status(r.status) => Out::Modified,
-                    Ok(r) => Out::from_status(r.status, peer_detail(&r)),
-                    // A modification activates fresh element instances (no
-                    // dedup), so an unknown-outcome failure must stay
-                    // non-retryable (#1931 review).
-                    Err(e) if e.write_http_status(false) == 503 => Out::Unavailable(e.to_string()),
-                    Err(e) => Out::Internal(e.to_string()),
-                },
-                Err((503, m)) => Out::Unavailable(m),
-                Err((s, m)) => Out::Internal(format!("peer error ({s}): {m}")),
-            };
-        }
-
-        match self.modify_instance_local(instance_key, instructions).await {
-            Ok(()) => Out::Modified,
-            Err((status, detail)) => Out::from_status(status, detail),
-        }
-    }
-
-    /// Applies a modification on this node's owning partition. Returns `Ok(())`
-    /// on success, else `(status, detail)` where `status` is the HTTP code the
-    /// engine rejection maps to via the shared
-    /// [`crate::raft::engine_error_status`] (400 invalid / not-yet-supported
-    /// instruction, 404 unknown instance, 409 instance not active), or 503 when
-    /// the write is rejected during a hand-off pause / leader transition.
-    pub(crate) async fn modify_instance_local(
-        &self,
-        instance_key: u64,
-        instructions: falcon::ModifyInstanceInstructions,
-    ) -> Result<(), (u16, String)> {
-        let falcon::ModifyInstanceInstructions {
-            activate_instructions,
-            terminate_instructions,
-            terminate_element_ids,
-            move_instructions,
-        } = instructions;
-        let command = Command::ModifyInstance {
-            instance_key,
-            activate_instructions,
-            terminate_instructions,
-            terminate_element_ids,
-            move_instructions,
-        };
-        let _ = self.apply_partition_command(instance_key, command).await?;
-        // Activating an element may create jobs; wake any long-pollers.
-        self.signal_jobs_available();
-        Ok(())
-    }
     /// this node is not the leader, else apply [`Command::ResolveIncident`] and
     /// wait for commit. Returns a neutral outcome so every API surface (the v2
     /// REST handler and the console Process-Explorer handler) maps a single
@@ -10842,95 +9810,6 @@ impl ServerImpl {
         }
     }
 
-    pub(crate) async fn get_process_instance_impl(
-        &self,
-        path_params: &models::GetProcessInstancePathParams,
-    ) -> Result<apis::process_instance::GetProcessInstanceResponse, ()> {
-        use apis::process_instance::GetProcessInstanceResponse as Resp;
-
-        let key: u64 = match path_params.process_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(
-                    Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Process instance key '{}' is not a valid key.",
-                            path_params.process_instance_key
-                        ),
-                    )),
-                );
-            }
-        };
-
-        // #2704: a get of an instance the caller cannot read is `403`.
-        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        let forbidden = || Resp::Status403_Forbidden(ReadFamily::ProcessInstance.forbidden());
-        let result = self.store.try_process_instance(key).map_err(|_| ())?;
-        if result.is_none()
-            && let Some(node) = self.read_route(key)
-        {
-            // The owner, or a survivor while it is unreachable (#4165, #4616).
-            let (status, body) = self.forward_instance_get(node, key).await;
-            return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
-                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
-                    Ok(r) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r),
-                    Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Peer error", 500, e.to_string()),
-                    ),
-                },
-                (404, _) => {
-                    Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!("No process instance with key {key}."),
-                    ))
-                }
-                // No member could answer: the instance may exist on the
-                // unreachable owner, so the answer is a retryable 503
-                // (lifted from the 500 variant by `engine_forbidden::guard`).
-                (s, _) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                        ProblemKind::Unavailable,
-                        format!("peer node {node} returned status {s}"),
-                    ))
-                }
-            });
-        }
-        // #3732: a local miss on a promoted partition asks its engine.
-        if result.is_none()
-            && let Some(resp) = self.promoted_instance_miss(key, &visible).await
-        {
-            return Ok(resp);
-        }
-        match result {
-            Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
-            // #4502, #4919: a live row the hosted Raft member does not confirm
-            // may lag a change a survivor already served: unavailable, not stale.
-            Some(instance) if !self.owner_row_current(key, instance.state).await => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
-                    ProblemKind::Unavailable,
-                    format!(
-                        "process instance {key}: this node's read model is catching up \
-                             with its partition; retry"
-                    ),
-                )),
-            ),
-            Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
-                process_instance_result(
-                    &instance,
-                    &readstore::RootResolver::new(|k| self.store.process_instance(k)),
-                ),
-            )),
-            None => Ok(
-                Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No process instance with key {key}."),
-                )),
-            ),
-        }
-    }
-
     /// Cluster-wide status (`GET /cluster/v2/status`, #3210): the default
     /// tenant's [`Self::get_status_impl`] decision, folded by
     /// [`cluster_status_from_tenant_up`].
@@ -11109,7 +9988,7 @@ impl ServerImpl {
     /// local Raft group's current term and the adopted promotion epoch (0
     /// when the partition was never app-promoted).
     fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
-        let term = part.raft.metrics().borrow().current_term;
+        let term = part.raft.metrics().borrow_watched().current_term;
         let register = self
             .promotion_epoch
             .lock()
@@ -11135,11 +10014,11 @@ impl ServerImpl {
             return false;
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+        if part.current_leader() != Some(me) {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.ensure_linearizable()).await,
+            crate::store_read::within(budget, part.ensure_linearizable()).await,
             Ok(Ok(_))
         )
     }
@@ -12507,7 +11386,7 @@ impl ServerImpl {
         let peer_waits = (0..topology.num_nodes())
             .filter(|&node| node != topology.node_id)
             .map(|node| async move {
-                tokio::time::timeout(
+                crate::store_read::within(
                     budget,
                     self.probe_peer_gate(node, name, correlation_key, deadline),
                 )
@@ -13330,7 +12209,7 @@ impl ServerImpl {
         let topology = self.engine.topology();
         self.raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.current_leader())
             .and_then(|leader| u32::try_from(leader).ok())
             .unwrap_or_else(|| topology.owner_of(p))
     }
@@ -13341,10 +12220,7 @@ impl ServerImpl {
     /// static-owner fallback of a leaderless group (#1943 review).
     fn local_write_confirmed(&self, p: u64) -> bool {
         let topology = self.engine.topology();
-        let leader = self
-            .raft
-            .get(p)
-            .map(|part| part.raft.metrics().borrow().current_leader);
+        let leader = self.raft.get(p).map(|part| part.current_leader());
         local_write_confirmed_decision(
             leader,
             self.raft_replicated(),
@@ -13451,7 +12327,7 @@ impl ServerImpl {
     /// slow route is logged (the detached task still owns and finishes it)
     /// rather than reported as a failure that would hide the committed key.
     async fn await_routing_barrier(target: u64, done: tokio::sync::oneshot::Receiver<()>) {
-        if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, done)
+        if crate::store_read::within(ROUTE_ATTEMPT_OBSERVE, done)
             .await
             .is_err()
         {
@@ -13528,7 +12404,7 @@ impl ServerImpl {
                 return RoutedApply::NotHere;
             };
             let node_id = self.engine.topology().node_id as u64;
-            if part.raft.metrics().borrow().current_leader != Some(node_id) {
+            if part.current_leader() != Some(node_id) {
                 return RoutedApply::NotHere;
             }
             // Bound OBSERVATION of the local proposal (#1582): a node that still
@@ -13618,7 +12494,7 @@ impl ServerImpl {
                 }
                 let _ = done_tx.send(());
             });
-            return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
+            return match crate::store_read::within(ROUTE_ATTEMPT_OBSERVE, &mut rx).await {
                 Ok(Ok(result)) => {
                     let applied = if wants_barrier {
                         signal_broadcast::classify_broadcast(result)
@@ -13790,7 +12666,7 @@ impl ServerImpl {
             }
             RouteAttempt::from_peer(result)
         };
-        let outcome = tokio::time::timeout(write_forward_timeout(), attempt).await;
+        let outcome = crate::store_read::within(write_forward_timeout(), attempt).await;
         match outcome {
             Ok(outcome) => outcome,
             Err(_) => {
@@ -14259,7 +13135,7 @@ impl ServerImpl {
             let p = partition_of(key);
             if let Some(part) = self.raft.get(p) {
                 let node_id = self.engine.topology().node_id as u64;
-                return match part.raft.metrics().borrow().current_leader {
+                return match part.current_leader() {
                     Some(l) if l == node_id => None,
                     Some(l) => Some(l as u32),
                     // Leader momentarily unknown (an election in flight during a
@@ -15232,40 +14108,8 @@ impl ServerImpl {
         if !self.raft_replicated() {
             return owner;
         }
-        let leader = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let leader = self.raft.get(p).and_then(|part| part.current_leader());
         crate::placement::create_target(owner, leader, self.engine.topology().node_id as u64)
-    }
-
-    /// Round-robin create placement over every partition, leader-aware under
-    /// Raft ([`Self::create_target_of`]). Same cursor and same answer as
-    /// `next_create_placement` without Raft.
-    fn next_create_placement_leader_aware(&self) -> Option<u32> {
-        if !self.raft_replicated() {
-            return self.engine.next_create_placement();
-        }
-        let p = self.engine.next_create_partition()?;
-        self.create_target_of(p)
-    }
-
-    /// The reroute sibling of [`Self::next_create_placement_leader_aware`]: the
-    /// next placement whose target is not in `tried`, `None` when the sweep
-    /// reaches a local slot or exhausts every partition.
-    fn next_create_placement_leader_aware_avoiding(&self, tried: &[u32]) -> Option<u32> {
-        if !self.raft_replicated() {
-            return self.engine.next_create_placement_avoiding(tried);
-        }
-        for _ in 0..self.engine.partition_count() {
-            let p = self.engine.next_create_partition()?;
-            match self.create_target_of(p) {
-                None => return None,
-                Some(node) if !tried.contains(&node) => return Some(node),
-                Some(_) => {}
-            }
-        }
-        None
     }
 
     /// Load-aware weighted create placement (ADR 0014 `balanced`). Enumerates
@@ -15313,92 +14157,6 @@ impl ServerImpl {
             cur.resize(n, 0);
         }
         crate::placement::swrr_pick(&weights, &mut cur).and_then(|i| owners[i])
-    }
-
-    /// Ingress reroute loop for create-placement protection (ADR 0014). Forwards
-    /// the create to `first`, and if the owner placement-sheds (or is
-    /// unreachable) re-places onto another owner — blind round-robin skipping
-    /// tried owners in `protect`, load-weighted in `balanced` — until a peer
-    /// accepts, a terminal result arrives, or every owner is exhausted. Returns
-    /// `Some(resp)` when the create is resolved remotely (success / 400 / error /
-    /// final shed), or `None` to fall through to a **local** create — either
-    /// because placement chose this node, or as the last-resort backstop when the
-    /// whole cluster shed (the ingress node already passed its own admission gate,
-    /// so a local create is the honest floor rather than a spurious 503).
-    #[allow(clippy::too_many_arguments)]
-    async fn forward_create_rerouting(
-        &self,
-        first: Option<u32>,
-        by_id: Option<String>,
-        by_key: Option<String>,
-        variables: Option<serde_json::Map<String, serde_json::Value>>,
-        tags: Vec<String>,
-        business_id: Option<String>,
-        await_completion: bool,
-        fetch_variables: Option<Vec<String>>,
-        request_timeout: Option<i64>,
-        operation_reference: Option<i64>,
-        protocol: &'static str,
-    ) -> Option<apis::process_instance::CreateProcessInstanceResponse> {
-        use apis::process_instance::CreateProcessInstanceResponse as Resp;
-        let mut tried: Vec<u32> = Vec::new();
-        let bound = self.engine.partition_count().max(1) + 1;
-        let mut target = first;
-        for _ in 0..bound {
-            let Some(node) = target else {
-                // Local placement (or exhausted) -> caller does a local create.
-                return None;
-            };
-            let outcome = self
-                .forward_create_once(
-                    node,
-                    by_id.clone(),
-                    by_key.clone(),
-                    variables.clone(),
-                    tags.clone(),
-                    business_id.clone(),
-                    await_completion,
-                    fetch_variables.clone(),
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await;
-            match outcome {
-                ForwardCreateOutcome::Created(result) => {
-                    return Some(Resp::Status200_TheProcessInstanceWasCreated(result));
-                }
-                ForwardCreateOutcome::Reject400(detail) => {
-                    return Some(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        detail,
-                    )));
-                }
-                ForwardCreateOutcome::Conflict409(detail) => {
-                    return Some(forwarded_create_conflict(detail));
-                }
-                ForwardCreateOutcome::Error(503, detail) => {
-                    return Some(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        detail,
-                    )));
-                }
-                ForwardCreateOutcome::Error(status, detail) => {
-                    return Some(create_failure("Peer error", status, detail));
-                }
-                // Rerouteable: the owner shed (saturated) or was unreachable.
-                ForwardCreateOutcome::Shed(_) | ForwardCreateOutcome::Unreachable(_) => {
-                    tried.push(node);
-                    target = if self.placement_mode.balances() {
-                        self.next_create_placement_weighted(&tried)
-                    } else {
-                        self.next_create_placement_leader_aware_avoiding(&tried)
-                    };
-                }
-            }
-        }
-        // Every candidate shed: fall through to a local create (last resort).
-        None
     }
 
     /// Forwards a non-`await_completion` create to the current create-leader with
@@ -15529,61 +14287,6 @@ impl ServerImpl {
             "RESOURCE_EXHAUSTED",
             503,
             format!("create could not reach a partition leader; retry ({last_detail})"),
-        ))
-    }
-
-    /// `getProcessInstanceWaitStateStatistics` (#3206): the open wait states
-    /// of one process instance, counted per element id (sorted by element id).
-    /// Reuses [`Self::collect_wait_states`], the collector behind
-    /// `searchElementInstanceWaitStates`, so both report the same waits. An
-    /// unknown instance has no waits, so it yields an empty list.
-    pub(crate) async fn get_process_instance_wait_state_statistics_impl(
-        &self,
-        path_params: &models::GetProcessInstanceWaitStateStatisticsPathParams,
-    ) -> Result<apis::process_instance::GetProcessInstanceWaitStateStatisticsResponse, ()> {
-        use apis::process_instance::GetProcessInstanceWaitStateStatisticsResponse as Resp;
-        let Ok(key) = path_params.process_instance_key.parse::<u64>() else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!(
-                    "Process instance key '{}' is not a valid key.",
-                    path_params.process_instance_key
-                ),
-            )));
-        };
-        // #2704: an instance the caller cannot read is `403`.
-        match self.instance_read_denied(key).await {
-            Some(crate::read_authz::InstanceReadRefusal::Forbidden(p)) => {
-                return Ok(Resp::Status403_Forbidden(p));
-            }
-            Some(crate::read_authz::InstanceReadRefusal::Unavailable(p)) => {
-                return Ok(Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p));
-            }
-            None => {}
-        }
-        // Scoped to this instance through the `instance_key` indexes; the
-        // filter below is a belt-and-braces guard on the scoped read.
-        let states = self.collect_wait_states(&|_| true, Some(key))?;
-        // #2704: re-authorize after the read, on the process each wait was
-        // read under: the instance may have migrated since the preflight. A
-        // wait no process is known for refuses nothing; it is not counted.
-        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        if states
-            .iter()
-            .any(|w| w.process_id.as_deref().is_some_and(|p| !visible.admits(p)))
-        {
-            return Ok(Resp::Status403_Forbidden(
-                ReadFamily::ProcessInstance.forbidden(),
-            ));
-        }
-        let items = wait_state_statistics(
-            states
-                .iter()
-                .filter(|w| w.process_instance_key == key && w.visible_in(&visible))
-                .map(|w| (w.element_instance_key, w.element_id.as_str())),
-        );
-        Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
-            models::ProcessInstanceWaitStateStatisticsQueryResult { items },
         ))
     }
 
@@ -16219,7 +14922,7 @@ impl ServerImpl {
             }
             Ok::<(), ()>(())
         };
-        match tokio::time::timeout(timeout, projected).await {
+        match crate::store_read::within(timeout, projected).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
@@ -16311,7 +15014,7 @@ impl ServerImpl {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
-        match tokio::time::timeout_at(
+        match crate::store_read::within_at(
             deadline,
             self.remote_leader_read_index_unbounded(partition, leader, deadline),
         )
@@ -16373,10 +15076,10 @@ impl ServerImpl {
             return Err(format!("this node does not host partition {partition}"));
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+        if part.current_leader() != Some(me) {
             return Err(format!("this node does not lead partition {partition}"));
         }
-        match tokio::time::timeout(budget, part.read_log_id()).await {
+        match crate::store_read::within(budget, part.read_log_id()).await {
             Ok(Ok((read_log_id, _applied))) => {
                 // The lineage the index belongs to (#3479 review): the
                 // asking follower compares it with its own, so an index from
@@ -16388,7 +15091,7 @@ impl ServerImpl {
                          is adopted but not yet installed)"
                     ));
                 }
-                if live_current_leader(&part.raft.metrics().borrow()) != Some(me)
+                if part.current_leader() != Some(me)
                     || !self
                         .raft
                         .get(partition)
@@ -16396,7 +15099,7 @@ impl ServerImpl {
                 {
                     return Err(format!("this node no longer leads partition {partition}"));
                 }
-                Ok((read_log_id.map(|l| l.index), lineage))
+                Ok((read_log_id.map(|id| id.index), lineage))
             }
             Ok(Err(e)) => Err(format!(
                 "partition {partition} leadership not confirmed: {e}"
@@ -16899,7 +15602,7 @@ impl ServerImpl {
         // still applies and distributes the command, in pipeline order, so a
         // late commit reaches every partition (#2702 review).
         let limit = self.resource_deletion_proposal_limit;
-        match tokio::time::timeout(limit, task).await {
+        match crate::store_read::within(limit, task).await {
             Ok(joined) => {
                 joined.map_err(|e| (500, format!("identity owner task failed: {e}"), None))?
             }
@@ -16950,7 +15653,7 @@ impl ServerImpl {
                 // Bounded: a live but wedged actor must not hold
                 // `deploy_pipeline` forever; a timeout is unknown, so the
                 // kernel refuses 503 and the lock is released.
-                Some(handle) => tokio::time::timeout(
+                Some(handle) => crate::store_read::within(
                     ENGINE_HEALTH_PROBE_BOUND,
                     handle.try_with(|journal| journal.engine().identity_revision_required()),
                 )
@@ -17001,7 +15704,7 @@ impl ServerImpl {
         let handle = self.engine_handle_for(0).ok_or_else(unavailable)?;
         let command = command.clone();
         let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
-        let checked = tokio::time::timeout(
+        let checked = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 check_identity_sync_size(&journal.engine().state().identity, &command, limit)
@@ -17181,7 +15884,7 @@ impl ServerImpl {
         let handle = self
             .engine_handle_for(0)
             .ok_or_else(|| "partition 0 is not hosted here".to_string())?;
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let identity = &journal.engine().state().identity;
@@ -17396,7 +16099,7 @@ impl ServerImpl {
         if !handle.is_alive() {
             return 0;
         }
-        let open: Vec<(Key, u64)> = tokio::time::timeout(
+        let open: Vec<(Key, u64)> = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -17439,7 +16142,7 @@ impl ServerImpl {
             let me = self.engine.topology().node_id as u64;
             self.raft
                 .get(0)
-                .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me))
+                .is_some_and(|part| part.current_leader() == Some(me))
         } else {
             self.deploy_target_node() == self.engine.topology().node_id
         }
@@ -17500,7 +16203,7 @@ impl ServerImpl {
         // closed when the writer is gone. Nothing is delivered unless it
         // does, so a remote partition never acts on a decision partition 0
         // could lose on restart.
-        let snapshot = tokio::time::timeout(
+        let snapshot = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -17533,7 +16236,7 @@ impl ServerImpl {
             }
             Some(barrier) => {
                 let durable =
-                    tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
+                    crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
                         .await
                         .unwrap_or(false);
                 if !durable {
@@ -17755,13 +16458,10 @@ impl ServerImpl {
     /// [`install_route_candidates`] over this node's view of `p`.
     fn partition_route_candidates(&self, p: u64) -> Vec<InstallRoute> {
         let topology = self.engine.topology();
-        let hosted_leader = self.raft.get(p).map(|part| {
-            part.raft
-                .metrics()
-                .borrow()
-                .current_leader
-                .and_then(|l| u32::try_from(l).ok())
-        });
+        let hosted_leader = self
+            .raft
+            .get(p)
+            .map(|part| part.current_leader().and_then(|l| u32::try_from(l).ok()));
         install_route_candidates(topology.node_id, hosted_leader, &topology.replicas_of(p))
     }
 
@@ -18139,7 +16839,7 @@ impl ServerImpl {
     fn deploy_target_node(&self) -> u32 {
         let topology = self.engine.topology();
         if let Some(part) = self.raft.get(0)
-            && let Some(leader) = part.raft.metrics().borrow().current_leader
+            && let Some(leader) = part.current_leader()
             && let Ok(leader) = u32::try_from(leader)
         {
             return leader;
@@ -18301,8 +17001,11 @@ impl ServerImpl {
                 if !pending.is_empty() {
                     failed_passes = failed_passes.saturating_add(1);
                     // Back off, but wake early when a newer state is owed.
-                    match tokio::time::timeout(identity_sync_backoff(failed_passes), owed.changed())
-                        .await
+                    match crate::store_read::within(
+                        identity_sync_backoff(failed_passes),
+                        owed.changed(),
+                    )
+                    .await
                     {
                         // `changed()` marked the newer generation seen:
                         // restart the round for it here.
@@ -18350,7 +17053,7 @@ impl ServerImpl {
             )
         });
         let (events, revision_required) =
-            match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
+            match crate::store_read::within(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
                 Ok(Some(snapshot)) => snapshot,
                 Ok(None) => return Err("partition 0 engine actor is not running".to_string()),
                 Err(_) => {
@@ -18404,7 +17107,7 @@ impl ServerImpl {
             }
             Ok(link)
         };
-        let link = match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+        let link = match crate::store_read::within(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
             Ok(Ok(link)) => link,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -18627,21 +17330,7 @@ impl ServerImpl {
             // (ADR 0072) owns nothing and hosts a learner member of EVERY
             // partition (`hosted_partitions`), each on a replica engine.
             for p in topology.hosted_partitions() {
-                // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
-                // partition this node OWNS until AFTER the incumbent probe below.
-                // Hosting it now with its restored on-disk log resurrects node's
-                // OLD single-voter lineage, which (a) immediately campaigns against
-                // a live failover incumbent (the "lost leadership during catch-up"
-                // symptom) and (b) cannot be reconciled with the incumbent's newer
-                // lineage by AppendEntries. For an incumbent-led partition we host a
-                // FRESH receiver (empty log) after the probe instead; a partition
-                // with no incumbent resumes its on-disk lineage there. Followers
-                // (non-owned replicas) host now — a learner never campaigns.
-                if server.lineage_held(p)
-                    || (server.reclaim_via_handoff
-                        && topology.leader_of(p) == topology.node_id
-                        && !adopted.contains_key(&p))
-                {
+                if server.lineage_held(p) {
                     continue;
                 }
                 let owned = server.engine.local_for_partition(p);
@@ -18666,6 +17355,27 @@ impl ServerImpl {
                     server
                         .host_adopted_receiver(p, *entry, engine, transport.clone())
                         .await;
+                    continue;
+                }
+                // #4673: a vote an operator hand-back moved here is resumed,
+                // also where the deferral below applies: no incumbent holds it.
+                if server
+                    .host_handed_back_partition(p, &engine, &transport)
+                    .await
+                {
+                    continue;
+                }
+                // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
+                // partition this node OWNS until AFTER the incumbent probe below.
+                // Hosting it now with its restored on-disk log resurrects node's
+                // OLD single-voter lineage, which (a) immediately campaigns against
+                // a live failover incumbent (the "lost leadership during catch-up"
+                // symptom) and (b) cannot be reconciled with the incumbent's newer
+                // lineage by AppendEntries. For an incumbent-led partition we host a
+                // FRESH receiver (empty log) after the probe instead; a partition
+                // with no incumbent resumes its on-disk lineage there. Followers
+                // (non-owned replicas) host now — a learner never campaigns.
+                if server.reclaim_via_handoff && topology.leader_of(p) == topology.node_id {
                     continue;
                 }
                 // Purge-hole → snapshot fallback (issue #111) applies only to a
@@ -18753,13 +17463,17 @@ impl ServerImpl {
                     )
                     .await
                 } else {
-                    crate::raft::RaftPartition::bootstrap_member(
+                    // Boxed: under openraft 0.10 a partition bootstrap future
+                    // is large enough to overflow a 2 MiB tokio worker stack
+                    // in debug builds when inlined into a rebuild path, so
+                    // every bootstrap call site moves it to the heap (#3401).
+                    Box::pin(crate::raft::RaftPartition::bootstrap_member(
                         topology.node_id as u64,
                         p,
                         engine,
                         transport.clone(),
                         log_dir,
-                    )
+                    ))
                     .await
                     .map(crate::raft::HeldPartition::from)
                 };
@@ -18869,12 +17583,12 @@ impl ServerImpl {
                     let hosted = if deferred {
                         // A fresh receiver (empty log/vote/committed) so the
                         // incumbent never meets a divergent committed prefix (#1454).
-                        crate::raft::RaftPartition::bootstrap_receiver_healing(
+                        Box::pin(crate::raft::RaftPartition::bootstrap_receiver_healing(
                             me,
                             p,
                             engine,
                             transport.clone(),
-                        )
+                        ))
                         .await
                         .map(crate::raft::HeldPartition::from)
                     } else {
@@ -18988,9 +17702,7 @@ impl ServerImpl {
                 if !learners.is_empty() {
                     let mut established = false;
                     for _ in 0..RAFT_BOOTSTRAP_LEADER_POLL_ITERS {
-                        if part.raft.metrics().borrow().current_leader
-                            == Some(topology.node_id as u64)
-                        {
+                        if part.current_leader() == Some(topology.node_id as u64) {
                             established = true;
                             break;
                         }
@@ -19272,10 +17984,11 @@ impl ServerImpl {
             loop {
                 tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
-                    server.follow_moved_vote(p);
-                    let leads = server.raft.get(p).is_some_and(|part| {
-                        part.raft.metrics().borrow().current_leader == Some(me)
-                    });
+                    server.settle_moved_vote(p).await;
+                    let leads = server
+                        .raft
+                        .get(p)
+                        .is_some_and(|part| part.current_leader() == Some(me));
                     if !leads {
                         continue;
                     }
@@ -19330,7 +18043,7 @@ impl ServerImpl {
         // Only the cheap token is computed on the engine actor unless it moved,
         // so an unchanged catalog never deep-clones the retained deployments.
         let prev = *last;
-        let Some((token, events)) = tokio::time::timeout(
+        let Some((token, events)) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 let state = journal.engine().state();
@@ -19384,19 +18097,12 @@ impl ServerImpl {
                 crate::raft_logstore::set_recovery_fsync_relief(
                     server.recovery_fsync_load_active(),
                 );
-                // Fix C: stretch the Raft snapshot cadence while this node's resident
-                // state machine is large (a returning owner draining a deep reclaim
-                // backlog / failover incumbent, see `snapshot_recovery_engaged`). Its
-                // co-hosted partitions apply a large reclaim backlog in lockstep and
-                // would otherwise cross `LogsSinceLast` together and build ~80
-                // snapshots during the window; a wider effective threshold cuts that
-                // build count (and the serialize + fsync IO it inflicts on the shared
-                // disk) while the state machine is large. Keyed on SM size rather than
-                // the displacement flag, which clears the instant leadership is
-                // reclaimed — long before the expensive build storm finishes draining
-                // the backlog. Reset to 1.0x (permille 1000) once the SM is back to its
-                // lean steady-state size, so the steady-state cadence is unchanged.
-                openraft::set_snapshot_logs_multiplier_permille(
+                // Fix C: stretch the snapshot cadence while the state machine
+                // is large (a returning owner applying its reclaim backlog), so
+                // fewer large builds hit the shared disk. Reset to 1.0x once the
+                // SM is back to its lean steady-state size. The app-side cadence
+                // driver applies it (#3403; openraft runs `SnapshotPolicy::Never`).
+                crate::raft::set_snapshot_logs_multiplier_permille(
                     if crate::raft::snapshot_recovery_engaged() {
                         recovery_snapshot_logs_multiplier_permille()
                     } else {
@@ -19427,7 +18133,7 @@ impl ServerImpl {
             let leader = self
                 .raft_registry()
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader);
+                .and_then(|part| part.current_leader());
             match leader {
                 // We lead a partition we don't own: a failover incumbent.
                 Some(l) if l as u32 == me && owner != me => return true,
@@ -19473,7 +18179,7 @@ impl ServerImpl {
             // metrics borrow before touching the snapshot-progress map.
             let (last, targets): (u64, Vec<(u64, u64)>) = {
                 let metrics = part.raft.metrics();
-                let m = metrics.borrow();
+                let m = metrics.borrow_watched();
                 if m.state != openraft::ServerState::Leader {
                     continue;
                 }
@@ -19531,13 +18237,16 @@ impl ServerImpl {
             // must not wedge the sequential reconciliation of other partitions.
             // An unfinished (joint) change is re-driven on the next tick, which
             // reads the joint voter set and re-issues the same target.
-            match tokio::time::timeout(OBSERVER_DEMOTE_TIMEOUT, part.change_voters_to(keep.clone()))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
-                        "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
-                    ))
-                }) {
+            match crate::store_read::within(
+                OBSERVER_DEMOTE_TIMEOUT,
+                part.change_voters_to(keep.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
+                ))
+            }) {
                 Ok(()) => tracing::warn!(
                     "raft: node {} demoted configured observer(s) from partition {p}'s voters \
                      {voters:?} -> {keep:?} (ADR 0072)",
@@ -19580,11 +18289,11 @@ impl ServerImpl {
         };
         let present: std::collections::BTreeSet<u64> = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
             membership
                 .voter_ids()
-                .chain(membership.learner_ids())
+                .chain(membership.non_write_voter_ids())
                 .collect()
         };
         let leader_durable = self.replication_mode == ReplicationMode::LeaderDurable;
@@ -19631,7 +18340,7 @@ impl ServerImpl {
         let view = self.lineage_view().await;
         self.track_observed_losses().await;
         for p in topology.replica_partitions() {
-            self.follow_moved_vote(p);
+            self.settle_moved_vote(p).await;
             if let Some(view) = &view {
                 self.unseal_finished_promotions(p, view);
                 self.release_ended_promotion(p);
@@ -19642,10 +18351,7 @@ impl ServerImpl {
                 self.resolve_lineage(p, view).await;
                 continue;
             }
-            let leader = self
-                .raft
-                .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader);
+            let leader = self.raft.get(p).and_then(|part| part.current_leader());
             // #4303 review: a resumed hand-off target that is already the
             // committed sole voter (and possibly already leader) retires its
             // reservation here, independently of inbound traffic, so it never
@@ -20505,10 +19211,13 @@ impl ServerImpl {
         for (p, epoch) in (0..n).zip(undo.epochs.clone()) {
             // The recovery point: the last entry the observer applied on the
             // lost lineage (the fresh lineage restarts its own log).
-            let applied_index = self
-                .raft
-                .get(p)
-                .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index));
+            let applied_index = self.raft.get(p).and_then(|part| {
+                part.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            });
             // #3772 review: staging and an incumbent hand-off exclude each
             // other on the hand-off lease, so an admitted hand-off can never
             // run against (or rewrite the voters and register of) a staged
@@ -20638,7 +19347,7 @@ impl ServerImpl {
         }
         for p in 0..num_partitions {
             if let Some(part) = self.raft.get(p) {
-                let metrics = part.raft.metrics().borrow().clone();
+                let metrics = part.raft.metrics().borrow_watched().clone();
                 for v in metrics.membership_config.membership().voter_ids() {
                     if let Ok(n) = u32::try_from(v) {
                         out.push(n);
@@ -20708,7 +19417,7 @@ impl ServerImpl {
         p: u64,
         wait_ms: u64,
     ) -> bool {
-        let purged = part.raft.metrics().borrow().purged.is_some();
+        let purged = part.raft.metrics().borrow_watched().purged.is_some();
         let compaction = if purged {
             None
         } else {
@@ -20784,11 +19493,11 @@ impl ServerImpl {
         };
         let present: Vec<u64> = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
             membership
                 .voter_ids()
-                .chain(membership.learner_ids())
+                .chain(membership.non_write_voter_ids())
                 .collect()
         };
         let me = topology.node_id;
@@ -21041,87 +19750,13 @@ impl ServerImpl {
         if let Err(e) = part.add_learner(requester_node, node).await {
             return Err((false, format!("add_learner: {e}")));
         }
-        // Poll the learner toward zero lag with an ADAPTIVE, snapshot-transfer-aware
-        // deadline: succeed the instant it reaches HANDOFF_LAG_THRESHOLD; keep going
-        // while it is still installing/streaming (matched OR snapshot bytes making
-        // progress); abort on a genuine stall or the absolute hard cap (see
-        // [`evaluate_catchup`]). The soft ceiling is the normal budget; while a
-        // snapshot install is actively transferring at the soft ceiling we EXTEND
-        // (up to the hard cap) rather than guillotine a large-but-progressing
-        // install — and extend the completion write-pause in lockstep so the log
-        // head stays frozen for the whole extended install (else the snapshot point
-        // moves and the learner re-snapshots forever). The write-gate keeps new
-        // creates off this partition throughout.
-        let soft_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
-        let hard_deadline = std::time::Instant::now()
-            + handoff_catchup_max_from_env(self.handoff_catchup_ceiling());
-        let stall_grace = handoff_catchup_stall_from_env();
-        let mut best_matched: Option<u64> = None;
-        let mut best_bytes: u64 = 0;
-        let mut last_advance = std::time::Instant::now();
-        let mut pause_extended = false;
-        loop {
-            if !self.i_lead_raft(partition) {
-                return Err((false, "lost leadership during catch-up".to_string()));
-            }
-            let lag = part.replication_lag(requester_node);
-            let matched = part.learner_matched(requester_node);
-            let snapshot_bytes = part.snapshot_bytes_sent(requester_node);
-            let now = std::time::Instant::now();
-            // Once we cross the soft ceiling while an install is still streaming,
-            // the catch-up may run up to the hard cap — so extend the completion
-            // write-pause to cover it (idempotent), keeping the log head frozen for
-            // the whole extended install so the snapshot point can't move.
-            if !pause_extended && now >= soft_deadline && snapshot_bytes.is_some() {
-                self.extend_handoff_pause(partition, hard_deadline);
-                pause_extended = true;
-            }
-            match evaluate_catchup(
-                lag,
-                matched,
-                snapshot_bytes,
-                &mut best_matched,
-                &mut best_bytes,
-                &mut last_advance,
-                now,
-                soft_deadline,
-                hard_deadline,
-                HANDOFF_LAG_THRESHOLD,
-                stall_grace,
-            ) {
-                CatchupStep::Done => break,
-                CatchupStep::Abort(reason) => return Err((false, reason.to_string())),
-                CatchupStep::Continue => {}
-            }
-            tokio::time::sleep(HANDOFF_LAG_POLL).await;
-        }
-        // #3479 review: require positive confirmation that the requester
-        // durably reserved `(incumbent + 1)` before changing membership. A
-        // caught-up receiver whose reservation failed never confirms, so the
-        // vote is never transferred to a node a restart could let reuse the
-        // hand-off lineage.
-        // The requester may reserve ABOVE `incumbent + 1` when it already
-        // formed that lineage itself (a fresh promotion before a restart): the
-        // hand-off then names the requester's higher epoch, never a reused one.
-        let min_epoch = incumbent_epoch.saturating_add(1);
-        let confirm_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
-        let new_epoch = loop {
-            if let Some(e) =
-                self.handoff_reservation_confirmed(partition, requester_node, min_epoch)
-            {
-                break e;
-            }
-            if !self.i_lead_raft(partition) {
-                return Err((false, "lost leadership awaiting reservation".to_string()));
-            }
-            if std::time::Instant::now() >= confirm_deadline {
-                return Err((
-                    false,
-                    "requester did not confirm its hand-off epoch reservation".to_string(),
-                ));
-            }
-            tokio::time::sleep(HANDOFF_LAG_POLL).await;
-        };
+        self.await_handoff_catchup(&part, partition, requester_node)
+            .await
+            .map_err(|reason| (false, reason))?;
+        let new_epoch = self
+            .await_handoff_reservation(partition, requester_node, incumbent_epoch)
+            .await
+            .map_err(|reason| (false, reason))?;
         // Durably reserve the hand-off identity `(new_epoch, requester)`
         // BEFORE it can become active (#3479 review): fail closed if the
         // formed-epoch watermark cannot be persisted, so no restart can let a
@@ -21212,16 +19847,7 @@ impl ServerImpl {
         epoch: u64,
         new_leader: u64,
     ) {
-        {
-            let mut map = self
-                .promotion_epoch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let cur = map.get(&partition).map(|(e, _)| *e).unwrap_or(0);
-            if epoch >= cur {
-                map.insert(partition, (epoch, new_leader));
-            }
-        }
+        self.take_handed_off_register(partition, epoch, new_leader);
         self.note_assigned_promotion_epoch(partition, epoch).ok();
         // The hand-off finished: retire its reservation, so a LATER hand-off
         // (possibly from a different incumbent offering the same epoch) never
@@ -21241,10 +19867,8 @@ impl ServerImpl {
         // leaderless window here would let the recovery tick's legacy path
         // self-promote a FRESH single-voter group at a term that ties the
         // incumbent's (the two-lineage split this hand-off exists to avoid; #53).
-        if let Some(part) = self.raft.get(partition)
-            && let Err(e) = part.raft.trigger().elect().await
-        {
-            tracing::warn!(partition, "hand-off: could not trigger election: {e}");
+        if let Some(part) = self.raft.get(partition) {
+            part.trigger_election();
         }
         tracing::info!(
             partition,
@@ -21301,6 +19925,13 @@ impl ServerImpl {
     /// write-gate + the bounded completion write-pause). Returns `false` if a
     /// hand-off for `partition` is already in flight.
     fn acquire_handoff_lease(&self, partition: u64) -> bool {
+        self.lease_handoff_unless(partition, || {
+            self.leads_published_manual_promotion(partition)
+        })
+    }
+
+    /// [`Self::acquire_handoff_lease`], refused when `refused` holds.
+    fn lease_handoff_unless(&self, partition: u64, refused: impl FnOnce() -> bool) -> bool {
         let configured = std::time::Duration::from_millis(
             self.handoff_write_pause_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -21321,7 +19952,7 @@ impl ServerImpl {
             &self.staged_observer_lineages,
             partition,
             deadline,
-            || self.leads_published_manual_promotion(partition),
+            refused,
         )
     }
 
@@ -21875,8 +20506,11 @@ impl ServerImpl {
                 .as_ref()
                 .is_some_and(|old| old.same_lifecycle(&current));
             if !already_held {
-                match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, current.lifecycle_exclusive())
-                    .await
+                match crate::store_read::within(
+                    ENGINE_HEALTH_PROBE_BOUND,
+                    current.lifecycle_exclusive(),
+                )
+                .await
                 {
                     Ok(guard) => guards.push(guard),
                     Err(_) => {
@@ -21934,7 +20568,7 @@ impl ServerImpl {
         // the probe's reply sender, and an infallible `with` would PANIC here,
         // unwinding the liveness supervisor and halting recovery for EVERY
         // partition (#1473 review). `None` is just an unhealthy engine.
-        let fenced = match tokio::time::timeout(
+        let fenced = match crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_liveness_probe(|journal| journal.is_fenced()),
         )
@@ -22046,7 +20680,7 @@ impl ServerImpl {
         // journal's writer/exporter/seg wiring is preserved by the swap because
         // only the `engine` field is replaced (see `Journal::replace_engine`).
         // BOUNDED: a wedged actor must not hang the serial recovery pass.
-        let swapped = tokio::time::timeout(
+        let swapped = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 journal.replace_engine(rebuilt);
@@ -22147,7 +20781,7 @@ impl ServerImpl {
                 "partition {p} is not locally owned; cannot rebuild it from durable state"
             ))
         })?;
-        let (seg, varstore) = match tokio::time::timeout(
+        let (seg, varstore) = match crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| (journal.seg_shared(), journal.varstore())),
         )
@@ -22168,7 +20802,7 @@ impl ServerImpl {
         };
         let _permit = match seg.as_ref() {
             Some(seg) => Some(
-                tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, seg.checkpoint_permit())
+                crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, seg.checkpoint_permit())
                     .await
                     .map_err(|_| {
                         std::io::Error::other(format!(
@@ -22459,7 +21093,7 @@ impl ServerImpl {
         let peer_leads = self
             .raft
             .get(p)
-            .and_then(|old| old.raft.metrics().borrow().current_leader)
+            .and_then(|old| crate::raft::named_leader(&old.raft.metrics().borrow_watched()))
             .map(|l| l != me)
             .unwrap_or(false);
         // #4303 review: a resumed log keeps the hand-off registration of the
@@ -22765,7 +21399,7 @@ impl ServerImpl {
         if !owner.is_alive() {
             return None;
         }
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             owner.try_with(|journal| deployment_replication_events(journal)),
         )
@@ -23375,7 +22009,7 @@ impl ServerImpl {
         self.raft.get(p).is_some_and(|part| {
             // A staged observer lineage (#3590) is not served yet.
             !part.proposals_held()
-                && part.raft.metrics().borrow().current_leader == Some(u64::from(topology.node_id))
+                && part.current_leader() == Some(u64::from(topology.node_id))
                 && node_may_serve_led_partition(
                     topology.is_local_observer(),
                     self.current_app_epoch(p),
@@ -23404,7 +22038,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.current_leader())
             .or_else(|| {
                 self.promotion_epoch
                     .lock()
@@ -23433,7 +22067,7 @@ impl ServerImpl {
     fn leads_published_manual_promotion(&self, p: u64) -> bool {
         let me = u64::from(self.engine.topology().node_id);
         self.raft.get(p).is_some_and(|part| {
-            part.raft.metrics().borrow().current_leader == Some(me)
+            part.current_leader() == Some(me)
                 && published_manual_promotion(
                     self.engine.topology().is_local_observer(),
                     self.current_app_epoch(p),
@@ -23591,7 +22225,7 @@ impl ServerImpl {
         Arc<nano_server_runtime::deepthi::LifecycleShared>,
     )> {
         let handle = self.engine_handle_for(p)?;
-        let guard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+        let guard = crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
             .await
             .ok()?;
         let current = self
@@ -23943,7 +22577,7 @@ impl ServerImpl {
                 Some(h) => h,
                 None => continue,
             };
-            let (low_water, projected) = match tokio::time::timeout(
+            let (low_water, projected) = match crate::store_read::within(
                 std::time::Duration::from_millis(200),
                 handle.try_with(move |journal| {
                     let projected = journal
@@ -24178,7 +22812,7 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(0) else {
             return Ok(());
         };
-        let latched = tokio::time::timeout(
+        let latched = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| journal.engine().deployment_install_staging_ever_used()),
         )
@@ -24396,8 +23030,8 @@ impl ServerImpl {
         let me = self.engine.topology().node_id as u64;
         self.raft.get(0).and_then(|part| {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
-            (m.current_leader == Some(me)).then_some(m.current_term)
+            let m = metrics.borrow_watched();
+            (crate::raft::named_leader(&m) == Some(me)).then_some(m.current_term)
         })
     }
 
@@ -24422,7 +23056,8 @@ impl ServerImpl {
             return false;
         };
         matches!(
-            tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable()).await,
+            crate::store_read::within(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
+                .await,
             Ok(Ok(_))
         )
     }
@@ -24571,7 +23206,7 @@ impl ServerImpl {
                     .try_with(move |journal| journal.install_deployment(&events).is_ok())
                     .await
             };
-            match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, install).await {
+            match crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, install).await {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
                     return Err(format!("partition {p} refused the repaired identity"));
@@ -24692,7 +23327,7 @@ impl ServerImpl {
         // review): if partition 0's writer died during `Initialize`, its live
         // state may hold identity that never persisted, and distributing it
         // would let bootstrap exit on state partition 0 can lose on restart.
-        let Some((events, barrier)) = tokio::time::timeout(
+        let Some((events, barrier)) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| (deployment_replication_events(journal), journal.barrier())),
         )
@@ -24705,7 +23340,7 @@ impl ServerImpl {
             );
         };
         if !matches!(
-            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
+            crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
             Ok(true)
         ) {
             return Err(
@@ -24737,7 +23372,7 @@ impl ServerImpl {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            let read = tokio::time::timeout(
+            let read = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     (
@@ -24793,7 +23428,7 @@ impl ServerImpl {
         if !handle.is_alive() {
             return ReconcileOutcome::BarrierFailed;
         }
-        let Some(events) = tokio::time::timeout(
+        let Some(events) = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| deployment_replication_events(journal)),
         )
@@ -24939,7 +23574,7 @@ impl ServerImpl {
         // #3480: each ready cleanup with the `operationReference` persisted
         // with its deferral, so the batch and the completion carry it on
         // whichever leader runs them, across a restart or leader change.
-        let ready: Vec<(Key, Option<i64>)> = tokio::time::timeout(
+        let ready: Vec<(Key, Option<i64>)> = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(|journal| {
                 let state = journal.engine().state();
@@ -25092,7 +23727,7 @@ impl ServerImpl {
         resource_key: Key,
         operation_reference: Option<i64>,
     ) -> bool {
-        let proposal = tokio::time::timeout(
+        let proposal = crate::store_read::within(
             self.resource_deletion_proposal_limit,
             self.apply_partition_command_durable_ref(
                 nanobpmn_engine_core::compose_key(0, 0),
@@ -25146,7 +23781,7 @@ impl ServerImpl {
             if !handle.is_alive() {
                 continue;
             }
-            let drained: Vec<Key> = tokio::time::timeout(
+            let drained: Vec<Key> = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     let state = journal.engine().state();
@@ -25166,7 +23801,7 @@ impl ServerImpl {
                 // Bounded, so a lost quorum on one partition cannot stall
                 // the others; finalize is idempotent, so an unknown outcome
                 // is simply retried next tick.
-                let proposal = tokio::time::timeout(
+                let proposal = crate::store_read::within(
                     self.resource_deletion_proposal_limit,
                     self.apply_partition_command_durable_ref(
                         nanobpmn_engine_core::compose_key(p, 0),
@@ -25497,7 +24132,7 @@ impl ServerImpl {
             return (false, Vec::new());
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             return (false, Vec::new());
         }
         let Some(handle) = self.engine_handle_for(p) else {
@@ -25685,7 +24320,7 @@ impl ServerImpl {
                 .await;
         // Leadership re-read after the gate's await: a node deposed meanwhile
         // must not propose.
-        let still_leader = part.raft.metrics().borrow().current_leader == Some(node_id);
+        let still_leader = part.current_leader() == Some(node_id);
         if enforcement_policy_fence_proposal_due(
             still_leader,
             policy_required,
@@ -26078,10 +24713,7 @@ impl ServerImpl {
     /// falcon stream path the same spread, but leader-aware.
     fn stream_leader_placement(&self) -> Option<u32> {
         let p = self.engine.next_create_partition()?;
-        let leader = self
-            .raft
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let leader = self.raft.get(p).and_then(|part| part.current_leader());
         // Same kernel as the REST path ([`Self::create_target_of`]). The stream path
         // deliberately passes no static-owner fallback: its forward needs a node
         // that leads, so an unknown leader (mid-election) creates locally among the
@@ -26197,216 +24829,6 @@ impl ServerImpl {
             || (*status == 500
                 && (message.contains("raft propose failed")
                     || message.contains("no local engine actor")))
-    }
-
-    /// Forwards a REST create to a peer leader, returning the full REST response
-    /// (the peer threads `awaitCompletion`). Used by
-    /// [`create_rest_via_raft`](Self::create_rest_via_raft) when this node leads
-    /// nothing or its local propose failed on a stale leadership view. Sheds a
-    /// retryable 503 when no partition has a reachable leader yet.
-    #[allow(clippy::too_many_arguments)]
-    async fn forward_rest_create_to_leader(
-        &self,
-        by_id: Option<String>,
-        by_key: Option<String>,
-        wire_vars: Option<serde_json::Map<String, serde_json::Value>>,
-        tags: Vec<String>,
-        business_id: Option<String>,
-        await_completion: bool,
-        fetch_variables: Option<Vec<String>>,
-        request_timeout: Option<i64>,
-        operation_reference: Option<i64>,
-        protocol: &'static str,
-    ) -> apis::process_instance::CreateProcessInstanceResponse {
-        use apis::process_instance::CreateProcessInstanceResponse as Resp;
-        // Non-await creates use the bounded, leader-re-resolving forward so a
-        // create racing a leader failure fails fast and retries on the new
-        // leader instead of pinning for the 30s peer timeout. Await-completion
-        // creates legitimately block until the instance completes, so they keep
-        // the long-lived forward bounded only by the client's request timeout.
-        if !await_completion {
-            return self
-                .forward_create_bounded(
-                    by_id,
-                    by_key,
-                    wire_vars,
-                    tags,
-                    business_id,
-                    fetch_variables,
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await;
-        }
-        match self.leader_node_for_create() {
-            Some(node) => {
-                self.engine.advance_fallback_cursor();
-                self.forward_create(
-                    node,
-                    by_id,
-                    by_key,
-                    wire_vars,
-                    tags,
-                    business_id,
-                    await_completion,
-                    fetch_variables,
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await
-            }
-            None => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "RESOURCE_EXHAUSTED",
-                503,
-                "no partition leader reachable; retry".to_string(),
-            )),
-        }
-    }
-
-    /// REST `createProcessInstance` through Raft (RF>=2). Mirrors the stream
-    /// [`create_via_raft`](Self::create_via_raft) — leadership-following placement
-    /// over the led partitions, with a leader-forward fallback when this node
-    /// leads nothing or its leadership view of the chosen partition was stale —
-    /// but returns the full REST result (definition identity + `awaitCompletion`
-    /// variables) instead of just `(key, sync)`. Replication closes the durability
-    /// gap of the legacy stage-1 direct-apply local path: a REST-created instance
-    /// now survives this node's failure exactly like a stream-created one.
-    ///
-    /// `awaitCompletion` observes the read model by key
-    /// ([`await_process_completion`](Self::await_process_completion)) and is wholly
-    /// decoupled from how the instance was created, so it behaves identically to
-    /// the direct-apply path with no lost-wakeup race: its register-before-read
-    /// loop catches a synchronously-completed instance on the first iteration.
-    #[allow(clippy::too_many_arguments)]
-    async fn create_rest_via_raft(
-        &self,
-        by_id: Option<String>,
-        by_key: Option<String>,
-        by_version: Option<i32>,
-        variables: std::collections::BTreeMap<String, Value>,
-        wire_vars: Option<serde_json::Map<String, serde_json::Value>>,
-        tags: Vec<String>,
-        business_id: Option<String>,
-        await_completion: bool,
-        fetch_variables: Option<Vec<String>>,
-        request_timeout: Option<i64>,
-        operation_reference: Option<i64>,
-        protocol: &'static str,
-    ) -> apis::process_instance::CreateProcessInstanceResponse {
-        use apis::process_instance::CreateProcessInstanceResponse as Resp;
-
-        // This node leads nothing right now: forward instead of shedding a 503 —
-        // unless the create is version-pinned, which the forward seam cannot
-        // carry (#2619): shed a retryable 503 rather than start the latest version.
-        if self.led_partitions().is_empty() {
-            if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
-                return version_pinned_unplaceable();
-            }
-            return self
-                .forward_rest_create_to_leader(
-                    by_id,
-                    by_key,
-                    wire_vars,
-                    tags,
-                    business_id,
-                    await_completion,
-                    fetch_variables,
-                    request_timeout,
-                    operation_reference,
-                    protocol,
-                )
-                .await;
-        }
-
-        let held = self.hold_instance_ends(await_completion);
-        let core = self
-            .raft_create_core(
-                by_id.clone(),
-                by_key.clone(),
-                by_version,
-                variables,
-                tags.clone(),
-                business_id.clone(),
-                operation_reference,
-            )
-            .await;
-        let (process_id, version, definition_key, instance_key, sync_completed, _routable) =
-            match core {
-                Ok(fields) => fields,
-                // Stale leadership / leads-nothing-now: forward to the current
-                // leader rather than surface a retryable error.
-                Err(e) if Self::create_should_forward(&e) => {
-                    // The leader waits for the end, not this node.
-                    drop(held);
-                    if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
-                        return version_pinned_unplaceable();
-                    }
-                    return self
-                        .forward_rest_create_to_leader(
-                            by_id,
-                            by_key,
-                            wire_vars,
-                            tags,
-                            business_id,
-                            await_completion,
-                            fetch_variables,
-                            request_timeout,
-                            operation_reference,
-                            protocol,
-                        )
-                        .await;
-                }
-                Err((409, message)) => {
-                    return Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
-                        rejection(ProblemKind::InvalidState, message),
-                    );
-                }
-                Err((400, message)) => {
-                    return Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "The provided data is not valid",
-                        400,
-                        message,
-                    ));
-                }
-                Err((status, message)) => {
-                    return create_failure("Internal error", status, message);
-                }
-            };
-
-        crate::metrics::record_create(protocol);
-        // Routing runs before the answer inside `raft_create_core`'s detached
-        // task via `answer_and_route_create` (#1582 cancellation safety, #1604);
-        // nothing further to route here.
-        self.signal_jobs_available();
-
-        let (variables_out, process_completed) = if await_completion {
-            self.await_process_completion(
-                instance_key,
-                fetch_variables.as_ref(),
-                request_timeout,
-                held,
-            )
-            .await
-        } else {
-            (std::collections::HashMap::new(), sync_completed)
-        };
-
-        let result = models::CreateProcessInstanceResult::new(
-            process_id,
-            version,
-            "<default>".to_string(),
-            variables_out,
-            models::ProcessDefinitionKey(definition_key),
-            models::ProcessInstanceKey(instance_key.to_string()),
-            tags.into_iter().map(models::Tag).collect(),
-            business_id
-                .map(nanobpm_gateway_rest::types::Nullable::Present)
-                .unwrap_or(nanobpm_gateway_rest::types::Nullable::Null),
-            process_completed,
-        );
-        Resp::Status200_TheProcessInstanceWasCreated(result)
     }
 
     /// Shared Raft create core: pick a partition this node leads, resolve the
@@ -26588,7 +25010,7 @@ impl ServerImpl {
             .find_map(|p| {
                 self.raft
                     .get(p)
-                    .and_then(|part| part.raft.metrics().borrow().current_leader)
+                    .and_then(|part| part.current_leader())
                     .filter(|l| *l != node_id)
             })
             .map(|l| l as u32)
@@ -26766,7 +25188,7 @@ impl ServerImpl {
             return Err((status, message, None));
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("leader_reject");
             }
@@ -28029,261 +26451,6 @@ impl ServerImpl {
         keys
     }
 
-    /// `POST /v2/process-instances/cancellation` — mint a `CANCEL_PROCESS_INSTANCE`
-    /// batch operation over every ACTIVE or SUSPENDED root process instance matched by the
-    /// request filter and cancel each one (via the same
-    /// [`Self::cancel_instance_core`] as the single-instance endpoint, #1863).
-    async fn cancel_process_instances_batch_operation_impl(
-        &self,
-        body: &models::ProcessInstanceCancellationBatchOperationRequest,
-    ) -> Result<apis::process_instance::CancelProcessInstancesBatchOperationResponse, ()> {
-        use apis::process_instance::CancelProcessInstancesBatchOperationResponse as Resp;
-        let op_type = models::BatchOperationTypeEnum::CancelProcessInstance;
-        // Cancellation ignores/overrides the supplied parent filters and targets
-        // only ACTIVE/SUSPENDED **root** instances (spec §443-445): the call-activity
-        // hierarchy filters must not scope this batch to a parent's children, and
-        // an unfiltered request must not enqueue active call-activity children.
-        let items = match self
-            .cluster_batch_selection_keys(
-                &body.filter,
-                ProcessInstanceStatePolicy::LiveOnly,
-                BatchHierarchyPolicy::RootOnly,
-            )
-            .await
-        {
-            Ok(keys) => keys,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        batch_selection_unavailable(detail),
-                    ),
-                );
-            }
-        }
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect();
-        // Execute (#1863) through the single-instance cancel core, stamping the
-        // request's `operationReference` on every per-item record.
-        let operation_reference = body.operation_reference;
-        let key =
-            self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
-                match server
-                    .cancel_instance_core(instance, operation_reference)
-                    .await
-                {
-                    CancelInstanceOutcome::Canceled => Ok(()),
-                    CancelInstanceOutcome::NotFound(d)
-                    | CancelInstanceOutcome::Unavailable(d)
-                    | CancelInstanceOutcome::Internal(d)
-                    | CancelInstanceOutcome::Forbidden(d) => Err(d),
-                }
-            });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
-    }
-
-    /// `POST /v2/process-instances/deletion` (#1948) — mint a
-    /// `DELETE_PROCESS_INSTANCE` batch operation over every ENDED (COMPLETED or
-    /// TERMINATED) process instance matched by the request filter and delete
-    /// each one's history (with its call-activity descendants) through the same
-    /// [`Self::delete_process_instance_history_core`] as the single-instance
-    /// endpoint. The caller's `state` predicate is honoured on top of the
-    /// ended-only override ([`ProcessInstanceStatePolicy::EndedOnly`]). Unlike
-    /// cancellation, deletion honours the hierarchy filters
-    /// (`parentProcessInstanceKey` / `parentElementInstanceKey`), so an ended
-    /// child can be selected on its own; a selected instance whose ancestor is
-    /// also selected is dropped, since the ancestor's deletion already removes
-    /// it ([`dedupe_selected_descendants`]).
-    async fn delete_process_instances_batch_operation_impl(
-        &self,
-        body: &models::ProcessInstanceDeletionBatchOperationRequest,
-    ) -> Result<apis::process_instance::DeleteProcessInstancesBatchOperationResponse, ()> {
-        use apis::process_instance::DeleteProcessInstancesBatchOperationResponse as Resp;
-        let op_type = models::BatchOperationTypeEnum::DeleteProcessInstance;
-        // Same contract validation as the other process-instance batches
-        // (spec/process-instances.yaml): both deprecated `batchOperationId`
-        // and `batchOperationKey` together is a 400, before any batch exists.
-        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(ProblemKind::InvalidArgument, detail),
-            ));
-        }
-        // Deletion's candidate set spans the live store AND the terminal
-        // archive (#1948): retention prunes ended instances into the archive,
-        // and the single-instance endpoint can still delete them via
-        // `try_process_instance_any`, so a batch must select them too — unless
-        // the filter reads live-only secondary data (see `live_only` below).
-        // Fail closed (#1948): archive-only rows have no live secondary data
-        // (root variables, elements, jobs, incidents), so a filter reading
-        // such a facet cannot be evaluated against them — a negated predicate
-        // (`$exists:false`, `$neq`, …) would match the ABSENT data and select
-        // history the filter excludes. Such filters select live rows only
-        // (`instance_collection::ServerImpl::local_instance_facts`). The selection (live store and, unless the filter reads live-only
-        // facets, the terminal archive) spans EVERY owner (#3282).
-        let selected = match self
-            .cluster_batch_selection(
-                &body.filter,
-                ProcessInstanceStatePolicy::EndedOnly,
-                BatchHierarchyPolicy::HonourFilters,
-                false,
-            )
-            .await
-        {
-            Ok(facts) => facts,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        format!("Failed to enumerate process instances for deletion: {detail}"),
-                    )),
-                );
-            }
-        };
-        // Ancestry spans the live store AND the terminal archive — the same
-        // hierarchy deletion walks — so a selected grandchild under a pruned
-        // (archive-only) child is still recognised as covered by its root. The
-        // owners report each selected instance's parent; a failed lookup keeps
-        // the item (it then fails or succeeds on its own).
-        let items = instance_collection::dedupe_selected_facts(&selected, |key| {
-            self.store
-                .try_parent_process_instance_key_any(key)
-                .ok()
-                .flatten()
-        })
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect();
-        let operation_reference = body.operation_reference;
-        let key =
-            self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
-                server
-                    .delete_history_batch_item(instance, operation_reference)
-                    .await
-            });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
-    }
-
-    /// `GET /v2/process-instances/{key}/call-hierarchy` (#3206): the chain of
-    /// process instances from the root down to (and including) the requested
-    /// one, following `parentProcessInstanceKey`.
-    async fn get_process_instance_call_hierarchy_impl(
-        &self,
-        path_params: &models::GetProcessInstanceCallHierarchyPathParams,
-    ) -> Result<apis::process_instance::GetProcessInstanceCallHierarchyResponse, ()> {
-        use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Resp;
-        let raw = &path_params.process_instance_key;
-        let Ok(key) = raw.parse::<u64>() else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!("Process instance key '{raw}' is not a valid key."),
-            )));
-        };
-        let fail = |detail: String| {
-            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Call hierarchy unavailable",
-                500,
-                detail,
-            ))
-        };
-        // #2704: an instance the caller cannot read is `403`; the walk
-        // below stops at the first ancestor the caller cannot read.
-        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        // Each hop resolves through its key's owner (#3206 review): a call
-        // activity's parent can live on another partition, so a local-only
-        // walk would 404 or truncate the chain on a cluster.
-        // #4706 review: an owner that failed one hop is not waited on again.
-        let mut owners_down = std::collections::BTreeSet::new();
-        let first = match self.call_hierarchy_node(key, &mut owners_down).await {
-            Ok(Some(node)) => node,
-            Ok(None) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("Process instance with key '{key}' not found."),
-                )));
-            }
-            Err(detail) => return Ok(fail(detail)),
-        };
-        if !visible.admits(&first.process_definition_id) {
-            return Ok(Resp::Status403_Forbidden(
-                ReadFamily::ProcessInstance.forbidden(),
-            ));
-        }
-        let mut chain = vec![first];
-        // Bounded walk (a corrupt parent cycle cannot loop forever).
-        while chain.len() < CALL_HIERARCHY_MAX_DEPTH {
-            let Some(parent_key) = chain.last().and_then(|n| n.parent) else {
-                break;
-            };
-            if chain.iter().any(|n| n.key == parent_key) {
-                break;
-            }
-            match self.call_hierarchy_node(parent_key, &mut owners_down).await {
-                Ok(Some(parent)) if !visible.admits(&parent.process_definition_id) => break,
-                Ok(Some(parent)) => chain.push(parent),
-                // A parent whose history is gone ends the chain at the
-                // oldest ancestor still known.
-                Ok(None) => break,
-                Err(detail) => return Ok(fail(detail)),
-            }
-        }
-        let entries = chain
-            .into_iter()
-            .rev()
-            .map(|node| {
-                let name = node
-                    .process_definition_key
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|k| self.store.process_definition_by_key(k))
-                    .and_then(|d| d.name)
-                    .unwrap_or_else(|| node.process_definition_id.clone());
-                models::ProcessInstanceCallHierarchyEntry::new(
-                    models::ProcessInstanceKey(node.key.to_string()),
-                    models::ProcessDefinitionKey(node.process_definition_key),
-                    name,
-                )
-            })
-            .collect();
-        Ok(Resp::Status200_TheCallHierarchyIsSuccessfullyReturned(
-            entries,
-        ))
-    }
-
-    /// One call-hierarchy hop (#3206 review): `key`'s instance from this
-    /// node's read model, or from its owner's ([`Self::read_route`]) over the
-    /// existing `GetByKey { ProcessInstance }` read, or a survivor's fenced
-    /// answer: a lagging row could name the process the instance migrated
-    /// away from, and so expose the chain (#4706 review). `Ok(None)` = unknown
-    /// instance; `Err` = the owner could not answer (never shown as absent).
-    /// Definitions are replicated to every node, so the gateway resolves the
-    /// definition name itself.
-    async fn call_hierarchy_node(
-        &self,
-        key: u64,
-        owners_down: &mut std::collections::BTreeSet<u32>,
-    ) -> Result<Option<CallHierarchyNode>, String> {
-        let Some(owner) = self.read_route(key) else {
-            return Ok(self
-                .store
-                .process_instance(key)
-                .map(|inst| CallHierarchyNode {
-                    key: inst.key,
-                    parent: inst.parent_process_instance_key,
-                    process_definition_key: inst.process_definition_key,
-                    process_definition_id: inst.process_definition_id,
-                }));
-        };
-        let (status, body) = self
-            .forward_instance_get_with(owner, key, owners_down, replica_read::LegacyLeader::Refused)
-            .await;
-        call_hierarchy_node_from_owner(owner, status, body)
-    }
-
     /// This node's usage-ledger totals (its own partitions) — the peer side
     /// of `QueryUsageMetrics` and the gateway's local share (#3278). Read only
     /// after every owned partition applied through a leader-confirmed
@@ -28301,7 +26468,7 @@ impl ServerImpl {
         // The shared deadline wraps the whole fence too: the fence's own
         // per-partition timeout restarts for each owned partition, so on its
         // own it would let N slow partitions add up past the deadline.
-        tokio::time::timeout_at(
+        crate::store_read::within_at(
             deadline,
             self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT),
         )
@@ -28314,7 +26481,7 @@ impl ServerImpl {
             )
         })?
         .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
-        tokio::time::timeout_at(deadline, self.engine.usage_totals(start, end))
+        crate::store_read::within_at(deadline, self.engine.usage_totals(start, end))
             .await
             .map_err(|_| {
                 (
@@ -28562,110 +26729,6 @@ impl ServerImpl {
         self.read_exporting_phase(p, handle).await
     }
 
-    /// `POST /v2/process-instances/suspension` (#3206) — mint a
-    /// `SUSPEND_PROCESS_INSTANCE` batch over every ACTIVE process instance the
-    /// filter matches and suspend each one through the single-instance
-    /// [`Self::suspend_instance_core`]. A top-level `state` other than ACTIVE
-    /// (`$eq` / `$in`) is a 400, as on Camunda 8.10.
-    async fn suspend_process_instances_batch_operation_impl(
-        &self,
-        body: &models::ProcessInstanceSuspensionBatchOperationRequest,
-    ) -> Result<apis::process_instance::SuspendProcessInstancesBatchOperationResponse, ()> {
-        use apis::process_instance::SuspendProcessInstancesBatchOperationResponse as Resp;
-        if let Some(detail) =
-            batch_state_filter_rejection(&body.filter, models::ProcessInstanceStateEnum::Active)
-        {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(ProblemKind::InvalidArgument, detail),
-            ));
-        }
-        let op_type = models::BatchOperationTypeEnum::SuspendProcessInstance;
-        let items = match self
-            .cluster_batch_selection_keys(
-                &body.filter,
-                ProcessInstanceStatePolicy::ActiveHonourFilter,
-                BatchHierarchyPolicy::HonourFilters,
-            )
-            .await
-        {
-            Ok(keys) => keys,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        batch_selection_unavailable(detail),
-                    ),
-                );
-            }
-        }
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect();
-        let operation_reference = body.operation_reference;
-        let key =
-            self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
-                transition_batch_outcome(
-                    server
-                        .suspend_instance_core(instance, operation_reference)
-                        .await,
-                )
-            });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
-    }
-
-    /// `POST /v2/process-instances/resumption` (#3206) — mint a
-    /// `RESUME_PROCESS_INSTANCE` batch over every SUSPENDED process instance
-    /// the filter matches and resume each one through the single-instance
-    /// [`Self::resume_instance_core`]. A top-level `state` other than
-    /// SUSPENDED (`$eq` / `$in`) is a 400, as on Camunda 8.10.
-    async fn resume_process_instances_batch_operation_impl(
-        &self,
-        body: &models::ProcessInstanceResumptionBatchOperationRequest,
-    ) -> Result<apis::process_instance::ResumeProcessInstancesBatchOperationResponse, ()> {
-        use apis::process_instance::ResumeProcessInstancesBatchOperationResponse as Resp;
-        if let Some(detail) =
-            batch_state_filter_rejection(&body.filter, models::ProcessInstanceStateEnum::Suspended)
-        {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(ProblemKind::InvalidArgument, detail),
-            ));
-        }
-        let op_type = models::BatchOperationTypeEnum::ResumeProcessInstance;
-        let items = match self
-            .cluster_batch_selection_keys(
-                &body.filter,
-                ProcessInstanceStatePolicy::SuspendedOnly,
-                BatchHierarchyPolicy::HonourFilters,
-            )
-            .await
-        {
-            Ok(keys) => keys,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        batch_selection_unavailable(detail),
-                    ),
-                );
-            }
-        }
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect();
-        let operation_reference = body.operation_reference;
-        let key =
-            self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
-                transition_batch_outcome(
-                    server
-                        .resume_instance_core(instance, operation_reference)
-                        .await,
-                )
-            });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
-    }
-
     /// The shared batch-operation seam: mints a trackable batch of `op_type`
     /// over `items` and drives it to a terminal state in the background, applying
     /// `apply` to each item and recording a per-item `COMPLETED` / `FAILED`
@@ -28728,280 +26791,6 @@ impl ServerImpl {
             all_ok
         });
         (key, done)
-    }
-
-    /// `POST /v2/process-instances/migration` — mint a
-    /// `MIGRATE_PROCESS_INSTANCE` batch operation over every ACTIVE process
-    /// instance matched by the request filter and migrate each one with the
-    /// request's `migrationPlan` (via the same [`Self::migrate_instance_core`]
-    /// as the single-instance endpoint). Ineligible instances are recorded as
-    /// `FAILED` items carrying the engine's rejection reason.
-    ///
-    /// The filter schema (spec/process-instances.yaml) deprecates
-    /// `batchOperationId` in favour of `batchOperationKey` and requires a 400
-    /// when BOTH are supplied; that contract is enforced up front, before any
-    /// batch is minted.
-    async fn migrate_process_instances_batch_operation_impl(
-        &self,
-        body: &models::ProcessInstanceMigrationBatchOperationRequest,
-    ) -> Result<apis::process_instance::MigrateProcessInstancesBatchOperationResponse, ()> {
-        use apis::process_instance::MigrateProcessInstancesBatchOperationResponse as Resp;
-        // The filter schema (spec/process-instances.yaml) deprecates
-        // `batchOperationId` in favour of `batchOperationKey` and requires a
-        // 400 when BOTH are supplied. Enforce that here, before any batch is
-        // minted — the matcher's fail-closed absent-value matching of the two
-        // unprojected fields is not a substitute for the contract validation.
-        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(ProblemKind::InvalidArgument, detail),
-            ));
-        }
-        let target = match crate::falcon::parse_migration_target_key(
-            &body.migration_plan.target_process_definition_key.0,
-        ) {
-            Ok(k) => k,
-            Err((_status, detail)) => {
-                return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                    rejection(ProblemKind::InvalidArgument, detail),
-                ));
-            }
-        };
-        let mappings: Vec<(String, String)> = body
-            .migration_plan
-            .mapping_instructions
-            .iter()
-            .map(|m| (m.source_element_id.clone(), m.target_element_id.clone()))
-            .collect();
-        let op_type = models::BatchOperationTypeEnum::MigrateProcessInstance;
-        // Migration honours the supplied filters; `state` is overridden to
-        // ACTIVE by the matcher (only ACTIVE instances can be migrated).
-        let items = match self
-            .cluster_batch_selection_keys(
-                &body.filter,
-                ProcessInstanceStatePolicy::ActiveOnly,
-                BatchHierarchyPolicy::HonourFilters,
-            )
-            .await
-        {
-            Ok(keys) => keys,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        batch_selection_unavailable(detail),
-                    ),
-                );
-            }
-        }
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect();
-        let key = self.drive_process_instance_batch(op_type, items, move |server, instance| {
-            let mappings = mappings.clone();
-            async move {
-                match server
-                    .migrate_instance_core(instance, target, mappings)
-                    .await
-                {
-                    MigrateInstanceOutcome::Migrated => Ok(()),
-                    MigrateInstanceOutcome::BadRequest(d)
-                    | MigrateInstanceOutcome::NotFound(d)
-                    | MigrateInstanceOutcome::Conflict(d)
-                    | MigrateInstanceOutcome::Unavailable(d)
-                    | MigrateInstanceOutcome::Internal(d)
-                    | MigrateInstanceOutcome::Forbidden(d) => Err(d),
-                }
-            }
-        });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
-    }
-
-    /// `POST /v2/process-instances/modification` — mint a
-    /// `MODIFY_PROCESS_INSTANCE` batch operation over every ACTIVE process
-    /// instance matched by the request filter and apply the request's
-    /// `moveInstructions` to each one (Zeebe
-    /// `ModifyProcessInstanceBatchOperationExecutor` parity), via the same
-    /// [`Self::modify_instance_core`] as the single-instance endpoint.
-    /// Ineligible instances are recorded as `FAILED` items carrying the
-    /// engine's rejection reason.
-    ///
-    /// Batch modification supports `moveInstructions` only (spec:
-    /// `ProcessInstanceModificationBatchOperationRequest`); each batch move
-    /// instruction carries a source/target element id pair, which maps onto
-    /// the engine's [`nanobpmn_engine_core::MoveInstruction`] with the
-    /// inferred ancestor scope — Zeebe maps the batch shape onto
-    /// `setInferAncestorScopeFromSourceHierarchy(true)`
-    /// (`ProcessInstanceMapper.mapProcessInstanceModificationMoveBatchInstruction`).
-    ///
-    /// Up-front 400s (no batch minted), matching Zeebe's
-    /// `validateModifyProcessInstanceBatchOperationRequest`: an empty
-    /// `moveInstructions`, a blank source/target element id, and the filter
-    /// contract violation of supplying BOTH the deprecated
-    /// `batchOperationId` and `batchOperationKey`.
-    async fn modify_process_instances_batch_operation_impl(
-        &self,
-        body: &models::ProcessInstanceModificationBatchOperationRequest,
-    ) -> Result<apis::process_instance::ModifyProcessInstancesBatchOperationResponse, ()> {
-        use apis::process_instance::ModifyProcessInstancesBatchOperationResponse as Resp;
-        let bad_request = |detail: String| {
-            Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(ProblemKind::InvalidArgument, detail),
-            ))
-        };
-        // The filter schema (spec/process-instances.yaml) deprecates
-        // `batchOperationId` in favour of `batchOperationKey` and requires a
-        // 400 when BOTH are supplied — the same contract the migration
-        // endpoint enforces.
-        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
-            return bad_request(detail);
-        }
-        // Zeebe `ERROR_MESSAGE_EMPTY_ATTRIBUTE.formatted("moveInstructions")`.
-        if body.move_instructions.is_empty() {
-            return bad_request("No moveInstructions provided.".to_string());
-        }
-        // Zeebe `validateMoveBatchInstructions`: every instruction needs a
-        // non-blank source and target element id.
-        if body
-            .move_instructions
-            .iter()
-            .any(|m| m.source_element_id.trim().is_empty())
-        {
-            return bad_request("No sourceElementId provided.".to_string());
-        }
-        if body
-            .move_instructions
-            .iter()
-            .any(|m| m.target_element_id.trim().is_empty())
-        {
-            return bad_request("No targetElementId provided.".to_string());
-        }
-        let move_instructions: Vec<nanobpmn_engine_core::MoveInstruction> = body
-            .move_instructions
-            .iter()
-            .map(|m| nanobpmn_engine_core::MoveInstruction {
-                source: nanobpmn_engine_core::MoveSource::ById(m.source_element_id.clone()),
-                target_element_id: m.target_element_id.clone(),
-                ancestor_scope: nanobpmn_engine_core::AncestorScopeInstruction::Inferred,
-                variable_instructions: Vec::new(),
-            })
-            .collect();
-        let op_type = models::BatchOperationTypeEnum::ModifyProcessInstance;
-        // Modification honours the supplied filters; `state` is overridden to
-        // ACTIVE by the matcher (only ACTIVE instances can be modified).
-        let items = match self
-            .cluster_batch_selection_keys(
-                &body.filter,
-                ProcessInstanceStatePolicy::ActiveOnly,
-                BatchHierarchyPolicy::HonourFilters,
-            )
-            .await
-        {
-            Ok(keys) => keys,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        batch_selection_unavailable(detail),
-                    ),
-                );
-            }
-        }
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect();
-        let key = self.drive_process_instance_batch(op_type, items, move |server, instance| {
-            let move_instructions = move_instructions.clone();
-            async move {
-                match server
-                    .modify_instance_core(
-                        instance,
-                        falcon::ModifyInstanceInstructions {
-                            move_instructions,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                {
-                    ModifyInstanceOutcome::Modified => Ok(()),
-                    ModifyInstanceOutcome::BadRequest(d)
-                    | ModifyInstanceOutcome::NotFound(d)
-                    | ModifyInstanceOutcome::Conflict(d)
-                    | ModifyInstanceOutcome::Unavailable(d)
-                    | ModifyInstanceOutcome::Internal(d)
-                    | ModifyInstanceOutcome::Forbidden(d) => Err(d),
-                }
-            }
-        });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
-    }
-
-    /// `POST /v2/process-instances/incident-resolution` — mint a `RESOLVE_INCIDENT`
-    /// batch operation over every ACTIVE incident of the process instances
-    /// matched by the request filter and resolve each one (#1863).
-    async fn resolve_incidents_batch_operation_impl(
-        &self,
-        req: &models::ProcessInstanceIncidentResolutionBatchOperationRequest,
-    ) -> Result<apis::process_instance::ResolveIncidentsBatchOperationResponse, ()> {
-        use apis::process_instance::ResolveIncidentsBatchOperationResponse as Resp;
-        let op_type = models::BatchOperationTypeEnum::ResolveIncident;
-        // Incident resolution honours the call-activity hierarchy filters; `state`
-        // is ignored/overridden to ACTIVE by the matcher (spec §416-418).
-        // The matched instances' ACTIVE incidents come from every owner
-        // (#3282), alongside the selection itself.
-        let selected = match self
-            .cluster_batch_selection(
-                &req.filter,
-                ProcessInstanceStatePolicy::ActiveOnly,
-                BatchHierarchyPolicy::HonourFilters,
-                true,
-            )
-            .await
-        {
-            Ok(facts) => facts,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        batch_selection_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        // The items are the ACTIVE incidents of the matched instances (Zeebe:
-        // one item per incident key), each resolved through the single-incident
-        // `resolve_incident_core` with the request's `operationReference` (#1863).
-        let mut items: Vec<BatchItem> = selected
-            .into_iter()
-            .flat_map(|f| {
-                let instance = f.key;
-                f.active_incident_keys
-                    .into_iter()
-                    .map(move |incident| BatchItem {
-                        item_key: incident,
-                        process_instance_key: Some(instance),
-                    })
-            })
-            .collect();
-        items.sort_unstable_by_key(|item| item.item_key);
-        let operation_reference = req.operation_reference;
-        let key =
-            self.drive_process_instance_batch(op_type, items, move |server, incident| async move {
-                match server
-                    .resolve_incident_core(incident, operation_reference)
-                    .await
-                {
-                    ResolveIncidentOutcome::Resolved => Ok(()),
-                    ResolveIncidentOutcome::NotFound(d)
-                    | ResolveIncidentOutcome::NotResolvable(d)
-                    | ResolveIncidentOutcome::Unavailable(d)
-                    | ResolveIncidentOutcome::Internal(d)
-                    | ResolveIncidentOutcome::Forbidden(d) => Err(d),
-                }
-            });
-        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
-            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
-        ))
     }
 }
 
@@ -30615,195 +28404,6 @@ pub(crate) enum CancelInstanceOutcome {
     Internal(String),
 }
 
-/// Surface-independent outcome of [`ServerImpl::migrate_instance_core`].
-pub(crate) enum MigrateInstanceOutcome {
-    /// The instance was migrated onto the target process definition.
-    Migrated,
-    /// The migration request is invalid — a mapping references an unknown
-    /// element or duplicates a source (400).
-    BadRequest(String),
-    /// No active process instance, or no target process definition, with the
-    /// given key exists (404).
-    NotFound(String),
-    /// The migration is rejected by the engine — an active element is unmapped,
-    /// a mapped element changes type, or the instance uses a construct not yet
-    /// supported by migration (409).
-    Conflict(String),
-    /// A transient, retryable Raft condition (handoff pause / leader
-    /// transition) rejected the write (503).
-    Unavailable(String),
-    /// An unexpected engine/peer error occurred (500).
-    /// The caller is not authorized for the command (403, #2828): kept
-    /// distinct so no adapter collapses an authorization denial into a 500.
-    Forbidden(String),
-    Internal(String),
-}
-
-/// Surface-independent outcome of [`ServerImpl::modify_instance_core`].
-#[derive(Debug)]
-pub(crate) enum ModifyInstanceOutcome {
-    /// Every instruction was applied atomically.
-    Modified,
-    /// An instruction is invalid or not yet supported by the engine (400,
-    /// Zeebe `INVALID_ARGUMENT`); carries the engine's message.
-    BadRequest(String),
-    /// No process instance with the given key exists (404).
-    NotFound(String),
-    /// The instance exists but is not active, e.g. suspended (409, Zeebe
-    /// `INVALID_STATE`).
-    Conflict(String),
-    /// A transient, retryable Raft condition (handoff pause / leader
-    /// transition) rejected the write (503).
-    Unavailable(String),
-    /// An unexpected engine/peer error occurred (500).
-    /// The caller is not authorized for the command (403, #2828): kept
-    /// distinct so no adapter collapses an authorization denial into a 500.
-    Forbidden(String),
-    Internal(String),
-}
-
-impl ModifyInstanceOutcome {
-    /// Maps the shared `(status, detail)` rejection shape (local apply or peer
-    /// `CommandResult`) onto the outcome, so the status mapping lives in one
-    /// place for both the local and the leader-forwarded path.
-    fn from_status(status: u16, detail: String) -> Self {
-        match status {
-            400 => Self::BadRequest(detail),
-            404 => Self::NotFound(detail),
-            409 => Self::Conflict(detail),
-            503 => Self::Unavailable(detail),
-            403 => Self::Forbidden(detail),
-            _ => Self::Internal(detail),
-        }
-    }
-}
-
-/// Parses an element-instance key carried in a modification instruction.
-/// A malformed key is invalid input (400).
-fn parse_modification_key(field: &str, raw: &str) -> Result<u64, String> {
-    raw.parse::<u64>()
-        .map_err(|_| format!("{field} '{raw}' is not a valid key."))
-}
-
-/// Carries REST variable instructions into the engine verbatim, in request
-/// order: an absent or empty `scopeId` maps to `None` (the process root
-/// scope), any other `scopeId` is passed through untouched. The engine
-/// resolves the root-scope aliases (absent / empty / the process id) and
-/// applies the instructions in order, so a later instruction overwrites an
-/// earlier one whichever alias it uses — merging the root-scoped entries into
-/// one map here would reverse that precedence.
-fn variable_instructions_from_rest(
-    instructions: Option<&Vec<models::ModifyProcessInstanceVariableInstruction>>,
-) -> Vec<nanobpmn_engine_core::VariableInstruction> {
-    instructions
-        .into_iter()
-        .flatten()
-        .map(|vi| nanobpmn_engine_core::VariableInstruction {
-            variables: from_object_map(&vi.variables),
-            scope_id: vi.scope_id.clone().filter(|s| !s.is_empty()),
-        })
-        .collect()
-}
-
-/// Maps the full `ProcessInstanceModificationInstruction` request
-/// (spec/process-instances.yaml) onto the engine's `Command::ModifyInstance`
-/// fields: activate instructions (variable instructions verbatim, in request
-/// order; `ancestorElementInstanceKey` with `-1` = none), terminate by key and
-/// by id, and move instructions. Fields the engine does not yet act on are
-/// passed through faithfully so the engine — not this mapper — rejects them
-/// (400 with the engine's message). Only a malformed key is rejected here
-/// (400).
-fn modify_instructions_from_rest(
-    body: &models::ProcessInstanceModificationInstruction,
-) -> Result<falcon::ModifyInstanceInstructions, String> {
-    use nanobpmn_engine_core::{
-        ActivateElementInstruction, AncestorScopeInstruction, MoveInstruction, MoveSource,
-    };
-
-    let mut out = falcon::ModifyInstanceInstructions::default();
-
-    for a in body.activate_instructions.iter().flatten() {
-        let ancestor_element_instance_key = match a.ancestor_element_instance_key.as_ref() {
-            None => None,
-            Some(k) if k.0 == "-1" => None,
-            Some(k) => Some(parse_modification_key("ancestorElementInstanceKey", &k.0)?),
-        };
-        out.activate_instructions.push(ActivateElementInstruction {
-            element_id: a.element_id.clone(),
-            variables: std::collections::BTreeMap::new(),
-            ancestor_element_instance_key,
-            variable_instructions: variable_instructions_from_rest(
-                a.variable_instructions.as_ref(),
-            ),
-        });
-    }
-
-    for t in body.terminate_instructions.iter().flatten() {
-        match t {
-            models::ProcessInstanceModificationTerminateInstruction::ProcessInstanceModificationTerminateByKeyInstruction(k) => {
-                out.terminate_instructions.push(parse_modification_key(
-                    "elementInstanceKey",
-                    &k.element_instance_key.0,
-                )?);
-            }
-            models::ProcessInstanceModificationTerminateInstruction::ProcessInstanceModificationTerminateByIdInstruction(i) => {
-                out.terminate_element_ids.push(i.element_id.clone());
-            }
-        }
-    }
-
-    for m in body.move_instructions.iter().flatten() {
-        let source = match &m.source_element_instruction {
-            models::SourceElementInstruction::SourceElementIdInstruction(i) => {
-                MoveSource::ById(i.source_element_id.clone())
-            }
-            models::SourceElementInstruction::SourceElementInstanceKeyInstruction(k) => {
-                MoveSource::ByKey(parse_modification_key(
-                    "sourceElementInstanceKey",
-                    &k.source_element_instance_key.0,
-                )?)
-            }
-        };
-        // Spec: the default (absent) ancestor scope resembles a `direct`
-        // instruction with key `-1`, i.e. the default find-or-create flow
-        // scope resolution (`Direct(0)`) — NOT source-hierarchy inference,
-        // which is reserved for an explicit `inferred` instruction (it would
-        // silently pick the source's scope where the default rejects an
-        // ambiguous target scope).
-        let ancestor_scope = match &m.ancestor_scope_instruction {
-            None => AncestorScopeInstruction::Direct(0),
-            Some(models::AncestorScopeInstruction::DirectAncestorKeyInstruction(d)) => {
-                if d.ancestor_element_instance_key.0 == "-1" {
-                    AncestorScopeInstruction::Direct(0)
-                } else {
-                    AncestorScopeInstruction::Direct(parse_modification_key(
-                        "ancestorElementInstanceKey",
-                        &d.ancestor_element_instance_key.0,
-                    )?)
-                }
-            }
-            Some(models::AncestorScopeInstruction::InferredAncestorKeyInstruction(_)) => {
-                AncestorScopeInstruction::Inferred
-            }
-            Some(models::AncestorScopeInstruction::UseSourceParentKeyInstruction(_)) => {
-                AncestorScopeInstruction::SourceParent
-            }
-        };
-        // Move instructions carry every variable instruction verbatim (an
-        // empty `scopeId` = the process root scope), in request order.
-        let variable_instructions =
-            variable_instructions_from_rest(m.variable_instructions.as_ref());
-        out.move_instructions.push(MoveInstruction {
-            source,
-            target_element_id: m.target_element_id.clone(),
-            ancestor_scope,
-            variable_instructions,
-        });
-    }
-
-    Ok(out)
-}
-
 /// Surface-independent outcome of [`ServerImpl::suspend_instance_core`] /
 /// [`ServerImpl::resume_instance_core`], mapped to the v2 REST response types so
 /// the `Command::suspend_instance` / `Command::resume_instance` and clustering
@@ -30946,11 +28546,6 @@ fn follower_fence_lineage_holds(
     same_live_group && local_before == local_after && leader == local_before
 }
 
-/// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
-/// the core has shut down or its main loop failed, because a stopped core keeps
-/// its last `current_leader` (openraft's shutdown path updates only `state` and
-/// `running_state`), so reading `current_leader` alone would report a dead
-/// group as led (#2925 review).
 /// The read index and the answering leader's lineage of a `RaftReadIndex`
 /// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
 /// "epoch": e, "promoter": p}`. `None` for any other shape (including a missing lineage),
@@ -30980,13 +28575,6 @@ pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde
         "epoch": lineage.epoch,
         "promoter": lineage.promoter,
     })
-}
-
-fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
-    if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
-        return None;
-    }
-    m.current_leader
 }
 
 /// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
@@ -31490,7 +29078,7 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
         let led = server
             .raft_registry()
             .get(p)
-            .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
+            .is_some_and(|part| part.current_leader() == Some(node_id));
         let read = move |journal: &mut Journal| {
             let journaled = journal.seg_shared().and_then(|shared| {
                 let total = shared.per_partition_total.get(p as usize)?;
@@ -31548,9 +29136,7 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     for p in 0..num_partitions {
         let owner = topology.owner_of(p);
         let part = server.raft_registry().get(p);
-        let live_leader = part
-            .as_ref()
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+        let live_leader = part.as_ref().and_then(|part| part.current_leader());
         if owner == me {
             c.owned += 1;
             match live_leader {
@@ -31683,11 +29269,11 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
         };
         let (last_applied, last_log, is_leader) = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             (
                 m.last_applied.map(|l| l.index).unwrap_or(0),
                 m.last_log_index.unwrap_or(0),
-                m.current_leader == Some(m.id),
+                crate::raft::named_leader(&m) == Some(m.id),
             )
         };
         let committed = if is_leader && tokio::time::Instant::now() < deadline {
@@ -31695,10 +29281,10 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             // core (the stalled-replica case these gauges expose) must never
             // block the whole scrape. On timeout, an expired deadline or Fatal
             // we emit no `committed` row; applied/log rows are always kept.
-            tokio::time::timeout_at(
+            crate::store_read::within_at(
                 deadline,
                 part.raft
-                    .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+                    .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0)),
             )
             .await
             .ok()
@@ -31810,7 +29396,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // than being cancelled and discarding its progress (strict mode off has no
     // other refresher).
     let refresher = server.clone();
-    let _ = tokio::time::timeout(
+    let _ = crate::store_read::within(
         ENFORCEMENT_METRICS_REFRESH_BOUND,
         nano_server_storage::caller_scope::spawn(async move {
             refresher.refresh_engine_enforcement_effective().await
@@ -33871,9 +31457,9 @@ recover that lineage.\n\n\
 hand-back, run against the promoted observer once the voters returned, hands the vote of every\n\
 promoted partition back to a caught-up returning voter (the observer stays a learner). Refused,\n\
 with nothing changed, while any promoted partition has no caught-up returning voter.\n\
-Limit: in-memory nodes only. It is also refused when the promoted observer or a returning voter\n\
-has a data directory (or a returning voter does not say): voting then stays with the promoted\n\
-observer until you re-form the cluster (ADR 0072, Accepted limits).\n\
+Works with and without data directories. It is also refused when the promoted observer has a\n\
+data directory and the returning voter has none, when that voter runs an older version, or when\n\
+it does not say how it stores its log (ADR 0072).\n\
 Sends NANOBPM_API_TOKEN as a bearer token when set.";
 
 /// Parses `cluster promote-observer --generation <N> [--url <u>]` (or
@@ -34033,7 +31619,7 @@ fn gateway_usage() -> String {
          {name} [OPTIONS]\n  \
          {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n  \
          {name} cluster promote-observer --generation <N> [--url <u>]  Disaster-recovery observer promotion\n  \
-         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters (in-memory nodes only)\n\n\
+         {name} cluster hand-back [--url <u>]  Hand a promoted observer's partitions back to returning voters\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
@@ -35447,7 +33033,7 @@ async fn async_main() {
                         // (otherwise one transient failure strands the partition
                         // until the next process restart — issue #53 review).
                         if alarmed.insert(pid) {
-                            let m = part.raft.metrics().borrow().clone();
+                            let m = part.raft.metrics().borrow_watched().clone();
                             let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
                             let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
                             tracing::error!(
@@ -36098,10 +33684,7 @@ async fn async_main() {
             // snapshot install (matched 0 ⇒ lag ≈ head). `NANOBPMN_RECOVERY_CATCHUP_LAG`
             // overrides the derived value.
             let catchup_lag_threshold: u64 = {
-                let retain = std::env::var("NANOBPMN_RAFT_LAGGING_RETAIN")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(400_000);
+                let retain = nano_server_raft::raft::lagging_retain_entries();
                 let derived = (retain / 20).max(20_000);
                 std::env::var("NANOBPMN_RECOVERY_CATCHUP_LAG")
                     .ok()
@@ -36875,7 +34458,7 @@ async fn async_main() {
             nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
             nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
             nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
-                tokio::time::timeout(
+                crate::store_read::within(
                     std::time::Duration::from_secs(2),
                     tokio::net::TcpStream::connect(loopback),
                 )
@@ -38421,57 +36004,6 @@ mod rest_parity_3206_tests;
 #[path = "security_parity.rs"]
 mod security_parity;
 
-/// Upper bound on a call-hierarchy walk (#3206): a corrupt parent cycle
-/// cannot loop forever.
-const CALL_HIERARCHY_MAX_DEPTH: usize = 1024;
-
-/// One process instance of a call hierarchy (#3206 review), resolved locally
-/// or from its owner.
-#[derive(Debug, PartialEq)]
-struct CallHierarchyNode {
-    key: u64,
-    parent: Option<u64>,
-    process_definition_key: String,
-    process_definition_id: String,
-}
-
-/// Maps an owner's `GetByKey { ProcessInstance }` answer to a call-hierarchy
-/// hop (#3206 review): 200 decodes the instance, 404 is an unknown instance,
-/// anything else (or a malformed body) is an error — never an absent parent.
-fn call_hierarchy_node_from_owner(
-    owner: u32,
-    status: u16,
-    body: Option<serde_json::Value>,
-) -> Result<Option<CallHierarchyNode>, String> {
-    match (status, body) {
-        (200, Some(b)) => {
-            let inst: models::ProcessInstanceResult = serde_json::from_value(b)
-                .map_err(|e| format!("owner node {owner} returned a malformed instance: {e}"))?;
-            let key = inst
-                .process_instance_key
-                .0
-                .parse::<u64>()
-                .map_err(|e| format!("owner node {owner} returned a malformed key: {e}"))?;
-            let parent = match inst.parent_process_instance_key {
-                types::Nullable::Present(k) => Some(k.0.parse::<u64>().map_err(|e| {
-                    format!("owner node {owner} returned a malformed parent key: {e}")
-                })?),
-                types::Nullable::Null => None,
-            };
-            Ok(Some(CallHierarchyNode {
-                key,
-                parent,
-                process_definition_key: inst.process_definition_key.0,
-                process_definition_id: inst.process_definition_id,
-            }))
-        }
-        (404, _) => Ok(None),
-        (status, _) => Err(format!(
-            "owner node {owner} answered {status} for a process instance read"
-        )),
-    }
-}
-
 /// What a cluster decision-history collection lists on each peer: a DRD's
 /// evaluations (`deleteHistory`, #2478) or those matching a REST
 /// `DecisionInstanceFilter` as JSON (`DELETE_DECISION_INSTANCE`, #3206).
@@ -38560,53 +36092,6 @@ mod incident_error_hash_grouping_tests;
 /// (#3282) fails closed.
 fn statistics_unavailable(detail: String) -> models::ProblemDetail {
     problem("Statistics unavailable", 500, detail)
-}
-
-/// The 500 a process-instance batch answers when its all-owners selection
-/// (#3282) fails closed, before any batch exists.
-fn batch_selection_unavailable(detail: String) -> models::ProblemDetail {
-    problem("Batch selection unavailable", 500, detail)
-}
-
-/// Maps a single-instance suspend/resume outcome onto a batch item outcome
-/// (#3206): success is `COMPLETED`, anything else a `FAILED` item carrying
-/// the rejection detail.
-fn transition_batch_outcome(outcome: TransitionInstanceOutcome) -> Result<(), String> {
-    match outcome {
-        TransitionInstanceOutcome::Ok => Ok(()),
-        TransitionInstanceOutcome::Conflict(d)
-        | TransitionInstanceOutcome::NotFound(d)
-        | TransitionInstanceOutcome::Unavailable(d)
-        | TransitionInstanceOutcome::Internal(d)
-        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
-    }
-}
-
-/// The 400 detail for a suspension/resumption batch whose filter carries both
-/// `batchOperationId` and `batchOperationKey`, or requests a
-/// top-level `state` other than `required` through `$eq` (or a bare value) or
-/// `$in` (#3206, Camunda 8.10 parity). `$or` branches are not validated, as
-/// on Camunda; they are overridden by the batch's state policy instead.
-fn batch_state_filter_rejection(
-    filter: &models::ProcessInstanceFilter,
-    required: models::ProcessInstanceStateEnum,
-) -> Option<String> {
-    if let Some(detail) = conflicting_batch_operation_filter(filter) {
-        return Some(detail);
-    }
-    let requested: Vec<models::ProcessInstanceStateEnum> = match filter.state.as_ref()? {
-        models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(s) => vec![*s],
-        models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(a) => a
-            .dollar_eq
-            .iter()
-            .copied()
-            .chain(a.dollar_in.iter().flatten().copied())
-            .collect(),
-    };
-    requested
-        .iter()
-        .find(|s| **s != required)
-        .map(|s| format!("Batch operation only applies to {required} process instances, but the filter requests state {s}."))
 }
 
 /// The single decision-instance filter predicate, shared by
@@ -38940,18 +36425,6 @@ impl CreatePlacement {
             self
         }
     }
-}
-
-/// The retryable 503 for a version-pinned create this node cannot commit
-/// locally (it leads no partition): forwarding would drop the version (#2619).
-fn version_pinned_unplaceable() -> apis::process_instance::CreateProcessInstanceResponse {
-    apis::process_instance::CreateProcessInstanceResponse::Status503_TheServiceIsCurrentlyUnavailable(
-        problem(
-            "Service unavailable",
-            503,
-            "this node leads no partition for a version-pinned create; retry".to_string(),
-        ),
-    )
 }
 
 #[cfg(test)]

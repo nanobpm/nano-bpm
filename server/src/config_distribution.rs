@@ -193,7 +193,7 @@ pub(crate) async fn bounded_step<T>(
     what: &str,
     step: impl std::future::Future<Output = Result<T, (u16, String)>>,
 ) -> Result<T, (u16, String)> {
-    match tokio::time::timeout(bound, step).await {
+    match crate::store_read::within(bound, step).await {
         Ok(result) => result,
         Err(_) => Err((503, format!("{what} did not complete within {bound:?}"))),
     }
@@ -398,7 +398,7 @@ impl ServerImpl {
             // review): a backlog the final page cleared exactly is drained,
             // not misreported as unfinished.
             for page in 0..=DISTRIBUTION_MAX_PAGES {
-                let Some((pending, barrier)) = tokio::time::timeout(
+                let Some((pending, barrier)) = crate::store_read::within(
                     crate::ENGINE_HEALTH_PROBE_BOUND,
                     handle.try_with(|j| {
                         let pending = j.engine().pending_distributions_page(DISTRIBUTION_PAGE);
@@ -427,10 +427,12 @@ impl ServerImpl {
                     }
                     DrainPageStep::Distribute(barrier) => barrier,
                 };
-                let durable =
-                    tokio::time::timeout(crate::ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
-                        .await
-                        .unwrap_or(false);
+                let durable = crate::store_read::within(
+                    crate::ENGINE_HEALTH_PROBE_BOUND,
+                    barrier.wait_durable(),
+                )
+                .await
+                .unwrap_or(false);
                 if !durable {
                     return Err((
                         503,

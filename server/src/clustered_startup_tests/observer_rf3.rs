@@ -20,7 +20,7 @@ const OBSERVER: u32 = 3;
 fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
     node.raft_registry()
         .get(p)
-        .and_then(|part| part.raft.metrics().borrow().current_leader)
+        .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
 }
 
 /// How long one step of a test's setup may take. It only tells a hang from a
@@ -215,6 +215,27 @@ async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster
 
 /// [`start_served_cluster_with_observers`] in replication `mode`.
 async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) -> ServedCluster {
+    start_served_cluster_replicated(observers, mode, 3).await
+}
+
+/// Builds a node. With one configured voter it is built in Raft mode, as
+/// production is: otherwise the owner folds a deployment differently from the
+/// observer's replica, which then stops on the divergence.
+fn build_node_as_a_process(journals: Vec<Journal>, topology: cluster::Topology) -> ServerImpl {
+    if topology.effective_rf() == 1 {
+        crate::build_in_raft_mode(|| build_server_in_memory(journals, topology))
+    } else {
+        build_server_in_memory(journals, topology)
+    }
+}
+
+/// [`start_served_cluster_in_mode`] with `replication_factor` 3, or 1: voter 0
+/// is then the only configured voter of every partition.
+async fn start_served_cluster_replicated(
+    observers: &[u32],
+    mode: ReplicationMode,
+    replication_factor: u32,
+) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -229,20 +250,26 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
         .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
-            node_id,
-            peers: peers.clone(),
-            num_partitions: 3,
-            replication_factor: 3,
-            observers: observers.to_vec(),
-        });
+        let is_observer: Vec<bool> = (0..count).map(|n| observers.contains(&n)).collect();
+        let mut layout = nano_server_runtime::cluster_layout::genesis_placement(
+            &is_observer,
+            3,
+            replication_factor,
+        )
+        .expect("a layout");
+        if replication_factor == 1 {
+            let on_voter_0 = layout.partitions[0].clone();
+            layout.partitions.fill(on_voter_0);
+        }
+        let topology =
+            cluster::Topology::from_layout(node_id, peers.clone(), replication_factor, layout);
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
         // `raft_bootstrap` reads the mode: set it before serving.
-        let mut node = build_server_in_memory(journals, topology);
+        let mut node = build_node_as_a_process(journals, topology);
         node.replication_mode = mode;
         node
     };
@@ -257,7 +284,7 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
     // On a starved host a missed heartbeat would depose that leader in between,
     // so each owner leads its partition and keeps the role. No test built on
     // this needs its voters to elect a successor.
-    for p in 0..3u64 {
+    for p in (0..3u64).filter(|_| replication_factor > 1) {
         let owner = nodes[0].engine.topology().owner_of(p) as usize;
         rf3_transfer_leadership([&nodes[0], &nodes[1], &nodes[2]], p, owner).await;
     }
@@ -295,7 +322,12 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             await_observer_learner(leader_node, p).await,
             "the observer is a learner of p{p}"
         );
-        let m = part.raft.metrics().borrow().membership_config.clone();
+        let m = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
         assert!(
             !m.membership().voter_ids().any(|v| v == u64::from(OBSERVER)),
             "the observer is never a voter of p{p}"
@@ -380,7 +412,7 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
                 .expect("leader hosts p")
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_log_index;
             observer
                 .raft_registry()
@@ -596,7 +628,7 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
     let mut voters: Vec<u64> = part
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .membership()
         .voter_ids()
@@ -608,7 +640,7 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
     let observer_votes = || {
         part.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
@@ -625,10 +657,10 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
     assert!(
         part.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .any(|l| l == u64::from(OBSERVER)),
         "the demoted observer stays a learner"
     );
@@ -799,16 +831,26 @@ async fn shutdown_cluster(nodes: &[ServerImpl], handles: Vec<tokio::task::JoinHa
 
 fn observer_is_learner(node: &ServerImpl, p: u64) -> bool {
     node.raft_registry().get(p).is_some_and(|part| {
-        let m = part.raft.metrics().borrow().membership_config.clone();
+        let m = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
         m.membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .any(|l| l == u64::from(OBSERVER))
     })
 }
 
 fn observer_is_voter(node: &ServerImpl, p: u64) -> bool {
     node.raft_registry().get(p).is_some_and(|part| {
-        let m = part.raft.metrics().borrow().membership_config.clone();
+        let m = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
         m.membership().voter_ids().any(|v| v == u64::from(OBSERVER))
     })
 }
@@ -853,7 +895,7 @@ async fn observer_catches_up(nodes: &[ServerImpl], leader: &ServerImpl, p: u64) 
         .expect("leader hosts p")
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_log_index;
     nodes[OBSERVER as usize]
         .raft_registry()
@@ -1163,7 +1205,7 @@ async fn leader_durable_reclaim_while_observer_disconnected_readds_it() {
         .expect("node 1 leads p0")
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_log_index;
     nodes[0]
         .raft_registry()
@@ -1600,15 +1642,27 @@ fn p0_part(node: &ServerImpl) -> Arc<crate::raft::RaftPartition> {
 
 fn is_voter(node: &ServerImpl, p: u64, n: u32) -> bool {
     node.raft_registry().get(p).is_some_and(|part| {
-        let m = part.raft.metrics().borrow().membership_config.clone();
+        let m = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
         m.membership().voter_ids().any(|v| v == u64::from(n))
     })
 }
 
 fn is_learner(node: &ServerImpl, p: u64, n: u32) -> bool {
     node.raft_registry().get(p).is_some_and(|part| {
-        let m = part.raft.metrics().borrow().membership_config.clone();
-        m.membership().learner_ids().any(|l| l == u64::from(n))
+        let m = part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        m.membership()
+            .non_write_voter_ids()
+            .any(|l| l == u64::from(n))
     })
 }
 
@@ -1616,7 +1670,7 @@ fn voters_of(node: &ServerImpl, p: u64) -> Vec<u64> {
     node.raft_registry().get(p).map_or_else(Vec::new, |part| {
         part.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
@@ -1641,7 +1695,11 @@ fn spawn_scheduled_reconcile(
 
 /// Waits until `node`'s own p0 member has applied `leader`'s last log entry.
 async fn applies_leader_log(node: &ServerImpl, leader: &ServerImpl) {
-    let idx = p0_part(leader).raft.metrics().borrow().last_log_index;
+    let idx = p0_part(leader)
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index;
     p0_part(node)
         .raft
         .wait(Some(std::time::Duration::from_secs(30)))
@@ -1805,7 +1863,7 @@ async fn stale_observer_never_leads(mode: ReplicationMode) {
 
     // Push it to campaign: it must not win, and no one follows it.
     for _ in 0..3 {
-        p0_part(observer).raft.trigger().elect().await.ok();
+        p0_part(observer).raft.trigger().elect(false).await.ok();
         for _ in 0..50 {
             assert_ne!(
                 leader_view(observer, 0),
@@ -1829,7 +1887,7 @@ async fn stale_observer_never_leads(mode: ReplicationMode) {
         nodes[i as usize].peers.heal_node(FORMER_VOTER).await;
         observer.peers.heal_node(i).await;
     }
-    p0_part(observer).raft.trigger().elect().await.ok();
+    p0_part(observer).raft.trigger().elect(false).await.ok();
     let mut demoted = false;
     for _ in 0..1500 {
         for n in nodes {
@@ -1952,7 +2010,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         );
         let part = leader.raft_registry().get(p).expect("leader hosts p");
         create_obs_instance(&part, p).await;
-        let idx = part.raft.metrics().borrow().last_log_index;
+        let idx = part.raft.metrics().borrow_watched().last_log_index;
         observer
             .raft_registry()
             .get(p)
@@ -2175,7 +2233,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
             .expect("promoted group")
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .clone();
         assert_eq!(
@@ -2304,10 +2362,10 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         observer.raft_registry().get(p).is_some_and(|part| {
             part.raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .membership_config
                 .membership()
-                .learner_ids()
+                .non_write_voter_ids()
                 .any(|n| n == 0)
         })
     };
@@ -2322,7 +2380,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
             .expect("promoted group")
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index;
         nodes[0]
             .raft_registry()
@@ -2384,13 +2442,13 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         Some(crate::observer_hand_back::ObserverHandBackError::NotPromoted),
         "a node that is not the promoted observer refuses the hand-back"
     );
-    // Accepted limit (ADR 0072): a returning voter that is disk-backed, or
-    // that does not say, refuses the whole hand-back and nothing changes.
+    // A vote never moves from disk to memory (#4673), nor to a voter that does
+    // not say where its log is: the whole hand-back is refused, nothing changes.
     use crate::observer_hand_back::ObserverHandBackError;
     let disk = tempfile::tempdir().expect("tempdir");
-    set_promotion_root(&nodes[0], disk.path());
-    assert_hand_back_refused(observer, ObserverHandBackError::DiskBacked { node: 0 }).await;
-    *nodes[0]
+    set_promotion_root(observer, disk.path());
+    assert_hand_back_refused(observer, ObserverHandBackError::VolatileVoter { node: 0 }).await;
+    *observer
         .rebuild_depth_probe
         .promotion_data_root
         .lock()
@@ -3012,8 +3070,8 @@ fn cluster_admin_cli_parses_hand_back() {
         ))
     );
     assert!(
-        crate::CLUSTER_ADMIN_USAGE.contains("Limit: in-memory nodes only"),
-        "the help states the accepted limit"
+        crate::CLUSTER_ADMIN_USAGE.contains("Works with and without data directories"),
+        "the help covers disk-backed nodes"
     );
     for bad in [
         &["cluster", "hand-back", "--url"][..],
@@ -3192,12 +3250,27 @@ async fn applies_every_log(node: &ServerImpl, leader: &ServerImpl) -> bool {
             else {
                 return false;
             };
-            let applied = n.raft.metrics().borrow().last_applied;
-            let last = l.raft.metrics().borrow().last_applied;
+            let applied = n.raft.metrics().borrow_watched().last_applied;
+            let last = l.raft.metrics().borrow_watched().last_applied;
             last.is_some() && applied == last
         })
     })
     .await
+}
+
+/// [`applies_every_log`] for a `node` that refuses the snapshot `leader` holds
+/// and waits for a newer one. On an idle partition only the compaction governor
+/// takes it, at the second tick after the last entry, so that wait comes on top
+/// of the usual one.
+async fn applies_every_log_after_a_newer_snapshot(node: &ServerImpl, leader: &ServerImpl) -> bool {
+    let quiescence = std::time::Duration::from_millis(2 * crate::raft::compaction_tick_ms());
+    let deadline = tokio::time::Instant::now() + quiescence;
+    while tokio::time::Instant::now() < deadline {
+        if applies_every_log(node, leader).await {
+            return true;
+        }
+    }
+    applies_every_log(node, leader).await
 }
 
 /// Hands every partition of the promoted observer back to voter 0.
@@ -3363,12 +3436,12 @@ async fn append_as(
     node: &ServerImpl,
     p: u64,
     leader: &crate::raft::RaftPartition,
-    entries: Vec<openraft::Entry<crate::raft::RaftConfig>>,
-    commit: Option<openraft::LogId<u64>>,
+    entries: Vec<crate::oraft::Entry>,
+    commit: Option<crate::oraft::LogId>,
 ) {
     let (vote, last) = {
         let m = leader.raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         (m.vote, m.last_log_index.and_then(|_| m.last_applied))
     };
     let part = node.raft_registry().get(p).expect("member");
@@ -3380,6 +3453,7 @@ async fn append_as(
             leader_commit: commit,
         })
         .await
+        .expect("a running core")
         .expect("append accepted");
 }
 
@@ -3414,7 +3488,7 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
         part.raft.shutdown().await.ok();
         let (last, membership) = {
             let m = part.raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             (
                 m.last_applied.expect("applied"),
                 m.membership_config.membership().clone(),
@@ -3422,15 +3496,13 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
         };
         let nodes_map: std::collections::BTreeMap<u64, _> =
             membership.nodes().map(|(id, n)| (*id, n.clone())).collect();
-        let entry = |index: u64, voters: Vec<std::collections::BTreeSet<u64>>| openraft::Entry::<
-            crate::raft::RaftConfig,
-        > {
-            log_id: openraft::LogId::new(last.leader_id, index),
-            payload: openraft::EntryPayload::Membership(openraft::Membership::new(
-                voters,
-                nodes_map.clone(),
-            )),
-        };
+        let entry =
+            |index: u64, voters: Vec<std::collections::BTreeSet<u64>>| crate::oraft::Entry {
+                log_id: openraft::LogId::new(last.leader_id, index),
+                payload: openraft::EntryPayload::Membership(
+                    openraft::Membership::new(voters, nodes_map.clone()).expect("known voters"),
+                ),
+            };
         let set = |n: u64| std::collections::BTreeSet::from([n]);
         let joint = entry(last.index + 1, vec![set(3), set(0)]);
         let fin = entry(last.index + 2, vec![set(0)]);
@@ -3481,10 +3553,19 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
         }
     });
     let followed = eventually(|| {
-        let last = p0_part(&nodes[0]).raft.metrics().borrow().last_applied;
+        let last = p0_part(&nodes[0])
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied;
         p0(&nodes[2]) == moved
             && last.is_some()
-            && p0_part(&nodes[2]).raft.metrics().borrow().last_applied == last
+            && p0_part(&nodes[2])
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                == last
     })
     .await;
     recovery.abort();
@@ -3573,11 +3654,15 @@ async fn a_self_promotion_racing_a_hand_back_forms_a_distinct_lineage() {
     let loops = spawn_scheduled_reconcile(&nodes[..1], mode);
     assert!(
         eventually(|| {
-            let last = p0_part(&nodes[0]).raft.metrics().borrow().last_applied;
+            let last = p0_part(&nodes[0])
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied;
             let part = p0_part(&nodes[2]);
             !Arc::ptr_eq(&bystander, &part)
                 && last.is_some()
-                && part.raft.metrics().borrow().last_applied == last
+                && part.raft.metrics().borrow_watched().last_applied == last
         })
         .await,
         "voter 2 rebuilds as a receiver of voter 0's fresh log: voter 0 {:?}, voter 2 {:?}",
@@ -3633,7 +3718,7 @@ async fn an_uncommitted_learner_change_does_not_hide_a_committed_hand_back() {
         let leader = nodes[0].raft_registry().get(p).expect("voter 0's group");
         let (last, membership) = {
             let m = leader.raft.metrics();
-            let m = m.borrow();
+            let m = m.borrow_watched();
             (
                 m.last_applied.expect("applied"),
                 m.membership_config.membership().clone(),
@@ -3642,19 +3727,19 @@ async fn an_uncommitted_learner_change_does_not_hide_a_committed_hand_back() {
         let mut members: std::collections::BTreeMap<u64, _> =
             membership.nodes().map(|(id, n)| (*id, n.clone())).collect();
         members.insert(9, openraft::BasicNode::default());
-        let learner_only = openraft::Entry::<crate::raft::RaftConfig> {
+        let learner_only = crate::oraft::Entry {
             log_id: openraft::LogId::new(last.leader_id, last.index + 1),
-            payload: openraft::EntryPayload::Membership(openraft::Membership::new(
-                vec![std::collections::BTreeSet::from([0])],
-                members,
-            )),
+            payload: openraft::EntryPayload::Membership(
+                openraft::Membership::new(vec![std::collections::BTreeSet::from([0])], members)
+                    .expect("known voters"),
+            ),
         };
         append_as(b, p, &leader, vec![learner_only], Some(last)).await;
         let part = b.raft_registry().get(p).expect("B's member");
         assert!(
             eventually(|| {
                 let m = part.raft.metrics();
-                let m = m.borrow();
+                let m = m.borrow_watched();
                 m.membership_config.log_id().map(|l| l.index) == Some(last.index + 1)
                     && m.last_applied == Some(last)
             })
@@ -3768,7 +3853,7 @@ async fn a_handed_back_observer_refuses_the_lost_lineage(mode: ReplicationMode) 
             .expect("voter 0 commits");
     }
     assert!(
-        applies_every_log(observer, &nodes[0]).await,
+        applies_every_log_after_a_newer_snapshot(observer, &nodes[0]).await,
         "the recovered observer follows voter 0"
     );
     // Red before the fix: seeded with the snapshot voter 0 inherited, whose
@@ -3829,9 +3914,12 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
     // Build the timed-out state deterministically: p0's joint configuration
     // is committed, its final `[0]` entry only appended.
     let part = p0_part(observer);
+    // A voter whose removal is not committed may still campaign (openraft
+    // 0.10.2) and would finish the transfer by itself: keep it unfinished.
+    part.raft.runtime_config().elect(false);
     let (last, term, membership) = {
         let m = part.raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         assert_eq!(m.last_log_index, m.last_applied.map(|l| l.index));
         (
             m.last_applied.expect("applied"),
@@ -3841,16 +3929,19 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
     };
     let nodes_map: std::collections::BTreeMap<u64, _> =
         membership.nodes().map(|(id, n)| (*id, n.clone())).collect();
-    let vote = openraft::Vote::new_committed(term + 1, 0);
-    let entry = |index: u64, voters: &[u64]| openraft::Entry::<crate::raft::RaftConfig> {
-        log_id: openraft::LogId::new(vote.leader_id, index),
-        payload: openraft::EntryPayload::Membership(openraft::Membership::new(
-            voters
-                .iter()
-                .map(|v| std::collections::BTreeSet::from([*v]))
-                .collect(),
-            nodes_map.clone(),
-        )),
+    let vote = crate::oraft::Vote::new_committed(term + 1, 0);
+    let entry = |index: u64, voters: &[u64]| crate::oraft::Entry {
+        log_id: openraft::LogId::new(crate::oraft::leader_id(term + 1, 0), index),
+        payload: openraft::EntryPayload::Membership(
+            openraft::Membership::new(
+                voters
+                    .iter()
+                    .map(|v| std::collections::BTreeSet::from([*v]))
+                    .collect(),
+                nodes_map.clone(),
+            )
+            .expect("known voters"),
+        ),
     };
     let joint = entry(last.index + 1, &[u64::from(OBSERVER), 0]);
     let fin = entry(last.index + 2, &[0]);
@@ -3864,20 +3955,21 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
     part.raft
         .append_entries(append(last, vec![joint, fin], joint_id))
         .await
+        .expect("a running core")
         .expect("append accepted");
     assert!(
         eventually(|| voters_of(observer, 0) == vec![0] && !observer.i_lead_raft(0)).await,
         "the observer no longer leads p0"
     );
 
-    let err = observer.hand_back_observer_promotion().await.err();
+    let outcome = observer.hand_back_observer_promotion().await;
     assert!(
         matches!(
-            &err,
-            Some(ObserverHandBackError::Failed { partition: 0, handed_back, .. })
+            &outcome,
+            Err(ObserverHandBackError::Failed { partition: 0, handed_back, .. })
                 if handed_back.is_empty()
         ),
-        "the unfinished transfer is reported: {err:?}"
+        "the unfinished transfer is reported: {outcome:?}"
     );
     assert!(
         observer.observer_promotion.lock().await.is_some(),
@@ -3890,6 +3982,7 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
     part.raft
         .append_entries(append(fin_id, Vec::new(), fin_id))
         .await
+        .expect("a running core")
         .expect("commit accepted");
     assert_eq!(
         crate::promoted_lineage_server::voting_role_evidence(&part, u64::from(OBSERVER)).await,
@@ -3908,7 +4001,7 @@ async fn a_hand_back_retry_waits_for_an_uncommitted_transfer() {
 }
 
 /// #4104: the promoted observer refuses the hand-back with `want`, as a 409
-/// naming the recovery path, and no membership, promotion marker or
+/// naming the way forward, and no membership, promotion marker or
 /// completed-promotion record changes.
 async fn assert_hand_back_refused(
     observer: &ServerImpl,
@@ -3918,13 +4011,18 @@ async fn assert_hand_back_refused(
         let members: Vec<_> = (0..3u64)
             .map(|p| {
                 let part = observer.raft_registry().get(p).expect("promoted group");
-                let membership = part.raft.metrics().borrow().membership_config.clone();
+                let membership = part
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .membership_config
+                    .clone();
                 (observer.i_lead_raft(p), membership)
             })
             .collect();
-        let marker = observer.observer_promotion_root().map(|root| {
-            std::fs::read(crate::promoted_lineage::marker_path(&root)).expect("promotion marker")
-        });
+        let marker = observer
+            .observer_promotion_root()
+            .map(|root| std::fs::read(crate::promoted_lineage::marker_path(&root)).ok());
         let completed = observer
             .observer_promotion
             .lock()
@@ -3945,7 +4043,9 @@ async fn assert_hand_back_refused(
         .await
         .expect("body");
     let body = String::from_utf8_lossy(&body);
-    assert!(body.contains("re-form the cluster"), "{body}");
+    assert!(body.contains("hand-back refused"), "{body}");
+    assert!(body.to_lowercase().contains("nothing changed"), "{body}");
+    assert!(body.contains("retry"), "names the way forward: {body}");
     assert_eq!(state(observer).await, before, "a refusal changes nothing");
 }
 
@@ -4016,10 +4116,10 @@ async fn promoted_observer_lineage_survives_a_restart() {
         .expect("committed marker");
     assert_eq!(marker.node, u64::from(OBSERVER));
     assert_eq!(marker.generation, 1);
-    // #4104 accepted limit: a disk-backed promoted observer never hands back.
+    // No voter is back yet, so the operator hand-back changes nothing.
     assert_hand_back_refused(
         observer,
-        crate::observer_hand_back::ObserverHandBackError::DiskBacked { node: observer_id },
+        crate::observer_hand_back::ObserverHandBackError::NoCaughtUpVoter { partition: 0 },
     )
     .await;
     assert!(
@@ -4193,7 +4293,7 @@ async fn restart_with_snapshot_only_requirement(
     let first_retained = part
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .purged
         .map_or(0, |l| l.index + 1);
     assert!(
@@ -4282,7 +4382,7 @@ impl crate::raft_net::RaftTransport for LatchRecorder {
         let answer = match req {
             crate::raft_net::RaftRpcRequest::AppendEntries(_) => {
                 Ok(crate::raft_net::RaftRpcResponse::AppendEntries(
-                    openraft::raft::AppendEntriesResponse::Conflict(None),
+                    crate::raft_net::AppendEntriesResponse::Conflict(None),
                 ))
             }
             _ => Err(crate::raft_net::TransportError("recorded only".into())),
@@ -4438,7 +4538,7 @@ async fn seed_every_partition(nodes: &[ServerImpl]) {
             .expect("leader hosts p")
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index;
         nodes[OBSERVER as usize]
             .raft_registry()
@@ -4578,7 +4678,7 @@ async fn crash_members(node: &ServerImpl) {
 async fn await_own_log_applied(part: &crate::raft::RaftPartition, p: u64) {
     // Bound first: a `borrow()` inside the awaited expression would hold the
     // metrics lock across the wait and block the Raft core it waits for.
-    let last = part.raft.metrics().borrow().last_log_index;
+    let last = part.raft.metrics().borrow_watched().last_log_index;
     part.raft
         .wait(Some(std::time::Duration::from_secs(30)))
         .applied_index_at_least(last, "the resumed lineage re-applies its log")
@@ -5012,7 +5112,7 @@ fn restart_process(node: &ServerImpl) -> ServerImpl {
         .iter()
         .map(|p| Journal::in_memory_partition(*p))
         .collect();
-    build_server_in_memory(journals, topology)
+    build_node_as_a_process(journals, topology)
 }
 
 /// #3704: a returning voter that stepped down to a promoted observer's
@@ -5214,10 +5314,10 @@ async fn a_returning_voter_past_the_recovery_point_converges_to_the_promoted_obs
         if part
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .any(|l| l == v as u64)
         {
             admitted = true;
@@ -5231,10 +5331,10 @@ async fn a_returning_voter_past_the_recovery_point_converges_to_the_promoted_obs
     );
     let part = observer.raft_registry().get(p).expect("promoted group");
     assert!(
-        part.raft.metrics().borrow().purged.is_some(),
+        part.raft.metrics().borrow_watched().purged.is_some(),
         "the promoted lineage published its seed snapshot before admitting a learner"
     );
-    let idx = part.raft.metrics().borrow().last_log_index;
+    let idx = part.raft.metrics().borrow_watched().last_log_index;
     voter
         .raft_registry()
         .get(p)
@@ -5505,7 +5605,10 @@ async fn assert_old_core_is_inert(node: &ServerImpl, p: u64) {
     let part = node.raft_registry().get(p).expect("hosted");
     assert!(part.is_suspended());
     assert!(part.is_shutdown());
-    assert!(part.raft.trigger().elect().await.is_err(), "no election");
+    assert!(
+        part.raft.trigger().elect(false).await.is_err(),
+        "no election"
+    );
     assert!(
         matches!(
             part.propose_result(nanobpmn_engine_core::Command::cancel_instance(1), 1)
@@ -5540,7 +5643,7 @@ async fn a_vote_admitted_before_the_adoption_is_not_granted_after_it() {
 }
 
 async fn an_rpc_admitted_before_the_adoption_is_not_acknowledged(
-    request: impl FnOnce(u64, Option<openraft::LogId<u64>>) -> crate::raft_net::RaftRpcRequest,
+    request: impl FnOnce(u64, Option<crate::oraft::LogId>) -> crate::raft_net::RaftRpcRequest,
 ) {
     let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
     let node = &nodes[1];
@@ -5554,16 +5657,19 @@ async fn an_rpc_admitted_before_the_adoption_is_not_acknowledged(
     let part = node.raft_registry().get(p).expect("hosted");
     let (unpark, parked) = std::sync::mpsc::channel::<()>();
     let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
-    part.raft.external_request(move |_| {
-        // `block_in_place` hands this worker's queued tasks to another one.
-        tokio::task::block_in_place(|| {
-            let _ = entered_tx.send(());
-            let _ = parked.recv();
-        });
-    });
+    part.raft
+        .external_request(move |_| {
+            // `block_in_place` hands this worker's queued tasks to another one.
+            tokio::task::block_in_place(|| {
+                let _ = entered_tx.send(());
+                let _ = parked.recv();
+            });
+        })
+        .await
+        .expect("a running core");
     entered.await.expect("the core is parked");
     let receiving = node.clone();
-    let request = request(original, part.raft.metrics().borrow().last_applied);
+    let request = request(original, part.raft.metrics().borrow_watched().last_applied);
     let rpc = tokio::spawn(async move { dispatch_to(&receiving, p, request).await });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(!rpc.is_finished(), "the RPC was admitted and is waiting");
@@ -5610,10 +5716,10 @@ async fn a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it()
     }
     create_obs_on(leader, p).await;
     let sending = leader.raft_registry().get(p).expect("leader hosts p");
-    let covered = sending.raft.metrics().borrow().last_applied;
+    let covered = sending.raft.metrics().borrow_watched().last_applied;
     sending.raft.trigger().snapshot().await.expect("snapshot");
     assert!(
-        eventually(|| sending.raft.metrics().borrow().snapshot >= covered).await,
+        eventually(|| sending.raft.metrics().borrow_watched().snapshot >= covered).await,
         "the leader built its snapshot"
     );
     let mut snapshot = sending
@@ -5629,14 +5735,14 @@ async fn a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it()
     let covered = snapshot.meta.last_log_id;
     let part = node.raft_registry().get(p).expect("hosted");
     assert!(
-        part.raft.metrics().borrow().last_applied < covered,
+        part.raft.metrics().borrow_watched().last_applied < covered,
         "node 1 is behind the snapshot"
     );
     let request =
-        crate::raft_net::RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+        crate::raft_net::RaftRpcRequest::InstallSnapshot(crate::raft_net::InstallSnapshotRequest {
             // Above every term the cut-off node 1 campaigned in.
             vote: openraft::Vote::new_committed(1_000, original),
-            meta: snapshot.meta,
+            meta: crate::raft_net::TransferMeta::new(snapshot.meta, "transfer".into()),
             offset: 0,
             data,
             done: true,
@@ -5656,7 +5762,7 @@ async fn a_snapshot_installed_before_the_adoption_is_not_acknowledged_after_it()
     let rpc = tokio::spawn(async move { dispatch_to(&receiving, p, request).await });
     entered.await.expect("a feature probe is stalled");
     assert!(
-        eventually(|| part.raft.metrics().borrow().last_applied >= covered).await,
+        eventually(|| part.raft.metrics().borrow_watched().last_applied >= covered).await,
         "the snapshot is installed"
     );
     assert!(!part.is_suspended(), "installed before the adoption");
@@ -6321,7 +6427,7 @@ async fn restored_receiver_refuses_the_unadopted_original_leader() {
     }
     let part = restarted.raft_registry().get(p).expect("receiver");
     assert!(
-        part.raft.metrics().borrow().vote.leader_id().term < term,
+        part.raft.metrics().borrow_watched().vote.leader_id().term < term,
         "the receiver never took the original leader's term (no vote, no follow)"
     );
     assert_eq!(
@@ -6572,7 +6678,7 @@ async fn a_reclaim_supersedes_the_adoption_before_a_core_shutdown() {
     // it, before apply, so applied metrics imply the core's committed view.
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            let m = r.raft.metrics().borrow().clone();
+            let m = r.raft.metrics().borrow_watched().clone();
             m.membership_config
                 .membership()
                 .voter_ids()
@@ -6971,7 +7077,7 @@ async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
             r.raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .membership_config
                 .membership()
                 .voter_ids()
@@ -6979,14 +7085,14 @@ async fn a_transfer_then_core_shutdown_never_drops_the_voter() {
                 && crate::promoted_lineage_server::membership_provably_committed(
                     r.raft
                         .metrics()
-                        .borrow()
+                        .borrow_watched()
                         .membership_config
                         .log_id()
                         .as_ref()
                         .map(|l| l.index),
                     r.raft
                         .metrics()
-                        .borrow()
+                        .borrow_watched()
                         .last_applied
                         .as_ref()
                         .map(|l| l.index),
@@ -7061,7 +7167,7 @@ async fn a_handoff_target_is_durable_before_it_can_hold_the_vote() {
     receiver.initialize(members).await.expect("voting role");
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            let m = r.raft.metrics().borrow().clone();
+            let m = r.raft.metrics().borrow_watched().clone();
             m.membership_config
                 .membership()
                 .voter_ids()
@@ -7076,7 +7182,7 @@ async fn a_handoff_target_is_durable_before_it_can_hold_the_vote() {
     let committed = receiver
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .expect("applied")
         .index;
@@ -7099,7 +7205,7 @@ async fn a_handoff_target_is_durable_before_it_can_hold_the_vote() {
         resumed
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .is_some_and(|i| i >= committed),
         "the committed lineage survived the crash"
@@ -7139,7 +7245,7 @@ async fn a_refused_stale_handoff_ack_keeps_the_voter_log() {
     receiver.initialize(members).await.expect("voting role");
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            let m = r.raft.metrics().borrow().clone();
+            let m = r.raft.metrics().borrow_watched().clone();
             m.current_leader == Some(me)
                 && crate::promoted_lineage_server::membership_provably_committed(
                     m.membership_config.log_id().as_ref().map(|l| l.index),
@@ -7152,7 +7258,7 @@ async fn a_refused_stale_handoff_ack_keeps_the_voter_log() {
     let committed = receiver
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .expect("applied")
         .index;
@@ -7169,7 +7275,7 @@ async fn a_refused_stale_handoff_ack_keeps_the_voter_log() {
     assert!(
         kept.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .is_some_and(|i| i >= committed),
         "the committed log is intact"
@@ -7184,7 +7290,7 @@ async fn a_refused_stale_handoff_ack_keeps_the_voter_log() {
         eventually(|| resumed
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .is_some_and(|i| i >= committed))
         .await,
@@ -7219,7 +7325,7 @@ async fn a_duplicate_ack_after_the_record_retired_reserves_nothing() {
     receiver.initialize(members).await.expect("voting role");
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            let m = r.raft.metrics().borrow().clone();
+            let m = r.raft.metrics().borrow_watched().clone();
             m.membership_config
                 .membership()
                 .voter_ids()
@@ -7273,7 +7379,7 @@ async fn a_handoff_target_survives_a_process_restart() {
     receiver.initialize(members).await.expect("voting role");
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            let m = r.raft.metrics().borrow().clone();
+            let m = r.raft.metrics().borrow_watched().clone();
             m.membership_config
                 .membership()
                 .voter_ids()
@@ -7288,7 +7394,7 @@ async fn a_handoff_target_survives_a_process_restart() {
     let committed = receiver
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .expect("applied")
         .index;
@@ -7330,7 +7436,7 @@ async fn a_handoff_target_survives_a_process_restart() {
         resumed
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .is_some_and(|i| i >= committed),
         "every committed entry survives the restart"
@@ -7369,7 +7475,7 @@ async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
     receiver.initialize(members).await.expect("voting role");
     assert!(
         eventually(|| node.raft_registry().get(p).is_some_and(|r| {
-            let m = r.raft.metrics().borrow().clone();
+            let m = r.raft.metrics().borrow_watched().clone();
             m.membership_config
                 .membership()
                 .voter_ids()
@@ -7384,7 +7490,7 @@ async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
     let committed = receiver
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .expect("applied")
         .index;
@@ -7416,7 +7522,7 @@ async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
         eventually(|| resumed
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .voter_ids()
@@ -7440,7 +7546,7 @@ async fn a_duplicate_ack_after_a_voter_restart_keeps_its_log() {
     assert!(
         kept.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index
             .is_some_and(|i| i >= committed),
         "the committed log is intact"
@@ -7678,7 +7784,7 @@ async fn promoted_observer_projects_and_serves_reads_of_every_partition() {
         );
         let part = leader.raft_registry().get(p).expect("leader hosts p");
         create_obs_instance(&part, p).await;
-        let idx = part.raft.metrics().borrow().last_log_index;
+        let idx = part.raft.metrics().borrow_watched().last_log_index;
         observer
             .raft_registry()
             .get(p)
@@ -7938,6 +8044,26 @@ async fn promoted_observer_never_answers_a_peer_from_a_stale_projection() {
     set_phase(nanobpmn_engine_core::ExportingPhase::Exporting, 2).await;
     assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
 
+    // A batch that holds the shard delays the answer only to the read's bound
+    // (#4791), and the same read is served once the shard is free.
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn({
+        let shard = Arc::clone(&shard);
+        move || {
+            shard.with_read_conn(|_| {
+                held.send(()).expect("the test waits");
+                let _ = released.recv();
+                Ok(())
+            })
+        }
+    });
+    is_held.await.expect("the shard is held");
+    assert_eq!(read(ended).await, (503, None));
+    drop(release);
+    holder.join().expect("released").expect("reads");
+    assert_eq!(read(ended).await, (200, Some("TERMINATED".to_string())));
+
     // A shard replaced or retired after it was fenced serves nothing.
     let fresh = Arc::new(ReadStore::open(None).expect("a fresh shard"));
     observer.store.replace_shard(0, fresh).expect("replaced");
@@ -7987,7 +8113,7 @@ async fn a_promoted_observer_keeps_backfilled_shells_while_it_projects() {
         .await
         .expect("the cancel commits");
     assert!(item.error.is_none(), "{:?}", item.error);
-    let index = part.raft.metrics().borrow().last_log_index;
+    let index = part.raft.metrics().borrow_watched().last_log_index;
     observer
         .raft_registry()
         .get(0)
@@ -8780,6 +8906,9 @@ mod gated_legacy_log;
 #[path = "observer_rf3_hand_back_failure.rs"]
 mod hand_back_failure;
 
+#[path = "observer_rf3_durable_hand_back.rs"]
+mod durable_hand_back;
+
 /// #5100: an observer learns what the lineage it copies gave up, and says so
 /// when the operator made it lead that lineage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8906,11 +9035,23 @@ async fn an_owner_keeps_its_copy_when_an_observer_was_promoted_from_a_part() {
     crate::self_promotion::stamp(&owner_dir, epoch, GaveUp::Lost(7)).expect("stamped");
     owner.follow_loss(0, GaveUp::Lost(7));
     create_obs_on(owner, 0).await;
-    let part = log.raft.metrics().borrow().last_log_index.expect("entries") + 1;
+    let part = log
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .expect("entries")
+        + 1;
     for _ in 0..5 {
         create_obs_on(owner, 0).await;
     }
-    let entries = log.raft.metrics().borrow().last_log_index.expect("entries") + 1;
+    let entries = log
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .expect("entries")
+        + 1;
 
     // The observer restarts and is sent a part of its first copy only.
     *observer
@@ -8950,7 +9091,7 @@ async fn an_owner_keeps_its_copy_when_an_observer_was_promoted_from_a_part() {
         .applied_index_at_least(Some(part - 1), "the observer applies its part")
         .await
         .expect("a part");
-    let last = received.raft.metrics().borrow().last_log_index;
+    let last = received.raft.metrics().borrow_watched().last_log_index;
     assert_eq!(last, Some(part - 1), "not all {entries} entries");
     observer.follow_loss(0, GaveUp::Unknown);
     observer.track_observed_losses().await;

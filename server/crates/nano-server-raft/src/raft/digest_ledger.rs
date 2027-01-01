@@ -133,7 +133,7 @@ impl DigestLedger {
     /// review): the batcher compares it against its last-cutover signature so
     /// a membership change that lands while no proposal flows (an idle join,
     /// or one replicated by another leader) re-arms the digest cutover.
-    pub(super) fn note_membership(&self, membership: &Membership<NodeId, BasicNode>) {
+    pub(super) fn note_membership(&self, membership: &Membership) {
         self.lock().membership = Some(membership.nodes().map(|(id, _)| *id).collect());
     }
 

@@ -1863,8 +1863,8 @@ async fn handle_client_frame_timed(
 /// That function's poll frame takes about 900 KiB of stack in a debug build,
 /// because every arm has its own slots in it. An arm that awaits a deep call
 /// chain inline adds that chain on top, which overflowed a worker thread's
-/// 2 MiB stack on a forwarded deployment, and nearly did on a promotion or a
-/// leadership hand-off, which rebuild a Raft member (#5143). Boxing the chain
+/// 2 MiB stack on a forwarded deployment, and on a promotion or a leadership
+/// hand-off, which rebuild the partition's Raft member (#5143). Boxing the chain
 /// alone is not enough: this frame stays beneath it. Such an arm hands its work
 /// back instead, and the caller awaits it without the dispatch's frame beneath it.
 /// The frame is still handled in order: the reader awaits both.

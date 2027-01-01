@@ -5,13 +5,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_key};
 
 use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
-use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
+use super::{
+    ArchiveProgress, ArchiveTo, HistoryError, RetentionSummary, Scope, TableRows, UnitId, codec,
+    hot, sqlite,
+};
 use crate::store::ReadStore;
 
+mod age_limit;
 mod failure_cases;
 mod reads;
 
@@ -322,6 +327,49 @@ fn completed_instances_move_and_running_ones_stay() {
     rig.check("after a move");
     rig.crash();
     rig.check("after a restart");
+}
+
+/// #4974: the mover rests three times as long as the projection waited for a
+/// lock, once, and not at all when the projection did not wait.
+#[test]
+fn the_mover_rests_in_proportion_to_what_the_projection_waited() {
+    let mut rig = Rig::new();
+    run(&mut rig, 1..=2);
+    let store = rig.store().clone();
+    let _ = store.mover_rest().unwrap();
+    assert_eq!(store.mover_rest().unwrap(), Duration::ZERO);
+
+    let hold = Duration::from_millis(20);
+    let (more, base) = ([created(3, None), completed(3)], rig.log.len() as u64);
+    std::thread::scope(|s| {
+        let held = store.write_lock.lock().unwrap();
+        let before = store.write_lock.blocked();
+        let projection = s.spawn(|| {
+            let refs: Vec<&Event> = more.iter().collect();
+            store.export_at_time(Some(base), &refs, 1_000).unwrap();
+        });
+        while store.write_lock.blocked() == before {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(hold);
+        drop(held);
+        projection.join().unwrap();
+    });
+    let waited = store.last_export_stages().lock_wait;
+    assert!(waited >= hold);
+    let rest = store.mover_rest().unwrap();
+    // A slow machine may make the projection wait long enough to reach the cap.
+    let longest = Duration::from_secs(5);
+    // The counter keeps whole microseconds.
+    let lost = (waited * 3).min(longest) - rest;
+    assert!(lost < Duration::from_micros(4), "{waited:?} {rest:?}");
+    assert_eq!(store.mover_rest().unwrap(), Duration::ZERO, "owed once");
+
+    // However long the wait was, the mover goes on.
+    let split = store.split.as_ref().unwrap();
+    split.projection_waited(Duration::from_secs(3600));
+    assert_eq!(store.mover_rest().unwrap(), longest);
+    assert!(store.move_completed_sharing().unwrap().moved > 0);
 }
 
 /// Stops the mover at each of its steps, then does `after`.
@@ -902,6 +950,80 @@ fn every_step_of_retention_survives_a_crash_and_a_loss() {
             }
         }
     }
+}
+
+/// A file goes only after the archive that is open now took all of it. Nothing
+/// stored says what an archive holds: after a restart the same address can lead
+/// to another store. This also holds for what an earlier release recorded.
+#[test]
+fn a_newly_opened_archive_is_sent_the_whole_file() {
+    let n = 150;
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: n,
+        batch_units: 2,
+        retention: RetentionMode::Archive,
+        max_bytes: 0,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=n);
+    rig.drain();
+    let cursor = |rig: &Rig| {
+        let conn = rig.store().conn.lock().unwrap();
+        hot::control(&conn, "archived_seq").unwrap()
+    };
+    // Sends to `taken`, which fails after `calls` calls.
+    let send = |rig: &Rig, progress: &mut ArchiveProgress, calls: usize| {
+        let (mut taken, mut left) = (Vec::new(), calls);
+        let mut sink = |l: &[String]| {
+            left = left
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("down"))?;
+            taken.extend_from_slice(l);
+            Ok(())
+        };
+        let mut out = RetentionSummary::default();
+        let to = ArchiveTo {
+            sink: &mut sink,
+            progress,
+        };
+        let done = rig.store().enforce_retention_into(Some(to), &mut out);
+        assert_eq!(done.is_err(), out.segments == 0, "{done:?} {out:?}");
+        (taken.len() as u64, out.instances)
+    };
+    let mut a = ArchiveProgress::default();
+    let (first, gone) = send(&rig, &mut a, 1);
+    assert!(0 < first && first < n && gone == 0, "{first} {gone}");
+
+    // A rollback: the earlier release recorded what its archive took.
+    {
+        let conn = rig.store().conn.lock().unwrap();
+        hot::set(&conn, "archived_seq", 1_000).unwrap();
+    }
+    // Gone once this release opened the store, with or without an archive. So
+    // the next rollback, perhaps to another archive, sends the file from its
+    // beginning.
+    rig.open().unwrap();
+    assert_eq!(cursor(&rig), 0);
+    let mut b = ArchiveProgress::default();
+    assert_eq!(send(&rig, &mut b, 1), (first, 0));
+    // While it stays open it goes on where it was.
+    assert_eq!(send(&rig, &mut b, usize::MAX), (n - first, n));
+
+    // The file is gone, and so is what was known of it.
+    assert_eq!(send_nothing(&rig, &mut b), 0);
+}
+
+/// One pass with nothing left to send. How many files `progress` is about.
+fn send_nothing(rig: &Rig, progress: &mut ArchiveProgress) -> usize {
+    let to = ArchiveTo {
+        sink: &mut |_| unreachable!("nothing is left to send"),
+        progress,
+    };
+    let mut out = RetentionSummary::default();
+    rig.store()
+        .enforce_retention_into(Some(to), &mut out)
+        .unwrap();
+    progress.files()
 }
 
 #[test]
@@ -2955,12 +3077,58 @@ fn the_byte_budget_covers_the_hot_store_and_the_history() {
             mode: RetentionMode::Drop,
             max_bytes,
             max_instances: 0,
+            max_age_ms: 0,
         });
         store.enforce_retention(None).unwrap().segments
     };
     assert_eq!(limit(used), 0);
     // The history alone is far below this.
     assert_eq!(limit(used - 1), 1);
+}
+
+/// The log of a file goes when its last reader ends, also between two drops of
+/// one pass. The next file must not go for space that is free by then.
+#[test]
+fn a_log_that_goes_during_a_pass_does_not_cost_another_file() {
+    let mut rig = Rig::with(SplitConfig {
+        segment_instances: 2,
+        batch_units: 1,
+        ..SplitConfig::default()
+    });
+    run(&mut rig, 1..=5);
+    rig.drain();
+    let reader = rig.store().split_view(Scope::All).unwrap();
+    // Into the last file, which has a reader: its log stays.
+    run(&mut rig, 6..=6);
+    rig.drain();
+    let store = rig.store();
+    let split = store.split.as_ref().unwrap();
+    assert_eq!(rig.files("segment").len(), 3);
+    let log = split.store.segment_size(3).unwrap().log;
+    assert!(log > 0);
+    let first = split.store.segment_bytes(1).unwrap();
+    // Enough without the first file and that log, and not without the log.
+    let used = store.db_page_stats().1 + store.split_history_bytes();
+    store.set_split_limits(super::split::RetentionLimits {
+        mode: RetentionMode::Drop,
+        max_bytes: used - first - log / 2,
+        max_instances: 0,
+        max_age_ms: 0,
+    });
+    let mut reader = Some(reader);
+    rig.on_step(move |name| {
+        if name == "drop announced" {
+            drop(reader.take());
+        }
+    });
+    let gone = store.enforce_retention(None).unwrap();
+    rig.no_hook();
+    assert_eq!(split.store.segment_size(3).unwrap().log, 0);
+    assert_eq!(gone.segments, 1);
+    assert_eq!(
+        rig.places().keys().copied().collect::<Vec<_>>(),
+        [3, 4, 5, 6]
+    );
 }
 
 /// Partition 1 of a store from before the split that deleted `n` instances.
@@ -3068,6 +3236,7 @@ fn an_empty_file_left_by_a_crash_does_not_stop_retention() {
                 mode: RetentionMode::Drop,
                 max_bytes: 0,
                 max_instances: 0,
+                max_age_ms: 0,
             });
         }
         let done = rig.store().enforce_retention(None).unwrap();
@@ -3121,6 +3290,7 @@ fn a_move_and_the_removal_of_a_file_work_with_the_sync_of_production() {
             mode: RetentionMode::Off,
             max_bytes: 0,
             max_instances: 1,
+            max_age_ms: 0,
         });
         let done = rig.store().enforce_retention(None).unwrap();
         assert!(done.segments > 0);

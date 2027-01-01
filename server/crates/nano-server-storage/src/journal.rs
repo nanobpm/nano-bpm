@@ -93,6 +93,11 @@ pub const MAX_OUTSTANDING_PROJECTION_FENCES: usize = 1024;
 pub struct ExportBatch {
     pub events: Arc<Vec<Event>>,
     pub bytes: u32,
+    /// The size of the events' journal records BEFORE compression (#4974):
+    /// what projecting them costs, whereas `bytes` is what the queue is charged
+    /// and shrinks with `NANOBPMN_JOURNAL_COMPRESS`. `None` where the events
+    /// were not serialized for the journal, and on markers.
+    pub encoded_bytes: Option<u64>,
     /// A read-model **projection fence** (#2395): `Some` only on the empty
     /// marker batch [`Journal::projection_fence`] enqueues. The exporter signals
     /// it once every batch queued ahead of it on this partition's channel is
@@ -142,6 +147,7 @@ impl ExportBatch {
         Self {
             events,
             bytes,
+            encoded_bytes: None,
             fence: None,
             fence_permit: None,
             skipped_entries: false,
@@ -157,6 +163,7 @@ impl ExportBatch {
         Self {
             events: Arc::new(Vec::new()),
             bytes: 0,
+            encoded_bytes: None,
             fence: Some(fence),
             fence_permit: Some(permit),
             skipped_entries: false,
@@ -178,6 +185,7 @@ impl ExportBatch {
         Self {
             events: Arc::new(Vec::new()),
             bytes: 0,
+            encoded_bytes: None,
             fence: None,
             fence_permit: None,
             skipped_entries: skipped,
@@ -216,6 +224,8 @@ impl LocalExport {
 
 struct WriteRequest {
     bytes: Vec<u8>,
+    /// The size of `bytes` before compression ([`ExportBatch::encoded_bytes`]).
+    encoded_bytes: u64,
     events: usize,
     /// Global partition id that produced these events (0 on the single-partition
     /// path). Lets the shared multi-partition writer attribute each write to a
@@ -1321,6 +1331,7 @@ fn forward_shared_export(
     partition: u64,
     events_arc: Option<Arc<Vec<Event>>>,
     bytes: u32,
+    encoded_bytes: u64,
     position: Option<u64>,
 ) {
     let Some(events) = events_arc else { return };
@@ -1341,6 +1352,7 @@ fn forward_shared_export(
         // exporter subtracts the same amount once the batch is projected.
         queued.fetch_add(bytes as u64, Ordering::Relaxed);
         let mut batch = ExportBatch::events(events, bytes);
+        batch.encoded_bytes = Some(encoded_bytes);
         batch.position = position;
         let _ = tx.send(batch);
     } else {
@@ -1532,6 +1544,7 @@ fn writer_loop(
                     req.partition,
                     req.events_arc,
                     export_bytes,
+                    req.encoded_bytes,
                     position,
                 );
                 forward_shared_marker(&exporter, req.partition, req.marker);
@@ -1787,6 +1800,7 @@ fn writer_loop_async(
                     req.partition,
                     req.events_arc,
                     export_bytes,
+                    req.encoded_bytes,
                     position,
                 );
                 forward_shared_marker(&exporter, req.partition, req.marker);
@@ -5055,9 +5069,14 @@ impl Journal {
     /// it has none or the shared writer forwards for it (#3624: stamped with its
     /// end position on a single-partition segmented journal). Its bytes are 0:
     /// this path has no exporter-queue backpressure gauge.
-    fn local_export(&mut self, events: &Arc<Vec<Event>>) -> Option<LocalExport> {
+    fn local_export(
+        &mut self,
+        events: &Arc<Vec<Event>>,
+        encoded_bytes: Option<u64>,
+    ) -> Option<LocalExport> {
         let exporter = self.exporter.clone()?;
         let mut batch = ExportBatch::events(Arc::clone(events), 0);
+        batch.encoded_bytes = encoded_bytes;
         if let Some(position) = self.export_position.as_mut() {
             *position = position.saturating_add(events.len() as u64);
             batch.position = Some(*position);
@@ -5436,6 +5455,7 @@ impl Journal {
                     if writer
                         .send(WriterMsg::Write(WriteRequest {
                             bytes: Vec::new(),
+                            encoded_bytes: 0,
                             events: 0,
                             partition: self.partition_id,
                             events_arc: None,
@@ -5467,6 +5487,7 @@ impl Journal {
         let (ack, _ack_rx) = oneshot::channel();
         let request = WriteRequest {
             bytes: Vec::new(),
+            encoded_bytes: 0,
             events: 0,
             partition: self.partition_id,
             events_arc: None,
@@ -5539,6 +5560,7 @@ impl Journal {
         let (ack, rx) = oneshot::channel();
         match writer.send(WriterMsg::Write(WriteRequest {
             bytes: Vec::new(),
+            encoded_bytes: 0,
             events: 0,
             partition: self.partition_id,
             events_arc: None,
@@ -5631,6 +5653,7 @@ impl Journal {
                 None => Vec::new(),
             };
             let bytes = self.serialize_events(events, &refs);
+            let encoded_bytes = bytes.len() as u64;
             // On EVERY durable writer — the segmented log and the legacy
             // single-file journal alike (`NANOBPMN_JOURNAL_SEGMENTED=0`), whose
             // reader is frame-aware too — a multi-event batch is ONE atomic
@@ -5660,12 +5683,12 @@ impl Journal {
             } else {
                 bytes
             };
-            Some(bytes)
+            Some((bytes, encoded_bytes))
         } else {
             None
         };
 
-        let Some(bytes) = framed else {
+        let Some((bytes, encoded_bytes)) = framed else {
             // No writer: trivially durable only for a journal that never
             // persisted (in-memory); a durable journal whose writer is gone
             // must not report the write it never enqueued as durable (#1582),
@@ -5673,12 +5696,12 @@ impl Journal {
             if self.durable {
                 return Ok(Commit::failed());
             }
-            if let Some(export) = self.local_export(events) {
+            if let Some(export) = self.local_export(events, None) {
                 export.forward();
             }
             return Ok(Commit::ready());
         };
-        Ok(self.send_write(bytes, events))
+        Ok(self.send_write(bytes, encoded_bytes, events))
     }
 
     /// Serializes `events` to the journal's newline-terminated record format
@@ -5712,13 +5735,18 @@ impl Journal {
         bytes
     }
 
-    /// Hands already-serialized `bytes` (carrying `events`) to the writer and
-    /// returns their durability barrier.
-    fn send_write(&mut self, bytes: Vec<u8>, events: &Arc<Vec<Event>>) -> Commit {
+    /// Hands already-serialized `bytes` (carrying `events`, `encoded_bytes` long
+    /// before compression) to the writer and returns their durability barrier.
+    fn send_write(
+        &mut self,
+        bytes: Vec<u8>,
+        encoded_bytes: u64,
+        events: &Arc<Vec<Event>>,
+    ) -> Commit {
         // The writer forwards the events to the exporter once they are written
         // (#5039). Handing them over here would let the read model commit
         // events the journal does not hold yet, and may never hold.
-        let local_export = self.local_export(events).map(Box::new);
+        let local_export = self.local_export(events, Some(encoded_bytes)).map(Box::new);
         let Some(writer) = self.writer.as_ref() else {
             // As in `persist`: only an in-memory journal is trivially durable
             // with no writer; a durable journal whose writer is gone fails
@@ -5738,6 +5766,7 @@ impl Journal {
         let events_arc = self.shared_exporter.is_some().then(|| Arc::clone(events));
         match writer.send(WriterMsg::Write(WriteRequest {
             bytes,
+            encoded_bytes,
             events: events_count,
             partition: self.partition_id,
             events_arc,
@@ -6010,6 +6039,7 @@ impl Journal {
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
         self.raft_entry_at_ms = 0;
+        self.engine.begin_raft_entry();
         // Per entry, so neither a snapshot install (a new engine) nor an
         // exporter attached or detached later can leave the flag stale.
         self.engine.set_track_ended_vars(!self.has_exporter());
@@ -6087,7 +6117,7 @@ impl Journal {
             let records = self.serialize_events(&events, &refs);
             record_bytes = records.len();
             let frame = crate::seglog::frame_atomic(&records, events.len() as u64, compress)?;
-            self.send_write(frame, &events)
+            self.send_write(frame, record_bytes as u64, &events)
         } else {
             // In-memory journal: nothing to frame, but the exporter still sees
             // the entry exactly as `persist` would forward it.
@@ -6108,7 +6138,8 @@ impl Journal {
                 self.ended.forget(*instance_key);
             }
         }
-        self.engine.set_raft_applied(index, raft_state);
+        self.engine
+            .set_raft_applied(index, raft_state, self.raft_entry_at_ms);
         let ledger = self.projection_ledger_at(index);
         ledger.record(
             index,
@@ -6170,7 +6201,7 @@ impl Journal {
         {
             v.remove("digest");
             self.engine
-                .set_raft_applied(index, serde_json::Value::Object(v).to_string());
+                .set_raft_applied(index, serde_json::Value::Object(v).to_string(), 0);
         }
     }
 
@@ -6183,7 +6214,7 @@ impl Journal {
             d.chain.hash[0] ^= 0xff;
             if let Ok(dv) = serde_json::to_value(d) {
                 v["digest"] = dv;
-                self.engine.set_raft_applied(index, v.to_string());
+                self.engine.set_raft_applied(index, v.to_string(), 0);
             }
         }
     }
@@ -10459,6 +10490,7 @@ mod tests {
             0,
             Some(std::sync::Arc::clone(&events)),
             bytes,
+            43,
             None,
         );
 
@@ -10466,12 +10498,72 @@ mod tests {
             .try_recv()
             .expect("batch delivered through the recovered (poisoned) cell");
         assert_eq!(batch.bytes, bytes, "forwarded byte count");
+        assert_eq!(batch.encoded_bytes, Some(43), "forwarded uncompressed size");
         assert_eq!(batch.events.len(), events.len(), "forwarded events");
         assert_eq!(
             queued.load(Ordering::Relaxed),
             bytes as u64,
             "queued-byte gauge accounts the forwarded batch",
         );
+    }
+
+    /// #4974: the size of an export before compression reaches the exporter,
+    /// which limits its batches by it, from either writer and for a command as
+    /// for a Raft entry. The queue charge stays the size as written.
+    #[test]
+    fn an_export_carries_its_size_before_compression() {
+        for shared in [true, false] {
+            let dir = temp_dir_1556(&format!("export-size-{shared}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            let queued = Arc::new(AtomicU64::new(0));
+            {
+                let mut writer = None;
+                let mut journal = if shared {
+                    let (w, mut recovery) =
+                        SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+                    let (_, engine) = recovery.engines.pop().unwrap();
+                    let journal = Journal::from_engine_shared(0, engine, true, &w);
+                    writer = Some(w);
+                    journal
+                } else {
+                    Journal::open_segmented(&dir).unwrap().0
+                };
+                journal.set_exporter(tx, Arc::clone(&queued));
+                // Compress whatever `NANOBPMN_JOURNAL_COMPRESS` says: a frame
+                // describes itself, so the writer needs no such setting.
+                let mut seg = Arc::into_inner(SegShared::legacy(dir.join("unused"))).unwrap();
+                seg.compress = true;
+                journal.seg = Some(Arc::new(seg));
+
+                journal
+                    .apply_synced(Command::DeployProcess(demo()))
+                    .unwrap();
+                let create = || {
+                    let large = Value::Str("x".repeat(1024 * 1024));
+                    let variables = BTreeMap::from([("large".to_string(), large)]);
+                    Command::create_instance_with("demo", variables)
+                };
+                journal.apply_synced(create()).unwrap();
+                journal.begin_raft_entry();
+                let _ = journal.apply_command_at(create(), 1_000).unwrap();
+                let (_, commit) = journal.commit_raft_entry(1, "state".into()).unwrap();
+                commit.blocking_wait();
+                drop(journal);
+                drop(writer);
+            }
+            // The first export is the deployment.
+            let exports = rx.iter().filter(|b| !b.events.is_empty());
+            let large: Vec<_> = exports.skip(1).collect();
+            assert_eq!(large.len(), 2, "shared={shared}");
+            for batch in &large {
+                let encoded = batch.encoded_bytes.unwrap();
+                assert!(encoded > 1024 * 1024, "shared={shared}: {encoded}");
+                assert!(u64::from(batch.bytes) < encoded / 10, "{}", batch.bytes);
+                assert_eq!(batch.bytes > 0, shared, "only a shared writer charges");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1473 (review): `replace_engine` installs an engine rebuilt from durable

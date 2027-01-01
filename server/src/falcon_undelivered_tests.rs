@@ -5,6 +5,7 @@
 //! the job can only come back because it was given up, never by lease expiry.
 
 use nanobpmn_engine_core::{Command, Key, partition_of};
+use openraft::async_runtime::WatchReceiver as _;
 
 use super::*;
 use crate::{ActivationPolicy, Journal, TickPath, build_server_in_memory, cluster};
@@ -419,7 +420,7 @@ async fn assert_release_reaches_the_log_only_if_durable(
         })
         .await;
     let part = owner.raft.get(p).expect("the owner hosts the partition");
-    let last_log = || part.raft.metrics().borrow().last_log_index;
+    let last_log = || part.raft.metrics().borrow_watched().last_log_index;
     // Nothing else writes to this partition: the test drives every tick itself.
     let before = last_log();
     assert_eq!(
@@ -507,7 +508,7 @@ async fn a_release_waits_for_a_committed_activation_that_is_not_applied_yet() {
     // The first poll queues the release's comparison, ahead of the apply.
     let mut release = Box::pin(server.release_job_activation(key, activation, now + LOCK_MS));
     assert!(futures_util::poll!(release.as_mut()).is_pending());
-    let before = part.raft.metrics().borrow().last_log_index;
+    let before = part.raft.metrics().borrow_watched().last_log_index;
     let proposal = tokio::spawn({
         let part = part.clone();
         async move {
@@ -532,7 +533,7 @@ async fn a_release_waits_for_a_committed_activation_that_is_not_applied_yet() {
         }
     });
     let logged = std::time::Instant::now() + Duration::from_secs(10);
-    while part.raft.metrics().borrow().last_log_index == before {
+    while part.raft.metrics().borrow_watched().last_log_index == before {
         assert!(std::time::Instant::now() < logged, "the entry is logged");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -589,8 +590,14 @@ async fn a_release_compared_in_an_earlier_term_never_ends_a_later_activation() {
     }));
     park.reached.notified().await;
 
-    let compared_in = part.raft.metrics().borrow().current_term;
-    part.raft.trigger().elect().await.expect("a new election");
+    let compared_in = part.raft.metrics().borrow_watched().current_term;
+    part.raft.runtime_config().elect(false);
+    part.depose_for_test(9).await.expect("deposed");
+    part.raft
+        .trigger()
+        .elect(false)
+        .await
+        .expect("a new election");
     part.raft
         .wait(Some(Duration::from_secs(10)))
         .metrics(

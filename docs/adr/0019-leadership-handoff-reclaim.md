@@ -378,7 +378,7 @@ resurrects node18's old single-voter lineage: it (a) campaigns as sole voter and
 (b) cannot reconcile with the incumbent's newer lineage via AppendEntries when its
 log is purged below the leader's back-off probe (openraft raises a defensive
 `LogIndexNotFound` instead of falling back to InstallSnapshot). A correct Option 3
-therefore needs a vendored-openraft replication change (graceful purge-hole →
+therefore needs an openraft replication change (graceful purge-hole →
 snapshot fallback) plus a way to host the on-disk prefix as a non-voting receiver
 — PR #108-class work that must be soak-iterated, not landed under local-only
 gates.

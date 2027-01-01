@@ -24,13 +24,17 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{PageDirection, Predicate, QuerySpec, ROWID, Sort, compile};
+use super::compiler::{
+    PageDirection, Predicate, QuerySpec, ROWID, Sort, compile, is_presence_floor,
+    sought_behind_equality,
+};
 use super::field::{ColumnType, ExprSeed, FieldDecl, Op, ResourceDecl, Value};
 use super::negation::SPARSE_ROWS;
 use super::read::{
     ReadOptions, RowBudget, count_matching_capped_stats, count_matching_stats, exact_where,
     select_page,
 };
+use super::step_budget::{STEP_GRANULARITY, STEPS_PER_ROW};
 
 /// Rows every filter shape matches (the fixed matching set).
 pub const MATCHING: usize = 20;
@@ -60,6 +64,15 @@ pub enum CostShape {
         range: &'static str,
         op: Op,
     },
+    /// A `$eq` on `eq` plus the presence floor `floor op 0`, where an index
+    /// seeks the floor behind the `$eq` (#5229), default key order. Measured
+    /// over a group of rows that all have a value and grows, and over one
+    /// where only a fixed few have.
+    EqFloor {
+        eq: &'static str,
+        floor: &'static str,
+        op: Op,
+    },
     /// No filter, sorted by `field`.
     Sort {
         field: &'static str,
@@ -75,6 +88,7 @@ impl CostShape {
             Self::Filter { field, op } => format!("filter {field} {op:?}"),
             Self::Pair { a, b } => format!("filter {a} Eq + {b} Eq"),
             Self::EqRange { eq, range, op } => format!("filter {eq} Eq + {range} {op:?}"),
+            Self::EqFloor { eq, floor, op } => format!("filter {eq} Eq + {floor} {op:?} 0"),
             Self::Sort { field, descending } => {
                 format!("sort {field} {}", if *descending { "desc" } else { "asc" })
             }
@@ -148,6 +162,46 @@ pub fn eq_range_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
     out
 }
 
+/// Every `$eq` × presence floor combination of `resource` that an index seeks
+/// (#5229): the planner can then read the whole group and sort it.
+pub fn eq_floor_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
+    let mut out = Vec::new();
+    for shape in eq_range_shapes(resource) {
+        let CostShape::EqRange { eq, range, op } = shape else {
+            continue;
+        };
+        if has_dense_floor(resource, range, op) && !eq_floor_sides(resource, eq, range).is_empty() {
+            out.push(CostShape::EqFloor {
+                eq,
+                floor: range,
+                op,
+            });
+        }
+    }
+    out
+}
+
+/// The `(matching, other)` values of `eq` an [`CostShape::EqFloor`] is measured
+/// with: those whose group an index seeks `floor` in. A partial index serves
+/// only the values of its guard, so this asks for each orientation, not once per
+/// field. The one definition of which pairs and values the guards cover.
+fn eq_floor_sides(resource: &ResourceDecl, eq: &str, floor: &str) -> Vec<(Cell, Cell)> {
+    let (Some(e), Some(f)) = (resource.field(eq), resource.field(floor)) else {
+        return Vec::new();
+    };
+    let mut sides: Vec<(Cell, Cell)> = guard_sides(resource, eq)
+        .into_iter()
+        .map(|(m, x)| (Cell::Int(m), Cell::Int(x)))
+        .collect();
+    if sides.is_empty() {
+        sides.push((band(e.ty, false, 0), band(e.ty, true, 0)));
+    }
+    sides.retain(|(m, _)| {
+        sought_behind_equality(resource, &[Predicate::new(eq, Op::Eq, vec![m.value()])], f)
+    });
+    sides
+}
+
 /// The outcome of measuring one shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CostVerdict {
@@ -182,6 +236,15 @@ pub struct CostGap {
 /// Non-matching rows of the small fixture (the large one holds four times
 /// as many).
 pub const HISTORY: usize = 250;
+
+/// The fewest non-matching rows a shape that a sparse filter may drive is
+/// measured over. Its page first tries the ordinary plan for one granule of
+/// VM steps ([`trial_steps`](super::negation::trial_steps)), and only then
+/// pays for the driven read. A history that fits the trial would compare a
+/// read before that one step up with a read after it. A walk spends at least
+/// two steps a row, so this many rows never fit.
+const TRIAL_HISTORY: usize = STEP_GRANULARITY as usize / 2;
+const _: () = assert!((PAGE as u64 + 1) * STEPS_PER_ROW <= STEP_GRANULARITY);
 
 /// Why a shape could not be measured.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,8 +454,8 @@ pub(crate) fn guard_sides(resource: &ResourceDecl, field: &str) -> Vec<(i64, i64
 /// when `op` is the one it uses: `> 0` over an absent value stored as `0`,
 /// `>= 0` over a NULL the column reads as a negative sentinel
 /// (`IFNULL(.., -1)`, #4577). Returns the stored absent cell. The compiler
-/// plans bounds `<= 0` without the range hint (#3983), so this plan gets its
-/// own fixture: fixed present rows over growing absent history.
+/// plans bounds `<= 0` without the selective range hint (#3983), so this plan
+/// gets its own fixture: fixed present rows over growing absent history.
 fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> {
     if !zero_floor_field(resource, field) {
         return None;
@@ -409,10 +472,10 @@ fn presence_floor(resource: &ResourceDecl, field: &str, op: Op) -> Option<Cell> 
 
 /// How many fixture variants `shape` is measured over: one per orientation
 /// of a guarded `$eq` side ([`guard_sides`]; a pair crosses both sides'),
-/// plus a dense one for a negation ([`dense_negation`]),
-/// two for a presence floor ([`presence_floor`]), two for a sort (distinct
-/// values, then two growing tie groups), one otherwise. A shape is flat only
-/// when every variant is.
+/// plus a dense one for a negation ([`dense_negation`]), up to two more for a
+/// range that can be a presence floor (sparse, [`presence_floor`], and dense,
+/// [`dense_floor`]), two for a sort (distinct values, then two growing tie
+/// groups), one otherwise. A shape is flat only when every variant is.
 pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
     match *shape {
         // An expression field: each of `1` and `0` as the matching side.
@@ -428,8 +491,11 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
             field,
             op: Op::Neq | Op::NotIn,
         } => guard_sides(resource, field).len().max(1).saturating_add(1),
-        CostShape::Filter { field, op } if presence_floor(resource, field, op).is_some() => 2,
-        CostShape::Filter { .. } => 1,
+        CostShape::Filter { field, op } => {
+            let sparse = presence_floor(resource, field, op).is_some();
+            let dense = has_dense_floor(resource, field, op);
+            1 + usize::from(sparse) + usize::from(dense)
+        }
         // A seeded side is measured with each of `1` and `0` as its
         // matching value, crossed with every guard variant.
         CostShape::Pair { a, b } => {
@@ -441,6 +507,11 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
             let n = guard_sides(resource, eq).len().max(1);
             let sides = if resource.seed(eq).is_some() { 2 } else { 1 };
             n.saturating_mul(sides)
+        }
+        CostShape::EqFloor { eq, floor, op } => {
+            let n = eq_floor_sides(resource, eq, floor).len();
+            let sparse = presence_floor(resource, floor, op).is_some();
+            n.saturating_mul(1 + usize::from(sparse))
         }
     }
 }
@@ -458,6 +529,21 @@ fn zero_floor_field(resource: &ResourceDecl, field: &str) -> bool {
     resource
         .field(field)
         .is_some_and(|f| !matches!(f.ty, ColumnType::Text | ColumnType::Key))
+}
+
+/// Whether `field op 0` is planned as a presence floor, and so also measured
+/// over a growing matching set ([`dense_floor`]). `>= 0` is one on every
+/// integer field, not only where the gateway writes it for `$exists: true`.
+fn has_dense_floor(resource: &ResourceDecl, field: &str, op: Op) -> bool {
+    zero_floor_field(resource, field)
+        && resource
+            .field(field)
+            .is_some_and(|f| f.ops.contains(&op) && is_presence_floor(f, &floor(f.name, op)))
+}
+
+/// The predicate `field op 0`.
+fn floor(field: &str, op: Op) -> Predicate {
+    Predicate::new(field, op, vec![Value::Int(0)])
 }
 
 /// The fixture of a [`CostShape::Pair`].
@@ -633,6 +719,74 @@ fn eq_range_fixture(
     })
 }
 
+/// The fixture of a [`CostShape::EqFloor`]. Even variants are dense, odd ones
+/// sparse, for each of [`eq_floor_sides`]. Half of the history
+/// has lower keys than the matches and half has higher ones, so neither page
+/// direction starts at a match.
+#[allow(clippy::too_many_arguments, reason = "one fixture's inputs")]
+fn eq_floor_fixture(
+    resource: &ResourceDecl,
+    eq: &FieldDecl,
+    te: Column,
+    ff: &FieldDecl,
+    tf: Column,
+    op: Op,
+    n: usize,
+    variant: usize,
+) -> Result<Fixture, CostError> {
+    if te.name == tf.name || te.unique || tf.unique || te.seed.is_some() || tf.seed.is_some() {
+        return Err(CostError::Unseedable(
+            "the rows of a group cannot be written column by column".into(),
+        ));
+    }
+    let absent = presence_floor(resource, ff.name, op);
+    let (side, sparse) = match absent {
+        Some(_) => (variant / 2, variant % 2 == 1),
+        None => (variant, false),
+    };
+    let (group, other) = eq_floor_sides(resource, eq.name, ff.name)
+        .into_iter()
+        .nth(side)
+        .ok_or_else(|| failed("no index seeks this side of the floor"))?;
+    let matches = if sparse {
+        MATCHING
+    } else {
+        n.saturating_add(DENSE_BASE)
+    };
+    // Values fall as keys rise, as in [`dense_floor`].
+    let matching = (0..matches)
+        .rev()
+        .map(|i| vec![group.clone(), band(ff.ty, false, i)]);
+    // Rows of another group that have a value, so the floor on its own matches
+    // many, and in a sparse group its rows without one.
+    let history: Vec<Vec<Cell>> = (0..n)
+        .flat_map(|i| {
+            let outside = vec![other.clone(), band(ff.ty, false, i)];
+            let unset = absent
+                .clone()
+                .filter(|_| sparse)
+                .map(|a| vec![group.clone(), a]);
+            std::iter::once(outside).chain(unset)
+        })
+        .collect();
+    let (before, after) = history.split_at(history.len() / 2);
+    let rows = before
+        .iter()
+        .cloned()
+        .chain(matching)
+        .chain(after.iter().cloned())
+        .collect();
+    Ok(Fixture {
+        targets: vec![te, tf],
+        rows,
+        predicates: vec![
+            Predicate::new(eq.name, Op::Eq, vec![group.value()]),
+            floor(ff.name, op),
+        ],
+        dense: !sparse,
+    })
+}
+
 /// Value of the "low" (`lo = true`) or "high" band at position `i`. Integer
 /// bands are disjoint and ordered (low < high); text bands are `m…` (high)
 /// and `a…` (low), so `m*` matches only the high band.
@@ -683,6 +837,21 @@ fn dense_negation(resource: &ResourceDecl, f: &FieldDecl, op: Op, unique: bool, 
     }
 }
 
+/// The dense fixture of a presence floor (#5108): every row has a value and
+/// the set grows, as on a store whose rows nearly all carry the field. The
+/// page must stop at its `LIMIT` instead of sorting the matches, and the
+/// capped count at its cap. Values fall as keys rise, so reading the range in
+/// its own order never happens to give the page.
+fn dense_floor(f: &FieldDecl, op: Op, n: usize) -> Plan {
+    let n = n.saturating_add(DENSE_BASE);
+    Plan {
+        matching: (0..n).rev().map(|i| band(f.ty, false, i)).collect(),
+        non_matching: Vec::new(),
+        predicate: Some(floor(f.name, op)),
+        dense: true,
+    }
+}
+
 fn shape_plan(
     resource: &ResourceDecl,
     shape: &CostShape,
@@ -691,7 +860,7 @@ fn shape_plan(
     variant: usize,
 ) -> Result<Plan, CostError> {
     let (field, op) = match *shape {
-        CostShape::Pair { .. } | CostShape::EqRange { .. } => {
+        CostShape::Pair { .. } | CostShape::EqRange { .. } | CostShape::EqFloor { .. } => {
             return Err(failed("a pair has its own fixture"));
         }
         CostShape::Sort { .. } if target.seed.is_some() => {
@@ -757,6 +926,12 @@ fn shape_plan(
             dense: false,
         });
     }
+    // The last variant of a range that can be a floor: growing matches.
+    if has_dense_floor(resource, field, op)
+        && variant.saturating_add(1) == variant_count(resource, shape)
+    {
+        return Ok(dense_floor(f, op, n));
+    }
     // The presence-floor variant: fixed present matches over growing absent
     // history (`$exists: true`).
     if variant == 1
@@ -765,7 +940,7 @@ fn shape_plan(
         return Ok(Plan {
             matching: (0..MATCHING).map(|i| band(ty, false, i)).collect(),
             non_matching: (0..n).map(|_| absent.clone()).collect(),
-            predicate: Some(Predicate::new(field, op, vec![Value::Int(0)])),
+            predicate: Some(floor(field, op)),
             dense: false,
         });
     }
@@ -862,7 +1037,7 @@ fn sort_ty(resource: &ResourceDecl, shape: &CostShape) -> ColumnType {
     let name = match shape {
         CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => *field,
         CostShape::Pair { a, .. } => *a,
-        CostShape::EqRange { eq, .. } => *eq,
+        CostShape::EqRange { eq, .. } | CostShape::EqFloor { eq, .. } => *eq,
     };
     resource.field(name).map_or(ColumnType::Integer, |f| f.ty)
 }
@@ -1196,6 +1371,11 @@ pub fn shape_cost_window(
                 let (_, tr) = target_of(range)?;
                 eq_range_fixture(resource, fe, te, tr, range, *op, n, variant)?
             }
+            CostShape::EqFloor { eq, floor, op } => {
+                let (fe, te) = target_of(eq)?;
+                let (ff, tf) = target_of(floor)?;
+                eq_floor_fixture(resource, fe, te, ff, tf, *op, n, variant)?
+            }
             CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => {
                 let (_, target) = target_of(field)?;
                 let plan = shape_plan(resource, shape, &target, n, variant)?;
@@ -1222,7 +1402,10 @@ pub fn shape_cost_window(
                 field: (*field).into(),
                 descending: *descending,
             }),
-            CostShape::Filter { .. } | CostShape::Pair { .. } | CostShape::EqRange { .. } => None,
+            CostShape::Filter { .. }
+            | CostShape::Pair { .. }
+            | CostShape::EqRange { .. }
+            | CostShape::EqFloor { .. } => None,
         };
         let predicates = fixture.predicates;
         let mut total = 0u64;
@@ -1299,7 +1482,7 @@ pub fn measure(
 }
 
 /// Measures one fixture `variant` of `shape` at `n` and `4n` non-matching
-/// rows.
+/// rows, `n` raised to [`TRIAL_HISTORY`] for a negation or a floor.
 pub fn measure_variant(
     conn: &Connection,
     resource: &ResourceDecl,
@@ -1307,6 +1490,18 @@ pub fn measure_variant(
     n: usize,
     variant: usize,
 ) -> Result<CostVerdict, String> {
+    let n = match *shape {
+        CostShape::Filter {
+            op: Op::Neq | Op::NotIn | Op::Gt,
+            ..
+        } => n.max(TRIAL_HISTORY),
+        // Every variant of a floor (`> 0` or `>= 0`).
+        CostShape::Filter { field, op } if has_dense_floor(resource, field, op) => {
+            n.max(TRIAL_HISTORY)
+        }
+        CostShape::EqFloor { .. } => n.max(TRIAL_HISTORY),
+        _ => n,
+    };
     let small = match shape_cost(conn, resource, shape, n, variant) {
         Ok(s) => s,
         Err(CostError::Unseedable(why)) => return Ok(CostVerdict::Unseedable(why)),
@@ -1422,8 +1617,8 @@ mod tests {
         assert_ne!(picks[0], picks[1], "both sides matched: {picks:?}");
     }
 
-    /// #4202 review: `> 0` (a presence floor) is planned without the range
-    /// hint, so it is measured against growing zero-valued history too.
+    /// #4202 review: `> 0` (a presence floor) is planned without the selective
+    /// range hint, so it is measured against growing zero-valued history too.
     #[test]
     fn lower_bound_is_measured_as_a_zero_floor() {
         use crate::query::resources::jobs::JOBS;
@@ -1431,7 +1626,7 @@ mod tests {
             field: "creationTime",
             op: Op::Gt,
         };
-        assert_eq!(variant_count(&JOBS, &shape), 2);
+        assert_eq!(variant_count(&JOBS, &shape), 3);
         let target = Column {
             name: "x".into(),
             integer: true,
@@ -1523,6 +1718,166 @@ mod tests {
         assert_eq!(crossed, want);
     }
 
+    /// #5108: every range that can be a presence floor is also measured over
+    /// a growing matching set, `>= 0` on a field without a sentinel included.
+    #[test]
+    fn a_floor_is_measured_over_growing_matches() {
+        use crate::query::resources::decisions::DECISION_DEFINITIONS;
+        use crate::query::resources::jobs::JOBS;
+        for (r, field, op, variants) in [
+            (&JOBS, "creationTime", Op::Gt, 3),
+            (&JOBS, "creationTime", Op::Gte, 2),
+            (&JOBS, "endTime", Op::Gte, 3),
+            (&DECISION_DEFINITIONS, "version", Op::Gt, 3),
+        ] {
+            let shape = CostShape::Filter { field, op };
+            assert_eq!(variant_count(r, &shape), variants, "{field} {op:?}");
+            let target = Column {
+                name: "x".into(),
+                integer: true,
+                not_null: true,
+                has_default: false,
+                unique: false,
+                seed: None,
+            };
+            let rows = |n| {
+                let p = shape_plan(r, &shape, &target, n, variants - 1).unwrap();
+                assert!(p.dense && p.non_matching.is_empty());
+                assert_eq!(p.predicate, Some(floor(field, op)));
+                p.matching.len()
+            };
+            assert_eq!(rows(400) - rows(100), 300);
+            assert!(rows(0) as u64 >= SPARSE_ROWS);
+        }
+        for (field, op) in [("creationTime", Op::Lt), ("jobKey", Op::Gt)] {
+            let shape = CostShape::Filter { field, op };
+            assert_eq!(variant_count(&JOBS, &shape), 1, "{field} {op:?}");
+        }
+    }
+
+    /// #5108: no page size makes SQLite sort the matches of a presence floor.
+    /// Its choice depends on the bound `LIMIT`, and the guard reads one page
+    /// size only, so the plans of the others are checked here.
+    #[test]
+    fn no_page_size_sorts_the_matches_of_a_floor() {
+        use crate::query::read::explain;
+        use crate::query::resources::FAMILIES;
+        let store = crate::ReadStore::open(None).unwrap();
+        let mut floors = 0;
+        let mut sorted = Vec::new();
+        let resources = FAMILIES
+            .iter()
+            .flat_map(|f| f.resources.iter().chain(f.cost_twins.iter().map(|t| &t.1)));
+        for r in resources {
+            for shape in cost_shapes(r) {
+                let CostShape::Filter { field, op } = shape else {
+                    continue;
+                };
+                if !has_dense_floor(r, field, op) {
+                    continue;
+                }
+                floors += 1;
+                for direction in [PageDirection::After, PageDirection::Before] {
+                    for rows in (1..=51).chain([101, 1_001]) {
+                        let spec = QuerySpec {
+                            predicates: vec![floor(field, op)],
+                            direction,
+                            ..QuerySpec::default()
+                        };
+                        let q = compile(r, &spec, None, rows).unwrap();
+                        let plan = store
+                            .with_read_conn(|c| explain(c, &q.sql, &q.params))
+                            .unwrap();
+                        if plan.iter().any(|l| l.contains("TEMP B-TREE")) {
+                            sorted.push(format!("{} {} {direction:?} {rows}", r.name, shape.id()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(floors > 0);
+        assert!(sorted.is_empty(), "{}", sorted.join("\n"));
+    }
+
+    /// #5229 review: a pair that only a partial index serves is found, with
+    /// exactly the values of its guard.
+    #[test]
+    fn eq_floor_shapes_include_partial_indexes() {
+        use crate::query::resources::jobs::{CLOSED_STATES, JOBS};
+        let shapes: Vec<String> = eq_floor_shapes(&JOBS).iter().map(CostShape::id).collect();
+        for (eq, values) in [
+            ("state", CLOSED_STATES),
+            ("hasFailedWithRetriesLeft", &[1][..]),
+        ] {
+            let id = format!("filter {eq} Eq + creationTime Gt 0");
+            assert!(shapes.contains(&id), "{id} in {shapes:?}");
+            let sides = eq_floor_sides(&JOBS, eq, "creationTime");
+            assert!(!sides.is_empty());
+            for (m, _) in sides {
+                assert!(
+                    matches!(m.value(), Value::Int(v) if values.contains(&v)),
+                    "{eq} {m:?}"
+                );
+            }
+        }
+    }
+
+    /// #5229: on trial, no page size makes SQLite sort the group of an equality
+    /// beside a floor, in either direction.
+    #[test]
+    fn no_page_size_sorts_a_group_on_trial() {
+        use crate::query::compiler::{FloorPlan, compile_driven};
+        use crate::query::read::explain;
+        use crate::query::resources::FAMILIES;
+        let store = crate::ReadStore::open(None).unwrap();
+        let mut sorted = Vec::new();
+        let mut checked = 0;
+        for r in FAMILIES
+            .iter()
+            .flat_map(|f| f.resources.iter().chain(f.cost_twins.iter().map(|t| &t.1)))
+        {
+            for shape in eq_floor_shapes(r) {
+                let CostShape::EqFloor { eq, floor: f, op } = shape else {
+                    continue;
+                };
+                let mut values: Vec<Value> = eq_floor_sides(r, eq, f)
+                    .iter()
+                    .map(|(m, _)| m.value())
+                    .collect();
+                values.dedup();
+                for value in values {
+                    checked += 1;
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        for rows in (1..=51).chain([101, 1_001]) {
+                            let spec = QuerySpec {
+                                predicates: vec![
+                                    Predicate::new(eq, Op::Eq, vec![value.clone()]),
+                                    floor(f, op),
+                                ],
+                                direction,
+                                ..QuerySpec::default()
+                            };
+                            let q = compile_driven(r, &spec, None, rows, None, FloorPlan::Walk)
+                                .unwrap();
+                            let plan = store
+                                .with_read_conn(|c| explain(c, &q.sql, &q.params))
+                                .unwrap();
+                            if plan.iter().any(|l| l.contains("TEMP B-TREE")) {
+                                sorted.push(format!(
+                                    "{} {} {value:?} {direction:?} {rows}",
+                                    r.name,
+                                    shape.id()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+        assert!(sorted.is_empty(), "{}", sorted.join("\n"));
+    }
+
     /// #4664 review: `endTime >= 0` (its `$exists: true`) is measured over
     /// growing NULL-end history with a fixed set of present ends.
     #[test]
@@ -1532,7 +1887,7 @@ mod tests {
             field: "endTime",
             op: Op::Gte,
         };
-        assert_eq!(variant_count(&JOBS, &shape), 2);
+        assert_eq!(variant_count(&JOBS, &shape), 3);
         let target = Column {
             name: "end_ms".into(),
             integer: true,

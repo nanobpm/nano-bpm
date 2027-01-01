@@ -136,6 +136,11 @@ pub struct ReplicatedBatch {
     /// bytes are unchanged.
     #[serde(skip)]
     _live: BatchLiveGuard,
+    /// The log id this node's leader gave the batch, shared with its clones, so
+    /// the proposer can tell what became of an entry openraft discarded. Never
+    /// on the wire: only the proposing node needs it.
+    #[serde(skip)]
+    log_id: Arc<OnceLock<LogId>>,
 }
 
 // Manual `Deserialize` (rather than derive + `#[serde(skip)]`/`default`) so the
@@ -175,6 +180,20 @@ impl ReplicatedBatch {
             digest: None,
             digest_cutover: false,
             _live: BatchLiveGuard::with_bytes(bytes),
+            log_id: Arc::default(),
+        }
+    }
+
+    /// Where the batch entered this node's log, if it did.
+    pub(super) fn log_id(&self) -> Option<LogId> {
+        self.log_id.get().copied()
+    }
+
+    /// Called by the log stores for every entry they are about to append.
+    pub(crate) fn note_log_id(entry: &Entry) {
+        if let EntryPayload::Normal(batch) = &entry.payload {
+            // Set once: a batch is proposed again only if it was never appended.
+            let _ = batch.log_id.set(entry.log_id);
         }
     }
 
@@ -272,6 +291,87 @@ impl std::fmt::Display for ProposeError {
 
 impl std::error::Error for ProposeError {}
 
+/// Upper bound on same-node retries of a `client_write` rejected with
+/// [`openraft::errors::ForwardReason::LeaseExpired`] (`LEASE_RETRY_STEP_MS`
+/// apart, so ~2 s in total).
+pub(super) const LEASE_RETRY_LIMIT: u32 = 200;
+pub(super) const LEASE_RETRY_STEP_MS: u64 = 10;
+
+/// openraft 0.10 rejects a write on a node that IS the leader but whose lease
+/// no quorum has acknowledged recently (every freshly elected leader, until
+/// its first heartbeat round lands) with `ForwardToLeader { reason:
+/// LeaseExpired }`. That is not a redirect: openraft's contract is to retry
+/// on the same node after a short delay. 0.9 admitted these writes, so the
+/// batcher retries them (bounded) instead of surfacing a spurious
+/// "leader unavailable" to the client (#3399).
+/// How long a membership change waits for a fresh leader to commit its own
+/// blank log before giving up (see [`retry_while_leader_log_uncommitted`]).
+pub(super) const LEADER_LOG_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `true` when `e` is openraft 0.10's `UncommittedLeaderLog`: the leader has
+/// not yet committed the blank log of its own term, so it refuses any
+/// membership change. This is transient right after an election, not a fault.
+pub(super) fn is_uncommitted_leader_log(
+    e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
+) -> bool {
+    matches!(
+        e,
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(
+            openraft::error::ChangeMembershipError::UncommittedLeaderLog(_)
+        ))
+    )
+}
+
+/// Runs a membership change, retrying while the leader has not yet committed
+/// its own blank log (openraft 0.10 rejects membership changes until then;
+/// 0.9 queued them). Every membership change in this crate goes through here,
+/// so callers that change membership right after an election do not each have
+/// to know about the window. Bounded by [`LEADER_LOG_COMMIT_WAIT`]; after that
+/// the last error is returned.
+pub(super) async fn retry_while_leader_log_uncommitted<T, F, Fut>(
+    mut op: F,
+) -> Result<T, RaftError<RaftConfig, ClientWriteError<RaftConfig>>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, RaftError<RaftConfig, ClientWriteError<RaftConfig>>>>,
+{
+    let deadline = tokio::time::Instant::now() + LEADER_LOG_COMMIT_WAIT;
+    loop {
+        match op().await {
+            Err(e) if is_uncommitted_leader_log(&e) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+pub(super) fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+    rejected_before_append(e)
+        .is_some_and(|f| f.reason == openraft::errors::ForwardReason::LeaseExpired)
+}
+
+/// The leader hint of a write that was refused before its entry was appended,
+/// so that sending it again is safe. openraft's own `forward_to_leader()` also
+/// returns the hint of a `LogEntryDiscarded` write, which another leader may
+/// still commit: sending that one again could apply it twice (#4797).
+fn rejected_before_append(
+    e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
+) -> Option<&openraft::errors::ForwardToLeader<RaftConfig>> {
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => Some(forward),
+        _ => None,
+    }
+}
+
+/// Whether the entry of a write left this node's log before it was applied here.
+pub(super) fn is_discarded(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+    matches!(
+        e,
+        RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))
+    )
+}
+
 impl ProposeError {
     /// The HTTP status a failed proposal answers with: `503` for the
     /// retryable leadership race and admission overload (#4020), `500` for
@@ -286,13 +386,25 @@ impl ProposeError {
     /// Classifies an openraft `client_write` error, preserving the leadership
     /// distinction the batcher would otherwise stringify away.
     pub(super) fn from_client_write(
-        e: RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>,
+        e: RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
     ) -> Self {
-        if e.forward_to_leader().is_some() {
-            ProposeError::Leader
-        } else {
-            ProposeError::Other(e.to_string())
+        if rejected_before_append(&e).is_some() {
+            return ProposeError::Leader;
         }
+        match e {
+            RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)) => {
+                ProposeError::Other(format!("the write's outcome is unknown: {e}"))
+            }
+            e => ProposeError::Other(e.to_string()),
+        }
+    }
+}
+
+/// openraft 0.10 requires `AppData: Display` (it logs entries by `Display`):
+/// a compact summary, never the command bodies.
+impl std::fmt::Display for ReplicatedBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReplicatedBatch({} commands)", self.items.len())
     }
 }
 
