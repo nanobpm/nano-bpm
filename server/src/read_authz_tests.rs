@@ -13,6 +13,7 @@ use nanobpmn_engine_core::identity::{
 };
 
 use super::*;
+use crate::rest::MigrateInstanceOutcome;
 
 fn alice() -> Option<CallerClaims> {
     Some(CallerClaims::user("alice"))
