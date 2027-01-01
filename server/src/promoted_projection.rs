@@ -977,9 +977,20 @@ mod tests {
         })
     }
 
+    /// Counts one Active row of the static partition 0, in a shard no exporter
+    /// feeds. The exporter thread the server started publishes its gate's held
+    /// signal whenever it first runs, so on a loaded host it could clear the one
+    /// a test has just set.
     fn counted_static_row(server: &crate::ServerImpl) -> u64 {
         let key = nanobpmn_engine_core::compose_key(0, 1);
-        let shard = server.store.shard_for_partition(0).unwrap();
+        let shard = Arc::new(ReadStore::open(None).unwrap());
+        assert!(server.store.replace_shard(0, Arc::clone(&shard)).is_some());
+        let signals = server.store.export_signals(0).unwrap();
+        assert_eq!(
+            Arc::strong_count(&signals),
+            2,
+            "only the model and this test hold the signals, no exporter"
+        );
         shard.export(&[&created(key)]).unwrap();
         server.inflight.fetch_add(1, Ordering::AcqRel);
         key

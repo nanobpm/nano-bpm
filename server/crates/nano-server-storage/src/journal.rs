@@ -3629,6 +3629,11 @@ impl Journal {
         self.cold.as_ref().map(|c| c.index.len()).unwrap_or(0)
     }
 
+    /// Whether instance `key` is currently cold (off-heap).
+    pub fn is_cold(&self, key: Key) -> bool {
+        self.cold.as_ref().is_some_and(|c| c.index.contains(key))
+    }
+
     /// The state of every instance this journal holds, resident or cold
     /// (#4560). Which instances are cold depends on this process's own memory
     /// pressure, so only the union is comparable between replicas.

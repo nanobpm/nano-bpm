@@ -47,6 +47,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod instances_debug;
 mod journal_compaction;
 mod json_size;
 mod keep_alive;
@@ -90,7 +91,7 @@ mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod granted_job;
-use granted_job::GrantedJob;
+use granted_job::{GrantedJob, HeldJobs};
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -141,6 +142,7 @@ mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
 mod serving_lock_dirs;
+mod shutdown;
 mod split_history_tasks;
 mod stub_impls;
 
@@ -2502,6 +2504,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#5179): when set, the next orphan sweep takes this future and
+    /// runs it to its end right after it scanned the read model for suspects,
+    /// so a test can change the engine between the live set and the verdict.
+    #[cfg(test)]
+    after_orphan_scan_for_test: AfterOrphanScan,
     /// Test-only (#4988): when set, the orphan sweep reports each time it is
     /// about to use the read model, first to read its suspects and then to
     /// retire the orphans.
@@ -3381,6 +3388,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            after_orphan_scan_for_test: AfterOrphanScan::default(),
             #[cfg(test)]
             sweep_uses_read_model_for_test: orphan_sweep::SweepProbe::default(),
             #[cfg(test)]
@@ -4320,28 +4329,19 @@ impl ServerImpl {
         self.raft_transport()
     }
 
-    /// Applies [`RebuildDepthProbe::cut_first_copy`]; `true`: entries are gone.
-    #[cfg(test)]
-    fn cut_first_copy_for_test(
-        &self,
-        partition: u64,
-        mut req: crate::raft_net::RaftRpcRequest,
-    ) -> (crate::raft_net::RaftRpcRequest, bool) {
-        let limit = *self
+    /// How many log entries of `partition` a debug hook lets this node receive.
+    fn copy_limit(&self, partition: u64) -> Option<u64> {
+        #[cfg(test)]
+        if let Some((p, entries)) = *self
             .rebuild_depth_probe
             .cut_first_copy
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut cut = false;
-        if let (Some((p, entries)), crate::raft_net::RaftRpcRequest::AppendEntries(r)) =
-            (limit, &mut req)
+            .unwrap_or_else(|e| e.into_inner())
             && p == partition
         {
-            let sent = r.entries.len();
-            r.entries.retain(|e| e.log_id.index < entries);
-            cut = r.entries.len() < sent;
+            return Some(entries);
         }
-        (req, cut)
+        crate::raft::debug_copy_limit(partition, None)
     }
 
     /// Peer-side of the Raft network: decode an inbound RPC, feed it to the local
@@ -4368,7 +4368,7 @@ impl ServerImpl {
             )
         })?;
         let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let (req, _large_slot) =
+        let (mut req, _large_slot) =
             decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
                 crate::raft_net::DecodeError::Refused => (
                     503u16,
@@ -4397,8 +4397,11 @@ impl ServerImpl {
         self.refuse_unadopted_raft_sender(partition, &part, &req)
             .await
             .map_err(|e| (500u16, e))?;
-        #[cfg(test)]
-        let (req, cut) = self.cut_first_copy_for_test(partition, req);
+        // Debug hook (#4995): never limited in production.
+        let cut = match self.copy_limit(partition) {
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
+        };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -4423,17 +4426,7 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        #[cfg(test)]
-        if cut
-            && !matches!(
-                resp,
-                crate::raft_net::RaftRpcResponse::AppendEntries(
-                    openraft::raft::AppendEntriesResponse::Conflict(_)
-                )
-            )
-        {
-            return Err((500u16, "the first copy is cut off".to_string()));
-        }
+        let resp = cut.answer(resp).map_err(|e| (500u16, e.to_string()))?;
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -4895,6 +4888,12 @@ impl ReadExporterCfg {
 /// traffic in it (see `Journal::exporter_queue_accounted`): its queue can then
 /// never be proven drained, so retired keys are kept.
 type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
+
+/// What a test runs inside an orphan sweep, see
+/// [`ServerImpl::after_orphan_scan_for_test`].
+#[cfg(test)]
+type AfterOrphanScan =
+    Arc<std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
 
 /// The gauge a remote reconcile may read as a drain fence (#2634): only one
 /// the journal actually accounts exporter traffic in.
@@ -5375,17 +5374,6 @@ fn is_orphan_suspect(
 /// and with its deferred `restore_live_completed` repair already run.
 fn partition_reconcile_ready(recovering: bool, repair_pending: bool) -> bool {
     !recovering && !repair_pending
-}
-
-/// `candidates` scoped to the partitions the sweep collected (#3723).
-fn scope_orphan_candidates(
-    candidates: Vec<Key>,
-    collected: &std::collections::BTreeSet<u64>,
-) -> Vec<Key> {
-    candidates
-        .into_iter()
-        .filter(|k| orphan_candidate_in_collected(*k, collected))
-        .collect()
 }
 
 /// How long a pause request waits for the exporter's acknowledgement (#3448).
@@ -14491,172 +14479,6 @@ impl ServerImpl {
         }
     }
 
-    /// Peer-side of user-task forwarding: re-applies the original REST mutation
-    /// locally (the forward targets the partition's current leader, so the
-    /// per-handler `route_by_leader` check resolves Local — no forwarding loop
-    /// in the stable post-election state) and reports the REST status plus an
-    /// optional problem detail. The gateway maps the status back to its typed
-    /// response.
-    pub(crate) async fn apply_user_task_forwarded(
-        &self,
-        op: crate::falcon::UserTaskOp,
-        user_task_key: &str,
-        payload: Option<serde_json::Value>,
-    ) -> (u16, Option<String>) {
-        use crate::falcon::UserTaskOp;
-        let key = user_task_key.to_string();
-        match op {
-            UserTaskOp::Assign => {
-                use apis::user_task::AssignUserTaskResponse as R;
-                let body: models::UserTaskAssignmentRequest = match payload {
-                    Some(v) => match serde_json::from_value(v) {
-                        Ok(b) => b,
-                        Err(e) => return (400, Some(e.to_string())),
-                    },
-                    None => return (400, Some("missing assignment payload".to_string())),
-                };
-                let path = models::AssignUserTaskPathParams { user_task_key: key };
-                match self.assign_user_task_impl(&path, &body).await {
-                    Ok(R::Status204_TheUserTask) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-            UserTaskOp::Complete => {
-                use apis::user_task::CompleteUserTaskResponse as R;
-                let body: Option<models::UserTaskCompletionRequest> = match payload {
-                    Some(v) => match serde_json::from_value(v) {
-                        Ok(b) => Some(b),
-                        Err(e) => return (400, Some(e.to_string())),
-                    },
-                    None => None,
-                };
-                let path = models::CompleteUserTaskPathParams { user_task_key: key };
-                match self.complete_user_task_impl(&path, &body).await {
-                    Ok(R::Status204_TheUserTaskWasCompletedSuccessfully) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-            UserTaskOp::Unassign => {
-                use apis::user_task::UnassignUserTaskResponse as R;
-                let path = models::UnassignUserTaskPathParams { user_task_key: key };
-                match self.unassign_user_task_impl(&path).await {
-                    Ok(R::Status204_TheUserTaskWasUnassignedSuccessfully) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-            UserTaskOp::Update => {
-                use apis::user_task::UpdateUserTaskResponse as R;
-                let body: Option<models::UserTaskUpdateRequest> = match payload {
-                    Some(v) => match serde_json::from_value(v) {
-                        Ok(b) => Some(b),
-                        Err(e) => return (400, Some(e.to_string())),
-                    },
-                    None => None,
-                };
-                let path = models::UpdateUserTaskPathParams { user_task_key: key };
-                match self.update_user_task_impl(&path, &body).await {
-                    Ok(R::Status204_TheUserTaskWasUpdatedSuccessfully) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-        }
-    }
-
-    /// Forwards a user-task by-key mutation to the peer owning the task's
-    /// partition. `payload` is the original REST request body JSON. Returns the
-    /// peer's `(status, detail)`; the gateway handler maps it to its typed
-    /// response.
-    async fn forward_user_task(
-        &self,
-        node: u32,
-        op: crate::falcon::UserTaskOp,
-        user_task_key: u64,
-        payload: Option<serde_json::Value>,
-    ) -> (u16, String) {
-        match self.peer_link(node).await {
-            Ok(link) => match link
-                .forward_user_task(op, user_task_key.to_string(), payload)
-                .await
-            {
-                Ok(r) => (
-                    r.status,
-                    r.body
-                        .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        .unwrap_or_default(),
-                ),
-                // A post-send failure has an unknown outcome (the owner may
-                // have applied the mutation): 504, not the auto-retried 503
-                // (#2093). Pre-send failures stay the retryable 503.
-                Err(e) => (e.command_http_status(), e.to_string()),
-            },
-            Err((s, m)) => (s, m),
-        }
-    }
-
     /// Peer-side of ad-hoc activate-activities forwarding (#614 gap 3): re-apply
     /// the original REST body locally (this node owns the container's partition)
     /// and mirror the REST status.
@@ -15368,9 +15190,20 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         protocol: &'static str,
     ) -> ForwardCreateOutcome {
-        let res = match self.peer_link(node).await {
+        // Nothing is sent before the link is up, so a create that still waits for
+        // it at a shutdown (#5138) is answered as retryable. Not `Unreachable`:
+        // that would reroute it.
+        let link = tokio::select! {
+            biased;
+            () = crate::shutdown::current().answer_due() => {
+                let detail = "this node is shutting down; the create was not sent";
+                return ForwardCreateOutcome::Error(503, detail.into());
+            }
+            link = self.peer_link(node) => link,
+        };
+        let res = match link {
             Ok(link) => {
-                link.forward_create(
+                let create = link.forward_create(
                     by_id,
                     by_key,
                     variables,
@@ -15381,8 +15214,12 @@ impl ServerImpl {
                     request_timeout,
                     protocol,
                     operation_reference,
-                )
-                .await
+                );
+                if await_completion {
+                    await_completion::forwarded_awaited_create(&link, create).await
+                } else {
+                    create.await
+                }
             }
             Err((_, m)) => return ForwardCreateOutcome::Unreachable(m),
         };
@@ -16474,417 +16311,6 @@ impl ServerImpl {
         result.map_err(|error| (500, error.to_string()))
     }
 
-    pub(crate) async fn assign_user_task_impl(
-        &self,
-        path_params: &models::AssignUserTaskPathParams,
-        body: &models::UserTaskAssignmentRequest,
-    ) -> Result<apis::user_task::AssignUserTaskResponse, ()> {
-        use apis::user_task::AssignUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        let assignee = body.assignee.clone();
-        // Per the v2 contract, assignment overrides an existing assignee unless
-        // the caller explicitly opts out with allowOverride = false.
-        let allow_override = match &body.allow_override {
-            Some(types::Nullable::Present(v)) => *v,
-            _ => true,
-        };
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let payload = serde_json::to_value(body).ok();
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Assign,
-                    user_task_key,
-                    payload,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTask,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-        let command = Command::AssignUserTask {
-            user_task_key,
-            assignee,
-            allow_override,
-        };
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => Ok(Resp::Status204_TheUserTask),
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    pub(crate) async fn complete_user_task_impl(
-        &self,
-        path_params: &models::CompleteUserTaskPathParams,
-        body: &Option<models::UserTaskCompletionRequest>,
-    ) -> Result<apis::user_task::CompleteUserTaskResponse, ()> {
-        use apis::user_task::CompleteUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // Variables the human submits are merged into the instance so they can
-        // drive downstream gateway routing.
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let payload = serde_json::to_value(body).ok();
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Complete,
-                    user_task_key,
-                    payload,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTaskWasCompletedSuccessfully,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-        let variables = body
-            .as_ref()
-            .and_then(|b| b.variables.as_ref())
-            .and_then(|v| match v {
-                types::Nullable::Present(map) => Some(from_object_map(map)),
-                types::Nullable::Null => None,
-            })
-            .unwrap_or_default();
-
-        let command = Command::complete_user_task_with(user_task_key, variables);
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => {
-                // Completing a user task advances the token, which may create a
-                // following job: wake any long-pollers.
-                self.signal_jobs_available();
-                Ok(Resp::Status204_TheUserTaskWasCompletedSuccessfully)
-            }
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    /// Returns a single user task from the read model by key.
-    pub(crate) async fn get_user_task_impl(
-        &self,
-        path_params: &models::GetUserTaskPathParams,
-    ) -> Result<apis::user_task::GetUserTaskResponse, ()> {
-        use apis::user_task::GetUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // #2704: a get of a user task the caller cannot read is `403`.
-        let visible = self.user_task_read_scope().await;
-        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
-        match self.store.user_task(user_task_key) {
-            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
-                Ok(forbidden())
-            }
-            Some(task) => Ok(Resp::Status200_TheUserTaskIsSuccessfullyReturned(
-                user_task_result(
-                    &task,
-                    &readstore::RootResolver::new(|k| self.store.process_instance(k)),
-                ),
-            )),
-            None => {
-                if let Some(node) = self.read_route(user_task_key) {
-                    let (status, body) = self
-                        .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
-                        .await;
-                    return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
-                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
-                                forbidden()
-                            }
-                            Ok(r) => Resp::Status200_TheUserTaskIsSuccessfullyReturned(r),
-                            Err(e) => {
-                                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                    problem("Peer error", 500, e.to_string()),
-                                )
-                            }
-                        },
-                        (404, _) => {
-                            Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                                ProblemKind::NotFound,
-                                format!("No user task with key {user_task_key}."),
-                            ))
-                        }
-                        (s, _) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                            problem(
-                                "Peer error",
-                                500,
-                                format!("peer node {node} returned status {s}"),
-                            ),
-                        ),
-                    });
-                }
-                Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!("No user task with key {user_task_key}."),
-                    ),
-                ))
-            }
-        }
-    }
-
-    /// The form linked to a user task (Camunda `GetUserTaskForm`). Resolves the
-    /// task's `form_key` (set at creation from its `zeebe:formDefinition formId`)
-    /// to the deployed form. Returns 204 when the task exists but declares no
-    /// form, and 404 when no such task exists.
-    async fn get_user_task_form_impl(
-        &self,
-        path_params: &models::GetUserTaskFormPathParams,
-    ) -> Result<apis::user_task::GetUserTaskFormResponse, ()> {
-        use apis::user_task::GetUserTaskFormResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_NotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!(
-                        "User task key '{}' is not a valid key.",
-                        path_params.user_task_key
-                    ),
-                )));
-            }
-        };
-
-        // Resolve the task's form key: locally first, then from the owning node
-        // for a task on a remote partition (forms are replicated to every node,
-        // so the form itself is always resolvable locally once we know its key).
-        // #2704: the form of a user task the caller cannot read is `403`,
-        // as the task get is.
-        let visible = self.user_task_read_scope().await;
-        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
-        let form_key: Option<u64> = match self.store.user_task(user_task_key) {
-            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
-                return Ok(forbidden());
-            }
-            Some(task) => task.form_key,
-            None => {
-                if let Some(node) = self.read_route(user_task_key) {
-                    let (status, body) = self
-                        .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
-                        .await;
-                    match (status, body) {
-                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
-                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
-                                return Ok(forbidden());
-                            }
-                            Ok(r) => match r.form_key {
-                                types::Nullable::Present(fk) => match fk.0.parse::<u64>() {
-                                    Ok(k) => Some(k),
-                                    // A peer that reports a non-numeric form key
-                                    // is corrupted or schema-incompatible;
-                                    // surface it as a 500 rather than silently
-                                    // masking it as "found, no form" (204).
-                                    Err(_) => {
-                                        return Ok(
-                                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                                problem(
-                                                    "Peer error",
-                                                    500,
-                                                    format!(
-                                                        "peer node {node} returned a non-numeric form key '{}'",
-                                                        fk.0
-                                                    ),
-                                                ),
-                                            ),
-                                        );
-                                    }
-                                },
-                                types::Nullable::Null => None,
-                            },
-                            Err(e) => {
-                                return Ok(
-                                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                        problem("Peer error", 500, e.to_string()),
-                                    ),
-                                );
-                            }
-                        },
-                        (404, _) => {
-                            return Ok(Resp::Status404_NotFound(rejection(
-                                ProblemKind::NotFound,
-                                format!("No user task with key {user_task_key}."),
-                            )));
-                        }
-                        (s, _) => {
-                            return Ok(
-                                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                    problem(
-                                        "Peer error",
-                                        500,
-                                        format!("peer node {node} returned status {s}"),
-                                    ),
-                                ),
-                            );
-                        }
-                    }
-                } else {
-                    return Ok(Resp::Status404_NotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!("No user task with key {user_task_key}."),
-                    )));
-                }
-            }
-        };
-
-        match form_key {
-            Some(fk) => match self.store.form_by_key(fk) {
-                Some(row) => Ok(Resp::Status200_TheFormIsSuccessfullyReturned(form_result(
-                    &row,
-                ))),
-                // The task references a form key that is not (yet) projected:
-                // treat as "found, no form" rather than a hard error.
-                None => Ok(Resp::Status204_TheUserTaskWasFound),
-            },
-            None => Ok(Resp::Status204_TheUserTaskWasFound),
-        }
-    }
-
     /// The start form linked to a process definition (Camunda
     /// `GetStartProcessForm`). Resolves the definition's `start_form_id` (its
     /// start event's `zeebe:formDefinition formId`) to the latest deployed form.
@@ -16949,256 +16375,6 @@ impl ServerImpl {
                 // treat as "found, no form".
                 None => Ok(Resp::Status204_TheProcessWasFound),
             },
-        }
-    }
-
-    /// Clears a user task's assignee.
-    pub(crate) async fn unassign_user_task_impl(
-        &self,
-        path_params: &models::UnassignUserTaskPathParams,
-    ) -> Result<apis::user_task::UnassignUserTaskResponse, ()> {
-        use apis::user_task::UnassignUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Unassign,
-                    user_task_key,
-                    None,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTaskWasUnassignedSuccessfully,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-        let command = Command::unassign_user_task(user_task_key);
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => Ok(Resp::Status204_TheUserTaskWasUnassignedSuccessfully),
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    /// Updates a user task's attributes (candidate groups/users, due/follow-up
-    /// date, priority) from the request changeset.
-    async fn update_user_task_impl(
-        &self,
-        path_params: &models::UpdateUserTaskPathParams,
-        body: &Option<models::UserTaskUpdateRequest>,
-    ) -> Result<apis::user_task::UpdateUserTaskResponse, ()> {
-        use apis::user_task::UpdateUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // Camunda validates the request before resolving the task (#2237).
-        if !user_task_update_has_data(body.as_ref()) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                nanobpmn_request_diagnostics::USER_TASK_UPDATE_NO_DATA.to_string(),
-            )));
-        }
-
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let payload = serde_json::to_value(body).ok();
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Update,
-                    user_task_key,
-                    payload,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTaskWasUpdatedSuccessfully,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-
-        // Translate the REST changeset into the engine changeset. A `Present`
-        // value sets the attribute; an explicit `Null` resets it (empty list /
-        // cleared date); an absent field leaves it unchanged.
-        let changeset = body
-            .as_ref()
-            .and_then(|b| b.changeset.as_ref())
-            .and_then(|cs| match cs {
-                types::Nullable::Present(cs) => Some(cs),
-                types::Nullable::Null => None,
-            });
-
-        let to_list = |n: &Option<types::Nullable<Vec<String>>>| match n {
-            Some(types::Nullable::Present(v)) => Some(v.clone()),
-            Some(types::Nullable::Null) => Some(Vec::new()),
-            None => None,
-        };
-        let to_priority = |n: &Option<types::Nullable<u8>>| match n {
-            Some(types::Nullable::Present(p)) => Some(*p as i32),
-            _ => None,
-        };
-
-        // Dates are spec `ClearableDateTime`s: `null`/absent preserves, the
-        // empty string clears (one canonical decoder, shared with the wasm engine).
-        let dates = changeset.map(|cs| {
-            Ok::<_, String>((
-                nanobpmn_search::convert::clearable_date("dueDate", &cs.due_date)?,
-                nanobpmn_search::convert::clearable_date("followUpDate", &cs.follow_up_date)?,
-            ))
-        });
-        let (due_date, follow_up_date) = match dates.transpose() {
-            Ok(d) => d.unwrap_or_default(),
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid data",
-                    400,
-                    detail,
-                )));
-            }
-        };
-        let engine_changeset = match changeset {
-            Some(cs) => nanobpmn_engine_core::UserTaskChangeset {
-                candidate_groups: to_list(&cs.candidate_groups),
-                candidate_users: to_list(&cs.candidate_users),
-                due_date,
-                follow_up_date,
-                priority: to_priority(&cs.priority),
-            },
-            None => nanobpmn_engine_core::UserTaskChangeset::default(),
-        };
-
-        let command = Command::update_user_task(user_task_key, engine_changeset);
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => Ok(Resp::Status204_TheUserTaskWasUpdatedSuccessfully),
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
         }
     }
 
@@ -29417,18 +28593,6 @@ impl ServerImpl {
         }
     }
 
-    /// `InstanceCompleted` frame. Reuses the REST await path verbatim.
-    pub(crate) async fn await_completion_for_stream(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-        held: HeldEnds,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
-            .await
-    }
-
     /// Signals that new jobs may have become activatable. Wakes both the
     /// long-polling `activateJobs` REST waiters (broadcast) and the
     /// falcon dispatcher (permit-storing, so the wake survives an
@@ -30874,14 +30038,6 @@ impl ServerImpl {
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
         ))
     }
-}
-
-/// Whether a user-task update carries an `action` or a non-null `changeset`
-/// attribute: Camunda rejects one that does not with `400 INVALID_ARGUMENT`
-/// before looking the task up (#2237, observed on 8.10.6).
-fn user_task_update_has_data(body: Option<&models::UserTaskUpdateRequest>) -> bool {
-    body.and_then(|b| serde_json::to_value(b).ok())
-        .is_some_and(|v| nanobpmn_request_diagnostics::user_task_update_has_data(&v))
 }
 
 /// Converts an epoch-millis instant into a nullable REST date-time.
@@ -33304,7 +32460,6 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
 /// covers resident state only; `cold_instances` says how many are not in it.
 fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     use std::collections::BTreeMap;
-    use std::fmt::Write as _;
 
     let s = journal.engine().state();
     let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -33320,8 +32475,6 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     }
     let mut active_no_job = 0usize; // Active instance, no owning job at all
     let mut active_with_incident = 0usize;
-    let mut sample = String::new();
-    let mut sampled = 0usize;
     for inst in s.instances.values() {
         if !matches!(inst.state, ProcessInstanceState::Active) {
             continue;
@@ -33335,36 +32488,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         if !has_job {
             active_no_job += 1;
         }
-        if sampled < 20 {
-            sampled += 1;
-            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
-            let jobs: Vec<String> = job_keys
-                .map(|js| {
-                    js.iter()
-                        .filter_map(|k| s.jobs.get(k))
-                        .map(|j| {
-                            let due = j
-                                .deadline
-                                .map(|d| if d <= now { "DUE" } else { "future" })
-                                .unwrap_or("none");
-                            format!(
-                                "{:?}(act={} dl={:?} due={} worker={:?})",
-                                j.state, j.activated, j.deadline, due, j.worker
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = writeln!(
-                sample,
-                "    inst={} elems={:?} incidents={} jobs={:?}",
-                inst.key,
-                elems,
-                inst.incidents.len(),
-                jobs
-            );
-        }
     }
+    let sample = instances_debug::sample(journal, now);
     let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for state in journal.held_job_states() {
         let label = match state {
@@ -33413,10 +32538,7 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// and a sample of `Active` instances with their parked element ids and each
 /// owning job's state / activation / lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
+/// A partition whose engine does not answer is `unavailable`, and the answer a 503.
 async fn instances_debug_body(server: &ServerImpl) -> Response {
     use std::fmt::Write as _;
 
@@ -33424,31 +32546,40 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
     let node_id = server.engine.topology().node_id as u64;
     let num_parts = server.engine.topology().num_partitions;
 
-    let mut body = String::new();
-    let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let mut answer = instances_debug::Answer::default();
+    let _ = writeln!(
+        answer.body,
+        "node={node_id} now={now} partitions={num_parts}"
+    );
     let projected = server
         .store
         .projected_positions_nonblocking(num_parts as usize);
 
-    for p in 0..num_parts {
+    let asked = (0..num_parts).filter_map(|p| {
+        let engine = server.engine_handle_for(p)?;
         let owned = server.engine.local_for_partition(p).is_some();
         let led = server
             .raft_registry()
             .get(p)
             .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
-        let Some(handle) = server.engine_handle_for(p) else {
+        let read = move |journal: &mut Journal| {
+            let journaled = journal.seg_shared().and_then(|shared| {
+                let total = shared.per_partition_total.get(p as usize)?;
+                Some(total.load(Ordering::Acquire))
+            });
+            (instances_debug_summary(journal, now), journaled)
+        };
+        Some(((p, owned, led), engine, read))
+    });
+    for ((p, owned, led), read) in instances_debug::ask_all(asked).await {
+        let Some((summary, journaled)) = read else {
+            answer.unavailable(p);
             continue;
         };
-        let (summary, journaled) = handle
-            .with(move |journal| {
-                let journaled = journal.seg_shared().and_then(|shared| {
-                    let total = shared.per_partition_total.get(p as usize)?;
-                    Some(total.load(Ordering::Acquire))
-                });
-                (instances_debug_summary(journal, now), journaled)
-            })
-            .await;
-        let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        let _ = writeln!(
+            answer.body,
+            "partition={p} owned={owned} led={led}\n{summary}"
+        );
         // Only an owned partition is projected here (#4575).
         if let Some(position) = projected.get(p as usize).filter(|_| owned) {
             // -1: this journal keeps no per-partition event count, or the
@@ -33456,17 +32587,13 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             let position = position.map_or(-1, i128::from);
             let journaled = journaled.map_or(-1, i128::from);
             let _ = writeln!(
-                body,
+                answer.body,
                 "  read_model_position={position} journal_position={journaled}"
             );
         }
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("instances debug response builds")
+    axum::response::IntoResponse::into_response(answer)
 }
 
 /// Per-node partition leadership/recovery counts. Moved to the shared
@@ -36022,8 +35149,11 @@ fn gateway_usage() -> String {
     )
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    shutdown::run_main(async_main());
+}
+
+async fn async_main() {
     handle_cli_flags();
     // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
     if let Err(e) = nano_tls::init_from_env() {
@@ -37338,6 +36468,7 @@ async fn main() {
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
     let dbg_server = server.clone();
+    let named_dbg = server.clone();
     // Captured for the Prometheus `/metrics` route (gated on obs_config.metrics),
     // computed on scrape from live engine + Raft state.
     let metrics_server = server.clone();
@@ -37462,8 +36593,11 @@ async fn main() {
         "/debug/raft",
         axum::routing::get(move || {
             let reg = raft_reg_dbg.clone();
-            let held = raft_held_dbg.held_lineage_debug();
-            async move { raft_debug::raft_debug_body(&reg, &held) }
+            let srv = raft_held_dbg.clone();
+            async move {
+                let held = srv.held_lineage_debug();
+                raft_debug::raft_debug_body(&reg, |p| srv.lineage_epoch(p), &held)
+            }
         }),
     )
     .route(
@@ -37479,6 +36613,12 @@ async fn main() {
         axum::routing::get(move || {
             let srv = dbg_server.clone();
             async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/instances/{keys}",
+        axum::routing::get(move |keys: axum::extract::Path<String>| {
+            instances_debug::named_route(named_dbg.clone(), keys)
         }),
     )
     .route(
@@ -37833,6 +36973,9 @@ async fn main() {
     // (undici: 4 s default) reuse idle sockets instead of closing and
     // re-dialling them, which exhausted the host's ephemeral ports.
     app = app.layer(axum::middleware::from_fn(keep_alive::layer));
+
+    // Outermost: ends event streams at shutdown and knows what is open (#5138).
+    app = app.layer(axum::middleware::from_fn(shutdown::layer));
 
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
@@ -38639,7 +37782,7 @@ async fn main() {
     // cluster listener and the loopback companion serve the app too, so their
     // in-flight requests must drain gracefully and be awaited before `main`
     // returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_rx = shutdown::subscribe();
     let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
     if let Some((internal_port, internal_cluster_router)) = internal_cluster {
         let internal_addr =
@@ -38717,7 +37860,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(tls_listener, peer_app)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38733,7 +37876,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38823,7 +37966,7 @@ async fn main() {
                             NoDelayListener(companion),
                             companion_app.into_make_service_with_connect_info::<PeerAddr>(),
                         )
-                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(companion_rx))
                         .await;
                         if let Err(e) = served {
                             tracing::error!("loopback companion listener {loopback} failed: {e}");
@@ -38862,46 +38005,32 @@ async fn main() {
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
-        axum::serve(
-            tls_listener,
-            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+        shutdown::serve(
+            axum::serve(
+                tls_listener,
+                app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+            )
+            .with_graceful_shutdown(shutdown::started()),
+            drain_tasks,
         )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
         .await
         .expect("server error");
-        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
         clippy::expect_used,
         reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
     )]
-    axum::serve(
-        NoDelayListener(listener),
-        app.into_make_service_with_connect_info::<PeerAddr>(),
+    shutdown::serve(
+        axum::serve(
+            NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown::started()),
+        drain_tasks,
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    })
     .await
     .expect("server error");
-    await_drain(drain_tasks).await;
-}
-
-/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
-/// internal cluster listener and the loopback companion — so `main` never
-/// returns, and the runtime never aborts, while one still has in-flight
-/// requests.
-async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
-    for (name, task) in tasks {
-        if let Err(e) = task.await {
-            tracing::error!("{name} task failed: {e}");
-        }
-    }
 }
 
 /// Routes every panic through `tracing::error!` (thread name, location, payload,
@@ -38935,54 +38064,6 @@ fn install_panic_hook() {
         );
         default(info);
     }));
-}
-
-/// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
-/// so one [`shutdown_signal`] can gracefully drain several servers (#2575).
-async fn shutdown_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
-    let _ = rx.wait_for(|down| *down).await;
-}
-
-async fn shutdown_signal() {
-    // Resolve on SIGINT (ctrl-c) **or** SIGTERM. c8ctl `nano stop`/`restart`
-    // terminates the server with SIGTERM (escalating to SIGKILL after a grace
-    // window); without a SIGTERM handler the process would die abruptly, so the
-    // axum graceful-shutdown future below would never fire and supervised apps
-    // would never be reaped.
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to install SIGTERM handler; SIGINT only");
-                let _ = tokio::signal::ctrl_c().await;
-                reap_supervised_projects().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown signal received (SIGINT)"),
-            _ = term.recv() => tracing::info!("shutdown signal received (SIGTERM)"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown signal received");
-    }
-    reap_supervised_projects().await;
-}
-
-/// Reaps every studio-supervised project (and its process group) before the
-/// server exits, so runs started from the console don't orphan to init on
-/// `c8 nano stop`/`restart`. No-op without the `console` feature.
-async fn reap_supervised_projects() {
-    #[cfg(feature = "console")]
-    {
-        tracing::info!("stopping supervised project runs");
-        nano_server_console::projects::supervisor().stop_all().await;
-    }
 }
 
 /// Resolves the journal and read-model database paths from the environment.
@@ -40396,9 +39477,6 @@ fn install_commit_outcome(
 
 #[cfg(test)]
 mod install_commit_outcome_tests;
-
-#[cfg(test)]
-mod shared_shutdown_tests;
 
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
