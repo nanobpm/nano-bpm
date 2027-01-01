@@ -124,3 +124,20 @@ test("guard: a local candidate tag at HEAD is not its own baseline (release-tags
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("guard: every `git describe --tags` counts only server release tags (#5162)", () => {
+  // Package tags (nano-app-schema-npm-v0.12.0) share the history, so an
+  // unfiltered describe reports whichever package was released last.
+  const files = execFileSync("git", ["grep", "-lIw", "describe", "--", "*.rs", "*.mjs", "*.js", "*.ts", "*.sh", "*.py", "*.yml", "*Makefile", "*Dockerfile*", ":!third_party"], { cwd: root, encoding: "utf8" })
+    .split("\n").filter((f) => f && !/\.test\.\w+$/.test(f));
+  const calls = files.flatMap((f) =>
+    // The command and the arguments that follow it, across line breaks.
+    [...readFileSync(join(root, f), "utf8").matchAll(/\bdescribe["',\s]+--[\s\S]{0,200}/g)].map(([text]) => ({ f, text })));
+  const found = calls.map((c) => c.f);
+  for (const f of ["scripts/release-notes.mjs", "server/crates/nano-version-stamp/src/lib.rs"]) {
+    assert.ok(found.includes(f), `the scan no longer sees the describe call in ${f}`);
+  }
+  for (const { f, text } of calls) {
+    assert.match(text, /--match["',\s=]+v\[0-9\]\*/, `${f}: git describe without --match 'v[0-9]*'`);
+  }
+});
