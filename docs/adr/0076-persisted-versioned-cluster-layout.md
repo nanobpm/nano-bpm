@@ -11,6 +11,15 @@ https://github.com/nanobpm/nano-bpm/issues/4603 (every voter builds the read mod
 
 Code references are to `main` at `67a46d05`. Claims marked **(open)** were not verified while writing this ADR.
 
+**Amended 2027-01-02 (openraft 0.10.2).** openraft now comes unmodified from crates.io; the vendored 0.9.24 copy and its
+patch are gone (https://github.com/nanobpm/nano-bpm/issues/3405). The decisions below are unchanged:
+
+- The check on the expected membership entry needs no patch. `Raft::append_membership` writes one membership entry and
+  takes `Precondition::LastMembershipLogId` and `Precondition::CommittedLeaderId`, which the Raft core checks in the same
+  turn that appends the entry. Do not use `change_membership_if` for this: it checks only the first of its two phases.
+- 0.10 has a leader-transfer call, `trigger().transfer_leader()`, but it takes no precondition. How a leader move is
+  checked where it acts is therefore **(open)**, for the slice that builds it.
+
 **Scope.** This ADR records what was decided, why, and which guarantees must hold: the numbered invariants (V, C, M, D,
 R). How a guarantee is implemented belongs to the slice that owns it. The partition count does not change here, and
 nothing scales automatically.
@@ -175,8 +184,8 @@ as it was. Three rules close this:
 - **The check and the append are one action.** A check in front of openraft is not enough: `Raft::change_membership`
   sends two separate requests to the Raft core, one for the joint membership and one for the final one. The caller can
   stop between them, and continue after a cancel once its node leads again. So the expected entry goes **into** the
-  core's request, and the core compares it in the same uninterrupted turn that appends the entry. This is a small
-  addition to our vendored openraft (`third_party/openraft-0.9.24.patch`). The runner sends each of the two phases as a
+  core's request, and the core compares it in the same uninterrupted turn that appends the entry. openraft
+  0.10 offers this as a precondition on `Raft::append_membership`. The runner sends each of the two phases as a
   request of its own, each with its own start record, and never uses the two-phase call.
 - **A leader move is checked where it acts.** The core compares again in the turn that stops the heartbeats, and the
   target's core in the turn that starts its election. A target that has not yet seen the newer entry cannot win, because
@@ -195,13 +204,13 @@ as it was. Three rules close this:
 **A cancel closes the partition before it completes.** The cancel is committed first, so no new start record can follow,
 except for the steps that settle it. The partition of the current step must then commit a membership entry newer than
 every start record. If settling the step produced none, the runner writes the **unchanged** membership again. Openraft
-appends that as a new entry (`change_membership` in `third_party/openraft-0.9.24/src/core/raft_core.rs`). Every request
+appends that as a new entry (`append_membership` in openraft's `src/core/raft_core.rs`). Every request
 still in flight then names an old entry and is refused. The layout group's own membership follows the same rule. Without
 a quorum the cancel waits, like any other step. A leader move that ends without a new term is closed in the same way.
 
 **A vote change is not a single entry.** Openraft goes through a joint membership that needs a majority of both the old
 and the new voters. If the leader dies there, the group stays joint until someone finishes it. Asking again for the same
-target finishes it (`next_coherent` in `third_party/openraft-0.9.24/src/membership/membership.rs`).
+target finishes it (`next_membership` in openraft's `src/raft_state/membership_state/mod.rs`).
 
 **Waiting.** A step has no deadline after which it is forced or skipped. When one makes no progress, the change is
 reported as stalled, with the reason, and an alert is raised.
@@ -319,7 +328,7 @@ stores from a complete peer. In both cases it votes at once, and answers reads o
 Copying again, here or after a gap, first commits a new store id to the layout. The old set stays unused and is deleted.
 
 **Moving the preferred leader** needs a voter that is caught up and complete. The layout entry changes first, then
-leadership moves. Openraft 0.9.24 has no transfer call, and a voter rejects a candidate while the current leader's lease
+leadership moves. A voter rejects a candidate while the current leader's lease
 is valid, so the old leader must pause writes and stop its heartbeats first. The voter set is **not** reduced to the
 target, as the `leader-durable` hand-off does: in quorum mode that would drop redundancy. If the target does not win, any
 voter may lead. The cost is a short election, never two leaders. The preference is only a hint: a node leads because it
@@ -659,7 +668,6 @@ An existing cluster upgrades one node at a time, and no partition moves.
 - Growing pauses writes once, in G1.
 - A downgrade after the first change, exclusion or forced recovery needs a backup.
 - Growing needs a document directory that every member can mount, if documents are stored on disk.
-- Our openraft patch grows by the check on the expected membership entry.
 - A voter restored from a backup may not vote again. It must join as a new member.
 
 ## Alternatives considered
