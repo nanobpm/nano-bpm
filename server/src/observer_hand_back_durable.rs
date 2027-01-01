@@ -280,7 +280,9 @@ impl ServerImpl {
             // The observer stopped between the two membership entries, and this
             // node won the joint election: finish what it began.
             let change = part.change_voters_to(vec![me]);
-            match tokio::time::timeout(super::observer_hand_back::HAND_BACK_TIMEOUT, change).await {
+            match crate::store_read::within(super::observer_hand_back::HAND_BACK_TIMEOUT, change)
+                .await
+            {
                 Ok(Ok(())) => self.follow_moved_vote(p),
                 Ok(Err(e)) => {
                     tracing::warn!(partition = p, "observer hand-back: not finished yet: {e}");
@@ -470,7 +472,7 @@ impl ServerImpl {
             reserved
         };
         let change = part.change_voters_to(vec![target]);
-        let changed = tokio::time::timeout(change_timeout, change)
+        let changed = crate::store_read::within(change_timeout, change)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {change_timeout:?}")));
         if let Err(e) = changed {

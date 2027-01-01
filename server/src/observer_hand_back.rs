@@ -751,7 +751,7 @@ impl ServerImpl {
                     .await
                     .map_err(anyhow::Error::msg)
             } else {
-                tokio::time::timeout(HAND_BACK_TIMEOUT, async {
+                crate::store_read::within(HAND_BACK_TIMEOUT, async {
                     match step {
                         TransferStep::AwaitCommit => self.vote_moved(&part).await,
                         TransferStep::Nothing | TransferStep::RetireOnly => {}

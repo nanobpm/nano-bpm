@@ -281,7 +281,7 @@ impl PublicationGate {
                     None => return cleared(&observed),
                 }
             }
-            if tokio::time::timeout_at(until, notified).await.is_err() {
+            if crate::store_read::within_at(until, notified).await.is_err() {
                 // An open still pending at the deadline is a timeout even if
                 // an overlapping registration of the key failed: the pending
                 // open may yet apply, so the caller refuses retryably.

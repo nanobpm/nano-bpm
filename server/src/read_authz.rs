@@ -143,7 +143,7 @@ impl ServerImpl {
     /// statistics request closed instead of hanging it.
     pub(crate) async fn statistics_read_scope(&self) -> Result<ReadScope, (u16, String)> {
         let deadline = self.statistics_read_timeout();
-        tokio::time::timeout(deadline, self.try_read_scope(ReadFamily::ProcessInstance))
+        crate::store_read::within(deadline, self.try_read_scope(ReadFamily::ProcessInstance))
             .await
             .map_err(|_| {
                 (

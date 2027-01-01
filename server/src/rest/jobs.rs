@@ -1521,7 +1521,7 @@ impl ServerImpl {
             return Ok(());
         }
         if let Some(handle) = self.engine_handle_for(nanobpmn_engine_core::partition_of(job_key)) {
-            let activated = tokio::time::timeout(
+            let activated = crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| journal.capability_activated(F)),
             )
@@ -1730,7 +1730,7 @@ impl ServerImpl {
         // The read index is never older than this leadership's first entry, so its
         // term is the one this node leads in.
         let term =
-            tokio::time::timeout(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
+            crate::store_read::within(crate::falcon::job_ack_timeout(), part.ensure_linearizable())
                 .await
                 .map_err(|_| (503, "The partition's log did not catch up in time.".into()))?
                 .map_err(|e| (503, e))?
@@ -2031,7 +2031,7 @@ impl ServerImpl {
                     };
                     let notified = self.jobs_available.notified();
                     tokio::select! {
-                        _ = tokio::time::timeout(wait, notified) => {}
+                        _ = crate::store_read::within(wait, notified) => {}
                         () = crate::shutdown::started() => {}
                     }
                 }

@@ -6039,6 +6039,7 @@ impl Journal {
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
         self.raft_entry_at_ms = 0;
+        self.engine.begin_raft_entry();
         // Per entry, so neither a snapshot install (a new engine) nor an
         // exporter attached or detached later can leave the flag stale.
         self.engine.set_track_ended_vars(!self.has_exporter());
@@ -6137,7 +6138,8 @@ impl Journal {
                 self.ended.forget(*instance_key);
             }
         }
-        self.engine.set_raft_applied(index, raft_state);
+        self.engine
+            .set_raft_applied(index, raft_state, self.raft_entry_at_ms);
         let ledger = self.projection_ledger_at(index);
         ledger.record(
             index,
@@ -6199,7 +6201,7 @@ impl Journal {
         {
             v.remove("digest");
             self.engine
-                .set_raft_applied(index, serde_json::Value::Object(v).to_string());
+                .set_raft_applied(index, serde_json::Value::Object(v).to_string(), 0);
         }
     }
 
@@ -6212,7 +6214,7 @@ impl Journal {
             d.chain.hash[0] ^= 0xff;
             if let Ok(dv) = serde_json::to_value(d) {
                 v["digest"] = dv;
-                self.engine.set_raft_applied(index, v.to_string());
+                self.engine.set_raft_applied(index, v.to_string(), 0);
             }
         }
     }
