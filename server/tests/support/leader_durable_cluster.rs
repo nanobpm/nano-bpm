@@ -8,9 +8,12 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[path = "log_end.rs"]
+mod log_end;
 #[path = "member_report.rs"]
 mod member_report;
 
+pub use log_end::log_end_after_a_write;
 use nano_server_raft::raft::DEBUG_CUT_COPY_ENV;
 
 use crate::common::server_command;
@@ -439,32 +442,6 @@ pub fn acknowledged_log_end(c: &Cluster, p: u64, leader: usize) -> i64 {
             try_create(c, leader);
         },
     )
-}
-
-/// A `last_log` that `read` shows and that was published after this call.
-///
-/// A single read may miss the last acknowledged write (#5187): openraft answers a
-/// write from its state machine task, while its core task publishes `last_log` only
-/// at the top of its next loop pass. What it publishes is the log's end at that
-/// moment. So a value that differs from one read after the answer was published
-/// after the answer too, and covers the write. `write` makes the log grow until
-/// there is such a value.
-pub fn log_end_after_a_write(
-    mut read: impl FnMut() -> Option<i64>,
-    mut write: impl FnMut(),
-) -> i64 {
-    let seen = read().expect("the leader's log");
-    let mut end = seen;
-    wait_for(
-        &format!("the leader to report a log that goes on after index {seen}"),
-        Duration::from_secs(60),
-        || {
-            write();
-            end = read().unwrap_or(seen);
-            end > seen
-        },
-    );
-    end
 }
 
 /// Waits until every running member has APPLIED [`P`] through every write that
