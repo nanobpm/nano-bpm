@@ -26,6 +26,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use super::split::Split;
 use super::{HistoryError, hot};
+use crate::hold::Timer;
 use crate::store::{ReadStore, now_ms};
 
 pub(super) const DDL: &str = "
@@ -209,11 +210,8 @@ pub(super) struct Watched {
 
 /// Milliseconds of a clock that nobody can set.
 fn ticks() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
+    static START: std::sync::OnceLock<Timer> = std::sync::OnceLock::new();
+    START.get_or_init(Timer::start).elapsed().as_millis() as u64
 }
 
 impl Split {
