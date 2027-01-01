@@ -303,7 +303,7 @@ pub(crate) fn candidates(
 }
 
 /// The VM instructions the ordinary plan may spend on `rows` rows before the
-/// [`candidates`] are probed, of a read with `steps` left: what a plan that
+/// [`candidates`] are probed, of `steps` left for planning: what a plan that
 /// finds its rows without a long walk needs, and at most an eighth of `steps`.
 pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
     u64::try_from(rows)
@@ -313,16 +313,27 @@ pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
         .min(steps / 8)
 }
 
+/// The most the probes of one store may spend of `planning` steps.
+fn probe_steps(planning: u64) -> u64 {
+    (planning / 4).min(steps_for_rows(SPARSE_ROWS))
+}
+
+/// Whether `planning` steps pay for a probe that runs until the progress
+/// handler is called once: no shorter one can be bounded.
+pub(crate) fn can_probe(planning: u64) -> bool {
+    probe_steps(planning) >= STEP_GRANULARITY
+}
+
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
 /// for the ordinary plan. Also returns the steps the probes spent, about a
-/// quarter of `steps` at most. In a read of one table they come on top of
-/// `steps`: the chosen plan runs with all of it, so choosing takes nothing
-/// from it. A read of several files pays them from its allowance.
+/// quarter of `planning` at most. They are no part of `steps`: the chosen plan
+/// runs with all of it, so choosing takes nothing from it.
 pub(crate) fn choose(
     conn: &Connection,
     candidates: Vec<Driver>,
     steps: u64,
+    planning: u64,
 ) -> Result<(Option<Driver>, Probe), ReadModelError> {
     let mut probe = Probe::default();
     // A probe reads up to `limit` keys, and its filter drives the read if it
@@ -331,10 +342,10 @@ pub(crate) fn choose(
         .min(steps / BUDGET_STEPS_PER_ROW)
         .saturating_add(1);
     let mut best = None;
-    let mut left = (steps / 4).min(steps_for_rows(SPARSE_ROWS));
+    let mut left = probe_steps(planning);
     for driver in candidates {
         // A view over a history segment (ADR 0075) is read whole for each key.
-        if left == 0 || !sources::is_indexed(conn, driver.table) {
+        if left < STEP_GRANULARITY || !sources::is_indexed(conn, driver.table) {
             break;
         }
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
@@ -383,14 +394,6 @@ pub(crate) struct Probe {
     pub(crate) vm_steps: u64,
     /// Instructions charged, in budget granules.
     pub(crate) budget_steps: u64,
-}
-
-impl Probe {
-    /// What a budget that counts every instruction pays, also those of a probe
-    /// too short for the progress handler.
-    pub(crate) fn cost(&self) -> u64 {
-        self.vm_steps.max(self.budget_steps)
-    }
 }
 
 #[cfg(test)]
@@ -448,7 +451,7 @@ mod tests {
     }
 
     fn driver(c: &Connection, p: &[Predicate]) -> Option<Driver> {
-        choose(c, candidates(&JOBS, p, Purpose::Page), u64::MAX)
+        choose(c, candidates(&JOBS, p, Purpose::Page), u64::MAX, u64::MAX)
             .unwrap()
             .0
     }
@@ -616,6 +619,7 @@ mod tests {
                         choose(
                             c,
                             candidates(&DECISION_INSTANCES, &[floor(op)], Purpose::Page),
+                            u64::MAX,
                             u64::MAX,
                         )
                         .unwrap()
@@ -1167,7 +1171,7 @@ mod tests {
                     .map(|_| Predicate::new("lastUpdateTime", Op::Neq, vec![Value::Int(7)]))
                     .collect();
                 let steps = steps_for_rows(100);
-                let (best, probe) = choose(c, candidates(&JOBS, &p, Purpose::Page), steps)?;
+                let (best, probe) = choose(c, candidates(&JOBS, &p, Purpose::Page), steps, steps)?;
                 assert!(best.is_some());
                 assert!(probe.vm_steps <= probe.budget_steps, "{probe:?}");
                 assert!(probe.budget_steps <= steps / 4, "{probe:?}");
@@ -1244,8 +1248,13 @@ mod tests {
                     vec![Value::Text("b".into())],
                 )];
                 assert!(driver(c, &p).is_some());
-                let (small, probe) =
-                    choose(c, candidates(&JOBS, &p, Purpose::Page), steps_for_rows(100)).unwrap();
+                let (small, probe) = choose(
+                    c,
+                    candidates(&JOBS, &p, Purpose::Page),
+                    steps_for_rows(100),
+                    steps_for_rows(100),
+                )
+                .unwrap();
                 assert!(small.is_none());
                 assert!(probe.budget_steps < steps_for_rows(100));
                 Ok(())
@@ -1340,7 +1349,7 @@ mod tests {
                     let (filter, params) = exact_where(&JOBS, &p)?;
                     let steps = cost(&format!("SELECT 1 FROM jobs{filter}"), &params);
                     let of = candidates(&JOBS, &p, Purpose::Count);
-                    let (chosen, _) = choose(c, of, steps)?;
+                    let (chosen, _) = choose(c, of, steps, steps)?;
                     assert_eq!(chosen.is_some(), drives);
                     let (count, capped, _) =
                         count_matching_capped_steps(c, &JOBS, &p, 10_000, steps)?;
@@ -1394,7 +1403,7 @@ mod tests {
                         Predicate::new("tenantId", Op::In, tenants.collect()),
                     ];
                     let of = candidates(&DECISION_INSTANCES, &p, Purpose::Count);
-                    assert!(choose(c, of, u64::MAX)?.0.is_some());
+                    assert!(choose(c, of, u64::MAX, u64::MAX)?.0.is_some());
                     assert_eq!(count_matching(c, &DECISION_INSTANCES, &p)?, 0);
                     Ok(())
                 })

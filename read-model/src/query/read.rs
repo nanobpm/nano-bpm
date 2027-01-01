@@ -58,13 +58,18 @@ impl ReadOptions {
 
 /// What is left for one request of the rows and the SQLite VM instructions it
 /// may read from the files of split stores, over every shard, table and page.
-/// All of its work is charged, so no part gets a fresh allowance.
+/// All of its work is charged, so no part gets a fresh allowance. Choosing how
+/// to read has steps of its own: a read that ends up with the ordinary plan
+/// runs it with every step it would have had without the choice (#5072).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allowance {
     /// What the request had at first, as the error names it.
     budget: usize,
     rows: usize,
     steps: u64,
+    /// For trials and probes, over every store: as much as `steps` at first,
+    /// which many segments cannot multiply. Without it the ordinary plan runs.
+    planning: u64,
 }
 
 impl Allowance {
@@ -72,7 +77,17 @@ impl Allowance {
         Self {
             budget: rows,
             rows,
-            steps: steps_for_rows(u64::try_from(rows).unwrap_or(u64::MAX)),
+            ..Self::for_steps(steps_for_rows(u64::try_from(rows).unwrap_or(u64::MAX)))
+        }
+    }
+
+    /// `steps` instructions for any number of rows.
+    pub(crate) fn for_steps(steps: u64) -> Self {
+        Self {
+            budget: usize::MAX,
+            rows: usize::MAX,
+            steps,
+            planning: steps,
         }
     }
 
@@ -91,7 +106,28 @@ impl Allowance {
     pub fn charge(&mut self, cost: &QueryStats) {
         let rows = usize::try_from(cost.rows_scanned).unwrap_or(usize::MAX);
         self.rows = self.rows.saturating_sub(rows);
-        self.steps = self.steps.saturating_sub(cost.vm_steps);
+        self.steps = self.steps.saturating_sub(cost.executed_steps());
+        self.planning = self.planning.saturating_sub(cost.planning_steps);
+    }
+
+    /// The steps the ordinary plan may take for `rows` rows on trial, or `None`
+    /// when too little is left to choose another one after it.
+    fn trial_steps(&self, rows: usize) -> Option<u64> {
+        negation::can_probe(self.planning)
+            .then(|| negation::trial_steps(rows, self.planning).min(self.steps))
+    }
+
+    /// [`negation::choose`] for a read on what is left, and what it cost, which
+    /// is charged here.
+    pub(crate) fn choose(
+        &mut self,
+        conn: &Connection,
+        candidates: Vec<Driver>,
+    ) -> Result<(Option<Driver>, QueryStats), ReadModelError> {
+        let (driver, probe) = negation::choose(conn, candidates, self.steps, self.planning)?;
+        let cost = QueryStats::planning(probe.vm_steps);
+        self.charge(&cost);
+        Ok((driver, cost))
     }
 
     /// The rows that are left.
@@ -153,6 +189,9 @@ pub struct QueryStats {
     /// the execution work behind `rows_scanned`, including every row a
     /// non-seekable filter examined and rejected (#3759).
     pub vm_steps: u64,
+    /// Those of `vm_steps` spent on choosing a plan: trials given up, and
+    /// probes. They are no part of what the read itself may spend.
+    pub planning_steps: u64,
     /// Rows phase 1 visited in full-scan loops
     /// (`SQLITE_STMTSTATUS_FULLSCAN_STEP`): non-zero means a filter walked
     /// a table or index instead of seeking it, however few rows it returned.
@@ -170,10 +209,26 @@ pub struct QueryStats {
 }
 
 impl QueryStats {
+    /// The cost of choosing a plan with `steps` instructions.
+    fn planning(steps: u64) -> Self {
+        Self {
+            vm_steps: steps,
+            planning_steps: steps,
+            ..Self::default()
+        }
+    }
+
+    /// The instructions that count against the budget of the read: all but
+    /// those spent on choosing its plan.
+    pub fn executed_steps(&self) -> u64 {
+        self.vm_steps.saturating_sub(self.planning_steps)
+    }
+
     /// Adds another query's cost, so one request reports all its reads.
     pub fn add(&mut self, other: &Self) {
         self.rows_scanned = self.rows_scanned.saturating_add(other.rows_scanned);
         self.vm_steps = self.vm_steps.saturating_add(other.vm_steps);
+        self.planning_steps = self.planning_steps.saturating_add(other.planning_steps);
         self.fullscan_steps = self.fullscan_steps.saturating_add(other.fullscan_steps);
         self.rows_returned = self.rows_returned.saturating_add(other.rows_returned);
         self.statements = self.statements.saturating_add(other.statements);
@@ -311,17 +366,16 @@ impl Plan {
 struct Chunk {
     /// The sort values selected per row.
     width: usize,
-    /// Charge every instruction, those of choosing the plan too. Else that
-    /// comes on top of the budget: the chosen plan starts with the steps left
-    /// before the trial, so choosing takes nothing from it.
+    /// Charge every instruction, also those the progress handler does not see.
     exact: bool,
     /// Record the plan in the stats, unless they have one.
     explain: bool,
 }
 
 /// Reads one keyset chunk from one store by `plan`, which is settled here when
-/// its trial runs out. The trial and the probes are capped (an eighth and a
-/// quarter of the steps left) and run at most once per store.
+/// its trial runs out. The trial and the probes run at most once per store, on
+/// the planning steps of `allowed`: the chosen plan starts with the steps left
+/// before them. Once too few are left, the ordinary plan runs without a trial.
 #[allow(
     clippy::too_many_arguments,
     reason = "one store's part of a read, with the budget and stats of the whole"
@@ -334,7 +388,7 @@ fn read_chunk(
     fetch_n: usize,
     plan: &mut Plan,
     how: &Chunk,
-    steps_left: &mut u64,
+    allowed: &mut Allowance,
     stats: &mut QueryStats,
 ) -> Result<ChunkRows, ReadModelError> {
     // Opened again, a segment can have become a view, which nothing drives.
@@ -346,27 +400,29 @@ fn read_chunk(
         if how.explain && stats.plan.is_empty() {
             stats.plan = explain(conn, &q.sql, &q.params)?;
         }
-        let before = *steps_left;
-        let trial = drivable && !plan.candidates.is_empty();
-        let steps = if trial {
-            negation::trial_steps(fetch_n, before)
+        let (before, vm_before) = (allowed.steps, stats.vm_steps);
+        let trial = if drivable && !plan.candidates.is_empty() {
+            allowed.trial_steps(fetch_n)
         } else {
-            before
+            None
         };
-        let (rows, exhausted) = run_chunk(conn, resource, &q, how, steps, steps_left, stats)?;
-        if !(trial && exhausted && matches!(&rows, Err(e) if is_interrupt(e))) {
+        let steps = trial.unwrap_or(before);
+        let (rows, exhausted) =
+            run_chunk(conn, resource, &q, how, steps, &mut allowed.steps, stats)?;
+        if !(trial.is_some() && exhausted && matches!(&rows, Err(e) if is_interrupt(e))) {
             return Ok((rows, exhausted));
         }
-        if !how.exact {
-            *steps_left = before;
-        }
-        let (driver, probe) =
-            negation::choose(conn, std::mem::take(&mut plan.candidates), *steps_left)?;
+        // The trial was no part of the read after all.
+        let tried = before.saturating_sub(allowed.steps);
+        allowed.steps = before;
+        let worked = stats.vm_steps.saturating_sub(vm_before);
+        stats.planning_steps = stats.planning_steps.saturating_add(worked);
+        let (driver, cost) = allowed.choose(conn, std::mem::take(&mut plan.candidates))?;
         plan.driver = driver;
-        stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
-        if how.exact {
-            *steps_left = steps_left.saturating_sub(probe.cost());
-        }
+        stats.add(&cost);
+        // After the probes, whose share is one of all that was left. The two
+        // shares together are less than the whole.
+        allowed.planning = allowed.planning.saturating_sub(tried);
         // Report the plan that serves the read, not the abandoned one.
         if how.explain {
             stats.plan.clear();
@@ -454,6 +510,7 @@ fn select_page_in_batches<T>(
         budget: whole,
         rows: budget,
         steps: at_first,
+        ..
     } = allowed;
     let overrun = || ReadModelError::RowBudgetExceeded { budget: whole };
     let order = resolved_order(resource, spec);
@@ -495,7 +552,7 @@ fn select_page_in_batches<T>(
                         exact: false,
                         explain: opts.explain,
                     },
-                    &mut allowed.steps,
+                    &mut allowed,
                     &mut stats,
                 )?;
                 // The SQL filter examined more rows than the budget pays for
@@ -553,7 +610,7 @@ fn select_page_in_batches<T>(
                                 // same indexes.
                                 explain: opts.explain && std::mem::take(&mut hot),
                             },
-                            &mut allowed.steps,
+                            allowed,
                             &mut stats,
                         )?;
                         let rows = match rows {
@@ -576,7 +633,10 @@ fn select_page_in_batches<T>(
                     },
                 )?;
                 // Also what opening the segments took.
-                stats.vm_steps = stats.vm_steps.max(at_first.saturating_sub(allowed.steps));
+                let executed = at_first.saturating_sub(allowed.steps);
+                stats.vm_steps = stats
+                    .vm_steps
+                    .max(executed.saturating_add(stats.planning_steps));
                 merged.into_inner()
             }
         };
@@ -702,16 +762,13 @@ pub(crate) fn count_matching_stats(
     predicates: &[Predicate],
 ) -> Result<(u64, QueryStats), ReadModelError> {
     if sources::placed(conn, resource).is_some() {
-        return capped_count(conn, resource, predicates, u64::MAX, u64::MAX)
+        let all = Allowance::for_steps(u64::MAX);
+        return capped_count(conn, resource, predicates, u64::MAX, all)
             .map(|(n, _, _, stats)| (n, stats));
     }
-    let (sql, params, probe) = count_sql(conn, resource, predicates)?;
+    let (sql, params, mut stats) = count_sql(conn, resource, predicates)?;
     let mut stmt = conn.prepare(&sql)?;
     let n: i64 = stmt.query_row(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
-    let mut stats = QueryStats {
-        vm_steps: probe.vm_steps,
-        ..QueryStats::default()
-    };
     stats.add_statement(&stmt, 1);
     Ok((u64::try_from(n).unwrap_or(0), stats))
 }
@@ -722,9 +779,10 @@ pub(crate) fn count_sql(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
-) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
-    let (source, params, probe) = count_source(conn, resource, predicates, u64::MAX)?;
-    Ok((format!("SELECT COUNT(*) FROM {source}"), params, probe))
+) -> Result<(String, Vec<Value>, QueryStats), ReadModelError> {
+    let mut all = Allowance::for_steps(u64::MAX);
+    let (source, params, cost) = count_source(conn, resource, predicates, &mut all)?;
+    Ok((format!("SELECT COUNT(*) FROM {source}"), params, cost))
 }
 
 /// The first `spec.limit` keys the pushed predicates of `spec` admit, for a
@@ -756,10 +814,11 @@ pub fn candidate_keys(
         match keys {
             Err(e) if spent.exhausted && is_interrupt(&e) => {
                 stats.add_statement(&stmt, 0);
-                let probe;
-                (driver, probe) =
-                    negation::choose(conn, std::mem::take(&mut candidates), u64::MAX)?;
-                stats.vm_steps = stats.vm_steps.saturating_add(probe.vm_steps);
+                stats.planning_steps = stats.vm_steps;
+                let cost;
+                (driver, cost) =
+                    Allowance::for_steps(u64::MAX).choose(conn, std::mem::take(&mut candidates))?;
+                stats.add(&cost);
             }
             keys => {
                 let keys = keys?;
@@ -770,29 +829,28 @@ pub fn candidate_keys(
     }
 }
 
-/// The source (`FROM` body) of a count that may spend `steps` VM instructions,
-/// with its bound values: through a sparse filter's matches when there is
-/// one (#4180, #5072), like the page read, else split per partial index
-/// when the filter mixes guards (#4190).
+/// The source (`FROM` body) of a count on what is left of `allowed`, with its
+/// bound values and what choosing it cost, which is charged: through a sparse
+/// filter's matches when there is one (#4180, #5072), like the page read, else
+/// split per partial index when the filter mixes guards (#4190).
 fn count_source(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
-    steps: u64,
-) -> Result<(String, Vec<Value>, negation::Probe), ReadModelError> {
+    allowed: &mut Allowance,
+) -> Result<(String, Vec<Value>, QueryStats), ReadModelError> {
     let mut w = exact_clauses(resource, predicates)?;
-    let (driver, probe) = negation::choose(
+    let (driver, cost) = allowed.choose(
         conn,
         negation::candidates(resource, predicates, Purpose::Count),
-        steps,
     )?;
     if driver.is_none()
         && let Some(rows) = matching_rows_sql(resource, predicates, &w)
     {
-        return Ok((format!("({rows})"), w.params, probe));
+        return Ok((format!("({rows})"), w.params, cost));
     }
     let from = drive(resource, driver.as_ref(), &mut w.clauses, &mut w.params);
-    Ok((format!("{from}{}", where_sql(&w.clauses)), w.params, probe))
+    Ok((format!("{from}{}", where_sql(&w.clauses)), w.params, cost))
 }
 
 /// [`count_matching`], where a count over several files is paid from `split`,
@@ -843,7 +901,7 @@ pub fn count_matching_capped_steps(
     cap: u64,
     steps: u64,
 ) -> Result<(u64, bool, u64), ReadModelError> {
-    capped_count(conn, resource, predicates, cap, steps)
+    capped_count(conn, resource, predicates, cap, Allowance::for_steps(steps))
         .map(|(n, capped, spent, _)| (n, capped, spent))
 }
 
@@ -854,7 +912,8 @@ pub fn count_matching_capped_stats(
     predicates: &[Predicate],
     cap: u64,
 ) -> Result<(u64, bool, QueryStats), ReadModelError> {
-    capped_count(conn, resource, predicates, cap, steps_for_rows(cap))
+    let allowed = Allowance::for_steps(steps_for_rows(cap));
+    capped_count(conn, resource, predicates, cap, allowed)
         .map(|(n, capped, _, stats)| (n, capped, stats))
 }
 
@@ -867,40 +926,37 @@ pub fn count_matching_capped_within(
     cap: u64,
     split: &mut Allowance,
 ) -> Result<(u64, bool, QueryStats), ReadModelError> {
-    let (cap, steps) = match sources::placed(conn, resource) {
+    let (cap, allowed) = match sources::placed(conn, resource) {
         // Past the rows the other counts left, the total is a lower bound.
         Some(_) => (
             cap.min(u64::try_from(split.rows).unwrap_or(u64::MAX)),
-            split.steps,
+            *split,
         ),
-        None => (cap, steps_for_rows(cap)),
+        None => (cap, Allowance::for_steps(steps_for_rows(cap))),
     };
-    let (n, capped, _, stats) = capped_count(conn, resource, predicates, cap, steps)?;
+    let (n, capped, _, stats) = capped_count(conn, resource, predicates, cap, allowed)?;
     split.charge(&stats);
     Ok((n, capped, stats))
 }
 
 /// The one capped count: `(count, capped, budget steps spent, stats)`. The
-/// count of one table may itself spend all of `steps`; choosing its plan adds
-/// at most about a quarter to that, which the spend reports. A count over
-/// several files pays for both from `steps`.
+/// count may itself spend all steps of `left`; what choosing its plans took of
+/// the planning steps comes on top, and is part of the spend.
 fn capped_count(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
     cap: u64,
-    steps: u64,
+    mut left: Allowance,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
     let Some(request) = sources::placed(conn, resource) else {
-        return capped_count_in(conn, resource, predicates, cap, steps, false);
+        let (n, capped, used, stats) = capped_count_in(conn, resource, predicates, cap, &mut left)?;
+        let spent = used.saturating_add(stats.planning_steps);
+        return Ok((n, capped, spent, stats));
     };
     let (mut n, mut capped) = (0_u64, false);
     let mut stats = QueryStats::default();
-    let mut left = Allowance {
-        budget: usize::MAX,
-        rows: usize::MAX,
-        steps,
-    };
+    let steps = left.steps;
     let visited = request.visit(
         conn,
         resource,
@@ -908,17 +964,11 @@ fn capped_count(
         &mut left,
         &|_| false,
         &mut |c, named, left| {
-            let (more, over, used, cost) = capped_count_in(
-                c,
-                named,
-                predicates,
-                cap.saturating_sub(n),
-                left.steps,
-                true,
-            )?;
+            let (more, over, used, cost) =
+                capped_count_in(c, named, predicates, cap.saturating_sub(n), left)?;
             n = n.saturating_add(more);
             // Also what a statement too short for the progress handler did.
-            let used = used.max(cost.vm_steps);
+            let used = used.max(cost.executed_steps());
             stats.add(&cost);
             capped = over || used > left.steps;
             left.steps = left.steps.saturating_sub(used);
@@ -934,28 +984,25 @@ fn capped_count(
         Err(ReadModelError::RowBudgetExceeded { .. }) => capped = true,
         r => r?,
     }
-    let spent = steps.saturating_sub(left.steps);
+    let spent = steps
+        .saturating_sub(left.steps)
+        .saturating_add(stats.planning_steps);
     // Also what opening the segments took.
     stats.vm_steps = stats.vm_steps.max(spent);
     Ok((n, capped, spent, stats))
 }
 
-/// [`capped_count`] in one store. When `exact`, choosing the plan is paid from
-/// `steps` too.
+/// [`capped_count`] in one store, on all the steps of `allowed`: the count, and
+/// the steps it spent itself, which are not charged yet. Those of choosing its
+/// plan are, and are in the stats alone.
 fn capped_count_in(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: &[Predicate],
     cap: u64,
-    steps: u64,
-    exact: bool,
+    allowed: &mut Allowance,
 ) -> Result<(u64, bool, u64, QueryStats), ReadModelError> {
-    let (source, mut params, probe) = count_source(conn, resource, predicates, steps)?;
-    let steps = if exact {
-        steps.saturating_sub(probe.cost())
-    } else {
-        steps
-    };
+    let (source, mut params, mut stats) = count_source(conn, resource, predicates, allowed)?;
     let sql = format!("SELECT 1 FROM {source} LIMIT ?");
     params.push(Value::Int(
         i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
@@ -965,27 +1012,22 @@ fn capped_count_in(
     stmt.reset_status(StatementStatus::VmStep);
     stmt.reset_status(StatementStatus::FullscanStep);
     let mut n: u64 = 0;
-    let (r, spent) = with_step_budget(steps, || -> Result<(), ReadModelError> {
+    let (r, spent) = with_step_budget(allowed.steps, || -> Result<(), ReadModelError> {
         let mut rs = stmt.query(rusqlite::params_from_iter(params.iter()))?;
         while rs.next()?.is_some() {
             n = n.saturating_add(1);
         }
         Ok(())
     });
-    let spent_steps = probe.budget_steps.saturating_add(spent.steps);
-    let mut stats = QueryStats {
-        vm_steps: probe.vm_steps,
-        ..QueryStats::default()
-    };
     stats.add_statement(&stmt, usize::try_from(n).unwrap_or(usize::MAX));
     match r {
         Ok(()) => {}
         Err(e) if spent.exhausted && is_interrupt(&e) => {
-            return Ok((n.min(cap), true, spent_steps, stats));
+            return Ok((n.min(cap), true, spent.steps, stats));
         }
         Err(e) => return Err(e),
     }
-    Ok((n.min(cap), n > cap, spent_steps, stats))
+    Ok((n.min(cap), n > cap, spent.steps, stats))
 }
 
 /// The sort values of the row `key`, if that row exists AND matches every
@@ -1110,6 +1152,7 @@ pub fn merge_key_pages_sourced(
         }
         stats.rows_scanned = stats.rows_scanned.saturating_add(s.rows_scanned);
         stats.vm_steps = stats.vm_steps.saturating_add(s.vm_steps);
+        stats.planning_steps = stats.planning_steps.saturating_add(s.planning_steps);
         stats.fullscan_steps = stats.fullscan_steps.saturating_add(s.fullscan_steps);
         stats.statements = stats.statements.saturating_add(s.statements);
         stats.residual_predicates = stats.residual_predicates.max(s.residual_predicates);

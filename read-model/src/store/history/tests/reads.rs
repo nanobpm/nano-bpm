@@ -733,12 +733,143 @@ fn a_sparse_filter_drives_every_store_from_one_allowance() {
         assert!(by_key.iter().any(|k| plan.contains(k)), "{plan}");
         assert_eq!(stats.statements, 4, "a trial and a driven read per store");
         assert_eq!(stats.rows_scanned, 4);
-        // The trials and probes are paid for: with less there is no page.
+        // The reads are paid for: with less there is no page.
         assert!(matches!(
-            read(Some(stats.vm_steps / 2)),
+            read(Some(stats.executed_steps() / 2)),
             Err(ReadModelError::RowBudgetExceeded { budget: 10_000 })
         ));
     }
+}
+
+/// An allowance with `steps` left for reading and `planning` for choosing how.
+fn left(steps: u64, planning: u64) -> Allowance {
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let mut left = Allowance::for_rows(1_000_000);
+    left.charge(&QueryStats {
+        vm_steps: (all - steps) + (all - planning),
+        planning_steps: all - planning,
+        ..QueryStats::default()
+    });
+    left
+}
+
+/// 4,000 jobs in the hot store and as many in a segment, with the times `set`
+/// gives them by key: `key % 30000` counts them in their store.
+fn dated(set: &str) -> Rig {
+    let mut rig = narrow();
+    for k in [30_000_u64, 60_000] {
+        rig.log.push(created(k, None));
+        rig.log.extend((1..=4_000).map(|i| job(k, k + i)));
+    }
+    rig.log.push(completed(30_000));
+    rig.catch_up();
+    let conn = rig.store().conn.lock().unwrap();
+    conn.execute(&format!("UPDATE jobs SET {set}"), []).unwrap();
+    drop(conn);
+    rig.drain();
+    assert_eq!(rig.files("segment").len(), 1);
+    rig
+}
+
+fn floors(fields: &[&str]) -> Vec<Predicate> {
+    let floor = |f: &&str| Predicate::new(*f, Op::Gt, vec![Sql::Int(0)]);
+    fields.iter().map(floor).collect()
+}
+
+/// A page and a count with just enough steps for their ordinary plan keep them
+/// all, although a trial and probes ran before it in each store (#5072).
+#[test]
+fn choosing_a_plan_leaves_the_budget_of_a_split_read_whole() {
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    // What the last statement may do unseen by the progress handler.
+    let granule = crate::query::step_budget::STEP_GRANULARITY;
+
+    // The page passes 1,500 rows without a time first, so its trial fails.
+    let rig = dated("created_at_ms = key % 30000 > 1500");
+    let spec = QuerySpec {
+        predicates: floors(&["creationTime"]),
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let page = |split| {
+        let opts = ReadOptions {
+            split: Some(split),
+            ..opts(LARGE)
+        };
+        let store = rig.store();
+        store.select_keys(&JOBS, &spec, opts, &mut |_, _, _| Ok(true))
+    };
+    let (expected, ordinary) = page(left(all, 0)).unwrap();
+    assert_eq!((expected.items.len(), ordinary.planning_steps), (5, 0));
+    let enough = ordinary.vm_steps + granule;
+    let (got, stats) = page(left(enough, enough)).unwrap();
+    assert!(stats.planning_steps > 0, "a plan was chosen");
+    assert_eq!(got.items, expected.items);
+    assert!(page(left(ordinary.vm_steps / 2, all)).is_err());
+
+    // Two floors that most rows pass: neither drives the count.
+    let rig = dated("last_update_ms = 1, deadline_ms = 1");
+    let both = floors(&["lastUpdateTime", "deadline"]);
+    let count = |mut split| {
+        let conn = rig.store().read_conn();
+        count_matching_capped_within(&conn, &JOBS, &both, 100_000, &mut split).unwrap()
+    };
+    let (n, capped, ordinary) = count(left(all, 0));
+    assert_eq!((n, capped, ordinary.planning_steps), (8_000, false, 0));
+    let enough = ordinary.vm_steps + granule;
+    let (n, capped, stats) = count(left(enough, enough));
+    assert!(stats.planning_steps > 0, "a plan was chosen");
+    assert_eq!((n, capped), (8_000, false));
+    let (n, capped, _) = count(left(ordinary.vm_steps / 2, all));
+    assert!(n < 8_000 && capped, "an incomplete count says so");
+}
+
+/// The planning steps are one allowance for all stores of a request: once they
+/// are too few for a probe, the next store is read by the ordinary plan.
+#[test]
+fn the_stores_of_a_request_share_the_planning_steps() {
+    let rig = dated("last_update_ms = 1, deadline_ms = 1");
+    let both = floors(&["lastUpdateTime", "deadline"]);
+    let all = crate::query::step_budget::steps_for_rows(1_000_000);
+    let least = 4 * crate::query::step_budget::STEP_GRANULARITY;
+    let mut split = left(all, least);
+    let conn = rig.store().read_conn();
+    let mut count =
+        || count_matching_capped_within(&conn, &JOBS, &both, 100_000, &mut split).unwrap();
+    let (n, capped, stats) = count();
+    assert_eq!((n, capped), (8_000, false));
+    assert!((1..=least).contains(&stats.planning_steps), "{stats:?}");
+    let (n, capped, stats) = count();
+    assert_eq!((n, capped, stats.planning_steps), (8_000, false, 0));
+}
+
+/// A count that cannot pay for a probe does without one: with 100 steps left,
+/// that of an empty store is complete (#5072).
+#[test]
+fn a_count_with_few_steps_left_does_not_probe() {
+    let rig = narrow();
+    let conn = rig.store().read_conn();
+    let both = floors(&["creationTime", "deadline"]);
+    let (n, capped, stats) =
+        count_matching_capped_within(&conn, &JOBS, &both, 100, &mut left(100, 100)).unwrap();
+    assert_eq!((n, capped, stats.planning_steps), (0, false, 0));
+    // The same for a filter SQL cannot fully express.
+    let mut predicates = floors(&["startDate"]);
+    predicates.push(Predicate::new("matcher", Op::Eq, vec![Sql::Int(1)]));
+    let spec = QuerySpec {
+        predicates,
+        ..QuerySpec::default()
+    };
+    let mut split = left(200, 200);
+    let (n, complete, stats) = crate::query::resources::element_instances::count_matched_capped(
+        &conn,
+        &spec,
+        100,
+        &mut split,
+        &mut |_| true,
+    )
+    .unwrap();
+    assert_eq!((n, complete, stats.planning_steps), (0, true, 0));
 }
 
 /// Q3: a full page is no reason to stop.

@@ -561,16 +561,15 @@ pub fn count_matched_capped(
         &|_| false,
         &mut |c, named, left| {
             let room = left.rows().min(cap);
-            let budget = left.steps();
+            // On its own steps, not those the count runs in.
+            let (driver, planned) = left.choose(
+                c,
+                negation::candidates(named, &spec.predicates, Purpose::Count),
+            )?;
+            stats.add(&planned);
             let more = left.pay(|cost| {
                 // What SQL cannot decide, `matches` does.
                 let mut w = predicate_clauses(named, &spec.predicates)?;
-                let (driver, probe) = negation::choose(
-                    c,
-                    negation::candidates(named, &spec.predicates, Purpose::Count),
-                    budget,
-                )?;
-                cost.vm_steps = probe.cost();
                 let from = drive(named, driver.as_ref(), &mut w.clauses, &mut w.params);
                 // One candidate more shows that the count is not complete.
                 let mut stmt = c.prepare(&format!(
@@ -608,7 +607,10 @@ pub fn count_matched_capped(
         r => r?,
     }
     // Also what opening the files took.
-    stats.vm_steps = stats.vm_steps.max(steps.saturating_sub(split.steps()));
+    let executed = steps.saturating_sub(split.steps());
+    stats.vm_steps = stats
+        .vm_steps
+        .max(executed.saturating_add(stats.planning_steps));
     Ok((matched, complete, stats))
 }
 
