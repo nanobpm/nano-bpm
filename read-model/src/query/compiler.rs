@@ -193,20 +193,34 @@ pub fn predicate_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<WhereClauses, ReadModelError> {
-    ordered_clauses(resource, predicates, true, false)
+    ordered_clauses(resource, predicates, true, FloorPlan::Seek)
+}
+
+/// Which presence floors ([`is_presence_floor`]) are planned as `likely`, so
+/// that the read keeps its page order and filters them. Only a planner hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloorPlan {
+    /// None, for a count: it has no order to keep, so the hint would only make
+    /// it walk the absent rows (#5108).
+    Seek,
+    /// All but those an index reaches behind an equality
+    /// ([`sought_behind_equality`]), for a page that runs to its end: the seek
+    /// reads only the rows of the group that have a value.
+    Page,
+    /// All, for a page on trial, which stops early where the walk is long. In a
+    /// group of mostly valued rows the seek would sort them all (#5229).
+    Walk,
 }
 
 /// [`predicate_clauses`] of rows read in key order (or only counted) when
-/// `key_ordered`, and of a `page` that stops at its limit. Both only decide on
-/// planner terms, never which rows match: `key_ordered` whether a `sole`
-/// [`LiteralGuard`]'s is emitted, and `page` whether a presence floor is hinted.
-/// A count has no order to keep, so the hint would only make it walk the absent
-/// rows (#5108).
+/// `key_ordered`, with the presence floors planned by `floors`. Both only
+/// decide on planner terms, never which rows match: `key_ordered` whether a
+/// `sole` [`LiteralGuard`]'s is emitted.
 fn ordered_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
     key_ordered: bool,
-    page: bool,
+    floors: FloorPlan,
 ) -> Result<WhereClauses, ReadModelError> {
     let sole = key_ordered && predicates.len() == 1;
     let mut clauses: Vec<String> = Vec::new();
@@ -237,10 +251,15 @@ fn ordered_clauses(
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
             _ if is_presence_floor(f, p) => {
-                if !page || sought_behind_equality(resource, predicates, f) {
-                    format!("{c} {op} ?")
-                } else {
+                let walked = match floors {
+                    FloorPlan::Seek => false,
+                    FloorPlan::Page => !sought_behind_equality(resource, predicates, f),
+                    FloorPlan::Walk => true,
+                };
+                if walked {
                     format!("likely({c} {op} ?)")
+                } else {
+                    format!("{c} {op} ?")
                 }
             }
             _ => format!("likelihood({c} {op} ?, {RANGE_LIKELIHOOD})"),
@@ -269,6 +288,9 @@ fn ordered_clauses(
             Op::IsNotNull => format!("{c} IS NOT NULL"),
         };
         clauses.push(clause);
+        if floors == FloorPlan::Walk {
+            clauses.extend(unsigned_walk_term(resource, f, p));
+        }
         // A redundant literal term implied by the bound values, so a partial
         // index on the same predicate is usable (#3978; see `LiteralGuard`).
         if matches!(p.op, Op::Eq | Op::In) {
@@ -314,7 +336,14 @@ struct MixedSplit {
     term: String,
     /// Disjoint literal terms. ANDed one at a time to the `WHERE`, they select
     /// each matching row exactly once, and each implies its guard.
-    arms: Vec<String>,
+    arms: Vec<MixedArm>,
+}
+
+/// One arm of a [`MixedSplit`].
+struct MixedArm {
+    term: String,
+    /// The `WHERE` of its guard's partial indexes, which `term` contains.
+    guard: String,
 }
 
 impl MixedSplit {
@@ -371,9 +400,15 @@ fn predicate_split(resource: &ResourceDecl, p: &Predicate) -> Option<MixedSplit>
         let guard = g.sql(&c);
         match g.mixed {
             // The bound `IN` still narrows the guard's set to `values`.
-            MixedArms::Whole | MixedArms::Together => arms.push(guard),
+            MixedArms::Whole | MixedArms::Together => arms.push(MixedArm {
+                term: guard.clone(),
+                guard,
+            }),
             MixedArms::PerValue => {
-                arms.extend(values.iter().map(|v| format!("{c} = {v} AND {guard}")));
+                arms.extend(values.iter().map(|v| MixedArm {
+                    term: format!("{c} = {v} AND {guard}"),
+                    guard: guard.clone(),
+                }));
             }
         }
     }
@@ -401,47 +436,126 @@ pub(crate) fn matching_rows_sql(
     let arms: Vec<String> = split
         .arms
         .iter()
-        .map(|arm| format!("{base} AND {arm}"))
+        .map(|arm| format!("{base} AND {}", arm.term))
         .collect();
     Some(arms.join(" UNION ALL "))
 }
 
-/// Whether a declared index leads with columns that `predicates` hold equal and
-/// continues with the column of `floor`. Such an index finds the few rows of a
-/// large group that have a value, which [`negation`](super::negation) does not
-/// always probe for, so the floor is then left without a hint: as `likely`,
-/// SQLite would walk the whole group in key order instead (#5108).
-fn sought_behind_equality(
+/// The sign of the key that `p` holds equal, a redundant term. With it, the
+/// index serving the sort by that key, `((k < 0), k, <key order>)`, also walks
+/// the rows of one `k` in key order, where no index leads with `k` itself and
+/// does (`processInstanceKey` on `element_instances`, #5229).
+fn unsigned_walk_term(resource: &ResourceDecl, f: &FieldDecl, p: &Predicate) -> Option<String> {
+    let (ColumnType::Key, Op::Eq, [Value::Int(key)]) = (f.ty, p.op, p.values.as_slice()) else {
+        return None;
+    };
+    let (k, sign) = (f.column, format!("({} < 0)", f.column));
+    let key_sign = format!("({} < 0)", resource.key_column);
+    let order = [key_sign.as_str(), resource.key_column];
+    let walks = |lead: &[&str]| {
+        indexes_on(resource.table).any(|idx| {
+            idx.where_clause.is_none()
+                && idx
+                    .columns
+                    .strip_prefix(lead)
+                    .is_some_and(|rest| rest.starts_with(&order))
+        })
+    };
+    (!walks(&[k]) && walks(&[sign.as_str(), k]))
+        .then(|| format!("{sign} = {}", i64::from(*key < 0)))
+}
+
+/// Whether a declared index seeks `floor` behind equalities of `predicates`
+/// ([`indexes_behind_equality`]). It finds the few rows of a large group that
+/// have a value, so a page that must run to its end leaves the floor without a
+/// hint: as `likely`, SQLite would walk the whole group in key order instead
+/// (#5108).
+pub(crate) fn sought_behind_equality(
     resource: &ResourceDecl,
     predicates: &[Predicate],
     floor: &FieldDecl,
 ) -> bool {
-    let equal = |column: &str| {
-        predicates.iter().any(|p| {
-            matches!(p.op, Op::Eq | Op::In)
-                && resource
-                    .field(&p.field)
-                    .is_some_and(|f| f.column == column && f.ops.contains(&p.op))
+    indexes_behind_equality(resource, predicates, floor)
+        .next()
+        .is_some()
+}
+
+/// How a declared index finds the group of some equalities, ordered by a floor.
+pub(crate) struct GroupIndex<'a> {
+    /// The equalities on the index's leading columns, and the one that makes a
+    /// partial index usable.
+    pub(crate) group: Vec<&'a Predicate>,
+    /// The literal terms that do, one for each part of the group; the parts are
+    /// disjoint. A single empty one for a whole index.
+    pub(crate) arms: Vec<String>,
+    /// The `IN` of `group` that `arms` splits ([`MixedSplit`]), if they do.
+    pub(crate) split: Option<&'a Predicate>,
+}
+
+/// The declared indexes that lead with columns `predicates` hold equal and
+/// continue with the column of `floor`, for the rows the predicates admit or,
+/// when an `IN` mixes guards, for some of them.
+pub(crate) fn indexes_behind_equality<'a>(
+    resource: &ResourceDecl,
+    predicates: &'a [Predicate],
+    floor: &FieldDecl,
+) -> impl Iterator<Item = GroupIndex<'a>> {
+    let equal: Vec<(&'static str, &Predicate)> = predicates
+        .iter()
+        .filter(|p| matches!(p.op, Op::Eq | Op::In))
+        .filter_map(|p| {
+            let f = resource.field(&p.field)?;
+            f.ops.contains(&p.op).then_some((f.column, p))
         })
-    };
-    indexes_on(resource.table).any(|idx| {
-        let mut columns = idx
-            .columns
+        .collect();
+    indexes_on(resource.table).filter_map(move |idx| {
+        let plain = |c: &&'static str| c.strip_suffix(" DESC").unwrap_or(c);
+        let at = idx.columns.iter().position(|c| plain(c) == floor.column)?;
+        let lead = idx.columns.get(..at).filter(|l| !l.is_empty())?;
+        if !lead
             .iter()
-            .map(|c| c.strip_suffix(" DESC").unwrap_or(c))
-            .skip_while(|c| equal(c));
-        columns.next() == Some(floor.column)
-            && idx
-                .columns
-                .first()
-                .is_some_and(|c| c.strip_suffix(" DESC").unwrap_or(c) != floor.column)
+            .all(|c| equal.iter().any(|(e, _)| *e == plain(c)))
+        {
+            return None;
+        }
+        let (arms, of, split) = match idx.where_clause {
+            None => (vec![String::new()], None, None),
+            Some(w) => {
+                let implied = equal.iter().find(|(c, p)| {
+                    resource.guards.iter().any(|g| {
+                        g.field == p.field
+                            && !g.sole
+                            && g.implied_by(&p.values)
+                            && g.sql(&operand(c)) == w
+                    })
+                });
+                match implied {
+                    Some((_, p)) => (vec![w.to_owned()], Some(*p), None),
+                    None => equal.iter().find_map(|(_, p)| {
+                        let split = predicate_split(resource, p)?;
+                        split.arms.iter().any(|a| a.guard == w).then(|| {
+                            let terms = split.arms.into_iter().map(|a| a.term).collect();
+                            (terms, Some(*p), Some(*p))
+                        })
+                    })?,
+                }
+            }
+        };
+        let group = equal
+            .iter()
+            .filter(|(c, p)| {
+                lead.iter().any(|l| plain(l) == *c) || of.is_some_and(|q| std::ptr::eq(q, *p))
+            })
+            .map(|(_, p)| *p)
+            .collect();
+        Some(GroupIndex { group, arms, split })
     })
 }
 
 /// Whether `p` is a presence floor on `f`: a lower bound at or below zero on
 /// a non-key column (the gateway spells `$exists: true` and its "0 means
 /// absent" guard as `> 0`). It usually matches nearly every row, so it is
-/// planned as `likely` in a page (but see [`sought_behind_equality`]), keeping the
+/// planned as `likely` in a page (but see [`FloorPlan`]), keeping the
 /// key-ordered scan that stops at `LIMIT` (#3983). With no hint at all SQLite
 /// assumes that a range drops most rows, and for a small `LIMIT` it then reads
 /// the range and sorts every match (#5108). When it matches few rows
@@ -549,17 +663,19 @@ pub fn compile(
     cursor: Option<&Cursor>,
     fetch: usize,
 ) -> Result<CompiledQuery, ReadModelError> {
-    compile_driven(resource, spec, cursor, fetch, None)
+    compile_driven(resource, spec, cursor, fetch, None, FloorPlan::Page)
 }
 
 /// [`compile`], reading the table through `driver`'s keys when there is one
-/// (#4180). The rows and their order are exactly [`compile`]'s.
+/// (#4180), and planning its presence floors by `floors`. The rows and their order
+/// are exactly [`compile`]'s.
 pub(crate) fn compile_driven(
     resource: &ResourceDecl,
     spec: &QuerySpec,
     cursor: Option<&Cursor>,
     fetch: usize,
     driver: Option<&Driver>,
+    floors: FloorPlan,
 ) -> Result<CompiledQuery, ReadModelError> {
     let key = resource.key_column;
     let key_ordered = match order_criteria(resource, &spec.sort).as_slice() {
@@ -571,7 +687,7 @@ pub(crate) fn compile_driven(
         mut clauses,
         mut params,
         residual,
-    } = ordered_clauses(resource, &spec.predicates, key_ordered, true)?;
+    } = ordered_clauses(resource, &spec.predicates, key_ordered, floors)?;
     let from = drive(resource, driver, &mut clauses, &mut params);
 
     let criteria = sort_fields(resource, spec)?;
@@ -770,9 +886,9 @@ pub(crate) fn compile_driven(
             for s in &split.arms {
                 for (arm, vals, order) in &arms {
                     let term = if arm.is_empty() {
-                        s.clone()
+                        s.term.clone()
                     } else {
-                        format!("{s} AND {arm}")
+                        format!("{} AND {arm}", s.term)
                     };
                     crossed.push((term, vals.clone(), order.clone()));
                 }
