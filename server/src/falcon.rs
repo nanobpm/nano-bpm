@@ -1009,7 +1009,10 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| async move {
         // The slot lives for the whole connection and is released on return.
         let _slot = slot;
-        handle_socket(socket, state, worker, principal, session, None).await
+        Box::pin(handle_socket(
+            socket, state, worker, principal, session, None,
+        ))
+        .await
     })
 }
 
@@ -1106,8 +1109,16 @@ async fn cluster_ws_handler(
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
     let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
-    let mut response =
-        ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None, Some(fence)));
+    let mut response = ws.on_upgrade(move |socket| {
+        Box::pin(handle_socket(
+            socket,
+            state,
+            worker,
+            None,
+            None,
+            Some(fence),
+        ))
+    });
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
     let response_headers = response.headers_mut();
@@ -1173,6 +1184,9 @@ impl PeerFence {
 /// Drives one connection: spawns the writer task, registers the connection, then
 /// reads client frames in arrival order (preserving per-connection ordering)
 /// until the socket closes.
+///
+/// Its callers box it, and it boxes its reader (#5143): every frame is handled
+/// on top of these polls, and a large future held by value makes them larger.
 async fn handle_socket(
     socket: WebSocket,
     state: CsState,
@@ -1254,7 +1268,7 @@ async fn handle_socket(
     // grant would believe they hold twice the window the server enforces.
     conn.send(welcome_frame(submission_window));
 
-    reader_loop(
+    Box::pin(reader_loop(
         Inbound { stream, fence },
         &server,
         &registry,
@@ -1265,7 +1279,7 @@ async fn handle_socket(
             principal: principal.as_ref(),
             session: session.as_ref(),
         },
-    )
+    ))
     .await;
 
     // Disconnect: drop the connection from the registry. That stops the writer,
@@ -1849,8 +1863,10 @@ async fn handle_client_frame_timed(
 /// That function's poll frame takes about 900 KiB of stack in a debug build,
 /// because every arm has its own slots in it. An arm that awaits a deep call
 /// chain inline adds that chain on top, which overflowed a worker thread's
-/// 2 MiB stack on a forwarded deployment. Such an arm hands its work back
-/// instead, and the caller awaits it without the dispatch's frame beneath it.
+/// 2 MiB stack on a forwarded deployment, and nearly did on a promotion or a
+/// leadership hand-off, which rebuild a Raft member (#5143). Boxing the chain
+/// alone is not enough: this frame stays beneath it. Such an arm hands its work
+/// back instead, and the caller awaits it without the dispatch's frame beneath it.
 /// The frame is still handled in order: the reader awaits both.
 type DeferredFrame<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -4004,7 +4020,9 @@ async fn handle_client_frame_body<'a>(
             // Leader-durable auto-recovery announcement: a peer promoted itself
             // leader of `partition`. Adopt the epoch and rejoin as a learner (or
             // step down if we were a stale leader). Fire-and-forget: no reply.
-            Box::pin(server.handle_promotion(partition, epoch, leader_node)).await;
+            *deferred = Some(Box::pin(async move {
+                server.handle_promotion(partition, epoch, leader_node).await;
+            }));
         }
         ClientFrame::PromoteSync {
             corr,
@@ -4024,12 +4042,14 @@ async fn handle_client_frame_body<'a>(
             // (fence-losing) or failed adoption answers 409, so the promoter
             // never mistakes a voter that kept its lineage for one that
             // stepped down (#3590).
-            let adopted = Box::pin(server.handle_promotion(partition, epoch, leader_node)).await;
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                status: if adopted { 200 } else { 409 },
-                body: None,
-            });
+            *deferred = Some(Box::pin(async move {
+                let adopted = server.handle_promotion(partition, epoch, leader_node).await;
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: if adopted { 200 } else { 409 },
+                    body: None,
+                });
+            }));
         }
         ClientFrame::SetSlaMode { mode } => {
             // A peer's operator switched the runtime SLA mode; apply it locally so
@@ -4052,7 +4072,7 @@ async fn handle_client_frame_body<'a>(
             // promotion epochs we currently lead, so its reclaim promote lands at
             // incumbent+1 and fences us in one round. Re-announce our standing
             // promotions to it. Fire-and-forget: no reply.
-            server.answer_promotion_solicit(from_node).await;
+            *deferred = Some(Box::pin(server.answer_promotion_solicit(from_node)));
         }
         ClientFrame::RequestHandoff {
             partition,
@@ -4090,9 +4110,12 @@ async fn handle_client_frame_body<'a>(
         } => {
             // The incumbent acknowledged (or declined) our hand-off request.
             // (Requester side — Phase D.)
-            server
-                .handle_handoff_ack(partition, incumbent_epoch, accepted, incumbent_node)
-                .await;
+            *deferred = Some(Box::pin(server.handle_handoff_ack(
+                partition,
+                incumbent_epoch,
+                accepted,
+                incumbent_node,
+            )));
         }
         ClientFrame::HandoffReserved {
             partition,
@@ -4111,9 +4134,9 @@ async fn handle_client_frame_body<'a>(
             // The incumbent completed the hand-off; we now lead `partition`. Adopt
             // the new epoch so a stale promote can't undo it. (Requester side —
             // Phase D.)
-            server
-                .handle_handoff_complete(partition, epoch, new_leader)
-                .await;
+            *deferred = Some(Box::pin(
+                server.handle_handoff_complete(partition, epoch, new_leader),
+            ));
         }
         ClientFrame::HandoffFailed {
             partition,
@@ -4121,9 +4144,11 @@ async fn handle_client_frame_body<'a>(
             reason,
         } => {
             // The incumbent aborted the hand-off. (Requester side — Phase D.)
-            server
-                .handle_handoff_failed(partition, joint_suspected, reason)
-                .await;
+            *deferred = Some(Box::pin(server.handle_handoff_failed(
+                partition,
+                joint_suspected,
+                reason,
+            )));
         }
     }
 }
