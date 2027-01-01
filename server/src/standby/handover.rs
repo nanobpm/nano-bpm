@@ -1166,6 +1166,18 @@ fn apply_through_fence(
     go: &GoLive,
 ) -> Result<FenceRequest, Stop> {
     let dir = go.data_dir.as_path();
+    // Before the read model opens, which would split the copy for good: the
+    // comparison could then never pass, also without the split.
+    if nano_server_storage::split_history::enabled() {
+        return Err((
+            2,
+            format!(
+                "go-live refused: it cannot compare a read model that is split; unset {} and \
+                 NANOBPMN_HISTORY_MAX_AGE on this node, and set them after the switch",
+                nano_server_storage::split_history::ENV_SPLIT
+            ),
+        ));
+    }
     let journal = check_takeover(dir, &go.source)?;
     let standby_id = uuid::Uuid::new_v4().simple().to_string();
     let mut ready_since: Option<Instant> = None;

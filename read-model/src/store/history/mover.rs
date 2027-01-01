@@ -43,28 +43,69 @@ fn open_window(conn: &Connection, span: i64) -> rusqlite::Result<i64> {
     }
 }
 
+/// Since when units wait in the hot store because the open segment is of another
+/// window, by the running time; `None` when none do. Those with an end and those
+/// without one (window `0`) wait for each other, so each has its own time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Waiting {
+    dated: Option<u64>,
+    undated: Option<u64>,
+}
+
+impl Waiting {
+    /// The window of the units in `windows` that waited long enough by `now`,
+    /// of those that waited the longest.
+    fn overdue(self, windows: &[i64], now: u64) -> Option<i64> {
+        let dated = windows.iter().filter(|w| **w > 0).min().copied();
+        let undated = windows.iter().find(|w| **w == 0).copied();
+        [(self.undated, undated), (self.dated, dated)]
+            .into_iter()
+            .filter_map(|(since, window)| Some((since?, window?)))
+            .filter(|(since, _)| now.saturating_sub(*since) >= LATE_WAIT_MS)
+            .min_by_key(|(since, _)| *since)
+            .map(|(_, window)| window)
+    }
+
+    /// What waits once the units of `next` moved. A batch that is `full` may
+    /// not show the units without an end: they are taken last.
+    fn after(self, windows: &[i64], next: Option<i64>, full: bool, now: u64) -> Self {
+        let dated = windows
+            .iter()
+            .any(|w| *w > 0 && next.is_none_or(|next| next == 0 || *w < next));
+        let undated = next != Some(0) && windows.contains(&0);
+        let unseen = self.undated.filter(|_| full && next != Some(0));
+        Self {
+            dated: dated.then(|| self.dated.unwrap_or(now)),
+            undated: if undated {
+                self.undated.or(Some(now))
+            } else {
+                unseen
+            },
+        }
+    }
+}
+
 /// The window the next batch is for, of units that are in `windows`. `open` is
 /// that of the open segment. Batches are archived in their order, so only one
 /// segment is open, and another window closes it. Time goes on, so a later one
-/// may do that always. A unit of an earlier one waits in the hot store until
-/// `overdue`, or each of them would make two small files; then it goes before
-/// all others, which are later than it and so need not wait. `None` when all
-/// wait; not when the batch is `full`, as nothing else would be seen.
-fn next_window(windows: &[i64], open: Option<i64>, overdue: bool, full: bool) -> Option<i64> {
-    let lowest = windows.iter().min().copied();
-    let Some(open) = open else {
-        return if overdue {
-            lowest
-        } else {
-            windows.first().copied()
-        };
-    };
-    let earlier = lowest.filter(|w| *w < open);
-    if overdue && earlier.is_some() {
-        return earlier;
+/// may do that once nothing is left for the open one. A unit of an earlier one
+/// waits in the hot store, or each of them would make two small files. What is
+/// `overdue` goes before all others. `None` when all wait; not when the batch is
+/// `full`, as nothing else would be seen.
+fn next_window(
+    windows: &[i64],
+    open: Option<i64>,
+    overdue: Option<i64>,
+    full: bool,
+) -> Option<i64> {
+    if overdue.is_some() {
+        return overdue;
     }
+    let Some(open) = open else {
+        return windows.first().copied();
+    };
     let others = windows.iter().filter(|w| **w >= open).min().copied();
-    others.or(earlier.filter(|_| full))
+    others.or_else(|| windows.iter().min().copied().filter(|_| full))
 }
 
 /// What one pass did.
@@ -157,6 +198,7 @@ impl ReadStore {
     }
 
     pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
+        let mut waiting = split.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let span = split.limits().age_span();
         let span = span.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
         let (mut units, opened): (Vec<Unit>, i64) = {
@@ -171,26 +213,25 @@ impl ReadStore {
             (units, open_window(&conn, span.unwrap_or(0))?)
         };
         if units.is_empty() {
-            split.set_late_since(None);
+            *waiting = Waiting::default();
             self.apply_pending_removals(split)?;
             return Ok(MoveSummary::default());
         }
         split.step("units read from hot")?;
         let mut open = self.open_segment(split)?;
         let mut start = ANY_TIME;
-        let mut late = false;
+        let mut still = Waiting::default();
         if let Some(span) = span {
             let windows: Vec<i64> = units.iter().map(|u| window(u.end_ms, span)).collect();
             let now = split.read_clocks().1;
-            let since = split.late_since();
-            let overdue = since.is_some_and(|s| now.saturating_sub(s) >= LATE_WAIT_MS);
+            let overdue = waiting.overdue(&windows, now);
             let full = units.len() >= split.config.batch_units;
             let next = next_window(&windows, open.as_ref().map(|_| opened), overdue, full);
-            late = next.is_none_or(|next| windows.iter().any(|w| *w < next));
-            if late {
-                // Another segment that opens meanwhile does not start it again.
-                split.set_late_since(since.or(Some(now)));
-            }
+            // Another segment that opens meanwhile does not start a wait again.
+            still = waiting.after(&windows, next, full, now);
+            // What is about to move waits until it did.
+            waiting.dated = still.dated.or(waiting.dated);
+            waiting.undated = still.undated.or(waiting.undated);
             let Some(next) = next else {
                 self.apply_pending_removals(split)?;
                 return Ok(MoveSummary::default());
@@ -254,8 +295,8 @@ impl ReadStore {
             split.step("copy synced, hot still owns")?;
             self.release(&batch, ran)
         })?;
-        if !late && handed == HandOff::Released {
-            split.set_late_since(None);
+        if handed == HandOff::Released {
+            *waiting = still;
         }
         split.step("hot released, ledger behind")?;
         self.confirm_split(split)?;
@@ -332,7 +373,9 @@ impl ReadStore {
             ranges::record(tx, &recorded, batch.seq, &batch.units)?;
             segment.last_seq = batch.seq;
             hot::put_segment(tx, &segment)?;
-            age_clock::handed_off(tx, segment.id, ran)?;
+            if let Some(ran) = ran {
+                age_clock::handed_off(tx, segment.id, batch.seq, ran)?;
+            }
             hot::set(tx, "committed_seq", batch.seq as i64)?;
             Ok(true)
         })

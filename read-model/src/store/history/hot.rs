@@ -89,6 +89,12 @@ CREATE TABLE IF NOT EXISTS split_correlation_pins (
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX IF NOT EXISTS idx_split_correlation_pins ON split_correlation_pins(pin);
+-- The last batch of a segment that the archive acknowledged. Per segment, as
+-- the age limit does not take them in order. `archived_seq` in `split_control`
+-- is from before this table: everything up to there is archived too.
+CREATE TABLE IF NOT EXISTS split_segment_archived (
+    segment INTEGER PRIMARY KEY, seq INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS split_peers (partition INTEGER PRIMARY KEY, version INTEGER NOT NULL);
 ";
 
@@ -153,6 +159,30 @@ END;
 /// SQL for "this message key belongs to another partition".
 pub(super) fn foreign(column: &str, partition: u64) -> String {
     format!("(({column} >> {LOCAL_BITS}) & {MAX_PARTITION_ID}) <> {partition}")
+}
+
+/// The last batch of `segment` that is archived.
+pub(super) fn archived(conn: &Connection, segment: u64) -> rusqlite::Result<u64> {
+    let own: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE(MAX(seq), 0) FROM split_segment_archived WHERE segment = ?1",
+        )?
+        .query_row([segment as i64], |r| r.get(0))?;
+    Ok(own.max(control(conn, "archived_seq")?) as u64)
+}
+
+pub(super) fn set_archived(conn: &Connection, segment: u64, seq: u64) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO split_segment_archived VALUES (?1, ?2)")?
+        .execute([segment as i64, seq as i64])?;
+    Ok(())
+}
+
+pub(super) fn forget_archived(conn: &Connection, segment: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM split_segment_archived WHERE segment = ?1",
+        [segment as i64],
+    )?;
+    Ok(())
 }
 
 /// Creates what is missing. Idempotent.

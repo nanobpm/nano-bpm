@@ -222,7 +222,7 @@ reached first applies. The retention mode says what may happen:
 | Mode | At the age limit |
 |---|---|
 | `off` | Nothing is removed. The node logs a warning at startup that the age limit has no effect. This is also the mode when nothing else is configured. |
-| `archive` | Removed once the archive target acknowledged it. While the target cannot be reached, nothing is removed. |
+| `archive` | Removed once the archive target acknowledged it. While the target cannot be reached, nothing is removed. If it refuses a record that is past the limit, removal waits at that file; a file that is not past the limit keeps no other. |
 | `drop` or a fixed cap | Deleted without an archive, logged at WARN and counted. |
 
 **History can stay longer than the limit, never shorter.** Retention deletes
@@ -240,8 +240,8 @@ late, and with `12h` at most 1 hour late. It can take longer in these cases:
   mode. A file from before the limit was set that holds one stays too.
 - An instance without an end date never gets too old.
 - An instance that moves to the history files late, for example because of an open
-  audit entry, can wait one more hour before it moves. A restart starts that hour
-  again.
+  audit entry, can wait one more hour before it moves. So can any instance while
+  history without an end date moves. A restart starts that hour again.
 
 Running instances are never affected. Each instance is measured by its own end:
 a called instance that ended can go while its parent still runs. The node does
@@ -264,8 +264,13 @@ was added to it. So an end date from a short clock error that nobody saw removes
 nothing early. This also holds for old history that moves to the files only after
 the limit was set, and for an instance that a late change moves again: both go one
 age limit after that move. History that moved while the limit was switched off
-waits one age limit from when you set it again. Files from before the limit was
-set for the first time go by their end dates alone. When you raise the limit, the
+waits one age limit from when you set it again. The same holds for history that
+an earlier release, which has no age limit, moved after a rollback.
+
+**When you set the limit for the first time, nothing is removed by age until the
+node has run for one age limit**, however old the history is: with `30d`, an
+instance that ended 90 days ago goes after 30 more days of running time. The same
+applies when the read model was lost and rebuilt. When you raise the limit, the
 node again distrusts a clock difference that only the shorter limit had accepted.
 
 This protects against the node's own clock. End dates written by another node of

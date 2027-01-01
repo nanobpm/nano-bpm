@@ -163,6 +163,10 @@ impl ReadStore {
                 ran: now.ran.checked_sub(config.max_age_ms)?,
             })
         });
+        // The segments the age limit leaves alone in this pass. One that changes
+        // is looked at again.
+        let mut stay: BTreeSet<SegmentState> = BTreeSet::new();
+        let mut pruned = false;
         loop {
             if self.split_rebuilding()? {
                 return Ok(());
@@ -232,17 +236,22 @@ impl ReadStore {
                 due = Some((0, false));
             }
             if let (None, Some(expiry)) = (due, expiry) {
-                let of: BTreeSet<_> = segments.iter().map(|s| (s.id, s.applied)).collect();
-                let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
-                live.ends.retain(|k, _| of.contains(k));
-                drop(live);
+                if !std::mem::replace(&mut pruned, true) {
+                    let of: BTreeSet<_> = segments.iter().map(|s| (s.id, s.applied)).collect();
+                    let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+                    live.ends.retain(|k, _| of.contains(k));
+                }
                 for (i, s) in segments.iter().enumerate() {
+                    if stay.contains(&state(s)) {
+                        continue;
+                    }
                     if self.segment_past(split, s, committed, expiry)?
                         && !(archives && self.holds_unarchivable(split, s)?)
                     {
                         due = Some((i, true));
                         break;
                     }
+                    stay.insert(state(s));
                 }
             }
             let Some((at, aged)) = due else {
@@ -264,11 +273,7 @@ impl ReadStore {
                 let Some(sink) = sink.as_mut() else {
                     return Ok(());
                 };
-                // The archive's position is one number: what comes before the
-                // segment is archived with it, also when it stays.
-                for s in &segments[..=at] {
-                    self.archive_segment(split, path, s, sink, &mut out.archived)?;
-                }
+                self.archive_segment(split, path, segment, sink, &mut out.archived)?;
             }
             if !self.drop_segment(split, segment, aged, out)? {
                 return Ok(());
@@ -288,11 +293,12 @@ impl ReadStore {
         committed: u64,
         expiry: Expiry,
     ) -> Result<bool, HistoryError> {
+        split.step("age of a segment checked")?;
         let handed_off = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            age_clock::handed_off_at(&conn, segment.id)?
+            age_clock::handed_off_at(&conn, segment.id, segment.last_seq)?
         };
-        if handed_off.is_some_and(|ran| ran > expiry.ran) {
+        if handed_off.is_none_or(|ran| ran > expiry.ran) {
             return Ok(false);
         }
         let known = (segment.id, segment.applied);
@@ -384,9 +390,9 @@ impl ReadStore {
         loop {
             let after = {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                hot::control(&conn, "archived_seq")? as u64
+                hot::archived(&conn, segment.id)?
             };
-            // A file that stays is asked for again with each later one.
+            // A file that could not be dropped is asked for again.
             if after >= segment.last_seq {
                 return Ok(());
             }
@@ -416,7 +422,7 @@ impl ReadStore {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, |tx| {
-                Ok(hot::set(tx, "archived_seq", upto as i64)?)
+                Ok(hot::set_archived(tx, segment.id, upto)?)
             })?;
         }
     }
@@ -448,6 +454,7 @@ impl ReadStore {
                 )?;
                 super::ranges::forget(tx, segment.id)?;
                 age_clock::forget(tx, segment.id)?;
+                hot::forget_archived(tx, segment.id)?;
                 let version = hot::bump_version(tx)?;
                 for e in &expired {
                     hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;

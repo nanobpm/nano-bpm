@@ -608,7 +608,7 @@ fn a_late_instance_waits_an_hour_at_most_on_a_busy_node() {
 }
 
 #[test]
-fn a_file_that_stays_is_not_read_again_for_each_later_one() {
+fn a_file_that_stays_is_not_read_for_a_later_one() {
     let mut a = Aged {
         rig: only_correlations(config(RetentionMode::Archive), 3),
         wall: START,
@@ -617,7 +617,7 @@ fn a_file_that_stays_is_not_read_again_for_each_later_one() {
     a.set_clocks();
     a.rig.drain();
     let opened = Arc::new(AtomicUsize::new(0));
-    for (round, views) in [(0, 4), (1, 1)] {
+    for round in [0, 1] {
         let key = compose_key(a.rig.config.partition, 900 + round);
         a.complete(key..=key);
         a.run_for(3 * LIMIT);
@@ -629,7 +629,171 @@ fn a_file_that_stays_is_not_read_again_for_each_later_one() {
         let done = a.rig.store().enforce_retention(Some(&mut |_| Ok(())));
         assert_eq!(done.unwrap().segments, 1);
         a.rig.no_hook();
-        assert_eq!(opened.load(Ordering::Relaxed), views, "round {round}");
+        assert_eq!(opened.load(Ordering::Relaxed), 1, "round {round}");
     }
     assert_eq!(correlations(&a.rig), 3);
+}
+
+/// A release without the age limit ran in between: it knows neither the clock
+/// nor the record of hand-offs, so it leaves both as they were.
+#[test]
+fn what_an_older_release_handed_off_waits_a_whole_limit() {
+    // The instance joins the file from before, or gets one of its own.
+    for segment_instances in [100, 1] {
+        let mut a = Aged::new(SplitConfig {
+            segment_instances,
+            ..config(RetentionMode::Drop)
+        });
+        a.complete(1..=1);
+        a.run_for(3 * LIMIT);
+        a.rig.drain();
+        let table = |a: &Aged| -> Vec<(i64, i64, i64)> {
+            let conn = a.rig.store().conn.lock().unwrap();
+            conn.prepare("SELECT segment, seq, ran FROM split_segment_ran")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = table(&a);
+        a.rig.config.max_age_ms = 0;
+        a.restart(0);
+        let right = a.wall;
+        a.wall -= 50 * LIMIT;
+        a.export(created(2, None));
+        a.export(completed(2));
+        a.wall = right;
+        a.set_clocks();
+        a.rig.drain();
+        assert_eq!(table(&a), before, "as an older release leaves it");
+        a.rig.config.max_age_ms = LIMIT;
+        a.restart(0);
+        a.retain();
+        a.run_for(LIMIT - 1);
+        a.retain();
+        assert!(a.keys().contains(&2), "{segment_instances}");
+        a.run_for(LIMIT / 16 + 1);
+        a.retain();
+        assert_eq!(a.keys(), [0; 0]);
+    }
+}
+
+#[test]
+fn a_limit_that_is_new_removes_nothing_before_the_node_ran_for_it() {
+    let mut a = Aged::new(SplitConfig {
+        max_age_ms: 0,
+        ..config(RetentionMode::Drop)
+    });
+    a.complete(1..=1);
+    a.run_for(3 * LIMIT);
+    a.complete(2..=2);
+    a.rig.config.max_age_ms = LIMIT;
+    a.restart(0);
+    a.retain();
+    a.run_for(LIMIT - 1);
+    assert_eq!(a.retain().segments, 0);
+    a.run_for(1);
+    assert_eq!(a.retain().segments, 1);
+}
+
+/// Each pass finds new units of both kinds, so no file is ever left without
+/// more to take.
+#[test]
+fn units_with_and_without_an_end_both_move_under_a_steady_load() {
+    let minute = HOUR / 60;
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    let mut arrived = BTreeMap::new();
+    for pass in 0..300 {
+        let (undated, dated) = (1_000 + pass, 2_000 + pass);
+        for k in [undated, dated] {
+            a.export(created(k, None));
+            a.export(completed(k));
+            arrived.insert(k, a.ran);
+        }
+        let conn = a.rig.store().conn.lock().unwrap();
+        conn.execute(
+            "UPDATE process_instances SET end_date_ms = NULL WHERE key = ?1",
+            [undated as i64],
+        )
+        .unwrap();
+        drop(conn);
+        a.rig.store().move_completed().unwrap();
+        for (k, place) in a.rig.places() {
+            let waited = a.ran - arrived[&k];
+            // One pass more, when both kinds are overdue.
+            assert!(
+                place == Place::History || waited <= HOUR + minute,
+                "{k} waits for {waited} ms"
+            );
+        }
+        a.run_for(minute);
+    }
+    // They take turns by the hour, not by the pass.
+    let files = a.rig.files("segment").len();
+    assert!((4..=7).contains(&files), "{files}");
+}
+
+/// The file before it is not past the limit, and the archive refuses it.
+#[test]
+fn a_file_the_archive_refuses_does_not_keep_a_later_one() {
+    let mut a = Aged::new(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..config(RetentionMode::Archive)
+    });
+    a.export(created(1, None));
+    a.export(completed(1));
+    let conn = a.rig.store().conn.lock().unwrap();
+    conn.execute("UPDATE process_instances SET end_date_ms = NULL", [])
+        .unwrap();
+    drop(conn);
+    a.rig.drain();
+    a.complete(2..=3);
+    a.run_for(LIMIT);
+    let mut taken = Vec::new();
+    let mut sink = |lines: &[String]| {
+        if lines.iter().any(|l| l.contains("\"instanceKey\":1,")) {
+            return Err(std::io::Error::other("too large"));
+        }
+        taken.extend_from_slice(lines);
+        Ok(())
+    };
+    let done = a.rig.store().enforce_retention(Some(&mut sink)).unwrap();
+    assert_eq!((done.aged_segments, done.archived), (2, 2));
+    assert_eq!(taken.len(), 2);
+    assert_eq!(a.keys(), [1]);
+    // It does not pass for archived.
+    let conn = a.rig.store().conn.lock().unwrap();
+    assert_eq!(hot::archived(&conn, 1).unwrap(), 0);
+}
+
+#[test]
+fn a_pass_looks_once_at_each_file() {
+    let mut a = Aged::new(SplitConfig {
+        segment_instances: 1,
+        batch_units: 1,
+        ..config(RetentionMode::Drop)
+    });
+    for k in 1..=3 {
+        a.export(created(k, None));
+        a.export(completed(k));
+    }
+    let conn = a.rig.store().conn.lock().unwrap();
+    conn.execute("UPDATE process_instances SET end_date_ms = NULL", [])
+        .unwrap();
+    drop(conn);
+    a.rig.drain();
+    a.complete(4..=8);
+    a.run_for(LIMIT);
+    let looked = Arc::new(AtomicUsize::new(0));
+    let seen = looked.clone();
+    a.rig.on_step(move |name| {
+        let is = name == "age of a segment checked";
+        seen.fetch_add(usize::from(is), Ordering::Relaxed);
+    });
+    assert_eq!(a.retain().segments, 5);
+    a.rig.no_hook();
+    assert_eq!(looked.load(Ordering::Relaxed), 8);
+    assert_eq!(a.keys(), [1, 2, 3]);
 }

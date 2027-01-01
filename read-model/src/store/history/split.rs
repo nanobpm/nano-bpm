@@ -125,9 +125,8 @@ pub struct Split {
     pub(super) live: Mutex<super::retention::Live>,
     /// See [`super::age_clock`].
     pub(super) clock: Mutex<Option<super::age_clock::Watched>>,
-    /// The running time at which the mover first left a unit behind that is
-    /// older than the open segment; `None` while there is none.
-    late_since: Mutex<Option<u64>>,
+    /// What the mover left behind, see [`super::mover::Waiting`].
+    pub(super) waiting: Mutex<super::mover::Waiting>,
     /// Stands in for the wall clock and the running time.
     #[cfg(test)]
     pub(super) test_clocks: Mutex<Option<(u64, u64)>>,
@@ -161,7 +160,7 @@ impl Split {
             limits: Mutex::new(limits),
             live: Mutex::default(),
             clock: Mutex::default(),
-            late_since: Mutex::default(),
+            waiting: Mutex::default(),
             #[cfg(test)]
             test_clocks: Mutex::default(),
             deferred: Mutex::default(),
@@ -180,14 +179,6 @@ impl Split {
 
     pub(super) fn limits(&self) -> RetentionLimits {
         *self.limits.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn late_since(&self) -> Option<u64> {
-        *self.late_since.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(super) fn set_late_since(&self, since: Option<u64>) {
-        *self.late_since.lock().unwrap_or_else(|e| e.into_inner()) = since;
     }
 
     /// Names a step, so that tests can stop or look there. An error stands for

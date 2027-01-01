@@ -20,8 +20,9 @@
 //! - The clock can jump and come back between two readings, and an instance that
 //!   ended in between has a wrong end. So each segment also records the running
 //!   time of its last hand-off ([`handed_off`]), and stays until the node has run
-//!   for the limit since. Without an age limit nothing watches the clock; what
-//!   was handed off then counts as handed off when there is a limit again.
+//!   for the limit since. Without an age limit, or in a release that has none,
+//!   nothing watches the clock; what was handed off then counts as handed off
+//!   when the clock is watched again ([`resume`]).
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -33,8 +34,10 @@ use crate::store::{ReadStore, now_ms};
 pub(super) const DDL: &str = "
 -- Jumps of the wall clock that are not trusted yet, see `age_clock.rs`.
 CREATE TABLE IF NOT EXISTS split_clock_jumps (at INTEGER PRIMARY KEY, ms INTEGER NOT NULL);
--- The running time at the last hand-off to a segment since the first age limit.
-CREATE TABLE IF NOT EXISTS split_segment_ran (segment INTEGER PRIMARY KEY, ran INTEGER NOT NULL);
+-- The running time at the hand-off of batch `seq`, the last one to a segment.
+CREATE TABLE IF NOT EXISTS split_segment_ran (
+    segment INTEGER PRIMARY KEY, seq INTEGER NOT NULL, ran INTEGER NOT NULL
+);
 ";
 
 /// Jumps are recorded in steps of this part of the limit, so that there are
@@ -45,42 +48,43 @@ const JUMP_MS: u64 = 1_000;
 /// How much running time a crash may lose. It counts as a jump then.
 const SAVE_EVERY_MS: u64 = 60_000;
 
-/// The running time of a hand-off while nothing watched the clock. Later than
-/// any other until the clock is watched again, see [`resume`].
-const UNWATCHED: i64 = i64::MAX;
-
-/// Records that `segment` took units when the node had run for `ran`; `None`
-/// while there is no age limit. Before the first one nothing is recorded: the
-/// history from then goes by its end dates alone.
+/// Records that `segment` took batch `seq` when the node had run for `ran`. What
+/// is not recorded, or is for an earlier batch, was handed off unwatched.
 pub(super) fn handed_off(
     conn: &Connection,
     segment: u64,
-    ran: Option<u64>,
+    seq: u64,
+    ran: u64,
 ) -> rusqlite::Result<()> {
-    let ran = match ran {
-        Some(ran) => i64::try_from(ran).unwrap_or(UNWATCHED),
-        None if hot::control(conn, "clock_wall")? == 0 => return Ok(()),
-        None => UNWATCHED,
-    };
-    conn.prepare_cached("INSERT OR REPLACE INTO split_segment_ran VALUES (?1, ?2)")?
-        .execute([segment as i64, ran])?;
+    conn.prepare_cached("INSERT OR REPLACE INTO split_segment_ran VALUES (?1, ?2, ?3)")?
+        .execute([segment as i64, seq as i64, ran as i64])?;
     Ok(())
 }
 
-/// The clock is watched again from `ran` on: what was handed off while it was
-/// not counts as handed off now.
+/// The clock is watched from `ran` on: what was handed off while it was not
+/// counts as handed off now. That includes what a release without an age limit
+/// wrote, which the number of the last batch shows.
 fn resume(conn: &Connection, ran: u64) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE split_segment_ran SET ran = ?1 WHERE ran = ?2",
-        [i64::try_from(ran).unwrap_or(UNWATCHED), UNWATCHED],
+        "INSERT OR REPLACE INTO split_segment_ran \
+         SELECT s.id, s.last_seq, ?1 FROM split_segments s \
+         WHERE NOT EXISTS (SELECT 1 FROM split_segment_ran r \
+                           WHERE r.segment = s.id AND r.seq = s.last_seq)",
+        [ran as i64],
     )?;
     Ok(())
 }
 
-/// What [`handed_off`] recorded; `None` for a segment from before the limit.
-pub(super) fn handed_off_at(conn: &Connection, segment: u64) -> rusqlite::Result<Option<u64>> {
-    conn.prepare_cached("SELECT ran FROM split_segment_ran WHERE segment = ?1")?
-        .query_row([segment as i64], |r| r.get::<_, i64>(0).map(|r| r as u64))
+/// When `segment` took its last batch `seq`; `None` when nobody watched.
+pub(super) fn handed_off_at(
+    conn: &Connection,
+    segment: u64,
+    seq: u64,
+) -> rusqlite::Result<Option<u64>> {
+    conn.prepare_cached("SELECT ran FROM split_segment_ran WHERE segment = ?1 AND seq = ?2")?
+        .query_row([segment as i64, seq as i64], |r| {
+            r.get::<_, i64>(0).map(|r| r as u64)
+        })
         .optional()
 }
 

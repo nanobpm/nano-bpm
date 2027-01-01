@@ -170,6 +170,16 @@ fn a_go_live_with_other_retention_settings_is_refused() {
         assert!(!out.contains("STANDBY_DRAINED"), "nothing was paused");
         assert_eq!(pair.leaders(), (true, false));
     }
+    // The split is refused before it changes the copy: without it, the same
+    // copy goes live.
+    let split = [
+        ("NANOBPMN_HISTORY_SPLIT", "1"),
+        ("NANOBPMN_HISTORY_MAX_AGE", "30d"),
+    ];
+    let (code, out, err) = pair.go_live(&[&keep[..], &split].concat());
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("unset NANOBPMN_HISTORY_SPLIT"), "{err}");
+    assert!(!out.contains("STANDBY_DRAINED"), "nothing was paused");
     let (code, _, err) = pair.go_live(&keep);
     assert_eq!(code, 0, "{err}");
     source.restarted();
