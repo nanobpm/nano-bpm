@@ -227,16 +227,10 @@ fn ordered_clauses(
         // walking the key-order index and testing every row, a cost that
         // grows with the rows outside the range. `likelihood` is a planner
         // hint only; SQLite still uses the wrapped term for an index seek.
-        //
-        // A lower bound at or below zero on a non-key column is a presence
-        // floor (the gateway spells `$exists: true` and its "0 means
-        // absent" guard as `> 0`), so it matches nearly every row: it gets
-        // no hint, keeping the key-ordered scan that stops at `LIMIT`.
-        let floor = matches!(p.op, Op::Gt | Op::Gte)
-            && matches!(p.values.as_slice(), [Value::Int(v)] if *v <= 0);
+        // A presence floor gets no hint ([`is_presence_floor`]).
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
-            _ if floor => format!("{c} {op} ?"),
+            _ if is_presence_floor(f, p) => format!("{c} {op} ?"),
             _ => format!("likelihood({c} {op} ?, {RANGE_LIKELIHOOD})"),
         };
         let clause = match p.op {
@@ -398,6 +392,19 @@ pub(crate) fn matching_rows_sql(
         .map(|arm| format!("{base} AND {arm}"))
         .collect();
     Some(arms.join(" UNION ALL "))
+}
+
+/// Whether `p` is a presence floor on `f`: a lower bound at or below zero on
+/// a non-key column (the gateway spells `$exists: true` and its "0 means
+/// absent" guard as `> 0`). It usually matches nearly every row, so it is
+/// planned without the selectivity hint of other ranges, keeping the
+/// key-ordered scan that stops at `LIMIT` (#3983). When it matches few rows
+/// that scan walks the whole history, so [`negation`](super::negation) probes
+/// for that case and drives the read through the matches (#5072).
+pub(crate) fn is_presence_floor(f: &FieldDecl, p: &Predicate) -> bool {
+    f.ty != ColumnType::Key
+        && matches!(p.op, Op::Gt | Op::Gte)
+        && matches!(p.values.as_slice(), [Value::Int(v)] if *v <= 0)
 }
 
 /// The `FROM` source of a read of `resource`, through `driver` when there is
