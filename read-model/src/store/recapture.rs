@@ -43,11 +43,22 @@ const STAGED_PREFIX: &str = "recapture_";
 
 /// Triggers that make a published version obsolete once anything else replaces
 /// or deletes the archived instance row: a retraction, a whole-instance copy,
-/// or an older build, which knows nothing of the staged rows.
+/// or an older build, which knows nothing of the staged rows. Whoever replaces
+/// that row has replaced all dependent rows before it or does so in the same
+/// transaction, so no half moved history is left behind. For an older build,
+/// [`progress_epoch`] ensures it.
 const SUPERSEDED_TRIGGERS: [(&str, &str, &str); 2] = [
     ("recapture_superseded_ins", "INSERT", "NEW"),
     ("recapture_superseded_del", "DELETE", "OLD"),
 ];
+
+/// The epoch recorded with the progress of a staged copy made in `epoch`. To a
+/// build that knows nothing of staging it is another epoch, so that build
+/// starts the capture over. In `epoch` itself, it would go on in place where
+/// the staged copy stopped, and leave the rows before that as they were.
+pub(super) fn progress_epoch(epoch: i64) -> i64 {
+    !epoch
+}
 
 /// The staging table, in the archive, of the archived `table`.
 pub(super) fn staged(table: &str) -> String {
