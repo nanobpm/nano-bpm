@@ -1666,8 +1666,16 @@ impl ServerImpl {
             store: std::sync::Arc::new(self.store.fixed()),
             ..self.clone()
         };
-        // One snapshot for both plans, off the indexed readers.
-        let _snapshot = scan.is_some().then(|| fixed.store.pin_scan_snapshot());
+        // One snapshot for both plans, off the indexed readers. A restricted
+        // caller's first attempt needs one too: an attribution between the page
+        // and its total would count a row the page misses.
+        let _snapshot = if scan.is_some() {
+            fixed.store.pin_scan_snapshot()
+        } else if visible.is_some() {
+            fixed.store.pin_snapshot()
+        } else {
+            fixed.store.pin()
+        };
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
@@ -2433,6 +2441,10 @@ impl ServerImpl {
                         layer::settled_correlations_in_order(c, walk.predicates, read, split)
                     })
                     .map_err(narrow)?;
+                #[cfg(test)]
+                super::agent_wait::interleave::reach(
+                    super::agent_wait::interleave::Point::CorrelationsRead,
+                );
                 let returned = rows.len();
                 rows.truncate(in_budget);
                 let last = rows.last().map(|r| layer::SubscriptionPos {
@@ -2640,7 +2652,12 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         (budget, scope, restricted): (usize, Option<&ReadScope>, bool),
     ) -> Result<MsgSubPage, CorrPageError> {
-        let _snapshot = self.store.pin();
+        // As in [`Self::correlated_page`].
+        let _snapshot = if restricted {
+            self.store.pin_snapshot()
+        } else {
+            self.store.pin()
+        };
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         let open_preds = wants
@@ -3972,8 +3989,14 @@ mod tests {
 
     /// Two partitions in `dir`, `split` or each one file: the second has
     /// `instances` completed instances, each of which consumed a message of
-    /// the first.
-    fn stored_correlations(dir: &std::path::Path, instances: u64, split: bool) -> ServerImpl {
+    /// the first. The correlations are attributed, except the last
+    /// `unattributed`.
+    fn stored_correlations(
+        dir: &std::path::Path,
+        instances: u64,
+        unattributed: u64,
+        split: bool,
+    ) -> ServerImpl {
         use nanobpmn_engine_core::{Event, MessageSubscriptionKind, compose_key};
         std::fs::create_dir_all(dir).expect("dir");
         let store = |pid| {
@@ -4030,19 +4053,95 @@ mod tests {
             .unattributed_correlations(None, 1_000)
             .expect("rows");
         assert_eq!(rows.len() as u64, instances);
-        let definition = readstore::CorrelationDefinition {
-            process_id: "p".into(),
-            key: 42,
-            version: 1,
-        };
-        let rows: Vec<_> = rows.iter().map(|r| (*r, definition.clone())).collect();
-        messages.attribute_correlations(&rows).expect("attributed");
+        // Newest first.
+        attribute(&messages, &rows[unattributed as usize..]);
         ServerImpl {
             store: std::sync::Arc::new(readstore::ReadModel::from_shards(vec![
                 (1, messages),
                 (2, owner),
             ])),
             ..ServerImpl::default()
+        }
+    }
+
+    fn attribute(store: &ReadStore, rows: &[readstore::UnattributedCorrelation]) {
+        let definition = readstore::CorrelationDefinition {
+            process_id: "p".into(),
+            key: 42,
+            version: 1,
+        };
+        let rows: Vec<_> = rows.iter().map(|r| (*r, definition.clone())).collect();
+        let filled = store.attribute_correlations(&rows).expect("attributed");
+        assert_eq!(filled, rows.len());
+    }
+
+    /// #4692 review: a restricted page after a cursor and its total are two
+    /// reads. A correlation attributed in between is in both or in neither.
+    #[test]
+    fn an_attribution_between_a_page_and_its_total_is_in_neither() {
+        use super::super::agent_wait::interleave::{self, Point};
+        let visible = ["p".to_string()];
+        let scope = ReadScope::Only(visible.iter().cloned().collect());
+        for (subscriptions, split) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{subscriptions} {split}");
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4692-total-{subscriptions}-{split}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = stored_correlations(&dir, 3, 1, split);
+            // (items, total, cursor of the last item) of two rows after `after`.
+            let search = |after: Option<String>, limit: i32| {
+                let page = serde_json::from_value(match after {
+                    Some(after) => serde_json::json!({ "after": after, "limit": limit }),
+                    None => serde_json::json!({ "limit": limit }),
+                })
+                .expect("a page request");
+                let (items, response) = if subscriptions {
+                    let page = server
+                        .subscription_page(None, &[], Some(&page), Some(&scope), true)
+                        .ok()
+                        .expect("a page");
+                    (page.items.len(), page.response)
+                } else {
+                    let page = server
+                        .correlated_page(
+                            None,
+                            &sorted("messageKey"),
+                            Some(&page),
+                            Some(&visible),
+                            None,
+                        )
+                        .ok()
+                        .expect("a page");
+                    (page.items.len(), page.response)
+                };
+                let cursor = serde_json::to_value(&response).expect("json")["endCursor"]
+                    .as_str()
+                    .map(str::to_string);
+                (items, response.total_items, cursor)
+            };
+            let (items, total, first) = search(None, 1);
+            assert_eq!((items, total), (1, 2), "{case}");
+            let messages = server.store.shard_for_partition(1).expect("a shard");
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&reached);
+            let (items, total, _) = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead && !seen.replace(true) {
+                        let rows = messages.unattributed_correlations(None, 10).expect("rows");
+                        assert_eq!(rows.len(), 1);
+                        attribute(&messages, &rows);
+                    }
+                },
+                || search(first.clone(), 2),
+            );
+            assert!(reached.get(), "{case}");
+            assert_eq!((items, total), (1, 2), "{case}");
+            let (items, total, _) = search(first, 2);
+            assert_eq!((items, total), (2, 3), "{case}: in both of the next search");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -4070,7 +4169,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            let server = stored_correlations(&dir, 1, split);
+            let server = stored_correlations(&dir, 1, 0, split);
             let search = || {
                 let mut work = Allowance::for_rows(1_000);
                 server
@@ -4118,7 +4217,7 @@ mod tests {
     fn the_second_attempt_of_a_restricted_search_is_bounded() {
         let dir = std::env::temp_dir().join(format!("nano-4692-work-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let split = stored_correlations(&dir, 20, true);
+        let split = stored_correlations(&dir, 20, 0, true);
         let one = ServerImpl::default();
         seed_correlations(&one);
         let visible = ["p".to_string(), "proc0".to_string()];

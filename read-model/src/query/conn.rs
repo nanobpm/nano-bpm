@@ -104,6 +104,13 @@ impl Pins {
         Self::each(stores, true, false)
     }
 
+    /// [`Self::over`] that also pins each store that is not split (see
+    /// [`Self::scan_snapshot_over`]).
+    #[track_caller]
+    pub fn snapshot_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
+        Self::each(stores, false, true)
+    }
+
     /// [`Self::scan_over`] that also pins each store that is not split, for a
     /// request that joins rows of several stores and must not lose one to a
     /// removal in between. Every snapshot is taken now. An in-memory store has

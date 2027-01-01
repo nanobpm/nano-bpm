@@ -630,7 +630,9 @@ fn attribute_page(
     page: &[UnattributedCorrelation],
     filled: &mut usize,
 ) -> AttributionResult<Vec<UnattributedCorrelation>> {
-    use nanobpmn_read_model::query::resources::message_subscriptions::correlation_definitions;
+    use nanobpmn_read_model::query::resources::message_subscriptions::{
+        correlation_definitions, process_definitions_by_keys,
+    };
     let mut by_owner: BTreeMap<u64, Vec<(Key, Key, Key)>> = BTreeMap::new();
     for row in page {
         by_owner
@@ -663,21 +665,34 @@ fn attribute_page(
             );
         }
     }
-    let keys: std::collections::BTreeSet<Key> = snapshots.values().copied().collect();
-    let keys: Vec<Key> = keys.into_iter().collect();
+    let mut missing: std::collections::BTreeSet<Key> = snapshots.values().copied().collect();
     let mut definitions = BTreeMap::new();
-    if !keys.is_empty() {
-        for model in models {
-            for d in model.process_definitions_by_keys(&keys)? {
-                definitions.insert(
-                    d.key,
-                    CorrelationDefinition {
-                        process_id: d.process_id,
-                        key: d.key,
-                        version: d.version,
-                    },
+    for shard in models.iter().flat_map(|m| m.definition_shards()) {
+        if missing.is_empty() {
+            break;
+        }
+        let keys: Vec<Key> = missing.iter().copied().collect();
+        let found = match shard.with_read_conn(|c| process_definitions_by_keys(c, &keys)) {
+            Ok(found) => found,
+            // Another shard may hold them; else their rows are left for later.
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "the process definitions of a shard could not be read (#4692)"
                 );
+                continue;
             }
+        };
+        for d in found {
+            missing.remove(&d.key);
+            definitions.insert(
+                d.key,
+                CorrelationDefinition {
+                    process_id: d.process_id,
+                    key: d.key,
+                    version: d.version,
+                },
+            );
         }
     }
     let mut attributed = Vec::new();
@@ -3223,6 +3238,13 @@ impl ReadModel {
         query::conn::Pins::scan_over(self.topo().shards.iter().map(|s| &**s))
     }
 
+    /// [`Self::pin`] over the shards that are not split too (see
+    /// [`query::conn::Pins::snapshot_over`]).
+    #[track_caller]
+    pub fn pin_snapshot(&self) -> query::conn::Pins {
+        query::conn::Pins::snapshot_over(self.topo().shards.iter().map(|s| &**s))
+    }
+
     /// [`Self::pin_scan`] over the shards that are not split too (see
     /// [`query::conn::Pins::scan_snapshot_over`]).
     #[track_caller]
@@ -5151,7 +5173,8 @@ mod tests {
     }
 
     /// #4692 review: an owner whose snapshots cannot be read holds up its own
-    /// rows only, and those until it can be read again.
+    /// rows only, and those until it can be read again. Definitions are on every
+    /// shard, so one that cannot be read there holds up no row.
     #[test]
     fn an_unreadable_owner_does_not_stop_the_attribution_of_others() {
         use nanobpmn_engine_core::compose_key;
@@ -5169,19 +5192,23 @@ mod tests {
                 })
                 .unwrap();
         };
-        let table = "message_correlation_definitions";
-        // Once for the sweep, once for the new rows.
-        let mut attribution = CorrelationAttribution::default();
-        for first in [1, 11] {
-            for (owner, partition, message) in [(&broken, 1, first), (&healthy, 2, first + 1)] {
-                let instance = compose_key(partition, message);
-                seed_correlation(&msg, instance, message);
-                seed_snapshot(owner, instance, message);
+        // Each once for the sweep, once for the new rows.
+        for (table, filled, rows) in [
+            ("message_correlation_definitions", [1, 1], [1, 11]),
+            ("process_definitions", [2, 0], [21, 31]),
+        ] {
+            let mut attribution = CorrelationAttribution::default();
+            for first in rows {
+                for (owner, partition, message) in [(&broken, 1, first), (&healthy, 2, first + 1)] {
+                    let instance = compose_key(partition, message);
+                    seed_correlation(&msg, instance, message);
+                    seed_snapshot(owner, instance, message);
+                }
+                rename(table, "aside");
+                assert_eq!(attribution.pass(&[&model], 10, 1), filled[0], "{first}");
+                rename("aside", table);
+                assert_eq!(attribution.pass(&[&model], 10, 1), filled[1], "{first}");
             }
-            rename(table, "aside");
-            assert_eq!(attribution.pass(&[&model], 10, 1), 1, "{first}");
-            rename("aside", table);
-            assert_eq!(attribution.pass(&[&model], 10, 1), 1, "{first}");
         }
     }
 

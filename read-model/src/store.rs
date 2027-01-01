@@ -2026,24 +2026,15 @@ pub(crate) const CORRELATION_DEFINITION_COLS: [&str; 3] = [
 /// newer ones; archive reads and the restore order history by `rowid`, so the
 /// older correlation would then pose as the subscription's latest. `cols` are
 /// the target columns, `select` the matching source expressions.
+///
+/// A row projected again also clears the archived definition (#4692): equal
+/// keys do not prove the same consumption, because a journal that lost its end
+/// gives them out again. The row is attributed again from its own snapshot.
 fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String {
     let updates = cols
         .split(", ")
         .filter(|c| *c != "\"message_key\"" && *c != "\"subscription_key\"")
-        .map(|c| {
-            if CORRELATION_DEFINITION_COLS.contains(&c.trim_matches('"')) {
-                // #4692: a row projected again has no definition yet. The one
-                // archived for the same correlation may be the last record of
-                // it, so only another definition replaces it.
-                format!(
-                    "{c} = CASE WHEN excluded.process_definition_id IS NULL \
-                       AND excluded.instance_key = correlated_message_subscriptions.instance_key \
-                     THEN correlated_message_subscriptions.{c} ELSE excluded.{c} END"
-                )
-            } else {
-                format!("{c} = excluded.{c}")
-            }
-        })
+        .map(|c| format!("{c} = excluded.{c}"))
         .collect::<Vec<_>>()
         .join(", ");
     // `WHERE true` resolves SQLite's INSERT … SELECT … ON CONFLICT parse
@@ -11798,20 +11789,6 @@ impl ReadStore {
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
                 restore_archived_rows(&conn, table, "")?;
             }
-            // #4692: the IGNORE above keeps a row projected again before the
-            // restore, which lacks the definition its archived copy records.
-            conn.execute(
-                &correlation_attribution_sql(
-                    "main",
-                    "a.process_definition_id, a.process_definition_key, \
-                     a.process_definition_version",
-                    "FROM terminal_archive.correlated_message_subscriptions AS a",
-                    "a.message_key AND c.subscription_key = a.subscription_key \
-                     AND c.instance_key = a.instance_key \
-                     AND a.process_definition_id IS NOT NULL",
-                ),
-                [],
-            )?;
             assign_decision_instance_keys(&conn)?;
             Ok(n)
         })();
@@ -16091,17 +16068,6 @@ fn map_unattributed_correlation(r: &rusqlite::Row) -> rusqlite::Result<Unattribu
     })
 }
 
-/// The one statement that fills a correlation's definition in `schema`
-/// (#4692): the three `values` together, from `source`, on the unattributed
-/// rows whose key matches `key` (the rest of `c.message_key = `).
-fn correlation_attribution_sql(schema: &str, values: &str, source: &str, key: &str) -> String {
-    format!(
-        "UPDATE {schema}.correlated_message_subscriptions AS c SET ({}) = ({values}) {source} \
-         WHERE c.process_definition_id IS NULL AND c.message_key = {key}",
-        CORRELATION_DEFINITION_COLS.join(", ")
-    )
-}
-
 /// The transaction of [`ReadStore::attribute_correlations`], over the attached
 /// archive too when `archived`. Returns the live rows filled, which
 /// `before_commit` is told while no reader sees them yet.
@@ -16113,11 +16079,11 @@ pub(crate) fn attribute_correlations_in(
 ) -> rusqlite::Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let fill = |schema: &str| -> rusqlite::Result<Vec<UnattributedCorrelation>> {
-        let mut stmt = tx.prepare(&correlation_attribution_sql(
-            schema,
-            "?4, ?5, ?6",
-            "",
-            "?1 AND c.subscription_key = ?2 AND c.instance_key = ?3",
+        let mut stmt = tx.prepare(&format!(
+            "UPDATE {schema}.correlated_message_subscriptions SET ({}) = (?4, ?5, ?6) \
+             WHERE process_definition_id IS NULL AND message_key = ?1 \
+             AND subscription_key = ?2 AND instance_key = ?3",
+            CORRELATION_DEFINITION_COLS.join(", ")
         ))?;
         let mut filled = Vec::new();
         for (row, definition) in attributed {
@@ -40084,74 +40050,84 @@ mod element_instance_tests {
     }
 
     /// #4692: the definition a correlation was attributed to is archived with
-    /// it, a later copy without one does not clear it, and a recovery restores
-    /// it, also onto a row that was projected again first. Nothing else could:
-    /// the definition may be deleted by then.
+    /// it, and a recovery restores it. Nothing else could: the definition may be
+    /// deleted by then.
     #[test]
     fn an_attributed_definition_survives_recovery_from_the_archive() {
-        for replayed_first in [false, true] {
-            let base = temp_base("4692-archive");
-            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
-            let events = remote_correlation_events(7_000_020, 60);
-            let events: Vec<_> = events.iter().collect();
-            store.export(&events).unwrap();
-            let rows = store.unattributed_correlations(None, 10).unwrap();
-            let attributed: Vec<_> = rows.into_iter().map(|r| (r, definition("p"))).collect();
-            assert_eq!(store.attribute_correlations(&attributed).unwrap(), 1);
-            let archived = || -> Vec<_> {
-                let rows = store.archived_correlated_message_subscriptions();
-                rows.unwrap().into_iter().map(|r| r.definition).collect()
-            };
-            assert_eq!(archived(), [Some(definition("p"))]);
+        let base = temp_base("4692-archive");
+        let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_000_020, 60);
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let rows = store.unattributed_correlations(None, 10).unwrap();
+        let attributed: Vec<_> = rows.into_iter().map(|r| (r, definition("p"))).collect();
+        assert_eq!(store.attribute_correlations(&attributed).unwrap(), 1);
+        store.reset_for_reseed().unwrap();
+        store.replay_terminal_archive().unwrap();
+        let after = store.correlated_message_subscriptions();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].definition, Some(definition("p")));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
-            if replayed_first {
-                store.reset().unwrap();
-                store.export(&events).unwrap();
-                assert_eq!(
-                    store.correlated_message_subscriptions()[0].definition,
-                    None,
-                    "projected again without its definition"
-                );
-                assert_eq!(archived(), [Some(definition("p"))]);
-            } else {
-                store.reset_for_reseed().unwrap();
+    /// #4692 review: after a journal lost its end, other instances of other
+    /// processes get the same keys. A correlation projected again is therefore
+    /// attributed again: neither the archive nor a restore from it gives it the
+    /// definition recorded before, also when the archive was not written since.
+    #[test]
+    fn a_reused_key_does_not_take_the_archived_definition() {
+        for (other_instance, stale_archive) in [(false, false), (false, true), (true, false)] {
+            let case = format!("{other_instance} {stale_archive}");
+            let base = temp_base("4692-archive-reuse");
+            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let fill = |process: &str| {
+                let rows = store.unattributed_correlations(None, 10).unwrap();
+                let filled = store.attribute_correlations(&[(rows[0], definition(process))]);
+                assert_eq!(filled.unwrap(), 1, "{case}");
+            };
+            let archived = || {
+                let rows = store.archived_correlated_message_subscriptions().unwrap();
+                assert_eq!(rows.len(), 1, "{case}");
+                rows[0].definition.clone()
+            };
+            let live = || {
+                let rows = store.correlated_message_subscriptions();
+                assert_eq!(rows.len(), 1, "{case}");
+                rows[0].definition.clone()
+            };
+            let mut events = remote_correlation_events(7_000_021, 61);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            fill("p");
+            assert_eq!(archived(), Some(definition("p")));
+            store.reset().unwrap();
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { instance_key, .. }
+                | Event::MessageSubscriptionCreated { instance_key, .. } = e
+                {
+                    *instance_key += Key::from(other_instance);
+                }
+            }
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            assert_eq!(archived(), None, "{case}");
+            if stale_archive {
+                rusqlite::Connection::open(store.archive_path.as_ref().unwrap())
+                    .unwrap()
+                    .execute(
+                        "UPDATE correlated_message_subscriptions SET process_definition_id = 'p', \
+                         process_definition_key = 77, process_definition_version = 4",
+                        [],
+                    )
+                    .unwrap();
             }
             store.replay_terminal_archive().unwrap();
-            let after = store.correlated_message_subscriptions();
-            assert_eq!(after.len(), 1);
-            assert_eq!(after[0].definition, Some(definition("p")));
+            assert_eq!(live(), None, "{case}");
+            fill("q");
+            store.reset_for_reseed().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert_eq!(live(), Some(definition("q")), "{case}");
             drop(store);
             let _ = std::fs::remove_dir_all(&base);
         }
-    }
-
-    /// #4692: the archive keeps a definition only for the same correlation: a
-    /// replay that reuses the key for another instance clears it.
-    #[test]
-    fn an_archived_definition_is_not_kept_for_another_instance() {
-        let base = temp_base("4692-archive-reuse");
-        let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
-        let events = remote_correlation_events(7_000_021, 61);
-        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
-        let rows = store.unattributed_correlations(None, 10).unwrap();
-        store
-            .attribute_correlations(&[(rows[0], definition("p"))])
-            .unwrap();
-        store.reset().unwrap();
-        let mut reused = remote_correlation_events(7_000_021, 61);
-        for e in &mut reused {
-            if let Event::RemoteMessageCorrelation { instance_key, .. }
-            | Event::MessageSubscriptionCreated { instance_key, .. } = e
-            {
-                *instance_key += 1;
-            }
-        }
-        store.export(&reused.iter().collect::<Vec<_>>()).unwrap();
-        let archived = store.archived_correlated_message_subscriptions().unwrap();
-        assert_eq!(archived.len(), 1);
-        assert_eq!(archived[0].definition, None);
-        drop(store);
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #4692: filling the definition of a captured instance's correlation does
