@@ -256,7 +256,10 @@ run_spec() { # spec_file [model...]
   run_tlc() { # model workers heap-flag [TLC flag...] -> writes $metadir/<model>.{cfg,log,code}
     local m="$1" workers="$2" heap="$3" code=0; shift 3
     write_cfg "$metadir/$m.cfg"
-    ( cd "$modeldir" && java -XX:+UseParallelGC ${heap:+"$heap"} -cp "$jar" tlc2.TLC -workers "$workers" -cleanup -coverage 60 \
+    # TLC unpacks its standard modules to fixed names in java.io.tmpdir and
+    # deletes them on exit, so processes that share it break each other's parse.
+    mkdir "$metadir/$m.tmp"
+    ( cd "$modeldir" && java -XX:+UseParallelGC ${heap:+"$heap"} "-Djava.io.tmpdir=$metadir/$m.tmp" -cp "$jar" tlc2.TLC -workers "$workers" -cleanup -coverage 60 \
         "$@" -metadir "$metadir/$m" -config "$metadir/$m.cfg" "$m.tla" ) >"$metadir/$m.log" 2>&1 || code=$?
     echo "$code" >"$metadir/$m.code"
   }

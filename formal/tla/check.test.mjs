@@ -34,6 +34,7 @@ function check(outputs) {
     stub('java', [
       `model="\${@: -1}"`,
       `echo "$*" > "$STUB_DIR/$model.args"`,
+      `for a in "$@"; do case "$a" in -Djava.io.tmpdir=*) d="\${a#*=}"; [[ ! -d "$d" ]] || echo "$d" > "$STUB_DIR/$model.tmpdir";; esac; done`,
       `cat "$STUB_DIR/$model.out"`,
       `exit "$(cat "$STUB_DIR/$model.code")"`,
     ].join('\n'));
@@ -41,9 +42,11 @@ function check(outputs) {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STUB_DIR: dir, TLA2TOOLS_JAR: jar, FORMAL_LOG_DIR: '' },
     });
-    const args = Object.fromEntries(readdirSync(dir).filter((f) => f.endsWith('.tla.args'))
-      .map((f) => [f.replace('.tla.args', ''), readFileSync(path.join(dir, f), 'utf8')]));
-    return { status: run.status, output: run.stdout + run.stderr, args };
+    const recorded = (suffix) => Object.fromEntries(readdirSync(dir).filter((f) => f.endsWith(suffix))
+      .map((f) => [f.replace(suffix, ''), readFileSync(path.join(dir, f), 'utf8')]));
+    return {
+      status: run.status, output: run.stdout + run.stderr, args: recorded('.tla.args'), tmpdirs: recorded('.tla.tmpdir'),
+    };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -62,6 +65,31 @@ test('a model that reads traces back runs with one worker, so its result is the 
     assert.match(args[model], / -workers 1 /);
   }
   assert.equal(output.match(/^ok /gm).length, 3, output);
+});
+
+// TLC unpacks its standard modules (Naturals.tla, ...) to fixed names in
+// java.io.tmpdir and deletes them on exit, so two JVMs that share the directory
+// can remove a module that the other one is parsing.
+test('each TLC process has its own existing temporary directory', () => {
+  const violated = { out: 'Error: Invariant NoNewWeakness is violated.\n9 distinct states found, 0 states left on queue.', code: 12 };
+  const { args, tmpdirs } = check({ LGGrow: { out: PASS }, LGEmptied: violated, LGTwoVoters: violated });
+  assert.deepEqual(Object.keys(args).sort(), ['LGEmptied', 'LGGrow', 'LGTwoVoters']);
+  const dirs = Object.keys(args).map((model) => tmpdirs[model]);
+  assert.ok(dirs.every(Boolean), `a TLC process got no existing -Djava.io.tmpdir: ${JSON.stringify(tmpdirs)}`);
+  assert.equal(new Set(dirs).size, dirs.length, `TLC processes share a directory: ${dirs}`);
+});
+
+test('every script that starts TLC sets java.io.tmpdir', () => {
+  const formal = fileURLToPath(new URL('..', import.meta.url));
+  const launchers = readdirSync(formal, { recursive: true })
+    .filter((f) => /\.(sh|mjs)$/.test(f) && !/\.test\.mjs$/.test(f) && !f.includes('node_modules'))
+    .map((f) => [f, readFileSync(path.join(formal, f), 'utf8')])
+    .filter(([, text]) => text.includes('tlc2.TLC'));
+  assert.ok(launchers.length >= 4, `found only ${launchers.map(([f]) => f)}`);
+  // The option must be in the same command, so look just before the class name.
+  const shared = launchers.filter(([, text]) => text.split('tlc2.TLC').slice(0, -1)
+    .some((before) => !before.slice(-300).includes('-Djava.io.tmpdir=')));
+  assert.deepEqual(shared.map(([f]) => f), []);
 });
 
 test('a TLC crash after the expected violations fails, and says that TLC did not finish', () => {
