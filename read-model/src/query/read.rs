@@ -430,16 +430,17 @@ fn read_chunk(
     }
     loop {
         let driver = plan.driver.as_ref().filter(|_| drivable);
-        let q = compile_driven(resource, spec, cursor, fetch_n, driver)?;
-        if how.explain && stats.plan.is_empty() {
-            stats.plan = explain(conn, &q.sql, &q.params)?;
-        }
         let (before, vm_before) = (allowed.steps, stats.vm_steps);
         let trial = if drivable && !plan.candidates.is_empty() {
             allowed.trial_steps(fetch_n, plan.bound)
         } else {
             None
         };
+        let floors = negation::trial_plan(trial.is_some(), &plan.candidates);
+        let q = compile_driven(resource, spec, cursor, fetch_n, driver, floors)?;
+        if how.explain && stats.plan.is_empty() {
+            stats.plan = explain(conn, &q.sql, &q.params)?;
+        }
         let steps = trial.unwrap_or(before);
         let (rows, exhausted) =
             run_chunk(conn, resource, &q, how, steps, &mut allowed.steps, stats)?;
@@ -463,7 +464,8 @@ fn read_chunk(
         // What is left has more matches, and can only drive a read of one chunk.
         plan.bound = negation::widened(plan.bound);
         if !q.residual.is_empty() {
-            plan.candidates.clear();
+            // But in a group the ordinary plan sorts all its matches too.
+            plan.candidates.retain(|d| d.scoped);
         }
         stats.add(&cost);
         // After the probes, whose share is one of all that was left.
@@ -847,7 +849,8 @@ pub fn candidate_keys(
         (driver, stats) = planning.choose(conn, &mut candidates, Floors::BesideDriver)?;
     }
     loop {
-        let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref())?;
+        let floors = negation::trial_plan(true, &candidates);
+        let q = compile_driven(resource, spec, None, spec.limit, driver.as_ref(), floors)?;
         let mut stmt = conn.prepare(&q.sql)?;
         let mut read = || {
             stmt.query_map(rusqlite::params_from_iter(q.params.iter()), |r| r.get(0))?

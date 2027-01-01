@@ -118,10 +118,10 @@ async fn committed_durable_role(
         let committed = s.membership_state.committed();
         let m = committed.membership();
         let voters: Vec<u64> = m.voter_ids().collect();
-        let members = voters.len() + m.learner_ids().count();
+        let members = voters.len() + m.non_write_voter_ids().count();
         committed_role(committed.log_id().is_some(), &voters, members, me)
     });
-    match tokio::time::timeout(std::time::Duration::from_secs(2), read).await {
+    match crate::store_read::within(std::time::Duration::from_secs(2), read).await {
         Ok(Ok(role)) => role,
         _ => DurableRole::Unknown,
     }

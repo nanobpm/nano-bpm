@@ -179,16 +179,21 @@ impl Drop for OrphanProposeStop {
 /// `Shutdown`, or the metrics channel closed with the core).
 pub(super) async fn orphan_propose_stopped(
     mut stop: tokio::sync::watch::Receiver<bool>,
-    mut metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, BasicNode>>,
+    mut metrics: openraft::type_config::alias::WatchReceiverOf<
+        RaftConfig,
+        openraft::RaftMetrics<RaftConfig>,
+    >,
 ) {
     let stop_fired = async move {
         // `wait_for` errs when the sender is dropped — also a stop.
         let _ = stop.wait_for(|stopped| *stopped).await;
     };
     let raft_down = async move {
-        let _ = metrics
-            .wait_for(|m| m.state == openraft::ServerState::Shutdown)
-            .await;
+        while metrics.borrow_watched().state != openraft::ServerState::Shutdown {
+            if metrics.changed().await.is_err() {
+                break;
+            }
+        }
     };
     tokio::select! {
         () = stop_fired => {}
@@ -211,7 +216,7 @@ pub(super) async fn orphan_propose_stopped(
 /// 3. A metrics watcher keeps the journal's leadership flag fresh, draining the
 ///    parked backlog on promotion.
 pub(super) fn wire_orphan_propose(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     batcher: &Batcher,
     engine: &DeepthiHandle,
     epoch: u64,
@@ -223,7 +228,7 @@ pub(super) fn wire_orphan_propose(
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sink: Arc<dyn nano_server_storage::journal::OrphanSink> = Arc::new(OrphanQueueSink { tx });
-    let node_id = raft.metrics().borrow().id;
+    let node_id = raft.metrics().borrow_watched().id;
     let mut metrics = raft.metrics();
     let engine_for_watch = engine.clone();
     let watch_stopped = orphan_propose_stopped(stop_rx.clone(), raft.metrics());
@@ -239,7 +244,8 @@ pub(super) fn wire_orphan_propose(
                 return; // retired before wiring
             }
             loop {
-                let is_leader = metrics.borrow().current_leader == Some(node_id);
+                let is_leader =
+                    super::live_leader::named_leader(&metrics.borrow_watched()) == Some(node_id);
                 let published = with_member_engine(&engine_for_watch, epoch, move |journal| {
                     journal.set_orphan_leadership(is_leader)
                 })

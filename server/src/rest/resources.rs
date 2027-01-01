@@ -752,7 +752,7 @@ impl ServerImpl {
     /// node does not replicate partition 0 (or its engine is unreachable).
     pub(crate) async fn deferred_history_cleanup_pending(&self, resource_key: Key) -> Option<bool> {
         let handle = self.engine_handle_for(0)?;
-        tokio::time::timeout(
+        crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 journal
@@ -798,8 +798,11 @@ impl ServerImpl {
                 return !self.deploys_through_raft();
             };
             matches!(
-                tokio::time::timeout(DEPLOYMENT_LOG_BARRIER_TIMEOUT, part.ensure_linearizable())
-                    .await,
+                crate::store_read::within(
+                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
+                    part.ensure_linearizable()
+                )
+                .await,
                 Ok(Ok(_))
             )
         };
@@ -2420,7 +2423,7 @@ impl ServerImpl {
             delete_history,
             drain,
         };
-        let verdict = tokio::time::timeout(
+        let verdict = crate::store_read::within(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
                 journal.preflight_authorization_audited(&command, Some(&caller))
@@ -2445,7 +2448,7 @@ impl ServerImpl {
             self.engine.deploy_partition().clone()
         };
         let read_local = || async {
-            tokio::time::timeout(
+            crate::store_read::within(
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(move |journal| {
                     let state = journal.engine().state();
@@ -2478,7 +2481,7 @@ impl ServerImpl {
             return Ok(None);
         };
         if matches!(
-            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
+            crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
             Ok(true)
         ) {
             Ok(Some(kind))

@@ -60,7 +60,7 @@ impl Voter {
     }
 
     fn applied(&self) -> u64 {
-        let applied = self.part.raft.metrics().borrow().last_applied;
+        let applied = self.part.raft.metrics().borrow_watched().last_applied;
         applied.map_or(0, |l| l.index)
     }
 
@@ -88,13 +88,23 @@ async fn project_until(voters: &mut [Voter], what: &str, done: impl Fn(&[Voter])
 /// The index `leader`'s log ends at once everyone applied it.
 async fn settle(voters: &mut [Voter], what: &str) -> (usize, u64) {
     let settled = |voters: &[Voter]| {
-        let leader = voters[0].part.raft.metrics().borrow().current_leader?;
+        let leader = voters[0]
+            .part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader?;
         let leader = usize::try_from(leader).ok()?;
-        let last = voters[leader].part.raft.metrics().borrow().last_log_index?;
+        let last = voters[leader]
+            .part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index?;
         voters
             .iter()
             .all(|v| {
-                let m = v.part.raft.metrics().borrow().clone();
+                let m = v.part.raft.metrics().borrow_watched().clone();
                 m.current_leader == Some(leader as u64) && v.applied() == last
             })
             .then_some((leader, last))
@@ -135,7 +145,7 @@ async fn voters_restarted_from_snapshots_that_end_in_blank_entries_miss_nothing(
 
     // A new leader's first entry is a blank one; each snapshot ends in it.
     let next = (leader + 1) % voters.len();
-    let elect = voters[next].part.raft.trigger().elect().await;
+    let elect = voters[next].part.raft.trigger().elect(false).await;
     elect.expect("the election starts");
     project_until(&mut voters, "a blank entry", |all| {
         all.iter().all(|v| v.applied() > journaled)

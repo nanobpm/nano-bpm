@@ -290,6 +290,8 @@ struct Cluster {
     /// non-voting members, empty when there are none.
     observers: String,
     members: Vec<Member>,
+    /// Extra environment every member boots with (scenario-specific knobs).
+    extra_env: Vec<(&'static str, String)>,
     /// Extra environment for every member boot (a binary that does not know a
     /// variable ignores it).
     env: Vec<(&'static str, &'static str)>,
@@ -347,6 +349,7 @@ impl Cluster {
             nodes,
             observers,
             members,
+            extra_env: Vec::new(),
             env: Vec::new(),
         }
     }
@@ -399,6 +402,7 @@ impl Cluster {
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000")
             // The forced-snapshot endpoint is opt-in (off by default).
             .env("NANOBPMN_DEBUG_JOURNAL_SNAPSHOT", "1")
+            .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
             // #3592: switch off the ADR-0020 Tier-1 fsync guard. All three
             // members share the runner's one disk, so the members in a recovery
             // window (a restarted owner, a failover incumbent) inflate the
@@ -2690,29 +2694,52 @@ fn deploy_attempt_at(port: u16, filename: &str, content: &str) -> Option<(u16, S
     Some((status, raw))
 }
 
-/// Creates instances of `process` through `via` until the created keys cover
-/// every partition (each create may land on any partition), so a definition
-/// missing from ANY partition's engine fails the call instead of hiding behind
-/// another partition. Attempts count only once `via` knows every partition's
-/// leader ([`wait_ingress_knows_every_leader`]). Returns the keys.
-fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+/// Runs `create` (one committed create through `via`, returning its key) until
+/// the keys cover every partition; each create may land on any of them.
+/// Starts only once `via` knows every partition's leader
+/// ([`wait_ingress_knows_every_leader`]). A partition can still lose its leader
+/// after that, and creates then all land on the others, so the bound is time,
+/// not a number of attempts: past the usual number they are paced and go on
+/// until an election has had its time. `detail` is added to the failure.
+fn cover_every_partition(
+    c: &Cluster,
+    via: usize,
+    what: &str,
+    mut create: impl FnMut() -> String,
+    detail: impl Fn() -> String,
+) -> Vec<String> {
     wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
+    let deadline = Instant::now() + c.through_elections(Duration::from_secs(90));
     let mut keys = Vec::new();
     let mut landed = vec![0usize; PARTITIONS as usize];
-    let mut refused: Vec<String> = Vec::new();
-    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
-    let mut attempts = 0;
     while landed.contains(&0) {
-        attempts += 1;
-        if attempts > 20 * PARTITIONS as usize {
+        if keys.len() >= 20 * PARTITIONS as usize {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if Instant::now() >= deadline {
             panic!(
-                "creates of {process} through node {via} never covered every partition \
-                 (creates landed per partition: {landed:?}; refused attempts: {refused:?})\n\
-                 {}\n{}",
+                "{what} through node {via} never covered every partition \
+                 (creates landed per partition: {landed:?}{})\n{}\n{}",
+                detail(),
                 placement_diagnostics(c),
                 tail(&c.all_logs())
             );
         }
+        let key = create();
+        landed[nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap()) as usize] += 1;
+        keys.push(key);
+    }
+    keys
+}
+
+/// Creates instances of `process` through `via` until the created keys cover
+/// every partition ([`cover_every_partition`]), so a definition missing from
+/// ANY partition's engine fails the call instead of hiding behind another
+/// partition. Returns the keys.
+fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+    let refused = std::cell::RefCell::new(Vec::<String>::new());
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
+    let create = || {
         let mut key = None;
         wait_for(
             &format!("a committed create of {process} through node {via}"),
@@ -2726,6 +2753,7 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
                 other => {
                     // Keep the first few refusals verbatim: a create that never
                     // reaches a partition is either refused here or rerouted.
+                    let mut refused = refused.borrow_mut();
                     if refused.len() < 8 {
                         refused.push(format!("{other:?}"));
                     }
@@ -2734,12 +2762,11 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
             },
             c,
         );
-        let key = key.unwrap();
-        let p = nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
-        landed[p as usize] += 1;
-        keys.push(key);
-    }
-    keys
+        key.unwrap()
+    };
+    cover_every_partition(c, via, &format!("creates of {process}"), create, || {
+        format!("; refused attempts: {:?}", refused.borrow())
+    })
 }
 
 /// Serves member `via`'s port in this process: `answer` maps each request line
@@ -2816,6 +2843,32 @@ fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
     });
     let keys = create_on_every_partition(&c, 0, "demo");
     assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// A partition that loses its leader after the ingress knew every leader takes
+/// no create until its election ends, however many land on the others.
+#[test]
+fn creates_outlast_an_election_that_starts_after_the_leader_check() {
+    let c = Cluster::new("late-election");
+    let usual = 20 * PARTITIONS;
+    let mut creates = 0u64;
+    stub_ingress(&c, 0, move |line| {
+        if line.starts_with("GET /debug/raft") {
+            return (0..PARTITIONS)
+                .map(|p| format!("partition={p} node=0 leader=1 applied=1\n"))
+                .collect();
+        }
+        creates += 1;
+        // Partition 1 is led again only after more than the usual attempts.
+        let p = match creates % PARTITIONS {
+            1 if creates <= usual + 3 => 0,
+            p => p,
+        };
+        let key = nanobpmn_engine_core::compose_key(p, creates);
+        format!(r#"{{"processInstanceKey":"{key}"}}"#)
+    });
+    let keys = create_on_every_partition(&c, 0, "demo");
+    assert!(keys.len() > usual as usize, "{}", keys.len());
 }
 
 /// #4575: a timed-out wait reports how far every member got, so the failure
@@ -5894,7 +5947,8 @@ fn raft_fields<const N: usize>(c: &Cluster, id: usize, keys: [&str; N]) -> Optio
 }
 
 /// The last-log indices of the snapshots a boot log reports installed
-/// ([`SNAPSHOT_INSTALLED`], `meta: {snapshot_id: …, last_log:T1-N0-42, …}`).
+/// ([`SNAPSHOT_INSTALLED`], `meta: {last_log:T1-N0.42, …}`; openraft 0.9 writes
+/// `T1-N0-42`).
 fn installed_snapshot_indices(log: &str) -> Vec<u64> {
     strip_ansi(log)
         .lines()
@@ -5904,19 +5958,21 @@ fn installed_snapshot_indices(log: &str) -> Vec<u64> {
             let id = after
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .next()?;
-            id.rsplit('-').next()?.parse().ok()
+            id.rsplit(['-', '.']).next()?.parse().ok()
         })
         .collect()
 }
 
 #[test]
 fn installed_snapshot_indices_parse_openraft_install_lines() {
+    // openraft 0.9 writes `T3-N1-42`, openraft 0.10 `T10-N0.95` and no snapshot id.
     let log = "2026-12-23T01:00:00Z  INFO openraft::core::sm::worker: Done install complete \
                snapshot, meta: {snapshot_id: 3-17-1, last_log:T3-N1-42, last_membership: x}\n\
                INFO other line last_log:T1-N1-7\n\
-               INFO Done install complete snapshot, meta: {snapshot_id: a, last_log:T4-N2-108, \
-               last_membership: y}\n";
-    assert_eq!(installed_snapshot_indices(log), vec![42, 108]);
+               INFO other line last_log:T1-N1.8\n\
+               INFO Done install complete snapshot, meta: {last_log:T10-N0.95, \
+               last_membership: {log_id:T0-N0.0, {voters:[], learners:[]}}}\n";
+    assert_eq!(installed_snapshot_indices(log), vec![42, 95]);
     assert!(installed_snapshot_indices("Done install complete snapshot, meta: {}").is_empty());
 }
 
@@ -6296,26 +6352,11 @@ fn create_signal_waiter(c: &Cluster, via: usize, n: usize) -> String {
 }
 
 /// Small probe waiters (`chunk` = 1 character) until one waits on every
-/// partition, so every partition's fan-out delivers recipient output. Like
-/// [`create_on_every_partition`], counts only once `via` knows every leader.
+/// partition ([`cover_every_partition`]), so every partition's fan-out delivers
+/// recipient output.
 fn small_waiters_on_every_partition(c: &Cluster, via: usize) -> Vec<String> {
-    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
-    let mut keys = Vec::new();
-    let mut landed = vec![false; PARTITIONS as usize];
-    for _ in 0..20 * PARTITIONS {
-        if landed.iter().all(|l| *l) {
-            return keys;
-        }
-        let key = create_signal_waiter(c, via, 1);
-        landed[nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap()) as usize] = true;
-        keys.push(key);
-    }
-    assert!(
-        landed.iter().all(|l| *l),
-        "signal waiters never covered every partition ({landed:?})\n{}",
-        placement_diagnostics(c)
-    );
-    keys
+    let create = || create_signal_waiter(c, via, 1);
+    cover_every_partition(c, via, "signal waiters", create, String::new)
 }
 
 /// The state (`ACTIVE`, `COMPLETED`, ...) member `id` answers for `key`.
@@ -10346,11 +10387,40 @@ fn await_owners_lead(c: &Cluster) {
     );
 }
 
-/// What partition 0's leader logs once its boot registered the observer, the
-/// last entry a boot writes. The boot waits for its peers first, so this can
-/// follow the first commits by seconds.
-fn observer_added_log() -> String {
-    format!("raft: node {FIRST_LEADER} added node {OBSERVER} as a learner for partition 0")
+/// Whether partition 0's leader, by its log, is done registering the observer,
+/// the last entry a boot writes. The boot waits for its peers first, so this can
+/// follow the first commits by seconds. It gives up when the node does not lead
+/// within 30 s, as after a refused first campaign under [`SLOW_ELECTIONS`]: the
+/// observer is a learner since the first boot then, and nothing more is written.
+fn observer_registration_ended(log: &str) -> bool {
+    [
+        format!("raft: node {FIRST_LEADER} added node {OBSERVER} as a learner for partition 0"),
+        format!(
+            "raft: node {FIRST_LEADER} could not add node {OBSERVER} as a learner for partition 0 \
+             at bootstrap"
+        ),
+    ]
+    .iter()
+    .any(|end| log.contains(end))
+}
+
+/// The failed run: node 0 won its second election 34 s after its start, when the
+/// boot had given up, and the scenario waited for "added" until its deadline.
+#[test]
+fn a_boot_that_gave_up_registering_the_observer_has_ended() {
+    let retry = "raft: add_learner node 3 for partition 0 failed (attempt 19): add_learner(3): \
+                 has to forward request to: None, None; retrying";
+    assert!(!observer_registration_ended(retry));
+    assert!(observer_registration_ended(
+        "raft: node 0 could not add node 3 as a learner for partition 0 at bootstrap; the \
+         recovery tick will reconcile it"
+    ));
+    assert!(observer_registration_ended(
+        "raft: node 0 added node 3 as a learner for partition 0"
+    ));
+    assert!(!observer_registration_ended(
+        "raft: node 0 added node 3 as a learner for partition 1"
+    ));
 }
 
 /// How long a leader's log must not grow to count as idle: several of its
@@ -10471,6 +10541,10 @@ impl SlowBroadcast {
         c.kill(upgraded);
         c.start(upgraded, Bin::New);
         wait_ready(&c, upgraded);
+        // A restarted openraft 0.10 leader stands for election, which members on
+        // openraft 0.9 refuse until its old lease ends (an election timeout).
+        // Until then the observer still names it as the leader, so ask everyone.
+        await_owners_lead(&c);
         // Creating through the observer also proves that it reaches every leader
         // again. While its circuit breaker for a restarted one is open, a
         // broadcast skips partition 0 and gets its key from another partition.
@@ -10491,8 +10565,7 @@ impl SlowBroadcast {
     fn await_idle_leader(&self) {
         let c = &self.c;
         await_idle_partition_0(c, || {
-            c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER))
-                .contains(&observer_added_log())
+            observer_registration_ended(&c.log_of_boot(FIRST_LEADER, c.last_boot(FIRST_LEADER)))
         });
     }
 
@@ -10655,4 +10728,434 @@ fn an_old_leader_with_a_slow_commit_never_doubles_an_upgraded_originators_broadc
         d[0] == 1 && d.iter().all(|&n| n <= 1)
     });
     s.finish(&delivered);
+}
+
+/// #3399 (openraft 0.10 port): a member-by-member rolling upgrade from the
+/// previous build (openraft 0.9) to this build, with traffic and visibility
+/// checks while the cluster runs mixed binaries, then a crash of an upgraded
+/// member. No capability latch is involved, so any old build works as
+/// `NANO_UPGRADE_OLD_BIN`.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn raft_core_survives_a_real_mixed_binary_rolling_upgrade() {
+    let mut c = Cluster::new("raft-rolling");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // Replace members one at a time; after each swap the cluster runs mixed
+    // binaries and must keep committing through every member.
+    for id in (0..NODES).rev() {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        for via in 0..NODES {
+            keys.extend(create_instances(&c, via, 2));
+        }
+        assert_visible_everywhere(&mut c, &keys);
+        // Reads may be forwarded, so prove the replaced member itself applied
+        // and agrees with every peer over the committed prefix.
+        assert_restarted_matches_prefix(&c, id, Some(&mut keys));
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // Fully upgraded: crash a member, keep writing, bring it back.
+    kill_and_await_reelection(&mut c, 1);
+    keys.extend(create_instances(&c, 0, 4));
+    c.start(1, Bin::New);
+    wait_ready(&c, 1);
+    wait_all_partitions_led(&c);
+    assert_visible_everywhere(&mut c, &keys);
+    assert_restarted_matches_prefix(&c, 1, Some(&mut keys));
+    c.assert_no_divergence("after the post-upgrade crash");
+}
+
+/// #3399: crash/recovery soak. Each round SIGKILLs one member (rotating),
+/// every other round racing a forced journal snapshot request on it (a
+/// best-effort race, not a phase barrier: the kill may land before, during or
+/// after the tick, so these rounds add timing variety rather than guarantee an
+/// interrupted snapshot),
+/// keeps writing through the survivors, restarts it and checks that every
+/// instance is visible on every member, that the restarted member locally
+/// applied and matches every peer's committed prefix, and that no replica
+/// diverged. Runs the
+/// binary named by `NANO_SOAK_BIN` (`new`, default, or `old` for the baseline
+/// on the previous build) for `NANO_SOAK_ROUNDS` rounds (default 9).
+#[test]
+#[ignore = "soak; run explicitly (NANO_SOAK_BIN=old also needs NANO_UPGRADE_OLD_BIN)"]
+fn raft_core_crash_recovery_soak() {
+    let bin = match std::env::var("NANO_SOAK_BIN").as_deref() {
+        Ok("old") => Bin::Old,
+        _ => Bin::New,
+    };
+    let rounds: usize = std::env::var("NANO_SOAK_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9);
+    let mut c = Cluster::new("raft-soak");
+    for id in 0..NODES {
+        c.start(id, bin);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 3);
+    for round in 0..rounds {
+        let victim = round % NODES;
+        let writer = (victim + 1) % NODES;
+        keys.extend(create_instances(&c, victim, 2));
+        if round % 2 == 1 {
+            // Race the kill against a forced journal snapshot on the victim
+            // (best-effort timing variety; see the doc comment).
+            let port = c.port(victim);
+            let t = std::thread::spawn(move || {
+                let _ = request(port, "POST", "/debug/journal-snapshot", None);
+            });
+            std::thread::sleep(Duration::from_millis(5 + 7 * round as u64 % 40));
+            kill_and_await_reelection(&mut c, victim);
+            let _ = t.join();
+        } else {
+            kill_and_await_reelection(&mut c, victim);
+        }
+        keys.extend(create_instances(&c, writer, 3));
+        c.start(victim, bin);
+        wait_ready(&c, victim);
+        wait_all_partitions_led(&c);
+        assert_visible_everywhere(&mut c, &keys);
+        assert_restarted_matches_prefix(&c, victim, Some(&mut keys));
+        c.assert_no_divergence(&format!("soak round {round} ({bin:?})"));
+        eprintln!(
+            "[soak] round {round}: killed node {victim}, {} instances visible on all members",
+            keys.len()
+        );
+    }
+}
+
+// ---- #3675: snapshot install across a mixed 0.9/0.10-binary cluster ----
+
+/// Per partition, member `id`'s `(snapshot, purged)` indices from
+/// `/debug/raft` (-1 when none). `None` while the member does not answer.
+fn raft_snapshot_status(c: &Cluster, id: usize) -> Option<Vec<(i128, i128)>> {
+    let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
+    if code != 200 {
+        return None;
+    }
+    let mut out = vec![(-1i128, -1i128); PARTITIONS as usize];
+    for line in body.lines() {
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+                .and_then(|v| v.parse::<i128>().ok())
+        };
+        let (Some(p), Some(snapshot), Some(purged)) =
+            (field("partition"), field("snapshot"), field("purged"))
+        else {
+            continue;
+        };
+        if let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p)) {
+            *slot = (snapshot, purged);
+        }
+    }
+    Some(out)
+}
+
+/// One mixed-binary snapshot catch-up: `sender` (the only other member left
+/// running) must ship a snapshot to `lagger`, restarted EMPTY as `lagger_bin`.
+///
+/// First, with every member up, instances are created through every member
+/// until `sender` has compacted and purged its Raft log on every partition.
+/// `lagger` is then stopped and its data wiped, so it can only catch up from a
+/// snapshot. Then the third member is stopped: `sender` is the sole up-to-date
+/// member and must lead every partition (an empty member can never win an
+/// election against it), so every partition's snapshot crosses `sender`'s
+/// binary -> `lagger_bin`. With `NANOBPMN_RAFT_MAX_RPC_BYTES` at its 64 KiB
+/// floor each chunk carries at most 8 KiB, so every transfer is multi-chunk.
+/// `lagger` must install a snapshot covering `sender`'s purge point on every
+/// partition and answer every instance.
+fn mixed_snapshot_catch_up(
+    c: &mut Cluster,
+    keys: &mut Vec<String>,
+    sender: usize,
+    lagger: usize,
+    lagger_bin: Bin,
+) {
+    let third = (0..NODES).find(|&j| j != sender && j != lagger).unwrap();
+    let sender_bin = c.members[sender].child.as_ref().map(|x| x.1).unwrap();
+    let third_bin = c.members[third].child.as_ref().map(|x| x.1).unwrap();
+    eprintln!("[upgrade] snapshot {sender_bin:?} node {sender} -> {lagger_bin:?} node {lagger}");
+
+    // Grow the log past the snapshot threshold until the sender purged it on
+    // every partition. This runs while every member is up: an old release
+    // places a create only on a partition its receiving node owns, so with
+    // the lagger down nothing ever reached the lagger's own partition and it
+    // never purged. Creating through every member reaches every partition
+    // under both placement policies. The lagger's data is wiped below, so it
+    // still restarts empty and can only catch up from a snapshot.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let purged = loop {
+        if let Some(s) = raft_snapshot_status(c, sender)
+            && s.iter().all(|&(_, purged)| purged > 0)
+        {
+            break s.iter().map(|&(_, purged)| purged).collect::<Vec<_>>();
+        }
+        for id in 0..NODES {
+            keys.extend(create_instances(c, id, 3));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node {sender} never purged its Raft log on every partition: {:?}\n{}",
+            raft_snapshot_status(c, sender),
+            tail(&c.all_logs())
+        );
+    };
+    kill_and_await_reelection(c, lagger);
+    let _ = std::fs::remove_dir_all(&c.members[lagger].data);
+
+    // The third member restarts below behind the sender's purge point, so it
+    // also catches up from a snapshot. A release before v0.22.0 never projects
+    // what an installed snapshot carries (#3024), so let it apply every
+    // instance first: its own journal then re-exports them on restart, and
+    // the snapshot carries nothing it has not already projected.
+    assert_receiver_caught_up(c, sender, third);
+    c.kill(third);
+    c.start(lagger, lagger_bin);
+    wait_ready(c, lagger);
+    wait_for(
+        &format!("node {lagger} to install node {sender}'s snapshot on every partition"),
+        Duration::from_secs(180),
+        || {
+            raft_snapshot_status(c, lagger).is_some_and(|s| {
+                s.iter()
+                    .zip(&purged)
+                    .all(|(&(snapshot, _), &p)| snapshot >= p)
+            })
+        },
+        c,
+    );
+    for (p, &(leader, _)) in raft_status(c, lagger).unwrap().iter().enumerate() {
+        assert_eq!(
+            leader, sender as i128,
+            "partition {p}: the snapshot must come from node {sender}"
+        );
+    }
+
+    c.start(third, third_bin);
+    wait_ready(c, third);
+    wait_all_partitions_led(c);
+    // The restarted third member catches up from a snapshot as well. Let it
+    // finish before creating more: a create committed while it is still
+    // installing reaches it only through that snapshot, which a release
+    // before v0.22.0 never projects (#3024).
+    assert_receiver_caught_up(c, sender, third);
+    let installed_keys = keys.len();
+    keys.extend(create_instances(c, lagger, 3));
+    if lagger_bin == Bin::Old && !old_receiver_projects_installed_snapshot() {
+        // Releases before v0.22.0 never reseed their read model from a Raft
+        // snapshot installed at runtime (fixed by #3024, first released in
+        // v0.22.0), so such an old receiver answers 404 for instances that
+        // only its snapshot carries, whichever binary sent it. That is the
+        // old binary's own behaviour, not a cross-version defect: assert what
+        // the install must deliver on the receiver instead — its Raft state
+        // caught up with the sender and its engine state agrees with the
+        // replica digests — and the full read-model visibility everywhere else.
+        //
+        // Reads are routed to a partition's static owner, the only member
+        // that projects it (#2130), so the instances of the lagger's OWN
+        // partition that only the installed snapshot carries are absent from
+        // every member's answer, not just the lagger's. Instances created
+        // after the install are exported normally and stay asserted.
+        assert_receiver_caught_up(c, sender, lagger);
+        let servable = servable_after_unprojected_install(keys, installed_keys, lagger);
+        assert_visible_everywhere(c, &servable);
+    } else {
+        assert_visible_everywhere(c, keys);
+    }
+    c.assert_no_divergence("mixed snapshot catch-up");
+}
+
+/// The keys a cluster still serves after `lagger`, an old receiver that never
+/// projects an installed snapshot (releases before v0.22.0), installed one:
+/// all but those of the first `installed` keys (the ones only the snapshot
+/// carries) on a partition `lagger` statically owns, since by-key reads are
+/// answered by the owner's read model (#2130).
+fn servable_after_unprojected_install(
+    keys: &[String],
+    installed: usize,
+    lagger: usize,
+) -> Vec<String> {
+    keys.iter()
+        .enumerate()
+        .filter(|&(i, key)| {
+            i >= installed
+                || key
+                    .parse::<u64>()
+                    .map(nanobpmn_engine_core::partition_of)
+                    .is_ok_and(|p| p as usize % NODES != lagger)
+        })
+        .map(|(_, key)| key.clone())
+        .collect()
+}
+
+#[test]
+fn unprojected_install_drops_only_snapshot_carried_keys_of_the_lagger_partition() {
+    // Keys minted on partitions 0, 1 and 2 (the partition lives in the high
+    // bits; partition p's first key is p << 51 | 1).
+    let on = |p: u64, n: u64| ((p << 51) | n).to_string();
+    for p in 0..PARTITIONS {
+        assert_eq!(nanobpmn_engine_core::partition_of((p << 51) | 7), p);
+    }
+    let keys = vec![on(0, 1), on(1, 1), on(2, 1), on(2, 5), on(1, 9)];
+    // The first four predate the install; the lagger (node 2) owns partition 2.
+    assert_eq!(
+        servable_after_unprojected_install(&keys, 4, 2),
+        vec![on(0, 1), on(1, 1), on(1, 9)]
+    );
+    // A key of the lagger's partition created after the install stays asserted.
+    let mut later = keys.clone();
+    later.push(on(2, 13));
+    assert_eq!(
+        servable_after_unprojected_install(&later, 5, 2),
+        vec![on(0, 1), on(1, 1), on(1, 9), on(2, 13)]
+    );
+}
+
+/// First release whose receiver reseeds its read model from a Raft snapshot
+/// installed at runtime (#3024).
+const RUNTIME_SNAPSHOT_RESEED_RELEASE: (u64, u64, u64) = (0, 22, 0);
+
+/// Parses a release tag `vX.Y.Z` (an optional pre-release suffix ignored).
+fn parse_release_tag(tag: &str) -> Option<(u64, u64, u64)> {
+    let core = tag.trim().strip_prefix('v')?;
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// Whether an old receiver at `tag` projects an installed snapshot into its
+/// read model. Fails closed: an unknown or unparseable tag keeps the full
+/// visibility assertion.
+fn release_projects_installed_snapshot(tag: Option<&str>) -> bool {
+    tag.and_then(parse_release_tag)
+        .is_none_or(|v| v >= RUNTIME_SNAPSHOT_RESEED_RELEASE)
+}
+
+fn old_receiver_projects_installed_snapshot() -> bool {
+    release_projects_installed_snapshot(std::env::var("NANO_UPGRADE_OLD_TAG").ok().as_deref())
+}
+
+#[test]
+fn snapshot_reseed_rule_relaxes_only_releases_before_the_fix() {
+    assert!(!release_projects_installed_snapshot(Some("v0.21.0")));
+    assert!(!release_projects_installed_snapshot(Some("v0.20.3-rc.1")));
+    assert!(release_projects_installed_snapshot(Some("v0.22.0")));
+    assert!(release_projects_installed_snapshot(Some("v0.27.0")));
+    assert!(release_projects_installed_snapshot(Some("v1.0.0")));
+    // Fail closed: no tag, or one that does not parse, keeps the full check.
+    assert!(release_projects_installed_snapshot(None));
+    assert!(release_projects_installed_snapshot(Some("main")));
+    assert!(release_projects_installed_snapshot(Some("v0.21")));
+    assert!(release_projects_installed_snapshot(Some("v0.21.0.1")));
+}
+
+/// The receiver's Raft state caught up with the sender's on every partition:
+/// same leader, and applied at least as far as the sender had applied when
+/// checked. Engine-state agreement is checked by the replica digests
+/// (`assert_no_divergence`).
+fn assert_receiver_caught_up(c: &Cluster, sender: usize, lagger: usize) {
+    let target = raft_status(c, sender).expect("sender answers /debug/raft");
+    wait_for(
+        &format!("node {lagger} to apply up to node {sender} on every partition"),
+        Duration::from_secs(120),
+        || {
+            raft_status(c, lagger).is_some_and(|s| {
+                s.iter()
+                    .zip(&target)
+                    .all(|(&(leader, applied), &(t_leader, t_applied))| {
+                        leader >= 0 && leader == t_leader && applied >= t_applied
+                    })
+            })
+        },
+        c,
+    );
+}
+
+/// #3675: the app-side `full_snapshot` sender (openraft 0.10, #3400) and the
+/// 0.9 chunked receiver interoperate across a REAL mixed-binary cluster, in
+/// both directions, with forced multi-chunk transfers: an old (0.9) leader
+/// installs its snapshot into an empty new member, and a new leader installs
+/// its snapshot into an empty old member. The interrupted-transfer and
+/// size-scaled-deadline cases run in-process
+/// (`nano-server-raft` `raft::tests::snapshot_transfer`).
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn snapshot_install_crosses_a_real_mixed_binary_cluster() {
+    let mut c = Cluster::new("snapshot");
+    c.extra_env = vec![
+        // 64 KiB RPC cap (the floor): snapshot chunks of at most 8 KiB.
+        ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".into()),
+        // Snapshot and purge the whole log after a handful of entries.
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+        // Disable the P3 interim window and purge every entry (#3404).
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".into()),
+        ("NANOBPMN_RAFT_PURGE_BATCH", "1".into()),
+    ];
+    c.start(0, Bin::New);
+    c.start(1, Bin::Old);
+    c.start(2, Bin::New);
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // Old sender -> new receiver.
+    mixed_snapshot_catch_up(&mut c, &mut keys, 1, 2, Bin::New);
+    // New sender -> old receiver.
+    mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
+}
+
+/// Control for the new -> old leg above: the same catch-up into an empty OLD
+/// receiver, with only old binaries in the cluster. Whatever the old receiver
+/// does with an installed snapshot here is the old release's own behaviour, so
+/// the relaxed receiver assertion for releases before v0.22.0 must hold (and
+/// the full one for later releases) without any new binary involved.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn snapshot_install_between_old_binaries_control() {
+    let mut c = Cluster::new("snapshot-all-old");
+    c.extra_env = vec![
+        ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+        // Disable the P3 interim window and purge every entry (#3404).
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0".into()),
+        ("NANOBPMN_RAFT_PURGE_BATCH", "1".into()),
+    ];
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+    mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
 }

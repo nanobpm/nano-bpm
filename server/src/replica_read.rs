@@ -18,10 +18,9 @@ fn survivor_probe_timeout() -> std::time::Duration {
     REPLICA_READ_BOUND.saturating_add(crate::peer::fast_forward_timeout())
 }
 
-/// `answer` bounded by [`REPLICA_READ_BOUND`]; `None` once it is spent. Boxed,
-/// so the fence's debug-build poll frames stay off the caller's stack.
+/// `answer` bounded by [`REPLICA_READ_BOUND`]; `None` once it is spent.
 async fn within_replica_read_bound<T>(answer: impl Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(REPLICA_READ_BOUND, Box::pin(answer))
+    crate::store_read::within(REPLICA_READ_BOUND, answer)
         .await
         .ok()
         .flatten()
@@ -281,7 +280,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| live_current_leader(&part.raft.metrics().borrow()))
+            .and_then(|part| part.current_leader())
             .and_then(|l| u32::try_from(l).ok());
         let nodes =
             instance_read_fallbacks(&topology.members_of(p), topology.node_id, owner, leader);
@@ -357,7 +356,13 @@ impl ServerImpl {
         let chain = self
             .process_instance_from_replica(key, legacy_leader)
             .await?;
-        serde_json::to_value(self.replica_instance_result(&chain)).ok()
+        // A cross-partition parent is read from the store.
+        let server = self.clone();
+        crate::store_read::read(move || {
+            serde_json::to_value(server.replica_instance_result(&chain)).ok()
+        })
+        .await
+        .ok()?
     }
 
     /// The REST entity of `chain[0]`, a non-empty replica row chain. Ancestors
@@ -609,8 +614,7 @@ impl ServerImpl {
             // The lineage first: a term never goes back, so a leader read
             // after it is the leader of that term or of a newer one.
             let now = self.local_read_lineage(part, p);
-            let same_leader =
-                live_current_leader(&part.raft.metrics().borrow()) == Some(led.leader);
+            let same_leader = part.current_leader() == Some(led.leader);
             if !follower_fence_lineage_holds(led.lineage, led.lineage, now, same_leader) {
                 return false;
             }
@@ -653,18 +657,18 @@ impl ServerImpl {
             return Ok(());
         };
         let me = u64::from(self.engine.topology().node_id);
-        let leader = live_current_leader(&part.raft.metrics().borrow());
+        let leader = part.current_leader();
         if leader == Some(me) {
             let before = self.local_read_lineage(&part, p);
             let adopting_before = self.promotion_adoption_pending(p);
-            match tokio::time::timeout(timeout, part.ensure_linearizable()).await {
+            match crate::store_read::within(timeout, part.ensure_linearizable()).await {
                 Ok(Ok(_)) => {
                     // #3479 review: the barrier only proves this group's
                     // own log. A promotion adopted (or a rebuild) around
                     // it means that log is no longer the partition's.
                     let same_live_group =
                         self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
-                            && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
+                            && part.current_leader() == Some(me)
                             && !adopting_before
                             && !self.promotion_adoption_pending(p);
                     let after = self.local_read_lineage(&part, p);
@@ -771,7 +775,7 @@ impl ServerImpl {
         // the leader that gave the read index, on an unchanged lineage
         // (#3479 review): a promotion restarts indices.
         let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
-            && live_current_leader(&part.raft.metrics().borrow()) == leader;
+            && part.current_leader() == leader;
         let after = self.local_read_lineage(&part, p);
         // A promotion adopted but not yet installed labels the OLD group
         // with the NEW epoch, so the lineages alone could still match.
@@ -800,7 +804,7 @@ where
     R: Send + 'static,
 {
     let lease = Arc::new(
-        tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+        crate::store_read::within(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
             .await
             .map_err(|_| "the partition's engine lifecycle is busy".to_string())?,
     );

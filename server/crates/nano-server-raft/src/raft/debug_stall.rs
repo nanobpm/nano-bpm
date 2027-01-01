@@ -32,8 +32,9 @@ pub(super) fn watch(part: &Arc<RaftPartition>) {
 fn watch_file(part: &Arc<RaftPartition>, file: PathBuf) {
     let partition = part.partition_id;
     let part = Arc::downgrade(part);
+    let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
-        while let Some(released) = poll(&part, &file) {
+        while let Some(released) = poll(&part, &file, &runtime) {
             // Also ends when the core shut down and dropped the request.
             if released.is_some_and(|r| r.recv().is_ok()) {
                 tracing::warn!(target: super::LOG_TARGET, "{DEBUG_CORE_RELEASED_LINE} partition={partition}");
@@ -45,7 +46,11 @@ fn watch_file(part: &Arc<RaftPartition>, file: PathBuf) {
 
 /// One look at `file`: `None` once the member is gone, otherwise the release
 /// signal of the stall it started, if any.
-fn poll(part: &Weak<RaftPartition>, file: &Path) -> Option<Option<mpsc::Receiver<()>>> {
+fn poll(
+    part: &Weak<RaftPartition>,
+    file: &Path,
+    runtime: &tokio::runtime::Handle,
+) -> Option<Option<mpsc::Receiver<()>>> {
     let part = part.upgrade()?;
     let partition = part.partition_id;
     if !lists(file, partition) {
@@ -53,7 +58,7 @@ fn poll(part: &Weak<RaftPartition>, file: &Path) -> Option<Option<mpsc::Receiver
     }
     let (release, released) = mpsc::channel();
     let file = file.to_path_buf();
-    part.raft.external_request(move |_| {
+    let request = part.raft.external_request(move |_| {
         tracing::warn!(target: super::LOG_TARGET, "{DEBUG_CORE_STALLED_LINE} partition={partition}");
         // Hands the worker's other tasks over, so only the core stalls.
         tokio::task::block_in_place(|| {
@@ -63,6 +68,8 @@ fn poll(part: &Weak<RaftPartition>, file: &Path) -> Option<Option<mpsc::Receiver
         });
         let _ = release.send(());
     });
+    // A core that already shut down drops the request, which ends the stall.
+    let _ = runtime.block_on(request);
     Some(Some(released))
 }
 

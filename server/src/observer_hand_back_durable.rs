@@ -24,6 +24,7 @@
 use std::{sync::Arc, time::Duration};
 
 use nano_falcon_protocol::cluster_join::FEATURE_DURABLE_HAND_BACK;
+use openraft::{Instant as _, async_runtime::WatchReceiver as _};
 
 use crate::observer_hand_back::HandBackReservation;
 use crate::{
@@ -40,7 +41,7 @@ use crate::{
 /// The voters of `part`'s latest logged membership, both halves of a joint one.
 fn effective_voters(part: &RaftPartition) -> Vec<u64> {
     let metrics = part.raft.metrics();
-    let m = metrics.borrow();
+    let m = metrics.borrow_watched();
     m.membership_config.membership().voter_ids().collect()
 }
 
@@ -88,11 +89,11 @@ pub(crate) fn must_finish_commit(
 /// which delays the first election by at most `timeout`.
 pub(crate) fn campaigning(
     me: u64,
-    vote: &openraft::Vote<u64>,
+    vote: &crate::oraft::Vote,
     age: Duration,
     timeout: Duration,
 ) -> bool {
-    vote.leader_id.voted_for() == Some(me) && !vote.committed && age < timeout
+    vote.leader_id().node_id == me && !vote.is_committed() && age < timeout
 }
 
 /// What a restarted node does with the durable copy it received from an
@@ -261,13 +262,13 @@ impl ServerImpl {
             let Ok((leads, campaigns)) = role.await else {
                 return; // The core stopped: it cannot campaign.
             };
-            let has_leader = part.raft.metrics().borrow().current_leader.is_some();
+            let has_leader = part.current_leader().is_some();
             if must_finish_commit(promoted, votes, committed, leads, campaigns, has_leader) {
                 tracing::warn!(
                     partition = p,
                     "observer hand-back: campaigning to finish the vote's move"
                 );
-                if let Err(e) = part.raft.trigger().elect().await {
+                if let Err(e) = part.raft.trigger().elect(false).await {
                     tracing::warn!(partition = p, "observer hand-back: cannot campaign: {e}");
                 }
             }
@@ -280,7 +281,9 @@ impl ServerImpl {
             // The observer stopped between the two membership entries, and this
             // node won the joint election: finish what it began.
             let change = part.change_voters_to(vec![me]);
-            match tokio::time::timeout(super::observer_hand_back::HAND_BACK_TIMEOUT, change).await {
+            match crate::store_read::within(super::observer_hand_back::HAND_BACK_TIMEOUT, change)
+                .await
+            {
                 Ok(Ok(())) => self.follow_moved_vote(p),
                 Ok(Err(e)) => {
                     tracing::warn!(partition = p, "observer hand-back: not finished yet: {e}");
@@ -470,7 +473,7 @@ impl ServerImpl {
             reserved
         };
         let change = part.change_voters_to(vec![target]);
-        let changed = tokio::time::timeout(change_timeout, change)
+        let changed = crate::store_read::within(change_timeout, change)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {change_timeout:?}")));
         if let Err(e) = changed {
@@ -698,13 +701,13 @@ mod tests {
     fn a_candidacy_lasts_until_its_election_deadline() {
         let timeout = Duration::from_secs(8);
         let just_before = timeout - Duration::from_millis(1);
-        let own = openraft::Vote::new(5, 3);
+        let own = crate::oraft::Vote::new(5, 3);
         assert!(campaigning(3, &own, Duration::ZERO, timeout));
         assert!(campaigning(3, &own, just_before, timeout));
         assert!(!campaigning(3, &own, timeout, timeout));
         // A vote for another candidate, or one that was won.
         assert!(!campaigning(0, &own, Duration::ZERO, timeout));
-        let won = openraft::Vote::new_committed(5, 3);
+        let won = crate::oraft::Vote::new_committed(5, 3);
         assert!(!campaigning(3, &won, Duration::ZERO, timeout));
     }
 }

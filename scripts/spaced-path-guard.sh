@@ -143,12 +143,6 @@ if [ "${NANOBPMN_SPACED_PROBE:-0}" = 1 ]; then
 		[ -d "${ROOT}/${d}/examples" ] && cp -R "${ROOT}/${d}/examples" "${probe}/${d}/"
 		[ -d "${ROOT}/${d}/benches" ] && cp -R "${ROOT}/${d}/benches" "${probe}/${d}/"
 	done
-	# server/Cargo.toml patches crates.io deps to RELATIVE paths under
-	# third_party/ (openraft -> ../third_party/openraft-0.9.24, …). The probe
-	# cannot load the server workspace — and so `make fmt-check` fails
-	# regardless of formatting — unless those vendored crates exist at the same
-	# relative location. Copy the whole (small) third_party/ tree.
-	cp -R "${ROOT}/third_party" "${probe}/third_party"
 	# fmt-stub-codegen.sh locates the repo root via git, so the probe dir must
 	# be a git work tree.
 	git -C "${probe}" init -q

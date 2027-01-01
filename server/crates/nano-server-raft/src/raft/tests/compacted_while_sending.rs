@@ -1,39 +1,70 @@
-//! #4552: the leader's log is compacted between openraft choosing a range to
-//! replicate and its replication task reading it. The task must not panic on
-//! the empty batch, nor ship a batch whose head is gone: the follower is
-//! brought up by snapshot instead, and replication to it goes on.
+//! #4552: the leader's log is compacted while a replication task reads a range
+//! of it. openraft 0.9 purged the range under the reader, and the task then
+//! panicked on the missing entries. 0.10 has to hold the purge back until the
+//! read has ended, because it still panics on a batch without its head.
 
 use openraft::storage::RaftLogStorage;
-use openraft::{LogState, OptionalSend, RaftLogReader, SnapshotPolicy, StorageError};
+use openraft::{LogState, OptionalSend, RaftLogReader, SnapshotPolicy};
 
+use super::super::election::ElectionTrigger;
 use super::*;
 
-/// Purges the store up to the armed log id right before the next read by a
-/// replication task, i.e. after the range was chosen.
-type PurgeBeforeRead = Arc<Mutex<Option<LogId<NodeId>>>>;
+/// Holds the reads of the replication tasks, and counts the purges that reach
+/// the store while one of them waits.
+#[derive(Default)]
+struct ReadHold {
+    held: AtomicBool,
+    reading: std::sync::atomic::AtomicUsize,
+    purged_under_read: AtomicBool,
+}
+
+/// One held read, over once it is dropped (also when its task is cancelled).
+struct Reading<'a>(&'a ReadHold);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.reading.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct CompactingLogStore {
     inner: MemLogStore,
-    purge: PurgeBeforeRead,
+    hold: Arc<ReadHold>,
     /// Once set, another election of this node is triggered while each vote
     /// for a new candidate is saved (#5052).
-    pub(super) elect_during_vote_save: Arc<std::sync::OnceLock<Raft>>,
+    pub(super) elect_during_vote_save: Arc<std::sync::OnceLock<ElectionTrigger>>,
 }
 
-/// The reader openraft hands to its replication tasks.
+/// The reader openraft hands to its replication tasks and its state machine worker.
 pub(super) struct CompactingReader(CompactingLogStore);
 
 impl RaftLogReader<RaftConfig> for CompactingReader {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
-        let armed = self.0.purge.lock().expect("purge hook").take();
-        if let Some(upto) = armed {
-            self.0.inner.purge(upto).await?;
-        }
+    ) -> Result<Vec<Entry>, std::io::Error> {
         self.0.inner.try_get_log_entries(range).await
+    }
+
+    /// Only replication reads this way. The state machine worker, which reads
+    /// what it applies, uses `try_get_log_entries`.
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<Entry>, std::io::Error> {
+        let hold = Arc::clone(&self.0.hold);
+        hold.reading.fetch_add(1, Ordering::SeqCst);
+        let _reading = Reading(&hold);
+        while hold.held.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        self.0.inner.try_get_log_entries(start..end).await
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        self.0.inner.read_vote().await
     }
 }
 
@@ -41,15 +72,19 @@ impl RaftLogReader<RaftConfig> for CompactingLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         self.inner.try_get_log_entries(range).await
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        self.inner.read_vote().await
     }
 }
 
 impl RaftLogStorage<RaftConfig> for CompactingLogStore {
     type LogReader = CompactingReader;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, std::io::Error> {
         self.inner.get_log_state().await
     }
 
@@ -57,53 +92,50 @@ impl RaftLogStorage<RaftConfig> for CompactingLogStore {
         CompactingReader(self.clone())
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        if let Some(raft) = self.elect_during_vote_save.get()
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
+        if let Some(elections) = self.elect_during_vote_save.get()
             && !vote.is_committed()
         {
-            raft.trigger().elect().await.expect("trigger election");
-            tokio::task::yield_now().await;
+            elections.trigger();
+            // Long enough for the trigger to reach the core's queue.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         self.inner.save_vote(vote).await
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        self.inner.read_vote().await
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: openraft::storage::LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<RaftConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         self.inner.append(entries, callback).await
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        self.inner.truncate(log_id).await
+    async fn truncate_after(&mut self, last: Option<LogId>) -> Result<(), std::io::Error> {
+        self.inner.truncate_after(last).await
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
+        if self.hold.reading.load(Ordering::SeqCst) > 0 {
+            self.hold.purged_under_read.store(true, Ordering::SeqCst);
+        }
         self.inner.purge(log_id).await
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         self.inner.save_committed(committed).await
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         self.inner.read_committed().await
     }
 }
 
-pub(super) type Raft = openraft::Raft<RaftConfig>;
+pub(super) type Raft = crate::oraft::Raft;
 
 /// Delivers every RPC to the one follower.
 #[derive(Default)]
@@ -138,7 +170,7 @@ pub(super) async fn boot(
     let config = Config {
         snapshot_policy: SnapshotPolicy::Never,
         max_payload_entries,
-        ..raft_config(0)
+        ..raft_config(log_retention(0, 0, None))
     };
     let state_machine = PartitionStateMachine::new(
         DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
@@ -160,86 +192,85 @@ pub(super) async fn boot(
         .expect("raft")
 }
 
-async fn write(raft: &Raft) -> LogId<NodeId> {
+async fn write(raft: &Raft) -> LogId {
     let batch = ReplicatedBatch::new(vec![]);
     raft.client_write(batch).await.expect("write").log_id
 }
 
-/// Adds a follower whose first batch is compacted away before it is read, and
-/// checks that it catches up by snapshot and then follows by log.
-async fn follower_catches_up(max_payload_entries: u64, snapshot_exists: bool) {
+/// Compacts the leader's log while the first read for a new follower is held.
+/// With `remove`, the follower leaves the group during that read.
+async fn purge_waits_for_the_read(remove: bool) {
     let transport = Arc::new(ToFollower::default());
     let store = CompactingLogStore::default();
-    let purge = store.purge.clone();
-    let leader = boot(0, max_payload_entries, store, transport.clone()).await;
+    let hold = store.hold.clone();
+    let leader = boot(0, 2, store, transport.clone()).await;
     let nodes = BTreeMap::from([(0, BasicNode::new("leader"))]);
     leader.initialize(nodes).await.expect("initialize");
-    let elected = || leader.metrics().borrow().current_leader == Some(0);
+    let elected = || leader.metrics().borrow_watched().current_leader == Some(0);
     assert!(wait_until(10_000, elected).await, "no leader");
-
-    let mut compacted = write(&leader).await;
-    for _ in 0..4 {
-        compacted = write(&leader).await;
-    }
-    if snapshot_exists {
-        leader.trigger().snapshot().await.expect("snapshot");
-        let built = || leader.metrics().borrow().snapshot == Some(compacted);
-        assert!(wait_until(10_000, built).await, "no snapshot");
+    for _ in 0..5 {
+        write(&leader).await;
     }
 
     let nowhere: Arc<dyn RaftTransport> = Arc::new(NullTransport);
-    let follower = boot(1, max_payload_entries, Default::default(), nowhere).await;
+    let follower = boot(1, 2, Default::default(), nowhere).await;
     assert!(transport.0.set(follower.clone()).is_ok());
 
-    *purge.lock().expect("purge hook") = Some(compacted);
+    hold.held.store(true, Ordering::SeqCst);
     leader
         .add_learner(1, BasicNode::new("follower"), false)
         .await
         .expect("add learner");
+    let reading = || hold.reading.load(Ordering::SeqCst) > 0;
+    assert!(wait_until(10_000, reading).await, "nothing is read");
 
-    let caught_up = |upto| {
-        let follower = follower.clone();
-        move || follower.metrics().borrow().last_applied >= Some(upto)
-    };
-    assert!(
-        wait_until(10_000, caught_up(compacted)).await,
-        "the follower never got the compacted entries: {:?}",
-        follower.metrics().borrow()
-    );
-    assert!(
-        purge.lock().expect("purge hook").is_none(),
-        "the range was compacted before it was read"
-    );
-    assert!(
-        follower.metrics().borrow().snapshot >= Some(compacted),
-        "caught up by snapshot"
-    );
+    let compacted = write(&leader).await;
+    leader.trigger().snapshot().await.expect("snapshot");
+    let built = || leader.metrics().borrow_watched().snapshot >= Some(compacted);
+    assert!(wait_until(10_000, built).await, "no snapshot");
+    leader
+        .trigger()
+        .purge_log(compacted.index)
+        .await
+        .expect("purge");
+    if remove {
+        let gone = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([1]));
+        let raft = leader.clone();
+        // It is answered once the purge it may queue behind has run.
+        tokio::spawn(async move { raft.change_membership(gone, false).await });
+    }
 
+    // Longer than several heartbeats, each of which may retry the purge.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(
+        !hold.purged_under_read.load(Ordering::SeqCst),
+        "purged under a read"
+    );
+    hold.held.store(false, Ordering::SeqCst);
+
+    let purged = || leader.metrics().borrow_watched().purged >= Some(compacted);
+    assert!(wait_until(10_000, purged).await, "the purge never ran");
     let next = write(&leader).await;
-    assert!(
-        wait_until(10_000, caught_up(next)).await,
-        "log replication does not go on: {:?}",
-        follower.metrics().borrow()
-    );
+    if !remove {
+        let caught_up = || follower.metrics().borrow_watched().last_applied >= Some(next);
+        assert!(
+            wait_until(10_000, caught_up).await,
+            "replication does not go on: {:?}",
+            follower.metrics().borrow_watched()
+        );
+    }
     leader.shutdown().await.expect("shutdown leader");
     follower.shutdown().await.expect("shutdown follower");
 }
 
-/// The whole chosen range is gone: the read returns nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_empty_batch_falls_back_to_a_snapshot() {
-    follower_catches_up(2, true).await;
+async fn a_purge_waits_for_a_replication_read() {
+    purge_waits_for_the_read(false).await;
 }
 
-/// Only the head of the chosen range is gone: the read returns its tail, which
-/// must not be shipped as if it followed the range's start.
+/// The read of a removed follower's task holds the purge back too, for as long
+/// as that task runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_batch_without_its_head_falls_back_to_a_snapshot() {
-    follower_catches_up(300, true).await;
-}
-
-/// No snapshot covers the missing entries yet: the leader builds one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_batch_no_snapshot_covers_builds_one() {
-    follower_catches_up(2, false).await;
+async fn a_purge_waits_for_the_read_of_a_removed_follower() {
+    purge_waits_for_the_read(true).await;
 }

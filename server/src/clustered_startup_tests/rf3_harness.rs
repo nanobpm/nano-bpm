@@ -14,7 +14,7 @@ pub(crate) fn node_id(node: &ServerImpl) -> u32 {
 pub(super) fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
     node.raft_registry()
         .get(p)
-        .and_then(|part| part.raft.metrics().borrow().current_leader)
+        .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
 }
 
 /// Symmetric network cut of `x` from every other node (Raft included). Every
@@ -84,7 +84,7 @@ pub(crate) async fn applied_barrier(alive: &[&ServerImpl]) {
             .expect("leader hosts the partition")
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index;
         for n in alive {
             n.raft_registry()
@@ -125,7 +125,7 @@ async fn a_transferred_leader_survives_a_heartbeat_gap_until_it_is_cut() {
     rf3_transfer_leadership(nodes, 0, 1).await;
     rf3_transfer_leadership(nodes, 0, 2).await;
     let leader = n2.raft_registry().get(0).expect("node 2 hosts partition 0");
-    let term = || leader.raft.metrics().borrow().current_term;
+    let term = || leader.raft.metrics().borrow_watched().current_term;
     let led_term = term();
 
     // Longer than the leader lease plus the longest election timeout.
@@ -189,14 +189,19 @@ pub(crate) async fn assert_transfer_outlasts_a_queued_election(
             .await
     });
     held_rx.await.expect("the target's core is held");
-    leader.raft.trigger().elect().await.expect("queue election");
+    leader
+        .raft
+        .trigger()
+        .elect(false)
+        .await
+        .expect("queue election");
     let release = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         release_tx.send(()).ok();
     });
     transfer_leadership_among(members, p, to).await;
 
-    let term = || leader.raft.metrics().borrow().current_term;
+    let term = || leader.raft.metrics().borrow_watched().current_term;
     let led_term = term();
     let returned = std::time::Instant::now();
     while returned.elapsed() < std::time::Duration::from_secs(4) {
@@ -225,7 +230,7 @@ async fn a_transfer_to_a_lagging_target_converges_without_a_leader() {
         boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
     let nodes = [&n0, &n1, &n2];
     let part = |n: &ServerImpl| n.raft_registry().get(P).expect("hosted");
-    let last_log = |n: &ServerImpl| part(n).raft.metrics().borrow().last_log_index;
+    let last_log = |n: &ServerImpl| part(n).raft.metrics().borrow_watched().last_log_index;
     rf3_transfer_leadership(nodes, P, 0).await;
     applied_barrier(&nodes).await;
 
@@ -258,21 +263,18 @@ async fn a_transfer_to_a_lagging_target_converges_without_a_leader() {
     shutdown(nodes, handles).await;
 }
 
-/// Each of the cut-off `members` of partition `p` calls one election it cannot
-/// win, and no further one, so none of them leads or knows a leader.
+/// Takes the leader from each of the cut-off `members` of partition `p`, as the
+/// vote of a candidate that then wins no election does, and lets none of them
+/// campaign. An election of their own would not do it: openraft 0.10 keeps a
+/// leader that lost its quorum, and a follower's failed pre-vote keeps its vote.
 async fn stand_in_vain(members: &[&ServerImpl], p: u64) {
     let part = |n: &ServerImpl| n.raft_registry().get(p).expect("hosted");
     for n in members {
         part(n).raft.runtime_config().elect(false);
-        part(n).raft.trigger().elect().await.expect("stands");
     }
     for n in members {
-        part(n)
-            .raft
-            .wait(Some(std::time::Duration::from_secs(20)))
-            .metrics(|m| m.current_leader.is_none(), "knows no leader")
-            .await
-            .expect("no leader");
+        let candidate = u64::from((node_id(n) + 1) % 3);
+        part(n).depose_for_test(candidate).await.expect("no leader");
     }
 }
 
@@ -287,12 +289,41 @@ async fn a_transfer_ignores_a_longer_log_from_an_older_term() {
         boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
     let nodes = [&n0, &n1, &n2];
     let part = |n: &ServerImpl| n.raft_registry().get(P).expect("hosted");
-    let last_log = |n: &ServerImpl| part(n).raft.data_metrics().borrow().last_log;
+    let last_log = |n: &ServerImpl| part(n).raft.data_metrics().borrow_watched().last_log;
     rf3_transfer_leadership(nodes, P, 2).await;
     applied_barrier(&nodes).await;
 
+    // Cut off, node 2 logs entries that no other member gets: more than the
+    // others log while they replace it. It refuses them once its lease has run
+    // out, so a machine too slow for that cuts it off again.
+    const SUFFIX: u64 = 32;
+    loop {
+        let start = last_log(&n2).expect("node 2 has a log").index;
+        cut(nodes, 2).await;
+        for _ in 0..SUFFIX {
+            let entry = crate::raft::ReplicatedCommand::new(
+                nanobpmn_engine_core::Command::create_instance("intake"),
+                now_millis(),
+            );
+            let batch = crate::raft::ReplicatedBatch::new(vec![entry]);
+            let queued = part(&n2).raft.client_write_ff(batch, None).await;
+            queued.expect("node 2's core runs");
+        }
+        // The core handles its queue in order, so it has decided every write.
+        let logged = part(&n2)
+            .raft
+            .with_raft_state(|s| s.log_ids.last().map(|id| id.index))
+            .await
+            .expect("node 2's core runs");
+        if logged >= Some(start + SUFFIX) {
+            break;
+        }
+        rejoin(nodes, 2).await;
+        rf3_transfer_leadership(nodes, P, 2).await;
+        applied_barrier(&nodes).await;
+    }
+
     // Nodes 0 and 1 replace node 2, which still leads in its own view.
-    cut(nodes, 2).await;
     let survivors = [&n0, &n1];
     await_agreed_leaders(&survivors).await;
     applied_barrier(&survivors).await;
@@ -300,29 +331,6 @@ async fn a_transfer_ignores_a_longer_log_from_an_older_term() {
     stand_in_vain(&survivors, P).await;
     let newer = last_log(&n1).expect("node 1 has a log");
     assert_eq!(last_log(&n0), Some(newer), "nodes 0 and 1 agree");
-
-    // Node 2 logs entries that no other member gets, until its log is longest.
-    let start = last_log(&n2).expect("node 2 has a log").index;
-    let writes: Vec<_> = (start..=newer.index)
-        .map(|_| {
-            let part = part(&n2);
-            tokio::spawn(async move {
-                let entry = crate::raft::ReplicatedCommand::new(
-                    nanobpmn_engine_core::Command::create_instance("intake"),
-                    now_millis(),
-                );
-                part.raft
-                    .client_write(crate::raft::ReplicatedBatch::new(vec![entry]))
-                    .await
-            })
-        })
-        .collect();
-    part(&n2)
-        .raft
-        .wait(Some(std::time::Duration::from_secs(20)))
-        .log_index_at_least(Some(newer.index + 1), "logs its suffix")
-        .await
-        .expect("node 2 logs the entries");
     stand_in_vain(&[&n2], P).await;
     let longer = last_log(&n2).expect("node 2 has a log");
     assert!(
@@ -336,9 +344,6 @@ async fn a_transfer_ignores_a_longer_log_from_an_older_term() {
     rf3_transfer_leadership(nodes, P, 1).await;
     await_agreed_leaders(&nodes).await;
     applied_barrier(&nodes).await;
-    for write in writes {
-        write.abort();
-    }
     shutdown(nodes, handles).await;
 }
 

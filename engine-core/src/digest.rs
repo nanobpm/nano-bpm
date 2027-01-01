@@ -18,12 +18,17 @@
 //! and stable across platforms. It detects divergence; it is not a defence
 //! against an adversary who forges state.
 
+use std::borrow::Cow;
 use std::io;
 
+use serde::ser::{Error as _, Impossible, SerializeStruct};
+use serde::{Serialize, Serializer};
+
 use crate::engine::{Engine, EngineSnapshot};
+use crate::shared_map::SharedMap;
 use crate::state::{
     BufferedMessage, DeferredMessageStart, Incident, IncidentState, InstanceSnapshot, Job,
-    JobState, MessageStartLockHolder, MessageSubscription, MessageSubscriptionState,
+    JobState, Key, MessageStartLockHolder, MessageSubscription, MessageSubscriptionState,
     ProcessInstance, ProcessInstanceState, StartTimer, State, Timer, TimerKind, TimerState,
 };
 
@@ -100,11 +105,150 @@ impl io::Write for ConsistencyHasher {
 /// bookkeeping).
 #[derive(serde::Serialize)]
 struct DigestView<'a> {
-    state: &'a State,
+    state: UndatedState<'a>,
     partition_id: u64,
     next_local: u64,
     num_partitions: u64,
     start_dispatch_rr: u64,
+}
+
+/// The state without the end dates of its instances: a member that applied the
+/// end under an older release has none (#4791), and keeps none after its
+/// upgrade. Everything else is encoded, and ordered, as [`State`] derives it.
+struct UndatedState<'a>(&'a State);
+
+impl Serialize for UndatedState<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(StateSerializer {
+            inner: s,
+            instances: UndatedInstances(&self.0.instances),
+        })
+    }
+}
+
+struct UndatedInstances<'a>(&'a SharedMap<Key, ProcessInstance>);
+
+impl Serialize for UndatedInstances<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // One copy at a time: clearing the dates in the map would copy every
+        // dated instance and keep the copies.
+        s.collect_map(self.0.iter().map(|(key, instance)| {
+            let instance = if instance.ended_at.is_some() {
+                let mut undated = instance.clone();
+                undated.ended_at = None;
+                Cow::Owned(undated)
+            } else {
+                Cow::Borrowed(instance)
+            };
+            (key, instance)
+        }))
+    }
+}
+
+/// Passes the fields of [`State`] to `inner` as they come, with `instances` in
+/// place of the field of that name. Takes a struct and nothing else.
+struct StateSerializer<'a, S> {
+    inner: S,
+    instances: UndatedInstances<'a>,
+}
+
+struct StateFields<'a, S> {
+    inner: S,
+    instances: UndatedInstances<'a>,
+    replaced: bool,
+}
+
+impl<S: SerializeStruct> SerializeStruct for StateFields<'_, S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), S::Error> {
+        if key == "instances" {
+            self.replaced = true;
+            self.inner.serialize_field(key, &self.instances)
+        } else {
+            self.inner.serialize_field(key, value)
+        }
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), S::Error> {
+        self.inner.skip_field(key)
+    }
+
+    fn end(self) -> Result<S::Ok, S::Error> {
+        // A renamed field must not bring the dates back unnoticed.
+        if !self.replaced {
+            return Err(S::Error::custom("the state has no field `instances`"));
+        }
+        self.inner.end()
+    }
+}
+
+/// Refuses each listed [`Serializer`] method.
+macro_rules! refuse {
+    ($($method:ident $(<$t:ident>)? ($($arg:ty),*) -> $ok:ty;)*) => {$(
+        fn $method $(<$t: Serialize + ?Sized>)? (self, $(_: $arg),*) -> Result<$ok, S::Error> {
+            Err(S::Error::custom("the state is not a struct"))
+        }
+    )*};
+}
+
+impl<'a, S: Serializer> Serializer for StateSerializer<'a, S> {
+    type Ok = S::Ok;
+    type Error = S::Error;
+    type SerializeSeq = Impossible<S::Ok, S::Error>;
+    type SerializeTuple = Impossible<S::Ok, S::Error>;
+    type SerializeTupleStruct = Impossible<S::Ok, S::Error>;
+    type SerializeTupleVariant = Impossible<S::Ok, S::Error>;
+    type SerializeMap = Impossible<S::Ok, S::Error>;
+    type SerializeStruct = StateFields<'a, S::SerializeStruct>;
+    type SerializeStructVariant = Impossible<S::Ok, S::Error>;
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, S::Error> {
+        Ok(StateFields {
+            inner: self.inner.serialize_struct(name, len)?,
+            instances: self.instances,
+            replaced: false,
+        })
+    }
+
+    refuse! {
+        serialize_bool(bool) -> S::Ok;
+        serialize_i8(i8) -> S::Ok;
+        serialize_i16(i16) -> S::Ok;
+        serialize_i32(i32) -> S::Ok;
+        serialize_i64(i64) -> S::Ok;
+        serialize_u8(u8) -> S::Ok;
+        serialize_u16(u16) -> S::Ok;
+        serialize_u32(u32) -> S::Ok;
+        serialize_u64(u64) -> S::Ok;
+        serialize_f32(f32) -> S::Ok;
+        serialize_f64(f64) -> S::Ok;
+        serialize_char(char) -> S::Ok;
+        serialize_str(&str) -> S::Ok;
+        serialize_bytes(&[u8]) -> S::Ok;
+        serialize_none() -> S::Ok;
+        serialize_some<T>(&T) -> S::Ok;
+        serialize_unit() -> S::Ok;
+        serialize_unit_struct(&'static str) -> S::Ok;
+        serialize_unit_variant(&'static str, u32, &'static str) -> S::Ok;
+        serialize_newtype_struct<T>(&'static str, &T) -> S::Ok;
+        serialize_newtype_variant<T>(&'static str, u32, &'static str, &T) -> S::Ok;
+        serialize_seq(Option<usize>) -> Self::SerializeSeq;
+        serialize_tuple(usize) -> Self::SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+        serialize_map(Option<usize>) -> Self::SerializeMap;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+    }
 }
 
 /// Full engine digest: same-release peers holding equal state agree on it.
@@ -121,7 +265,7 @@ pub fn full_engine_digest(snapshot: &EngineSnapshot) -> Result<u128, serde_json:
     serde_json::to_writer(
         &mut hasher,
         &DigestView {
-            state: &state,
+            state: UndatedState(&state),
             partition_id: snapshot.partition_id,
             next_local: snapshot.next_local,
             num_partitions: snapshot.num_partitions,
@@ -1115,6 +1259,41 @@ mod tests {
             neutral_engine_digest(&sa.state).unwrap(),
             neutral_engine_digest(&sb.state).unwrap()
         );
+    }
+
+    /// #5222 review: leaving the end dates out must not move or re-encode
+    /// anything else, or [`DIGEST_FORMAT`] would name two encodings. The
+    /// reference is the derived encoding of a state that has no dates.
+    #[test]
+    fn leaving_out_end_dates_keeps_the_encoding_of_format_1() {
+        #[derive(serde::Serialize)]
+        struct Format1<'a> {
+            state: &'a State,
+            partition_id: u64,
+            next_local: u64,
+            num_partitions: u64,
+            start_dispatch_rr: u64,
+        }
+        assert_eq!(DIGEST_FORMAT, 1);
+        for instances in [0, 3] {
+            let mut snapshot = engine_with(instances).snapshot();
+            snapshot.state.ended_elements = Default::default();
+            let mut expected = ConsistencyHasher::new();
+            expected.update_u64(1);
+            let view = Format1 {
+                state: &snapshot.state,
+                partition_id: snapshot.partition_id,
+                next_local: snapshot.next_local,
+                num_partitions: snapshot.num_partitions,
+                start_dispatch_rr: snapshot.start_dispatch_rr,
+            };
+            serde_json::to_writer(&mut expected, &view).unwrap();
+            assert_eq!(full_engine_digest(&snapshot).unwrap(), expected.finish());
+            for instance in snapshot.state.instances.values_mut() {
+                instance.ended_at = Some(T0);
+            }
+            assert_eq!(full_engine_digest(&snapshot).unwrap(), expected.finish());
+        }
     }
 
     #[test]

@@ -228,4 +228,113 @@ mod tests {
         };
         assert_eq!(digest(&a), digest(&b));
     }
+
+    /// #4791: a member that answers from its engine reports the end date the
+    /// projecting member stored, and so does a store seeded from that engine.
+    #[test]
+    fn the_engine_the_projection_and_a_seed_agree_on_the_end_date() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        let process = ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("work", "work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid process");
+        let mut engine = Engine::new();
+        let store = ReadStore::open(None).expect("opens");
+        let mut index = 0;
+        let mut run = |engine: &mut Engine, command: Command, now: u64| {
+            let mut events = engine.apply_command_at(command, now).expect("applies");
+            index += 1;
+            // The entry's instant is the latest of its commands', so it is not
+            // always the clock of the command that ended the instance.
+            engine.set_raft_applied(index, String::new(), now + 5);
+            events.push(entry(index, now + 5));
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).expect("projects");
+        };
+        run(&mut engine, Command::DeployProcess(process), 1_000);
+        run(&mut engine, Command::create_instance("p"), 2_000);
+        let key = *engine.state().instances.keys().next().expect("created");
+        run(&mut engine, Command::cancel_instance(key), 3_000);
+
+        let projected = store.process_instance(key).expect("row").end_date_ms;
+        assert_eq!(projected, Some(3_005));
+        let answered =
+            crate::store::process_instance_row_from_state(engine.state(), key).expect("row");
+        assert_eq!(answered.end_date_ms, projected);
+
+        let seeded = ReadStore::open(None).expect("opens");
+        seeded
+            .seed_from_engine_state(engine.state())
+            .expect("seeds");
+        assert_eq!(
+            seeded.process_instance(key).expect("row").end_date_ms,
+            projected
+        );
+    }
+
+    /// #5222 review: a snapshot without the end instant (from a member on the
+    /// previous release) dates the row with the reconciliation time. A later
+    /// snapshot that has the instant must replace that date, and one without it
+    /// must not undo it.
+    #[test]
+    fn a_dated_snapshot_replaces_the_fallback_end_date_of_an_undated_one() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        let process = ProcessBuilder::new("p")
+            .start_event("start")
+            .service_task("work", "work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid process");
+        let mut engine = Engine::new();
+        for (command, now) in [
+            (Command::DeployProcess(process), 1_000),
+            (Command::create_instance("p"), 2_000),
+        ] {
+            engine.apply_command_at(command, now).expect("applies");
+        }
+        let key = *engine.state().instances.keys().next().expect("created");
+        let store = ReadStore::open(None).expect("opens");
+        let reconciled = |state: &nanobpmn_engine_core::State| {
+            store.reconcile_from_engine_state(state).expect("adopts");
+            store.process_instance(key).expect("row").end_date_ms
+        };
+        assert_eq!(reconciled(engine.state()), None, "a running instance");
+
+        engine
+            .apply_command_at(Command::cancel_instance(key), 3_000)
+            .expect("applies");
+        let with_end = |ended_at: Option<u64>| {
+            let mut state = engine.state().clone();
+            state
+                .instances
+                .get_mut(&key)
+                .expect("the ended instance is retained")
+                .ended_at = ended_at;
+            state
+        };
+        let undated = with_end(None);
+        let dated = with_end(Some(3_005));
+
+        let fallback = reconciled(&undated).expect("a terminal row has an end date");
+        assert!(fallback > 3_005, "dated by the clock: {fallback}");
+        assert_eq!(reconciled(&undated), Some(fallback), "the date is kept");
+
+        assert_eq!(reconciled(&dated), Some(3_005));
+        assert_eq!(
+            crate::store::process_instance_row_from_state(&dated, key)
+                .expect("row")
+                .end_date_ms,
+            Some(3_005),
+            "a member answering from its engine agrees"
+        );
+        assert_eq!(reconciled(&undated), Some(3_005));
+    }
 }

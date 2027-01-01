@@ -45,7 +45,7 @@ impl DurableHandBack {
                 eventually(|| {
                     let last = |n: &ServerImpl| {
                         let part = n.raft_registry().get(p).expect("member");
-                        let metrics = part.raft.metrics().borrow().clone();
+                        let metrics = part.raft.metrics().borrow_watched().clone();
                         (
                             metrics.last_log_index,
                             metrics.last_applied.map(|l| l.index),
@@ -1006,15 +1006,15 @@ async fn a_voter_crash_in_the_joint_membership_is_finished(mode: ReplicationMode
         let change = tokio::time::timeout(std::time::Duration::from_secs(2), change).await;
         assert!(change.is_err(), "p{p} cannot commit without voter 0");
         // Voter 0 takes the observer's own joint entry; its answer is lost.
-        let metrics = part.raft.metrics().borrow().clone();
+        let metrics = part.raft.metrics().borrow_watched().clone();
         let joint = metrics.membership_config;
         let log_id = joint.log_id().expect("a logged membership");
         assert_eq!(joint.membership().get_joint_config().len(), 2, "p{p}");
         assert_eq!(metrics.last_log_index, Some(log_id.index), "p{p}: the last");
         assert!(metrics.last_applied < Some(log_id), "p{p}: uncommitted");
-        let entry = openraft::Entry {
+        let entry = crate::oraft::Entry {
             log_id,
-            payload: openraft::EntryPayload::Membership(joint.membership().clone()),
+            payload: crate::oraft::EntryPayload::Membership(joint.membership().clone()),
         };
         append_as(t.node(0), p, &part, vec![entry], None).await;
         joint_ids.push(log_id);
@@ -1039,15 +1039,17 @@ async fn a_voter_crash_in_the_joint_membership_is_finished(mode: ReplicationMode
             .with_raft_state(|s| *s.membership_state.effective().log_id());
         assert_eq!(held.await.expect("runs"), Some(*log_id), "p{p} is resumed");
         assert!(voter.is_adopted_receiver(p), "p{p} follows the observer");
-        terms.push(part.raft.metrics().borrow().current_term);
+        terms.push(part.raft.metrics().borrow_watched().current_term);
     }
-    // It campaigns, so it would lead if its own vote were enough.
+    // It campaigns, so it would lead if its own vote were enough. A pre-vote
+    // does not raise the term, so ask for the election itself.
+    campaign_all(voter).await;
     assert!(
         eventually(|| {
             (0u64..).zip(&terms).all(|(p, term)| {
                 assert!(!voter.i_lead_raft(p), "voter 0 leads p{p} alone");
                 let part = voter.raft_registry().get(p).expect("member");
-                part.raft.metrics().borrow().current_term > *term
+                part.raft.metrics().borrow_watched().current_term > *term
             })
         })
         .await,
@@ -1075,6 +1077,14 @@ async fn a_voter_crash_in_the_joint_membership_is_finished(mode: ReplicationMode
     t.stop().await;
 }
 
+/// Starts an election, without a pre-vote, in every partition of `node`.
+async fn campaign_all(node: &ServerImpl) {
+    for p in 0..3u64 {
+        let part = node.raft_registry().get(p).expect("member");
+        part.raft.trigger().elect(false).await.expect("runs");
+    }
+}
+
 /// The observer crashes with the final membership in its log but not committed:
 /// voter 0 holds only the joint one. Voter 0 cannot win against the longer log
 /// and the observer no longer votes, so the observer must campaign to finish
@@ -1097,7 +1107,6 @@ async fn finishes_the_uncommitted_final_membership(
     vote_delay: std::time::Duration,
 ) {
     use openraft::storage::RaftLogStorageExt;
-    type Entry = openraft::Entry<crate::raft::RaftConfig>;
     let mut t = DurableHandBack::start(mode).await;
     for p in 0..3u64 {
         t.prepare(p).await;
@@ -1112,7 +1121,7 @@ async fn finishes_the_uncommitted_final_membership(
     for p in 0..3u64 {
         let observer = t.observer();
         let part = observer.raft_registry().get(p).expect("member");
-        let metrics = part.raft.metrics().borrow().clone();
+        let metrics = part.raft.metrics().borrow_watched().clone();
         let last = metrics.last_applied.expect("applied");
         assert_eq!(metrics.last_log_index, Some(last.index), "p{p}");
         let members: std::collections::BTreeMap<u64, _> = metrics
@@ -1121,15 +1130,18 @@ async fn finishes_the_uncommitted_final_membership(
             .nodes()
             .map(|(id, n)| (*id, n.clone()))
             .collect();
-        let entry = |index: u64, configs: &[u64]| Entry {
-            log_id: openraft::LogId::new(metrics.vote.leader_id, index),
-            payload: openraft::EntryPayload::Membership(openraft::Membership::new(
-                configs
-                    .iter()
-                    .map(|v| std::collections::BTreeSet::from([*v]))
-                    .collect(),
-                members.clone(),
-            )),
+        let entry = |index: u64, configs: &[u64]| crate::oraft::Entry {
+            log_id: crate::oraft::LogId::new(*metrics.vote.leader_id(), index),
+            payload: crate::oraft::EntryPayload::Membership(
+                crate::oraft::Membership::new(
+                    configs
+                        .iter()
+                        .map(|v| std::collections::BTreeSet::from([*v]))
+                        .collect(),
+                    members.clone(),
+                )
+                .expect("known voters"),
+            ),
         };
         let joint = entry(last.index + 1, &[u64::from(OBSERVER), 0]);
         append_as(t.node(0), p, &part, vec![joint.clone()], None).await;
@@ -1139,12 +1151,14 @@ async fn finishes_the_uncommitted_final_membership(
     }
     let delays = &t.node(0).rebuild_depth_probe.delay_vote_answers;
     *delays.lock().expect("delay") = vote_delay;
-    // Voter 0 campaigns, so the observer cannot resume its old leadership. Red
+    // Voter 0 campaigns, so the observer cannot resume its old leadership. A
+    // pre-vote would not raise the term, so ask for the election itself. Red
     // before the fix: openraft ignored the observer's election.
+    campaign_all(t.node(0)).await;
     assert!(
         eventually(|| (0u64..).zip(&terms).all(|(p, term)| {
             let part = t.node(0).raft_registry().get(p).expect("member");
-            part.raft.metrics().borrow().current_term > *term
+            part.raft.metrics().borrow_watched().current_term > *term
         }))
         .await,
         "voter 0 campaigns at a higher term"
@@ -1308,7 +1322,7 @@ async fn a_joint_voters_core_recovers_on_its_durable_log(mode: ReplicationMode) 
     set_link(&t.cluster.nodes, 0, OBSERVER, false).await;
     let voter = t.node(0);
     let leader = t.observer().raft_registry().get(0).expect("member");
-    let metrics = leader.raft.metrics().borrow().clone();
+    let metrics = leader.raft.metrics().borrow_watched().clone();
     let last = metrics.last_applied.expect("applied");
     let members: std::collections::BTreeMap<u64, _> = metrics
         .membership_config
@@ -1316,18 +1330,18 @@ async fn a_joint_voters_core_recovers_on_its_durable_log(mode: ReplicationMode) 
         .nodes()
         .map(|(id, n)| (*id, n.clone()))
         .collect();
-    let log_id = openraft::LogId::new(metrics.vote.leader_id, last.index + 1);
-    let joint = openraft::Entry {
+    let log_id = crate::oraft::LogId::new(*metrics.vote.leader_id(), last.index + 1);
+    let joint = crate::oraft::Entry {
         log_id,
-        payload: openraft::EntryPayload::Membership(openraft::Membership::new(
-            vec![[u64::from(OBSERVER)].into(), [0].into()],
-            members,
-        )),
+        payload: crate::oraft::EntryPayload::Membership(
+            crate::oraft::Membership::new(vec![[u64::from(OBSERVER)].into(), [0].into()], members)
+                .expect("known voters"),
+        ),
     };
     append_as(voter, 0, &leader, vec![joint], Some(log_id)).await;
     let old = voter.raft_registry().get(0).expect("member");
     assert!(
-        eventually(|| old.raft.metrics().borrow().last_applied == Some(log_id)).await,
+        eventually(|| old.raft.metrics().borrow_watched().last_applied == Some(log_id)).await,
         "voter 0 applies the joint membership"
     );
     if mode == ReplicationMode::Quorum {

@@ -8,12 +8,12 @@
 
 /// An inline `#[cfg(test)]` module found in a source file.
 #[derive(Debug, PartialEq, Eq)]
-struct InlineTestModule {
+pub(crate) struct InlineTestModule {
     name: String,
     /// 1-based line of the `mod name {` header.
-    line: usize,
+    pub(crate) line: usize,
     /// Lines from the `mod name {` header to its closing brace, inclusive.
-    len: usize,
+    pub(crate) len: usize,
 }
 
 /// Whether `line` is a `#[cfg(...)]` attribute whose predicate mentions the
@@ -33,7 +33,7 @@ fn is_test_cfg(line: &str) -> bool {
 /// Every inline (`mod name {`) module annotated `#[cfg(test)]` in `src`, at
 /// any nesting depth. The module ends at the first `}` line with the same
 /// indentation as its header (rustfmt-formatted source).
-fn inline_test_modules(src: &str) -> Vec<InlineTestModule> {
+pub(crate) fn inline_test_modules(src: &str) -> Vec<InlineTestModule> {
     let lines: Vec<&str> = src.lines().collect();
     let mut found = Vec::new();
     let mut i = 0usize;
