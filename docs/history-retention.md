@@ -461,6 +461,10 @@ passed, or no batch has arrived for 250 ms; then it drains the whole queue,
 whatever its size. While more batches wait, up to 4096 instances stay queued,
 and beyond that one step runs per batch (#4534). A failed step is retried after
 1 s, then at growing intervals of up to 60 s.
+An instance that is already archived and changes is archived again. If that takes
+several steps, its new rows are staged beside the archived ones and replace them
+only once all are there, so a rebuild at any point restores the older or the
+newer version whole, never a mix (#4494).
 Queued instances stay in the read model and remain searchable. A rebuild that
 wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues
