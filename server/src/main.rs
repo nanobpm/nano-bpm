@@ -46,6 +46,7 @@ mod instance_collection;
 #[cfg(test)]
 mod instance_collection_tests;
 mod instance_statistics;
+mod instances_debug;
 mod journal_compaction;
 mod json_size;
 mod keep_alive;
@@ -89,7 +90,7 @@ mod document_tail;
 mod documents;
 mod engine_forbidden;
 mod granted_job;
-use granted_job::GrantedJob;
+use granted_job::{GrantedJob, HeldJobs};
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -141,6 +142,7 @@ mod security_gate;
 mod security_mapping;
 mod sequence_flows_read;
 mod serving_lock_dirs;
+mod shutdown;
 mod split_history_tasks;
 mod stub_impls;
 
@@ -256,9 +258,9 @@ use crate::backpressure::{
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
 use crate::capability_latches::{CapabilityLatches, capability_activation_due};
-use crate::deepthi::{Admitted, DeepthiHandle};
+use crate::deepthi::{Admitted, DeepthiHandle, WeakDeepthiHandle};
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
-use crate::partition::Partitions;
+use crate::partition::{Partitions, WeakPartitions};
 use crate::read_authz::ReadFamily;
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadModel, ReadStore};
 use crate::serving_lock_dirs::{serving_lock_dirs, var_spill_path, var_store_path};
@@ -1862,6 +1864,8 @@ type TestHook = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// Ends the read model's maintenance threads with the last clone (#5177).
+    maintenance: read_model_maintenance::Running,
     pub(crate) layout_group: layout_group::Slot,
     pub(crate) origin_watch: layout_group::WatchSlot,
     /// The engine enforcement setting and whether it is in force here (#4092).
@@ -2503,6 +2507,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#5179): when set, the next orphan sweep takes this future and
+    /// runs it to its end right after it scanned the read model for suspects,
+    /// so a test can change the engine between the live set and the verdict.
+    #[cfg(test)]
+    after_orphan_scan_for_test: AfterOrphanScan,
     /// Test-only (#4988): when set, the orphan sweep reports each time it is
     /// about to use the read model, first to read its suspects and then to
     /// retire the orphans.
@@ -3239,6 +3248,7 @@ impl ServerImpl {
                 .collect(),
         );
         let server = Self {
+            maintenance: read_model_maintenance::Running::default(),
             engine,
             layout_group: Arc::default(),
             origin_watch: Arc::default(),
@@ -3383,6 +3393,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            after_orphan_scan_for_test: AfterOrphanScan::default(),
             #[cfg(test)]
             sweep_uses_read_model_for_test: orphan_sweep::SweepProbe::default(),
             #[cfg(test)]
@@ -4322,28 +4334,19 @@ impl ServerImpl {
         self.raft_transport()
     }
 
-    /// Applies [`RebuildDepthProbe::cut_first_copy`]; `true`: entries are gone.
-    #[cfg(test)]
-    fn cut_first_copy_for_test(
-        &self,
-        partition: u64,
-        mut req: crate::raft_net::RaftRpcRequest,
-    ) -> (crate::raft_net::RaftRpcRequest, bool) {
-        let limit = *self
+    /// How many log entries of `partition` a debug hook lets this node receive.
+    fn copy_limit(&self, partition: u64) -> Option<u64> {
+        #[cfg(test)]
+        if let Some((p, entries)) = *self
             .rebuild_depth_probe
             .cut_first_copy
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut cut = false;
-        if let (Some((p, entries)), crate::raft_net::RaftRpcRequest::AppendEntries(r)) =
-            (limit, &mut req)
+            .unwrap_or_else(|e| e.into_inner())
             && p == partition
         {
-            let sent = r.entries.len();
-            r.entries.retain(|e| e.log_id.index < entries);
-            cut = r.entries.len() < sent;
+            return Some(entries);
         }
-        (req, cut)
+        crate::raft::debug_copy_limit(partition, None)
     }
 
     /// Peer-side of the Raft network: decode an inbound RPC, feed it to the local
@@ -4370,7 +4373,7 @@ impl ServerImpl {
             )
         })?;
         let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
-        let (req, _large_slot) =
+        let (mut req, _large_slot) =
             decode_timer.finish(part.decode_inbound(rpc, zip).await.map_err(|e| match e {
                 crate::raft_net::DecodeError::Refused => (
                     503u16,
@@ -4404,8 +4407,11 @@ impl ServerImpl {
         self.refuse_unadopted_raft_sender(partition, &part, &req)
             .await
             .map_err(|e| (500u16, e))?;
-        #[cfg(test)]
-        let (req, cut) = self.cut_first_copy_for_test(partition, req);
+        // Debug hook (#4995): never limited in production.
+        let cut = match self.copy_limit(partition) {
+            Some(limit) => crate::raft::cut_copy(limit, &mut req),
+            None => crate::raft::Cut::Nothing,
+        };
         let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
@@ -4430,17 +4436,7 @@ impl ServerImpl {
             ));
         }
         part.observe_leader_commit(leader_commit, &resp);
-        #[cfg(test)]
-        if cut
-            && !matches!(
-                resp,
-                crate::raft_net::RaftRpcResponse::AppendEntries(
-                    openraft::raft::AppendEntriesResponse::Conflict(_)
-                )
-            )
-        {
-            return Err((500u16, "the first copy is cut off".to_string()));
-        }
+        let resp = cut.answer(resp).map_err(|e| (500u16, e.to_string()))?;
         serde_json::to_value(resp).map_err(|e| (500u16, format!("encode raft response: {e}")))
     }
 }
@@ -4903,6 +4899,12 @@ impl ReadExporterCfg {
 /// never be proven drained, so retired keys are kept.
 type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
 
+/// What a test runs inside an orphan sweep, see
+/// [`ServerImpl::after_orphan_scan_for_test`].
+#[cfg(test)]
+type AfterOrphanScan =
+    Arc<std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
+
 /// The gauge a remote reconcile may read as a drain fence (#2634): only one
 /// the journal actually accounts exporter traffic in.
 fn drain_gauge(accounted: bool, queued: &Arc<AtomicU64>) -> Option<Arc<AtomicU64>> {
@@ -5153,7 +5155,12 @@ fn build_server(
         bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
     }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
-        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+        spawn_tombstone_sweeper(
+            &server.store,
+            dir.clone(),
+            nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+            server.maintenance.pause(),
+        );
     }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
@@ -5269,7 +5276,7 @@ fn build_server(
             } else {
                 shard_retention
             },
-            server.engine.clone(),
+            server.engine.downgrade(),
             server.instances_changed.clone(),
             server.inflight.clone(),
             None,
@@ -5288,7 +5295,7 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
-    read_model_maintenance::spawn(Arc::downgrade(&server.store));
+    read_model_maintenance::spawn(&server.store, &server.maintenance);
     if split_history::enabled() {
         split_history_tasks::spawn_exchange(server.clone());
     }
@@ -5318,6 +5325,10 @@ fn export_batch_base(batches: impl IntoIterator<Item = (u64, Option<u64>)>) -> O
 
 #[cfg(test)]
 mod boot_redelivery_tests;
+
+/// #5177: a dropped server releases its threads and stores.
+#[cfg(test)]
+mod server_release_tests;
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
 /// partition.
@@ -5382,17 +5393,6 @@ fn is_orphan_suspect(
 /// and with its deferred `restore_live_completed` repair already run.
 fn partition_reconcile_ready(recovering: bool, repair_pending: bool) -> bool {
     !recovering && !repair_pending
-}
-
-/// `candidates` scoped to the partitions the sweep collected (#3723).
-fn scope_orphan_candidates(
-    candidates: Vec<Key>,
-    collected: &std::collections::BTreeSet<u64>,
-) -> Vec<Key> {
-    candidates
-        .into_iter()
-        .filter(|k| orphan_candidate_in_collected(*k, collected))
-        .collect()
 }
 
 /// How long a pause request waits for the exporter's acknowledgement (#3448).
@@ -5625,7 +5625,7 @@ fn spawn_exporter(
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
     retention: ShardRetention,
-    engine: Partitions,
+    engine: WeakPartitions,
     instances_changed: Arc<tokio::sync::Notify>,
     inflight: Arc<AtomicUsize>,
     inflight_fence: Option<Arc<PromotedGauge>>,
@@ -5634,7 +5634,7 @@ fn spawn_exporter(
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
-    promoted_engine: Option<(u64, DeepthiHandle)>,
+    promoted_engine: Option<(u64, WeakDeepthiHandle)>,
     capture_worker: Option<nanobpmn_read_model::CaptureWorker>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
@@ -8537,23 +8537,29 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the history archive's retention: at boot and then hourly, drops every
-/// tombstone whose key no retained archive segment can still hold.
-fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+/// tombstone at least `min_age_ms` old whose key no retained archive segment
+/// can still hold.
+fn spawn_tombstone_sweeper(
+    store: &Arc<ReadModel>,
+    dir: PathBuf,
+    min_age_ms: u64,
+    pause: read_model_maintenance::Pause,
+) {
+    let store = Arc::downgrade(store);
     let spawned = std::thread::Builder::new()
         .name("history-tombstone-sweep".to_string())
         .spawn(move || {
-            loop {
-                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
-                    &store,
-                    &dir,
-                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
-                ) {
+            // Holds the read model only during a sweep (#5177).
+            while let Some(store) = store.upgrade() {
+                let swept = nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store, &dir, min_age_ms,
+                );
+                drop(store);
+                let mut wait = std::time::Duration::from_secs(3600);
+                match swept {
                     // Deferred (#2716): an archive append is still in flight;
                     // retry soon rather than skipping a whole interval.
-                    Ok(None) => {
-                        std::thread::sleep(std::time::Duration::from_secs(60));
-                        continue;
-                    }
+                    Ok(None) => wait = std::time::Duration::from_secs(60),
                     Ok(Some(0)) => {}
                     Ok(Some(n)) => tracing::info!(
                         dropped = n,
@@ -8561,7 +8567,9 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     ),
                     Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+                if !pause.wait(wait) {
+                    break;
+                }
             }
         });
     if let Err(e) = spawned {
@@ -10922,66 +10930,6 @@ impl ServerImpl {
                 Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
                     ProblemKind::NotFound,
                     format!("No process instance with key {key}."),
-                )),
-            ),
-        }
-    }
-
-    /// Serves the verbatim BPMN XML for a deployed process definition
-    /// (`getProcessDefinitionXML`). Read from the read model, which projects it
-    /// from the journaled `ProcessDeployed` event (so it is durable and the same
-    /// on every node). Only the latest version per process id is retained, so an
-    /// older version's key yields 404. A definition built programmatically (no
-    /// source XML) is reported as 204.
-    pub(crate) async fn get_process_definition_xml_impl(
-        &self,
-        path_params: &models::GetProcessDefinitionXmlPathParams,
-    ) -> Result<apis::process_definition::GetProcessDefinitionXmlResponse, ()> {
-        use apis::process_definition::GetProcessDefinitionXmlResponse as Resp;
-
-        let key: u64 = match path_params.process_definition_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(
-                    Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Process definition key '{}' is not a valid key.",
-                            path_params.process_definition_key
-                        ),
-                    )),
-                );
-            }
-        };
-
-        // #2704: a resource the caller cannot read is `403`.
-        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
-        // A key with no metadata row is `404` here, before any XML read: the
-        // XML is only ever returned for a row whose id was authorized.
-        let Some(row) = self.store.process_definition_by_key(key) else {
-            return Ok(
-                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No process definition with key {key}."),
-                )),
-            );
-        };
-        if !visible.admits(&row.process_id) {
-            return Ok(Resp::Status403_Forbidden(
-                ReadFamily::ProcessDefinition.forbidden(),
-            ));
-        }
-        match self.store.process_definition_xml(key) {
-            Some(xml) if !xml.is_empty() => {
-                Ok(Resp::Status200_TheXMLOfTheProcessDefinitionIsSuccessfullyReturned(xml))
-            }
-            Some(_) => {
-                Ok(Resp::Status204_TheProcessDefinitionWasFoundButDoesNotHaveXML(String::new()))
-            }
-            None => Ok(
-                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No process definition with key {key}."),
                 )),
             ),
         }
@@ -14488,172 +14436,6 @@ impl ServerImpl {
         }
     }
 
-    /// Peer-side of user-task forwarding: re-applies the original REST mutation
-    /// locally (the forward targets the partition's current leader, so the
-    /// per-handler `route_by_leader` check resolves Local — no forwarding loop
-    /// in the stable post-election state) and reports the REST status plus an
-    /// optional problem detail. The gateway maps the status back to its typed
-    /// response.
-    pub(crate) async fn apply_user_task_forwarded(
-        &self,
-        op: crate::falcon::UserTaskOp,
-        user_task_key: &str,
-        payload: Option<serde_json::Value>,
-    ) -> (u16, Option<String>) {
-        use crate::falcon::UserTaskOp;
-        let key = user_task_key.to_string();
-        match op {
-            UserTaskOp::Assign => {
-                use apis::user_task::AssignUserTaskResponse as R;
-                let body: models::UserTaskAssignmentRequest = match payload {
-                    Some(v) => match serde_json::from_value(v) {
-                        Ok(b) => b,
-                        Err(e) => return (400, Some(e.to_string())),
-                    },
-                    None => return (400, Some("missing assignment payload".to_string())),
-                };
-                let path = models::AssignUserTaskPathParams { user_task_key: key };
-                match self.assign_user_task_impl(&path, &body).await {
-                    Ok(R::Status204_TheUserTask) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-            UserTaskOp::Complete => {
-                use apis::user_task::CompleteUserTaskResponse as R;
-                let body: Option<models::UserTaskCompletionRequest> = match payload {
-                    Some(v) => match serde_json::from_value(v) {
-                        Ok(b) => Some(b),
-                        Err(e) => return (400, Some(e.to_string())),
-                    },
-                    None => None,
-                };
-                let path = models::CompleteUserTaskPathParams { user_task_key: key };
-                match self.complete_user_task_impl(&path, &body).await {
-                    Ok(R::Status204_TheUserTaskWasCompletedSuccessfully) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-            UserTaskOp::Unassign => {
-                use apis::user_task::UnassignUserTaskResponse as R;
-                let path = models::UnassignUserTaskPathParams { user_task_key: key };
-                match self.unassign_user_task_impl(&path).await {
-                    Ok(R::Status204_TheUserTaskWasUnassignedSuccessfully) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-            UserTaskOp::Update => {
-                use apis::user_task::UpdateUserTaskResponse as R;
-                let body: Option<models::UserTaskUpdateRequest> = match payload {
-                    Some(v) => match serde_json::from_value(v) {
-                        Ok(b) => Some(b),
-                        Err(e) => return (400, Some(e.to_string())),
-                    },
-                    None => None,
-                };
-                let path = models::UpdateUserTaskPathParams { user_task_key: key };
-                match self.update_user_task_impl(&path, &body).await {
-                    Ok(R::Status204_TheUserTaskWasUpdatedSuccessfully) => (204, None),
-                    Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        forwarded_problem(404, p)
-                    }
-                    Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        forwarded_problem(409, p)
-                    }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
-                        forwarded_problem(503, p)
-                    }
-                    Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        forwarded_problem(504, p)
-                    }
-                    Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        forwarded_problem(500, p)
-                    }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
-                    Err(()) => (500, None),
-                }
-            }
-        }
-    }
-
-    /// Forwards a user-task by-key mutation to the peer owning the task's
-    /// partition. `payload` is the original REST request body JSON. Returns the
-    /// peer's `(status, detail)`; the gateway handler maps it to its typed
-    /// response.
-    async fn forward_user_task(
-        &self,
-        node: u32,
-        op: crate::falcon::UserTaskOp,
-        user_task_key: u64,
-        payload: Option<serde_json::Value>,
-    ) -> (u16, String) {
-        match self.peer_link(node).await {
-            Ok(link) => match link
-                .forward_user_task(op, user_task_key.to_string(), payload)
-                .await
-            {
-                Ok(r) => (
-                    r.status,
-                    r.body
-                        .and_then(|v| v.as_str().map(|s| s.to_string()))
-                        .unwrap_or_default(),
-                ),
-                // A post-send failure has an unknown outcome (the owner may
-                // have applied the mutation): 504, not the auto-retried 503
-                // (#2093). Pre-send failures stay the retryable 503.
-                Err(e) => (e.command_http_status(), e.to_string()),
-            },
-            Err((s, m)) => (s, m),
-        }
-    }
-
     /// Peer-side of ad-hoc activate-activities forwarding (#614 gap 3): re-apply
     /// the original REST body locally (this node owns the container's partition)
     /// and mirror the REST status.
@@ -15365,9 +15147,20 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         protocol: &'static str,
     ) -> ForwardCreateOutcome {
-        let res = match self.peer_link(node).await {
+        // Nothing is sent before the link is up, so a create that still waits for
+        // it at a shutdown (#5138) is answered as retryable. Not `Unreachable`:
+        // that would reroute it.
+        let link = tokio::select! {
+            biased;
+            () = crate::shutdown::current().answer_due() => {
+                let detail = "this node is shutting down; the create was not sent";
+                return ForwardCreateOutcome::Error(503, detail.into());
+            }
+            link = self.peer_link(node) => link,
+        };
+        let res = match link {
             Ok(link) => {
-                link.forward_create(
+                let create = link.forward_create(
                     by_id,
                     by_key,
                     variables,
@@ -15378,8 +15171,12 @@ impl ServerImpl {
                     request_timeout,
                     protocol,
                     operation_reference,
-                )
-                .await
+                );
+                if await_completion {
+                    await_completion::forwarded_awaited_create(&link, create).await
+                } else {
+                    create.await
+                }
             }
             Err((_, m)) => return ForwardCreateOutcome::Unreachable(m),
         };
@@ -15792,88 +15589,6 @@ impl ServerImpl {
         Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
             models::ProcessInstanceWaitStateStatisticsQueryResult { items },
         ))
-    }
-
-    /// Message subscription statistics grouped by process definition (Zeebe
-    /// `getProcessDefinitionMessageSubscriptionStatistics`, #2863).
-    ///
-    /// Aggregates the same rows `searchMessageSubscriptions` returns for the
-    /// filter ([`Self::matched_message_subscriptions`]): one item per process
-    /// definition key with the count of active subscriptions and of distinct
-    /// process instances holding one (definition-scoped start subscriptions
-    /// count as subscriptions but belong to no instance). Items are ordered by
-    /// process definition key and paged with the forward cursor.
-    async fn get_process_definition_message_subscription_statistics_impl(
-        &self,
-        body: &Option<models::ProcessDefinitionMessageSubscriptionStatisticsQuery>,
-    ) -> Result<
-        apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse,
-        (),
-    > {
-        use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
-
-        // #4136: the scope is part of the filter, before any count.
-        let visible = self.read_scope(ReadFamily::ProcessInstance).await;
-        let mut filter = body.as_ref().and_then(|q| q.filter.clone());
-        if !visible.is_all() {
-            let f = filter.get_or_insert_with(models::MessageSubscriptionFilter::new);
-            crate::read_authz::restrict_string_filter(&mut f.process_definition_id, &visible);
-        }
-        let filter = filter.as_ref();
-        let matched = match self.matched_message_subscriptions(
-            filter,
-            SubscriptionHistory::Exclude,
-            !visible.is_all(),
-        ) {
-            Ok(m) => m,
-            Err(n) => return Ok(search::message_subscriptions::narrow_response!(n, Resp)),
-        };
-        let rows: Vec<(u64, String, Option<u64>)> = matched
-            .into_iter()
-            // Only open subscriptions are active; a settled `CORRELATED` row
-            // (#3211) is history.
-            .filter(|e| e.state == models::MessageSubscriptionStateEnum::Created)
-            .filter_map(|e| {
-                let key = e.process_definition_key.as_deref()?.parse::<u64>().ok()?;
-                Some((key, e.process_definition_id, e.process_instance_key))
-            })
-            .collect();
-        let sorted: Vec<(
-            u64,
-            models::ProcessDefinitionMessageSubscriptionStatisticsResult,
-        )> = message_subscription_statistics(rows)
-            .into_iter()
-            .map(|g| {
-                (
-                    g.process_definition_key,
-                    models::ProcessDefinitionMessageSubscriptionStatisticsResult {
-                        process_definition_id: g.process_definition_id,
-                        tenant_id: "<default>".to_string(),
-                        process_definition_key: models::ProcessDefinitionKey(
-                            g.process_definition_key.to_string(),
-                        ),
-                        process_instances_with_active_subscriptions: g.instances,
-                        active_subscriptions: g.subscriptions,
-                    },
-                )
-            })
-            .collect();
-        let page_request = body
-            .as_ref()
-            .and_then(|q| q.page.clone())
-            .map(models::SearchQueryPageRequest::CursorForwardPagination);
-        let page = page_or_400!(
-            query::paginate_key_ordered(sorted, page_request.as_ref()),
-            Resp
-        );
-        Ok(
-            Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(
-                models::ProcessDefinitionMessageSubscriptionStatisticsQueryResult::new(
-                    page.response,
-                    page.items,
-                ),
-            ),
-        )
     }
 
     /// The CURRENT `businessId` of a process instance (Camunda 8.10). Test-only:
@@ -16469,1090 +16184,6 @@ impl ServerImpl {
             )
         };
         result.map_err(|error| (500, error.to_string()))
-    }
-
-    pub(crate) async fn assign_user_task_impl(
-        &self,
-        path_params: &models::AssignUserTaskPathParams,
-        body: &models::UserTaskAssignmentRequest,
-    ) -> Result<apis::user_task::AssignUserTaskResponse, ()> {
-        use apis::user_task::AssignUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        let assignee = body.assignee.clone();
-        // Per the v2 contract, assignment overrides an existing assignee unless
-        // the caller explicitly opts out with allowOverride = false.
-        let allow_override = match &body.allow_override {
-            Some(types::Nullable::Present(v)) => *v,
-            _ => true,
-        };
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let payload = serde_json::to_value(body).ok();
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Assign,
-                    user_task_key,
-                    payload,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTask,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-        let command = Command::AssignUserTask {
-            user_task_key,
-            assignee,
-            allow_override,
-        };
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => Ok(Resp::Status204_TheUserTask),
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    pub(crate) async fn complete_user_task_impl(
-        &self,
-        path_params: &models::CompleteUserTaskPathParams,
-        body: &Option<models::UserTaskCompletionRequest>,
-    ) -> Result<apis::user_task::CompleteUserTaskResponse, ()> {
-        use apis::user_task::CompleteUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // Variables the human submits are merged into the instance so they can
-        // drive downstream gateway routing.
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let payload = serde_json::to_value(body).ok();
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Complete,
-                    user_task_key,
-                    payload,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTaskWasCompletedSuccessfully,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-        let variables = body
-            .as_ref()
-            .and_then(|b| b.variables.as_ref())
-            .and_then(|v| match v {
-                types::Nullable::Present(map) => Some(from_object_map(map)),
-                types::Nullable::Null => None,
-            })
-            .unwrap_or_default();
-
-        let command = Command::complete_user_task_with(user_task_key, variables);
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => {
-                // Completing a user task advances the token, which may create a
-                // following job: wake any long-pollers.
-                self.signal_jobs_available();
-                Ok(Resp::Status204_TheUserTaskWasCompletedSuccessfully)
-            }
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    /// Returns a single user task from the read model by key.
-    pub(crate) async fn get_user_task_impl(
-        &self,
-        path_params: &models::GetUserTaskPathParams,
-    ) -> Result<apis::user_task::GetUserTaskResponse, ()> {
-        use apis::user_task::GetUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // #2704: a get of a user task the caller cannot read is `403`.
-        let visible = self.user_task_read_scope().await;
-        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
-        match self.store.user_task(user_task_key) {
-            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
-                Ok(forbidden())
-            }
-            Some(task) => Ok(Resp::Status200_TheUserTaskIsSuccessfullyReturned(
-                user_task_result(
-                    &task,
-                    &readstore::RootResolver::new(|k| self.store.process_instance(k)),
-                ),
-            )),
-            None => {
-                if let Some(node) = self.read_route(user_task_key) {
-                    let (status, body) = self
-                        .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
-                        .await;
-                    return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
-                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
-                                forbidden()
-                            }
-                            Ok(r) => Resp::Status200_TheUserTaskIsSuccessfullyReturned(r),
-                            Err(e) => {
-                                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                    problem("Peer error", 500, e.to_string()),
-                                )
-                            }
-                        },
-                        (404, _) => {
-                            Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                                ProblemKind::NotFound,
-                                format!("No user task with key {user_task_key}."),
-                            ))
-                        }
-                        (s, _) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                            problem(
-                                "Peer error",
-                                500,
-                                format!("peer node {node} returned status {s}"),
-                            ),
-                        ),
-                    });
-                }
-                Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!("No user task with key {user_task_key}."),
-                    ),
-                ))
-            }
-        }
-    }
-
-    /// The form linked to a user task (Camunda `GetUserTaskForm`). Resolves the
-    /// task's `form_key` (set at creation from its `zeebe:formDefinition formId`)
-    /// to the deployed form. Returns 204 when the task exists but declares no
-    /// form, and 404 when no such task exists.
-    async fn get_user_task_form_impl(
-        &self,
-        path_params: &models::GetUserTaskFormPathParams,
-    ) -> Result<apis::user_task::GetUserTaskFormResponse, ()> {
-        use apis::user_task::GetUserTaskFormResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_NotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!(
-                        "User task key '{}' is not a valid key.",
-                        path_params.user_task_key
-                    ),
-                )));
-            }
-        };
-
-        // Resolve the task's form key: locally first, then from the owning node
-        // for a task on a remote partition (forms are replicated to every node,
-        // so the form itself is always resolvable locally once we know its key).
-        // #2704: the form of a user task the caller cannot read is `403`,
-        // as the task get is.
-        let visible = self.user_task_read_scope().await;
-        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
-        let form_key: Option<u64> = match self.store.user_task(user_task_key) {
-            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
-                return Ok(forbidden());
-            }
-            Some(task) => task.form_key,
-            None => {
-                if let Some(node) = self.read_route(user_task_key) {
-                    let (status, body) = self
-                        .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
-                        .await;
-                    match (status, body) {
-                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
-                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
-                                return Ok(forbidden());
-                            }
-                            Ok(r) => match r.form_key {
-                                types::Nullable::Present(fk) => match fk.0.parse::<u64>() {
-                                    Ok(k) => Some(k),
-                                    // A peer that reports a non-numeric form key
-                                    // is corrupted or schema-incompatible;
-                                    // surface it as a 500 rather than silently
-                                    // masking it as "found, no form" (204).
-                                    Err(_) => {
-                                        return Ok(
-                                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                                problem(
-                                                    "Peer error",
-                                                    500,
-                                                    format!(
-                                                        "peer node {node} returned a non-numeric form key '{}'",
-                                                        fk.0
-                                                    ),
-                                                ),
-                                            ),
-                                        );
-                                    }
-                                },
-                                types::Nullable::Null => None,
-                            },
-                            Err(e) => {
-                                return Ok(
-                                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                        problem("Peer error", 500, e.to_string()),
-                                    ),
-                                );
-                            }
-                        },
-                        (404, _) => {
-                            return Ok(Resp::Status404_NotFound(rejection(
-                                ProblemKind::NotFound,
-                                format!("No user task with key {user_task_key}."),
-                            )));
-                        }
-                        (s, _) => {
-                            return Ok(
-                                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                                    problem(
-                                        "Peer error",
-                                        500,
-                                        format!("peer node {node} returned status {s}"),
-                                    ),
-                                ),
-                            );
-                        }
-                    }
-                } else {
-                    return Ok(Resp::Status404_NotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!("No user task with key {user_task_key}."),
-                    )));
-                }
-            }
-        };
-
-        match form_key {
-            Some(fk) => match self.store.form_by_key(fk) {
-                Some(row) => Ok(Resp::Status200_TheFormIsSuccessfullyReturned(form_result(
-                    &row,
-                ))),
-                // The task references a form key that is not (yet) projected:
-                // treat as "found, no form" rather than a hard error.
-                None => Ok(Resp::Status204_TheUserTaskWasFound),
-            },
-            None => Ok(Resp::Status204_TheUserTaskWasFound),
-        }
-    }
-
-    /// The start form linked to a process definition (Camunda
-    /// `GetStartProcessForm`). Resolves the definition's `start_form_id` (its
-    /// start event's `zeebe:formDefinition formId`) to the latest deployed form.
-    /// Returns 204 when the process exists but declares no start form, and 404
-    /// when no such process definition exists.
-    async fn get_start_process_form_impl(
-        &self,
-        path_params: &models::GetStartProcessFormPathParams,
-    ) -> Result<apis::process_definition::GetStartProcessFormResponse, ()> {
-        use apis::process_definition::GetStartProcessFormResponse as Resp;
-
-        let key: u64 = match path_params.process_definition_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_NotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!(
-                        "Process definition key '{}' is not a valid key.",
-                        path_params.process_definition_key
-                    ),
-                )));
-            }
-        };
-
-        // #4136: the start form (or its absence) of a definition the caller
-        // cannot read is `403`.
-        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
-        // A restricted caller whose lookup finds no definition gets the 404
-        // now: a definition deployed before the form lookup below must not
-        // bypass this check (fail closed).
-        if !visible.is_all() {
-            match self.store.process_definition_by_key(key) {
-                None => {
-                    return Ok(Resp::Status404_NotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!("No process definition with key {key}."),
-                    )));
-                }
-                Some(definition) if !visible.admits(&definition.process_id) => {
-                    return Ok(Resp::Status403_Forbidden(
-                        ReadFamily::ProcessDefinition.forbidden(),
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-
-        // Process definitions are replicated to every node, so a local lookup is
-        // authoritative. `None` => no such definition; `Some(None)` => the
-        // definition exists but declares no start form.
-        match self.store.process_definition_start_form_id(key) {
-            None => Ok(Resp::Status404_NotFound(rejection(
-                ProblemKind::NotFound,
-                format!("No process definition with key {key}."),
-            ))),
-            Some(None) => Ok(Resp::Status204_TheProcessWasFound),
-            Some(Some(form_id)) => match self.store.form_by_id(&form_id) {
-                Some(row) => Ok(Resp::Status200_TheFormIsSuccessfullyReturned(form_result(
-                    &row,
-                ))),
-                // The start form id is declared but no such form is deployed:
-                // treat as "found, no form".
-                None => Ok(Resp::Status204_TheProcessWasFound),
-            },
-        }
-    }
-
-    /// Clears a user task's assignee.
-    pub(crate) async fn unassign_user_task_impl(
-        &self,
-        path_params: &models::UnassignUserTaskPathParams,
-    ) -> Result<apis::user_task::UnassignUserTaskResponse, ()> {
-        use apis::user_task::UnassignUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Unassign,
-                    user_task_key,
-                    None,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTaskWasUnassignedSuccessfully,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-        let command = Command::unassign_user_task(user_task_key);
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => Ok(Resp::Status204_TheUserTaskWasUnassignedSuccessfully),
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    /// Updates a user task's attributes (candidate groups/users, due/follow-up
-    /// date, priority) from the request changeset.
-    async fn update_user_task_impl(
-        &self,
-        path_params: &models::UpdateUserTaskPathParams,
-        body: &Option<models::UserTaskUpdateRequest>,
-    ) -> Result<apis::user_task::UpdateUserTaskResponse, ()> {
-        use apis::user_task::UpdateUserTaskResponse as Resp;
-
-        let user_task_key: u64 = match path_params.user_task_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "User task key '{}' is not a valid key.",
-                            path_params.user_task_key
-                        ),
-                    ),
-                ));
-            }
-        };
-
-        // Camunda validates the request before resolving the task (#2237).
-        if !user_task_update_has_data(body.as_ref()) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                nanobpmn_request_diagnostics::USER_TASK_UPDATE_NO_DATA.to_string(),
-            )));
-        }
-
-        if let Some(node) = self.route_by_leader(user_task_key) {
-            let payload = serde_json::to_value(body).ok();
-            let (status, detail) = self
-                .forward_user_task(
-                    node,
-                    crate::falcon::UserTaskOp::Update,
-                    user_task_key,
-                    payload,
-                )
-                .await;
-            return Ok(match status {
-                204 => Resp::Status204_TheUserTaskWasUpdatedSuccessfully,
-                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )),
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    detail,
-                )),
-                409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    rejection(ProblemKind::InvalidState, detail),
-                ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
-                504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
-                    "Gateway timeout",
-                    504,
-                    detail,
-                )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::or_forbidden(
-                        s,
-                        if detail.is_empty() {
-                            format!("peer node {node} returned status {s}")
-                        } else {
-                            detail
-                        },
-                        |d| problem("Peer error", 500, d),
-                    ),
-                ),
-            });
-        }
-
-        // Translate the REST changeset into the engine changeset. A `Present`
-        // value sets the attribute; an explicit `Null` resets it (empty list /
-        // cleared date); an absent field leaves it unchanged.
-        let changeset = body
-            .as_ref()
-            .and_then(|b| b.changeset.as_ref())
-            .and_then(|cs| match cs {
-                types::Nullable::Present(cs) => Some(cs),
-                types::Nullable::Null => None,
-            });
-
-        let to_list = |n: &Option<types::Nullable<Vec<String>>>| match n {
-            Some(types::Nullable::Present(v)) => Some(v.clone()),
-            Some(types::Nullable::Null) => Some(Vec::new()),
-            None => None,
-        };
-        let to_priority = |n: &Option<types::Nullable<u8>>| match n {
-            Some(types::Nullable::Present(p)) => Some(*p as i32),
-            _ => None,
-        };
-
-        // Dates are spec `ClearableDateTime`s: `null`/absent preserves, the
-        // empty string clears (one canonical decoder, shared with the wasm engine).
-        let dates = changeset.map(|cs| {
-            Ok::<_, String>((
-                nanobpmn_search::convert::clearable_date("dueDate", &cs.due_date)?,
-                nanobpmn_search::convert::clearable_date("followUpDate", &cs.follow_up_date)?,
-            ))
-        });
-        let (due_date, follow_up_date) = match dates.transpose() {
-            Ok(d) => d.unwrap_or_default(),
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid data",
-                    400,
-                    detail,
-                )));
-            }
-        };
-        let engine_changeset = match changeset {
-            Some(cs) => nanobpmn_engine_core::UserTaskChangeset {
-                candidate_groups: to_list(&cs.candidate_groups),
-                candidate_users: to_list(&cs.candidate_users),
-                due_date,
-                follow_up_date,
-                priority: to_priority(&cs.priority),
-            },
-            None => nanobpmn_engine_core::UserTaskChangeset::default(),
-        };
-
-        let command = Command::update_user_task(user_task_key, engine_changeset);
-        match self.apply_partition_command(user_task_key, command).await {
-            Ok(_) => Ok(Resp::Status204_TheUserTaskWasUpdatedSuccessfully),
-            Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                rejection(ProblemKind::NotFound, detail),
-            )),
-            Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
-                    ProblemKind::InvalidState,
-                    detail,
-                )),
-            ),
-            Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            ))),
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            ))),
-            Err((status, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                    engine_forbidden::internal_or_forbidden(status, detail),
-                ),
-            ),
-        }
-    }
-
-    /// Applies a process-definition suspend (`suspend = true`) or resume over
-    /// the selected versions (#2177, Camunda 8.11). Runs on the deploy
-    /// partition's owner like a deployment: the
-    /// `ProcessDefinitionSuspensionChanged` events are deployment-class, so they
-    /// are journaled on partition 0 and fanned out to every other local
-    /// partition, Raft replica and peer exactly as `ProcessDeployed` is — every
-    /// partition then rejects a new instance of a suspended version. Serialized
-    /// with deployments through `deploy_pipeline`.
-    ///
-    /// Errors are `(status, detail)`: 400 for a malformed key, 404 when nothing
-    /// matches, 503 when shed, or when this node does not own the deploy
-    /// partition and the owner cannot take the forward (#2179).
-    pub(crate) async fn apply_definition_suspension(
-        &self,
-        selection: DefinitionSelection,
-        suspend: bool,
-    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        if self.deploy_target_node() != self.engine.topology().node_id {
-            return self.forward_definition_suspension(selection, suspend).await;
-        }
-        self.apply_definition_suspension_local(selection, suspend)
-            .await
-    }
-
-    /// Apply a definition suspend/resume on this node only; never forwards.
-    /// The peer-frame handler calls this, so a forwarded request that lands
-    /// on a node which (no longer) owns partition 0 answers 503 naming the
-    /// owner instead of forwarding again — two nodes that disagree on the
-    /// owner cannot ping-pong the frame (#2179).
-    pub(crate) async fn apply_definition_suspension_local(
-        &self,
-        selection: DefinitionSelection,
-        suspend: bool,
-    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        let owner = self.deploy_target_node();
-        if owner != self.engine.topology().node_id {
-            return Err((
-                503,
-                format!(
-                    "{}; the owner is node {owner}",
-                    crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX
-                ),
-            ));
-        }
-        // Admission (#1932): the detached owner task below is bounded by the
-        // same `deploy_owners` slots as a deployment; shed with 503 when
-        // saturated, and hold the permit through replication.
-        let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
-            return Err((
-                503,
-                "Too many deployments are in flight; retry later".to_string(),
-            ));
-        };
-        let owner = self.clone();
-        let requested = selection.clone();
-        let task = nano_server_storage::caller_scope::spawn(async move {
-            let _owner_permit = owner_permit;
-            // Detached like the deploy owner (#1855): a cancelled caller must not
-            // leave partition 0 changed but the other partitions unreplicated.
-            let _serial = owner.deploy_pipeline.clone().lock_owned().await;
-            let sel = requested;
-            if owner.deploys_through_raft() {
-                // Under Raft (#2224) a suspension is a command in partition 0's
-                // log, like the deployment itself: every replica of partition 0
-                // folds it, none takes it through the in-memory fan-in.
-                let Some(handle) = owner.engine_handle_for(0) else {
-                    return Err(raft_group_missing(0));
-                };
-                let targets = handle
-                    .with(move |journal: &mut Journal| {
-                        select_definition_versions(journal.engine().state(), &sel)
-                    })
-                    .await;
-                let mut events: Vec<Event> = Vec::new();
-                let mut outcomes = Vec::with_capacity(targets.len());
-                let mut failure: Option<(u16, String)> = None;
-                for (key, version) in targets {
-                    match owner
-                        .propose_partition_command(
-                            0,
-                            Command::SetProcessDefinitionSuspension {
-                                process_definition_key: key,
-                                suspended: suspend,
-                            },
-                            false,
-                        )
-                        .await
-                    {
-                        Ok((evs, _commit)) => {
-                            outcomes.push(DefinitionSuspensionOutcome {
-                                process_definition_key: key,
-                                version,
-                                changed: !evs.is_empty(),
-                            });
-                            events.extend(evs.iter().cloned());
-                        }
-                        Err(e) => {
-                            failure = Some(e);
-                            break;
-                        }
-                    }
-                }
-                #[cfg(test)]
-                if owner
-                    .crash_before_fanout_for_test
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return Err((503, "simulated crash before fan-out (#2252)".to_string()));
-                }
-                let events_empty = events.is_empty();
-                if !events_empty {
-                    // Every other partition takes the change through its OWN
-                    // Raft log (#2284), never an out-of-log install.
-                    owner
-                        .install_through_partition_logs(&Arc::new(events))
-                        .await;
-                }
-                // An unchanged retry emits no events, so the fan-out above
-                // cannot repair partitions a crashed predecessor left behind
-                // (#2252): complete this leader term's owed reconcile before
-                // answering.
-                if events_empty
-                    && let Err(msg) = owner.ensure_deployment_logs_repaired_locked().await
-                {
-                    return Err((503, msg));
-                }
-                if let Some(err) = failure {
-                    return Err(err);
-                }
-                return Ok(outcomes);
-            }
-            let applied = owner
-                .engine
-                .deploy_partition()
-                .with(move |journal: &mut Journal| {
-                    let targets = select_definition_versions(journal.engine().state(), &sel);
-                    let mut events: Vec<Event> = Vec::new();
-                    let mut outcomes = Vec::with_capacity(targets.len());
-                    let mut commits = Vec::new();
-                    // A mid-loop failure must not skip the wait/replicate/broadcast of
-                    // the versions already changed (their events are journaled on
-                    // partition 0): carry the error out alongside them.
-                    let mut failure: Option<(u16, String)> = None;
-                    for (key, version) in targets {
-                        let (evs, commit) =
-                            match journal.apply_command(Command::SetProcessDefinitionSuspension {
-                                process_definition_key: key,
-                                suspended: suspend,
-                            }) {
-                                Ok(applied) => applied,
-                                Err(e) => {
-                                    failure = Some((e.problem_kind().status(), e.to_string()));
-                                    break;
-                                }
-                            };
-                        outcomes.push(DefinitionSuspensionOutcome {
-                            process_definition_key: key,
-                            version,
-                            changed: !evs.is_empty(),
-                        });
-                        events.extend(evs.iter().cloned());
-                        commits.push(commit);
-                    }
-                    (Arc::new(events), commits, outcomes, failure)
-                })
-                .await;
-            let (events, commits, outcomes, failure) = applied;
-            for commit in commits {
-                commit.wait().await;
-            }
-            if !events.is_empty() {
-                owner.replicate_deployment(&events).await;
-                owner.install_into_raft_replicas(&events).await;
-                owner.broadcast_deployment(&events, None).await;
-            }
-            if let Some(err) = failure {
-                return Err(err);
-            }
-            Ok(outcomes)
-        });
-        let outcomes = match task.await {
-            Ok(r) => r?,
-            Err(e) => return Err((500, format!("definition suspension task failed: {e}"))),
-        };
-        if outcomes.is_empty() {
-            let what = match &selection {
-                DefinitionSelection::Key {
-                    process_definition_key: k,
-                } => format!("key '{k}'"),
-                DefinitionSelection::Id {
-                    process_definition_id,
-                    version: Some(v),
-                    ..
-                } => format!("id '{process_definition_id}' and version {v}"),
-                DefinitionSelection::Id {
-                    process_definition_id,
-                    ..
-                } => format!("id '{process_definition_id}'"),
-            };
-            return Err((404, format!("No process definition found with {what}")));
-        }
-        Ok(outcomes)
-    }
-
-    /// Forwards a definition suspend/resume to the deploy-partition owner over
-    /// the peer link (#2179), the way `forward_deploy` forwards a deploy.
-    /// Rolling-upgrade gate (ADR 0066): an owner that does not advertise
-    /// `FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD` cannot decode the
-    /// frame, so the request is answered 503 naming the owner instead.
-    async fn forward_definition_suspension(
-        &self,
-        selection: DefinitionSelection,
-        suspend: bool,
-    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        let order = self.deploy_forward_order();
-        deploy_leader_probe::probe_forward(&order, |owner| {
-            self.forward_definition_suspension_to(owner, selection.clone(), suspend)
-        })
-        .await
-    }
-
-    /// One suspension forward attempt to `owner` (#2179, #2245).
-    async fn forward_definition_suspension_to(
-        &self,
-        owner: u32,
-        selection: DefinitionSelection,
-        suspend: bool,
-    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        let link = self.peers.link(owner).await.map_err(|e| {
-            (
-                503,
-                format!("deploy-partition owner (node {owner}) unreachable: {e}"),
-            )
-        })?;
-        if !link.supports(
-            nano_falcon_protocol::cluster_join::FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
-        ) {
-            return Err((
-                503,
-                format!(
-                    "process-definition suspension must be sent to the deploy-partition owner \
-                     (node {owner}): it does not accept forwarded requests yet (rolling upgrade \
-                     in progress)"
-                ),
-            ));
-        }
-        let res = link
-            .set_process_definition_suspension(selection, suspend)
-            .await
-            .map_err(|e| {
-                // Suspend/resume is idempotent per version, so an unknown
-                // outcome is safe for the client to retry: 503.
-                (503, format!("definition suspension forward failed: {e}"))
-            })?;
-        if res.status != 200 {
-            let detail = res
-                .body
-                .as_ref()
-                .and_then(|b| b.as_str().map(str::to_string))
-                .unwrap_or_else(|| "definition suspension rejected by owner".to_string());
-            return Err((res.status, detail));
-        }
-        let body = res
-            .body
-            .ok_or((502u16, "owner returned no suspension body".to_string()))?;
-        serde_json::from_value(body)
-            .map_err(|e| (502u16, format!("malformed suspension response: {e}")))
-    }
-
-    /// Fails closed (503) unless every peer can answer
-    /// `ListDefinitionInstances` (#2205). Checked BEFORE the definition is
-    /// changed, so an `includeProcessInstances` request never reports success
-    /// while skipping the instances on a peer it cannot ask.
-    async fn check_definition_instance_listing(&self) -> Result<(), (u16, String)> {
-        for node in self.engine.peer_nodes() {
-            let link = self.peer_link(node).await.map_err(|(_, m)| {
-                (
-                    503,
-                    format!("includeProcessInstances unavailable: peer {node} unreachable: {m}"),
-                )
-            })?;
-            if !link
-                .supports(nano_falcon_protocol::cluster_join::FEATURE_DEFINITION_INSTANCE_LISTING)
-            {
-                return Err((
-                    503,
-                    format!(
-                        "includeProcessInstances unavailable: peer {node} cannot list its \
-                         instances yet (rolling upgrade in progress)"
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// The process instances `includeProcessInstances` changes (#2177): every
-    /// instance of a selected version that is in the state the transition
-    /// leaves (`ACTIVE` for a suspension, `SUSPENDED` for a resumption),
-    /// collected from EVERY node's read model (#2205) — each node projects only
-    /// its own partitions, so the gateway's view alone misses remote instances.
-    /// Any peer that cannot answer fails the collection (503): a retry is safe,
-    /// the definition change is idempotent.
-    async fn definition_suspension_instance_items(
-        &self,
-        outcomes: &[DefinitionSuspensionOutcome],
-        from: ProcessInstanceState,
-    ) -> Result<Vec<BatchItem>, (u16, String)> {
-        let def_keys: Vec<u64> = outcomes.iter().map(|o| o.process_definition_key).collect();
-        Ok(self
-            .cluster_definition_instance_keys(&def_keys, from)
-            .await?
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect())
-    }
-
-    /// The keys of every instance of `def_keys` in state `from` (`ACTIVE` or
-    /// `SUSPENDED`), collected from EVERY node's read model (#2205) — each node
-    /// projects only its own partitions. Any peer that cannot answer fails the
-    /// collection (503).
-    async fn cluster_definition_instance_keys(
-        &self,
-        def_keys: &[u64],
-        from: ProcessInstanceState,
-    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
-        let def_keys: Vec<u64> = def_keys.to_vec();
-        let mut all: std::collections::BTreeSet<u64> = self
-            .local_definition_instance_keys_blocking(def_keys.clone(), from)
-            .await?
-            .into_iter()
-            .collect();
-        let suspended = from == ProcessInstanceState::Suspended;
-        let terminating = from == ProcessInstanceState::Terminating;
-        for node in self.engine.peer_nodes() {
-            let link = self.peer_link(node).await.map_err(|(_, m)| {
-                (
-                    503,
-                    format!("instance collection: peer {node} unreachable: {m}"),
-                )
-            })?;
-            let keys = collect_peer_keys(&link, node, "instance collection", |page| {
-                link.list_definition_instances(
-                    def_keys.clone(),
-                    suspended,
-                    terminating,
-                    false,
-                    page,
-                )
-            })
-            .await?;
-            all.extend(keys);
-        }
-        Ok(all)
     }
 
     /// Read-model barrier (#2395): resolves once every partition hosted on
@@ -19265,289 +17896,6 @@ impl ServerImpl {
         self.apply_partition_command_durable_ref(key, command, operation_reference)
             .await
             .map(|_| ())
-    }
-
-    /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
-    /// Camunda 8.11, #2177): suspends the selected version(s) so no new
-    /// instance can be created from them; with `includeProcessInstances`, a
-    /// `SUSPEND_PROCESS_INSTANCE` batch operation also suspends their ACTIVE
-    /// instances.
-    pub(crate) async fn suspend_process_definitions_impl(
-        &self,
-        body: &models::ProcessDefinitionSuspensionInstruction,
-    ) -> Result<apis::process_definition::SuspendProcessDefinitionsResponse, ()> {
-        use apis::process_definition::SuspendProcessDefinitionsResponse as Resp;
-        use models::ProcessDefinitionSuspensionInstruction as I;
-        let (selection, include) = match body {
-            I::ProcessDefinitionSuspensionInstructionByKey(b) => {
-                let Ok(key) = b.process_definition_key.0.parse::<u64>() else {
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        format!(
-                            "Process definition key '{}' is not a valid key.",
-                            b.process_definition_key.0
-                        ),
-                    )));
-                };
-                (
-                    DefinitionSelection::Key {
-                        process_definition_key: key,
-                    },
-                    b.include_process_instances,
-                )
-            }
-            I::ProcessDefinitionSuspensionInstructionById(b) => (
-                DefinitionSelection::Id {
-                    process_definition_id: b.process_definition_id.clone(),
-                    version: b.process_definition_version,
-                    tenant_id: b.tenant_id.clone(),
-                },
-                b.include_process_instances,
-            ),
-        };
-        if include.unwrap_or(false)
-            && let Err((_, d)) = self.check_definition_instance_listing().await
-        {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                d,
-            )));
-        }
-        let outcomes = match self.apply_definition_suspension(selection, true).await {
-            Ok(o) => o,
-            Err((404, d)) => {
-                return Ok(Resp::Status404_NoProcessDefinitionMatchesTheRequest(
-                    rejection(ProblemKind::NotFound, d),
-                ));
-            }
-            Err((503, d)) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    d,
-                )));
-            }
-            Err((_, d)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        d,
-                    )),
-                );
-            }
-        };
-        let batch_operation_key = if include.unwrap_or(false) {
-            let items = match self
-                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Active)
-                .await
-            {
-                Ok(items) => items,
-                Err((_, d)) => {
-                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        d,
-                    )));
-                }
-            };
-            let key = self.drive_process_instance_batch(
-                models::BatchOperationTypeEnum::SuspendProcessInstance,
-                items,
-                |server, instance| async move {
-                    match server.suspend_instance_core(instance, None).await {
-                        TransitionInstanceOutcome::Ok => Ok(()),
-                        TransitionInstanceOutcome::Conflict(d)
-                        | TransitionInstanceOutcome::NotFound(d)
-                        | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d)
-                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
-                    }
-                },
-            );
-            types::Nullable::Present(key.to_string())
-        } else {
-            types::Nullable::Null
-        };
-        let versions = outcomes
-            .iter()
-            .map(|o| {
-                models::ProcessDefinitionSuspensionVersionResult::new(
-                    models::ProcessDefinitionKey(o.process_definition_key.to_string()),
-                    o.version,
-                    if o.changed {
-                        "SUSPENDED"
-                    } else {
-                        "ALREADY_SUSPENDED"
-                    }
-                    .to_string(),
-                )
-            })
-            .collect();
-        Ok(Resp::Status200_TheSuspensionRequestWasAccepted(
-            models::ProcessDefinitionSuspensionResult::new(versions, batch_operation_key),
-        ))
-    }
-
-    /// `POST /v2/process-definitions/resumption` (`resumeProcessDefinitions`,
-    /// Camunda 8.11, #2177): resumes the selected version(s) so new instances
-    /// can be created again; with `includeProcessInstances`, a
-    /// `RESUME_PROCESS_INSTANCE` batch operation also resumes their SUSPENDED
-    /// instances.
-    pub(crate) async fn resume_process_definitions_impl(
-        &self,
-        body: &models::ProcessDefinitionResumptionInstruction,
-    ) -> Result<apis::process_definition::ResumeProcessDefinitionsResponse, ()> {
-        use apis::process_definition::ResumeProcessDefinitionsResponse as Resp;
-        use models::ProcessDefinitionResumptionInstruction as I;
-        let (selection, include) = match body {
-            I::ProcessDefinitionResumptionInstructionByKey(b) => {
-                let Ok(key) = b.process_definition_key.0.parse::<u64>() else {
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        format!(
-                            "Process definition key '{}' is not a valid key.",
-                            b.process_definition_key.0
-                        ),
-                    )));
-                };
-                (
-                    DefinitionSelection::Key {
-                        process_definition_key: key,
-                    },
-                    b.include_process_instances,
-                )
-            }
-            I::ProcessDefinitionResumptionInstructionById(b) => (
-                DefinitionSelection::Id {
-                    process_definition_id: b.process_definition_id.clone(),
-                    version: b.process_definition_version,
-                    tenant_id: b.tenant_id.clone(),
-                },
-                b.include_process_instances,
-            ),
-        };
-        if include.unwrap_or(false)
-            && let Err((_, d)) = self.check_definition_instance_listing().await
-        {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                d,
-            )));
-        }
-        let outcomes = match self.apply_definition_suspension(selection, false).await {
-            Ok(o) => o,
-            Err((404, d)) => {
-                return Ok(Resp::Status404_NoProcessDefinitionMatchesTheRequest(
-                    rejection(ProblemKind::NotFound, d),
-                ));
-            }
-            Err((503, d)) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    d,
-                )));
-            }
-            Err((_, d)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        d,
-                    )),
-                );
-            }
-        };
-        let batch_operation_key = if include.unwrap_or(false) {
-            let items = match self
-                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Suspended)
-                .await
-            {
-                Ok(items) => items,
-                Err((_, d)) => {
-                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        d,
-                    )));
-                }
-            };
-            let key = self.drive_process_instance_batch(
-                models::BatchOperationTypeEnum::ResumeProcessInstance,
-                items,
-                |server, instance| async move {
-                    match server.resume_instance_core(instance, None).await {
-                        TransitionInstanceOutcome::Ok => Ok(()),
-                        TransitionInstanceOutcome::Conflict(d)
-                        | TransitionInstanceOutcome::NotFound(d)
-                        | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d)
-                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
-                    }
-                },
-            );
-            types::Nullable::Present(key.to_string())
-        } else {
-            types::Nullable::Null
-        };
-        let versions = outcomes
-            .iter()
-            .map(|o| {
-                models::ProcessDefinitionResumptionVersionResult::new(
-                    models::ProcessDefinitionKey(o.process_definition_key.to_string()),
-                    o.version,
-                    if o.changed {
-                        "RESUMED"
-                    } else {
-                        "ALREADY_RESUMED"
-                    }
-                    .to_string(),
-                )
-            })
-            .collect();
-        Ok(Resp::Status200_TheResumptionRequestWasAccepted(
-            models::ProcessDefinitionResumptionResult::new(versions, batch_operation_key),
-        ))
-    }
-
-    /// Returns a single process definition by its `processDefinitionKey`
-    /// (Camunda `getProcessDefinition`). Resolves any deployed version — not just
-    /// the latest — since every version is retained and independently
-    /// addressable by key. A malformed or unknown key yields 404.
-    pub(crate) async fn get_process_definition_impl(
-        &self,
-        path_params: &models::GetProcessDefinitionPathParams,
-    ) -> Result<apis::process_definition::GetProcessDefinitionResponse, ()> {
-        use apis::process_definition::GetProcessDefinitionResponse as Resp;
-
-        let key: u64 = match path_params.process_definition_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(
-                    Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Process definition key '{}' is not a valid key.",
-                            path_params.process_definition_key
-                        ),
-                    )),
-                );
-            }
-        };
-
-        // #2704: a resource the caller cannot read is `403`.
-        let visible = self.read_scope(ReadFamily::ProcessDefinition).await;
-        match self.store.process_definition_by_key(key) {
-            Some(row) if !visible.admits(&row.process_id) => Ok(Resp::Status403_Forbidden(
-                ReadFamily::ProcessDefinition.forbidden(),
-            )),
-            Some(row) => Ok(Resp::Status200_TheProcessDefinitionIsSuccessfullyReturned(
-                process_definition_result(&row),
-            )),
-            None => Ok(
-                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No process definition with key {key}."),
-                )),
-            ),
-        }
     }
 
     /// Durably installs a deployment broadcast from the partition-0 owner onto
@@ -29414,18 +27762,6 @@ impl ServerImpl {
         }
     }
 
-    /// `InstanceCompleted` frame. Reuses the REST await path verbatim.
-    pub(crate) async fn await_completion_for_stream(
-        &self,
-        instance_key: nanobpmn_engine_core::Key,
-        fetch_variables: Option<&Vec<String>>,
-        request_timeout: Option<i64>,
-        held: HeldEnds,
-    ) -> (std::collections::HashMap<String, types::Object>, bool) {
-        self.await_process_completion(instance_key, fetch_variables, request_timeout, held)
-            .await
-    }
-
     /// Signals that new jobs may have become activatable. Wakes both the
     /// long-polling `activateJobs` REST waiters (broadcast) and the
     /// falcon dispatcher (permit-storing, so the wake survives an
@@ -29833,207 +28169,6 @@ impl ServerImpl {
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
         ))
-    }
-
-    /// `POST /v2/process-definitions/statistics/process-instances` (#3206):
-    /// active process instances grouped by process definition id, with and
-    /// without an incident.
-    async fn get_process_definition_instance_statistics_impl(
-        &self,
-        body: &Option<models::ProcessDefinitionInstanceStatisticsQuery>,
-    ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
-        use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
-        let instances = match self.active_instance_facts().await {
-            Ok(facts) => facts,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
-            std::collections::BTreeMap::new();
-        for inst in instances {
-            let counts = groups
-                .entry(inst.process_definition_id.clone())
-                .or_default();
-            if inst.has_incident {
-                counts.1 += 1;
-            } else {
-                counts.0 += 1;
-            }
-        }
-        let ids: Vec<String> = groups.keys().cloned().collect();
-        let catalogue = match self.definition_catalogue(&ids).await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let mut items: Vec<models::ProcessDefinitionInstanceStatisticsResult> = groups
-            .into_iter()
-            .map(|(id, (without, with))| {
-                let (latest_name, multiple) = catalogue.latest_name_and_multiple(&id);
-                models::ProcessDefinitionInstanceStatisticsResult {
-                    process_definition_id: id,
-                    tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
-                    latest_process_definition_name: latest_name
-                        .map_or(types::Nullable::Null, types::Nullable::Present),
-                    has_multiple_versions: multiple,
-                    active_instances_without_incident_count: without,
-                    active_instances_with_incident_count: with,
-                }
-            })
-            .collect();
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ProcessDefinitionInstanceStatisticsQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut items,
-            &sort,
-            |r, field| match field {
-                "activeInstancesWithIncidentCount" => {
-                    query::SortVal::Num(r.active_instances_with_incident_count.into())
-                }
-                "activeInstancesWithoutIncidentCount" => {
-                    query::SortVal::Num(r.active_instances_without_incident_count.into())
-                }
-                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
-                _ => query::SortVal::Str(r.process_definition_id.clone()),
-            },
-            |r| r.process_definition_id.clone(),
-        );
-        let (page, items) = offset_page(items, body.as_ref().and_then(|q| q.page.as_ref()));
-        Ok(Resp::Status200_TheProcessDefinitionInstanceStatisticResult(
-            models::ProcessDefinitionInstanceStatisticsQueryResult::new(page, items),
-        ))
-    }
-
-    /// `POST /v2/process-definitions/statistics/process-instances-by-version`
-    /// (#3206): the active process instances of one process definition id,
-    /// grouped by version, with and without an incident.
-    async fn get_process_definition_instance_version_statistics_impl(
-        &self,
-        body: &models::ProcessDefinitionInstanceVersionStatisticsQuery,
-    ) -> Result<apis::process_definition::GetProcessDefinitionInstanceVersionStatisticsResponse, ()>
-    {
-        use apis::process_definition::GetProcessDefinitionInstanceVersionStatisticsResponse as Resp;
-        let tenant = nanobpmn_engine_core::DEFAULT_TENANT;
-        if body
-            .filter
-            .tenant_id
-            .as_deref()
-            .is_some_and(|t| t != tenant)
-        {
-            return Ok(
-                Resp::Status200_TheProcessDefinitionInstanceVersionStatisticResult(
-                    models::ProcessDefinitionInstanceVersionStatisticsQueryResult::new(
-                        query::page_response::<u64>(0, None, None),
-                        Vec::new(),
-                    ),
-                ),
-            );
-        }
-        let id = &body.filter.process_definition_id;
-        let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
-            std::collections::BTreeMap::new();
-        let instances = match self.active_instance_facts().await {
-            Ok(facts) => facts,
-            Err((_, detail)) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        let catalogue = match self.definition_catalogue(std::slice::from_ref(id)).await {
-            Ok(catalogue) => catalogue,
-            Err(detail) => {
-                return Ok(
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        statistics_unavailable(detail),
-                    ),
-                );
-            }
-        };
-        for inst in instances {
-            if &inst.process_definition_id != id {
-                continue;
-            }
-            let counts = groups
-                .entry(inst.process_definition_key.clone())
-                .or_insert((inst.version, 0, 0));
-            if inst.has_incident {
-                counts.1 += 1;
-            } else {
-                counts.2 += 1;
-            }
-        }
-        let mut items: Vec<models::ProcessDefinitionInstanceVersionStatisticsResult> = groups
-            .into_iter()
-            .map(|(key, (version, with, without))| {
-                let name = key.parse::<u64>().ok().and_then(|k| catalogue.name_of(k));
-                models::ProcessDefinitionInstanceVersionStatisticsResult {
-                    process_definition_id: id.clone(),
-                    process_definition_key: models::ProcessDefinitionKey(key),
-                    process_definition_name: name
-                        .map_or(types::Nullable::Null, types::Nullable::Present),
-                    tenant_id: tenant.to_string(),
-                    process_definition_version: version,
-                    active_instances_with_incident_count: with,
-                    active_instances_without_incident_count: without,
-                }
-            })
-            .collect();
-        let sort = query::sort_keys(
-            body.sort.as_ref(),
-            |r: &models::ProcessDefinitionInstanceVersionStatisticsQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut items,
-            &sort,
-            |r, field| match field {
-                "processDefinitionKey" => query::key_sort_val(&r.process_definition_key.0),
-                "processDefinitionName" => {
-                    query::opt_str_sort_val(match &r.process_definition_name {
-                        types::Nullable::Present(n) => Some(n.as_str()),
-                        types::Nullable::Null => None,
-                    })
-                }
-                "activeInstancesWithIncidentCount" => {
-                    query::SortVal::Num(r.active_instances_with_incident_count.into())
-                }
-                "activeInstancesWithoutIncidentCount" => {
-                    query::SortVal::Num(r.active_instances_without_incident_count.into())
-                }
-                // Every row shares the filtered definition id: compare equal so
-                // the next sort field decides.
-                "processDefinitionId" => query::SortVal::Num(0),
-                "processDefinitionVersion" => {
-                    query::SortVal::Num(r.process_definition_version.into())
-                }
-                _ => query::SortVal::Num(r.process_definition_version.into()),
-            },
-            |r| r.process_definition_version,
-        );
-        let (page, items) = offset_page(items, body.page.as_ref());
-        Ok(
-            Resp::Status200_TheProcessDefinitionInstanceVersionStatisticResult(
-                models::ProcessDefinitionInstanceVersionStatisticsQueryResult::new(page, items),
-            ),
-        )
     }
 
     /// `GET /v2/process-instances/{key}/call-hierarchy` (#3206): the chain of
@@ -30873,14 +29008,6 @@ impl ServerImpl {
     }
 }
 
-/// Whether a user-task update carries an `action` or a non-null `changeset`
-/// attribute: Camunda rejects one that does not with `400 INVALID_ARGUMENT`
-/// before looking the task up (#2237, observed on 8.10.6).
-fn user_task_update_has_data(body: Option<&models::UserTaskUpdateRequest>) -> bool {
-    body.and_then(|b| serde_json::to_value(b).ok())
-        .is_some_and(|v| nanobpmn_request_diagnostics::user_task_update_has_data(&v))
-}
-
 /// Converts an epoch-millis instant into a nullable REST date-time.
 fn batch_ms_to_datetime(ms: Option<u64>) -> types::Nullable<chrono::DateTime<chrono::Utc>> {
     match ms.and_then(|m| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(m as i64)) {
@@ -31321,42 +29448,6 @@ fn process_definition_state(deployed: &readstore::ProcessDefinitionRow) -> &'sta
         PROCESS_DEFINITION_STATES[1]
     } else {
         PROCESS_DEFINITION_STATES[0]
-    }
-}
-
-use nano_falcon_protocol::{DefinitionSelection, DefinitionSuspensionOutcome};
-
-/// Resolves a [`DefinitionSelection`] against the deploy partition's
-/// definition registry, key-ordered. Empty when nothing matches.
-fn select_definition_versions(
-    state: &nanobpmn_engine_core::State,
-    selection: &DefinitionSelection,
-) -> Vec<(u64, i32)> {
-    let versions = seed_versions(&state.process_versions, &state.processes, |d| d.key);
-    match selection {
-        DefinitionSelection::Key {
-            process_definition_key: key,
-        } => versions
-            .get(key)
-            .map(|d| vec![(d.key, d.version)])
-            .unwrap_or_default(),
-        DefinitionSelection::Id {
-            process_definition_id,
-            version,
-            tenant_id,
-        } => {
-            // Nano serves the single default tenant: any other tenant holds no
-            // definitions.
-            if tenant_id.as_deref().is_some_and(|t| t != "<default>") {
-                return Vec::new();
-            }
-            versions
-                .values()
-                .filter(|d| d.definition.id == *process_definition_id)
-                .filter(|d| version.is_none_or(|v| i64::from(v) == i64::from(d.version)))
-                .map(|d| (d.key, d.version))
-                .collect()
-        }
     }
 }
 
@@ -33301,7 +31392,6 @@ fn peers_debug_body(server: &ServerImpl) -> Response {
 /// covers resident state only; `cold_instances` says how many are not in it.
 fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     use std::collections::BTreeMap;
-    use std::fmt::Write as _;
 
     let s = journal.engine().state();
     let mut inst_states: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -33317,8 +31407,6 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
     }
     let mut active_no_job = 0usize; // Active instance, no owning job at all
     let mut active_with_incident = 0usize;
-    let mut sample = String::new();
-    let mut sampled = 0usize;
     for inst in s.instances.values() {
         if !matches!(inst.state, ProcessInstanceState::Active) {
             continue;
@@ -33332,36 +31420,8 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
         if !has_job {
             active_no_job += 1;
         }
-        if sampled < 20 {
-            sampled += 1;
-            let elems: Vec<String> = inst.active.values().map(|e| e.to_string()).collect();
-            let jobs: Vec<String> = job_keys
-                .map(|js| {
-                    js.iter()
-                        .filter_map(|k| s.jobs.get(k))
-                        .map(|j| {
-                            let due = j
-                                .deadline
-                                .map(|d| if d <= now { "DUE" } else { "future" })
-                                .unwrap_or("none");
-                            format!(
-                                "{:?}(act={} dl={:?} due={} worker={:?})",
-                                j.state, j.activated, j.deadline, due, j.worker
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _ = writeln!(
-                sample,
-                "    inst={} elems={:?} incidents={} jobs={:?}",
-                inst.key,
-                elems,
-                inst.incidents.len(),
-                jobs
-            );
-        }
     }
+    let sample = instances_debug::sample(journal, now);
     let mut job_states: BTreeMap<&'static str, usize> = BTreeMap::new();
     for state in journal.held_job_states() {
         let label = match state {
@@ -33410,10 +31470,7 @@ fn instances_debug_summary(journal: &Journal, now: u64) -> String {
 /// and a sample of `Active` instances with their parked element ids and each
 /// owning job's state / activation / lease-due flag, plus the pending fan-out
 /// continuations and how far the read model projected the journal. Read-only.
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
-)]
+/// A partition whose engine does not answer is `unavailable`, and the answer a 503.
 async fn instances_debug_body(server: &ServerImpl) -> Response {
     use std::fmt::Write as _;
 
@@ -33421,31 +31478,40 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
     let node_id = server.engine.topology().node_id as u64;
     let num_parts = server.engine.topology().num_partitions;
 
-    let mut body = String::new();
-    let _ = writeln!(body, "node={node_id} now={now} partitions={num_parts}");
+    let mut answer = instances_debug::Answer::default();
+    let _ = writeln!(
+        answer.body,
+        "node={node_id} now={now} partitions={num_parts}"
+    );
     let projected = server
         .store
         .projected_positions_nonblocking(num_parts as usize);
 
-    for p in 0..num_parts {
+    let asked = (0..num_parts).filter_map(|p| {
+        let engine = server.engine_handle_for(p)?;
         let owned = server.engine.local_for_partition(p).is_some();
         let led = server
             .raft_registry()
             .get(p)
             .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
-        let Some(handle) = server.engine_handle_for(p) else {
+        let read = move |journal: &mut Journal| {
+            let journaled = journal.seg_shared().and_then(|shared| {
+                let total = shared.per_partition_total.get(p as usize)?;
+                Some(total.load(Ordering::Acquire))
+            });
+            (instances_debug_summary(journal, now), journaled)
+        };
+        Some(((p, owned, led), engine, read))
+    });
+    for ((p, owned, led), read) in instances_debug::ask_all(asked).await {
+        let Some((summary, journaled)) = read else {
+            answer.unavailable(p);
             continue;
         };
-        let (summary, journaled) = handle
-            .with(move |journal| {
-                let journaled = journal.seg_shared().and_then(|shared| {
-                    let total = shared.per_partition_total.get(p as usize)?;
-                    Some(total.load(Ordering::Acquire))
-                });
-                (instances_debug_summary(journal, now), journaled)
-            })
-            .await;
-        let _ = writeln!(body, "partition={p} owned={owned} led={led}\n{summary}");
+        let _ = writeln!(
+            answer.body,
+            "partition={p} owned={owned} led={led}\n{summary}"
+        );
         // Only an owned partition is projected here (#4575).
         if let Some(position) = projected.get(p as usize).filter(|_| owned) {
             // -1: this journal keeps no per-partition event count, or the
@@ -33453,17 +31519,13 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
             let position = position.map_or(-1, i128::from);
             let journaled = journaled.map_or(-1, i128::from);
             let _ = writeln!(
-                body,
+                answer.body,
                 "  read_model_position={position} journal_position={journaled}"
             );
         }
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(body))
-        .expect("instances debug response builds")
+    axum::response::IntoResponse::into_response(answer)
 }
 
 /// Per-node partition leadership/recovery counts. Moved to the shared
@@ -36024,8 +34086,11 @@ fn gateway_usage() -> String {
     )
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    shutdown::run_main(async_main());
+}
+
+async fn async_main() {
     handle_cli_flags();
     // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
     if let Err(e) = nano_tls::init_from_env() {
@@ -37329,6 +35394,7 @@ async fn main() {
     // job state breakdown per led partition — used to characterize wedged
     // instances that never reach a terminal state after load drains).
     let dbg_server = server.clone();
+    let named_dbg = server.clone();
     // Captured for the Prometheus `/metrics` route (gated on obs_config.metrics),
     // computed on scrape from live engine + Raft state.
     let metrics_server = server.clone();
@@ -37453,8 +35519,11 @@ async fn main() {
         "/debug/raft",
         axum::routing::get(move || {
             let reg = raft_reg_dbg.clone();
-            let held = raft_held_dbg.held_lineage_debug();
-            async move { raft_debug::raft_debug_body(&reg, &held) }
+            let srv = raft_held_dbg.clone();
+            async move {
+                let held = srv.held_lineage_debug();
+                raft_debug::raft_debug_body(&reg, |p| srv.lineage_epoch(p), &held)
+            }
         }),
     )
     .route(
@@ -37470,6 +35539,12 @@ async fn main() {
         axum::routing::get(move || {
             let srv = dbg_server.clone();
             async move { instances_debug_body(&srv).await }
+        }),
+    )
+    .route(
+        "/debug/instances/{keys}",
+        axum::routing::get(move |keys: axum::extract::Path<String>| {
+            instances_debug::named_route(named_dbg.clone(), keys)
         }),
     )
     .route(
@@ -37824,6 +35899,9 @@ async fn main() {
     // (undici: 4 s default) reuse idle sockets instead of closing and
     // re-dialling them, which exhausted the host's ephemeral ports.
     app = app.layer(axum::middleware::from_fn(keep_alive::layer));
+
+    // Outermost: ends event streams at shutdown and knows what is open (#5138).
+    app = app.layer(axum::middleware::from_fn(shutdown::layer));
 
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
@@ -38630,7 +36708,7 @@ async fn main() {
     // cluster listener and the loopback companion serve the app too, so their
     // in-flight requests must drain gracefully and be awaited before `main`
     // returns, like the primary's.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_rx = shutdown::subscribe();
     let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
     if let Some((internal_port, internal_cluster_router)) = internal_cluster {
         let internal_addr =
@@ -38708,7 +36786,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(tls_listener, peer_app)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38724,7 +36802,7 @@ async fn main() {
                         reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
                     )]
                     axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                        .with_graceful_shutdown(shutdown_wait(rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(rx))
                         .await
                         .expect("internal cluster server error");
                 }),
@@ -38814,7 +36892,7 @@ async fn main() {
                             NoDelayListener(companion),
                             companion_app.into_make_service_with_connect_info::<PeerAddr>(),
                         )
-                        .with_graceful_shutdown(shutdown_wait(companion_rx))
+                        .with_graceful_shutdown(shutdown::shutdown_wait(companion_rx))
                         .await;
                         if let Err(e) = served {
                             tracing::error!("loopback companion listener {loopback} failed: {e}");
@@ -38853,46 +36931,32 @@ async fn main() {
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
-        axum::serve(
-            tls_listener,
-            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+        shutdown::serve(
+            axum::serve(
+                tls_listener,
+                app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
+            )
+            .with_graceful_shutdown(shutdown::started()),
+            drain_tasks,
         )
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = shutdown_tx.send(true);
-        })
         .await
         .expect("server error");
-        await_drain(drain_tasks).await;
         return;
     }
     #[allow(
         clippy::expect_used,
         reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
     )]
-    axum::serve(
-        NoDelayListener(listener),
-        app.into_make_service_with_connect_info::<PeerAddr>(),
+    shutdown::serve(
+        axum::serve(
+            NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<PeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown::started()),
+        drain_tasks,
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    })
     .await
     .expect("server error");
-    await_drain(drain_tasks).await;
-}
-
-/// Awaits every secondary listener's graceful drain (#2575, #2674) — the
-/// internal cluster listener and the loopback companion — so `main` never
-/// returns, and the runtime never aborts, while one still has in-flight
-/// requests.
-async fn await_drain(tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>) {
-    for (name, task) in tasks {
-        if let Err(e) = task.await {
-            tracing::error!("{name} task failed: {e}");
-        }
-    }
 }
 
 /// Routes every panic through `tracing::error!` (thread name, location, payload,
@@ -38926,54 +36990,6 @@ fn install_panic_hook() {
         );
         default(info);
     }));
-}
-
-/// Resolves once `rx` observes the shutdown flag (or its sender is dropped),
-/// so one [`shutdown_signal`] can gracefully drain several servers (#2575).
-async fn shutdown_wait(mut rx: tokio::sync::watch::Receiver<bool>) {
-    let _ = rx.wait_for(|down| *down).await;
-}
-
-async fn shutdown_signal() {
-    // Resolve on SIGINT (ctrl-c) **or** SIGTERM. c8ctl `nano stop`/`restart`
-    // terminates the server with SIGTERM (escalating to SIGKILL after a grace
-    // window); without a SIGTERM handler the process would die abruptly, so the
-    // axum graceful-shutdown future below would never fire and supervised apps
-    // would never be reaped.
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to install SIGTERM handler; SIGINT only");
-                let _ = tokio::signal::ctrl_c().await;
-                reap_supervised_projects().await;
-                return;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!("shutdown signal received (SIGINT)"),
-            _ = term.recv() => tracing::info!("shutdown signal received (SIGTERM)"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("shutdown signal received");
-    }
-    reap_supervised_projects().await;
-}
-
-/// Reaps every studio-supervised project (and its process group) before the
-/// server exits, so runs started from the console don't orphan to init on
-/// `c8 nano stop`/`restart`. No-op without the `console` feature.
-async fn reap_supervised_projects() {
-    #[cfg(feature = "console")]
-    {
-        tracing::info!("stopping supervised project runs");
-        nano_server_console::projects::supervisor().stop_all().await;
-    }
 }
 
 /// Resolves the journal and read-model database paths from the environment.
@@ -40389,9 +38405,6 @@ fn install_commit_outcome(
 
 #[cfg(test)]
 mod install_commit_outcome_tests;
-
-#[cfg(test)]
-mod shared_shutdown_tests;
 
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]

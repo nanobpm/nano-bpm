@@ -861,6 +861,8 @@ say how far the copy got and which node to start:
 lineage_gate=declined partition=1 node=0 reason="this node's first copy of it is not complete (120 of 4500 log entries) and node 1, which may hold the rest, does not answer; ..."
 ```
 
+The end of that reason lists what each other replica said it holds.
+
 If two nodes wait, one can name the other because that one holds more: follow the one
 that says `first copy`. If the leader never returns, the most that is left is the part
 that node holds, **in memory: restarting it drops that part**. So do not restart it.
@@ -883,7 +885,10 @@ upgrade, a node still on an older release can take over with an incomplete copy,
 the nodes catch up before you stop the next one.
 
 **These options give up whatever only the missing node held.** If that node returns
-with its disk after an override, it follows, and its own copy is kept as described below.
+with its disk, it follows, and its own copy can be replaced and **not** kept, whether a
+node led from nothing or from part of a first copy
+([#5111](https://github.com/nanobpm/nano-bpm/issues/5111)). Save its data directory before
+you start it.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.

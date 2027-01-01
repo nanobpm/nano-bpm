@@ -1550,6 +1550,19 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
 fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
     #[cfg(all(test, feature = "native"))]
     in_memory_open_tests::SCHEMA_BUILDS.with(|n| n.set(n.get() + 1));
+    // One commit, not one per statement: a node creates two databases per
+    // partition while its boot waits, and on a busy disk every commit can wait
+    // (#5188). A savepoint, because some callers are already in a transaction.
+    conn.execute_batch("SAVEPOINT fresh_schema")?;
+    let filled = fill_fresh_schema(conn).and_then(|()| conn.execute_batch("RELEASE fresh_schema"));
+    if filled.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO fresh_schema; RELEASE fresh_schema");
+    }
+    filled
+}
+
+/// The statements of [`create_fresh_schema`].
+fn fill_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA)?;
     // ADR 0073 / #3933: the search families' declared indexes live outside
     // SCHEMA, so every fresh schema (first open, reset, reseed, incompatible
@@ -23287,6 +23300,43 @@ pub(crate) mod writability_tests {
         // Re-open (schema already matches) still validates writability.
         ReadStore::open(Some(&path)).expect("existing writable db re-opens");
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Commits recorded in the write-ahead log of the database at `path`: its
+    /// frames that carry a database size.
+    fn wal_commits(path: &std::path::Path) -> usize {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let bytes = std::fs::read(std::path::PathBuf::from(wal)).unwrap();
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let frame = 24 + word(8) as usize;
+        (32..bytes.len())
+            .step_by(frame)
+            .filter(|at| word(at + 4) != 0)
+            .count()
+    }
+
+    #[test]
+    fn a_fresh_schema_is_one_commit() {
+        // A node creates two databases per partition while its boot waits, and
+        // on a busy disk every commit can wait.
+        let path = scratch_db();
+        let conn = crate::backend::open_connection(Some(&path)).unwrap();
+        super::create_fresh_schema(&conn).unwrap();
+        assert_eq!(wal_commits(&path), 1);
+        drop(conn);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_fresh_schema_that_fails_leaves_nothing_behind() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // The schema's own `meta` is then skipped, and its first row fails.
+        conn.execute_batch("CREATE TABLE meta (k TEXT PRIMARY KEY)")
+            .unwrap();
+        super::create_fresh_schema(&conn).unwrap_err();
+        assert_eq!(super::list_user_tables(&conn).unwrap(), ["meta"]);
+        assert!(conn.is_autocommit(), "no transaction is left open");
     }
 
     #[test]
