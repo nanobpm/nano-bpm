@@ -958,6 +958,14 @@ diff -ruN third_party/openraft-0.9.24/src/lib.rs third_party/openraft-0.9.24/src
  pub use crate::config::SnapshotPolicy;
  pub use crate::core::ServerState;
  pub use crate::entry::Entry;
+@@ -102,6 +103,7 @@
+ pub use crate::raft_state::RaftState;
+ pub use crate::raft_types::SnapshotId;
+ pub use crate::raft_types::SnapshotSegmentId;
++pub use crate::replication::append_entries_timeouts;
+ pub use crate::storage::LogState;
+ pub use crate::storage::RaftLogReader;
+ pub use crate::storage::RaftSnapshotBuilder;
 diff -ruN third_party/openraft-0.9.24/src/network/snapshot_transport.rs third_party/openraft-0.9.24/src/network/snapshot_transport.rs
 --- third_party/openraft-0.9.24/src/network/snapshot_transport.rs
 +++ third_party/openraft-0.9.24/src/network/snapshot_transport.rs
@@ -1509,16 +1517,17 @@ diff -ruN third_party/openraft-0.9.24/src/raft_state/mod.rs third_party/openraft
 diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
 --- third_party/openraft-0.9.24/src/replication/mod.rs
 +++ third_party/openraft-0.9.24/src/replication/mod.rs
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,9 @@
  pub(crate) mod request_id;
  pub(crate) mod response;
  
 +use std::future::Future;
++use std::sync::atomic::AtomicU64;
 +use std::sync::atomic::Ordering;
  use std::sync::Arc;
  use std::time::Duration;
  
-@@ -25,6 +27,8 @@
+@@ -25,6 +28,8 @@
  use tracing_futures::Instrument;
  
  use crate::config::Config;
@@ -1527,7 +1536,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
  use crate::core::notify::Notify;
  use crate::core::sm::handle::SnapshotReader;
  use crate::display_ext::DisplayOptionExt;
-@@ -48,7 +52,6 @@
+@@ -48,15 +53,31 @@
  use crate::replication::hint::ReplicationHint;
  use crate::replication::request_id::RequestId;
  use crate::storage::RaftLogReader;
@@ -1535,15 +1544,32 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
  use crate::storage::Snapshot;
  use crate::type_config::alias::InstantOf;
  use crate::type_config::alias::JoinHandleOf;
-@@ -57,6 +60,7 @@
+ use crate::type_config::alias::LogIdOf;
+ use crate::type_config::TypeConfigExt;
  use crate::AsyncRuntime;
++
++/// Replication's AppendEntries requests of this process that were not answered by their deadline.
++/// They count here because a log line can be dropped, and a progress report of an old term is
++/// ignored.
++static HEARTBEAT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
++static ENTRIES_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
++
++/// How many AppendEntries requests the replication of all Raft instances of this process sent that
++/// were not answered by their deadline: heartbeats, and requests for log entries. The leadership
++/// check of a linearizable read sends its own AppendEntries requests, which are not counted.
++pub fn append_entries_timeouts() -> (u64, u64) {
++    (
++        HEARTBEAT_TIMEOUTS.load(Ordering::Relaxed),
++        ENTRIES_TIMEOUTS.load(Ordering::Relaxed),
++    )
++}
  use crate::LogId;
  use crate::MessageSummary;
 +use crate::OptionalSend;
  use crate::RaftLogId;
  use crate::RaftTypeConfig;
  use crate::StorageError;
-@@ -79,11 +83,10 @@
+@@ -79,11 +100,10 @@
  /// NOTE: we do not stack replication requests to targets because this could result in
  /// out-of-order delivery. We always buffer until we receive a success response, then send the
  /// next payload from the buffer.
@@ -1556,7 +1582,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
  {
      /// The ID of the target Raft node which replication events are to be sent to.
      target: C::NodeId,
-@@ -124,15 +127,15 @@
+@@ -124,15 +144,15 @@
      /// It will be reset to `None` when an successful response is received.
      backoff: Option<Backoff>,
  
@@ -1575,7 +1601,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
      /// The log id of the highest log entry which is known to be committed in the cluster.
      committed: Option<LogId<C::NodeId>>,
  
-@@ -147,11 +150,10 @@
+@@ -147,11 +167,10 @@
      entries_hint: ReplicationHint,
  }
  
@@ -1588,7 +1614,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
  {
      /// Spawn a new replication task for the target node.
      #[tracing::instrument(level = "trace", skip_all,fields(target=display(&target), session_id=display(&session_id)))]
-@@ -161,11 +163,12 @@
+@@ -161,11 +180,12 @@
          target: C::NodeId,
          session_id: ReplicationSessionId<C::NodeId>,
          config: Arc<Config>,
@@ -1602,7 +1628,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          snapshot_reader: SnapshotReader<C>,
          tx_raft_core: mpsc::UnboundedSender<Notify<C>>,
          span: tracing::Span,
-@@ -188,9 +191,9 @@
+@@ -188,9 +208,9 @@
              snapshot_network: Arc::new(Mutex::new(snapshot_network)),
              snapshot_state: None,
              backoff: None,
@@ -1613,7 +1639,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
              committed,
              matching,
              tx_raft_core,
-@@ -200,7 +203,7 @@
+@@ -200,7 +220,7 @@
              entries_hint: Default::default(),
          };
  
@@ -1622,7 +1648,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
  
          ReplicationHandle {
              join_handle,
-@@ -208,8 +211,8 @@
+@@ -208,8 +228,8 @@
          }
      }
  
@@ -1633,7 +1659,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          loop {
              let action = self.next_action.take();
  
-@@ -232,11 +235,11 @@
+@@ -232,11 +252,11 @@
                      let d = DataWithId::new(RequestId::new_heartbeat(), LogIdRange::new(m.clone(), m.clone()));
  
                      log_data = Some(d.clone());
@@ -1647,7 +1673,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                  }
                  Data::Snapshot(snap) => self.stream_snapshot(snap).await,
                  Data::SnapshotCallback(resp) => self.handle_snapshot_callback(resp),
-@@ -361,6 +364,7 @@
+@@ -361,6 +381,7 @@
      #[tracing::instrument(level = "debug", skip_all)]
      async fn send_log_entries(
          &mut self,
@@ -1655,7 +1681,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          log_ids: DataWithId<LogIdRange<C::NodeId>>,
      ) -> Result<Option<Data<C>>, ReplicationError<C::NodeId, C::Node>> {
          let request_id = log_ids.request_id();
-@@ -394,13 +398,25 @@
+@@ -394,13 +415,25 @@
                  (vec![], r)
              } else {
                  // limited_get_log_entries will return logs smaller than the range [start, end).
@@ -1685,7 +1711,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                      "expect logs ⊆ [{}..{}) but got {} entries, first: {}, last: {}",
                      start,
                      end,
-@@ -414,6 +430,91 @@
+@@ -414,6 +447,91 @@
              }
          };
  
@@ -1777,7 +1803,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          let leader_time = C::now();
  
          // Build the heartbeat frame to be sent to the follower.
-@@ -429,10 +530,10 @@
+@@ -429,16 +547,21 @@
              payload=%payload.summary(),
              now = debug(leader_time),
              "start sending append_entries, timeout: {:?}",
@@ -1790,7 +1816,18 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
          let option = RPCOption::new(the_timeout);
          let res = C::timeout(the_timeout, self.network.append_entries(payload, option)).await;
  
-@@ -481,11 +582,36 @@
+         tracing::debug!("append_entries res: {:?}", res);
+ 
+         let append_res = res.map_err(|_e| {
++            let timeouts = match request_id {
++                RequestId::HeartBeat => &HEARTBEAT_TIMEOUTS,
++                RequestId::AppendEntries { .. } | RequestId::Snapshot { .. } => &ENTRIES_TIMEOUTS,
++            };
++            timeouts.fetch_add(1, Ordering::Relaxed);
+             let to = Timeout {
+                 action: RPCTypes::AppendEntries,
+                 id: self.session_id.vote_ref().leader_id().voted_for().unwrap(),
+@@ -481,11 +604,36 @@
                      sender_vote: self.session_id.vote_ref().clone(),
                  }))
              }
@@ -1832,7 +1869,7 @@ diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraf
                  self.send_progress(request_id, ReplicationResult::new(leader_time, Err(conflict)));
  
                  Ok(None)
-@@ -493,6 +619,30 @@
+@@ -493,6 +641,30 @@
          }
      }
  

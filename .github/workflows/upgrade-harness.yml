@@ -116,6 +116,13 @@ jobs:
           - feature: leader-durable-hand-off-rejoin
             allow-unreleased: ''
             tag: v0.30.1
+          # #4995: in `leader-durable` mode an upgraded follower does not lead
+          # from part of its first copy (#4878), beside a leader or a peer that
+          # does not track it. Not a capability: pin the last release without
+          # it. The test checks that on the binary.
+          - feature: leader-durable-first-copy
+            allow-unreleased: ''
+            tag: v0.31.0
           # RELEASE.md section 1e2 for cluster versions 24 (#4730), 25 (#4729)
           # and 26 (#4663): ad-hoc shapes refused while an old member remains,
           # then deployed, run and restarted.
@@ -442,3 +449,37 @@ jobs:
           [ -f console/dist/index.html ] || echo stub > console/dist/index.html
       - name: Upgrade a loaded node through a standby
         run: scripts/upgrade-harness.sh standby-run "$RUNNER_TEMP/upgrade"
+
+  # The read model's separate history files (ADR 0075, #5141) between the newest
+  # release that did not keep the order of moved message correlations and this
+  # build, with the split on in both. The release runs as its published binary.
+  # This build takes over files without correlations and refuses files with
+  # them; the release refuses this build's files with them. A refusal deletes
+  # nothing.
+  history-split:
+    name: history-split (previous release <-> HEAD, separate history files)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the previous release is resolved from the tags
+      - name: Build tools
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: REST codegen (Java + uv)
+        uses: ./.github/actions/rest-codegen
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate HEAD's codegen and stub the console
+        run: |
+          make generate
+          mkdir -p console/dist
+          [ -f console/dist/index.html ] || echo stub > console/dist/index.html
+      - name: Run the split history file scenarios
+        # Always derived: the dispatch `tag` input names a capability baseline.
+        run: scripts/upgrade-harness.sh history-split-run "$RUNNER_TEMP/upgrade"

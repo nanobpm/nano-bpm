@@ -1086,6 +1086,9 @@ fn v0_31_opens(file: &Path) -> bool {
 /// correlations kept theirs, and nothing could tell afterwards. It cannot open
 /// those files. It can open files without correlations, and one it then adds
 /// is found on the way back.
+///
+/// This repeats v0.31.0's check. The real binary runs in
+/// `server/tests/history_split/cross_release.rs`.
 #[test]
 fn a_downgrade_cannot_mix_correlations_with_and_without_their_rowids() {
     let mut with = only_correlations(SplitConfig::default(), 2);

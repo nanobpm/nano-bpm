@@ -1919,20 +1919,36 @@ impl ServerImpl {
         );
 
         loop {
+            // Answered empty, without locking a job for a client that is about
+            // to lose its connection (#5138).
+            if crate::shutdown::has_started() {
+                return Ok(Resp::Status200_TheListOfActivatedJobs(
+                    models::JobActivationResult::new(Vec::new()),
+                ));
+            }
             // Remote nodes to draw the shortfall from once local partitions are
             // drained (REST job aggregation, the analog of the stream dispatcher's
             // peer pull). Empty on a single-node cluster ⇒ the whole peer path is
             // skipped. Read on every pass: a long poll may outlive a leader (#4716).
             let peers = self.job_peers();
             let mut jobs = self
-                .try_activate(
-                    &job_type,
-                    &worker,
-                    max_jobs,
-                    timeout,
-                    fetch_variable.as_deref(),
-                    with_lease,
-                )
+                .answer_or_give_back({
+                    let server = self.clone();
+                    let (job_type, worker) = (job_type.clone(), worker.clone());
+                    let fetch_variable = fetch_variable.clone();
+                    async move {
+                        server
+                            .try_activate(
+                                &job_type,
+                                &worker,
+                                max_jobs,
+                                timeout,
+                                fetch_variable.as_deref(),
+                                with_lease,
+                            )
+                            .await
+                    }
+                })
                 .await;
 
             // Cluster: top up from peers' partitions so a REST worker hitting one
@@ -1942,22 +1958,31 @@ impl ServerImpl {
             // owner); completions route back via the cluster-aware REST complete.
             if jobs.len() < max_jobs && !peers.is_empty() {
                 for &node in &peers {
-                    if jobs.len() >= max_jobs {
+                    if jobs.len() >= max_jobs || crate::shutdown::has_started() {
                         break;
                     }
                     let want = max_jobs - jobs.len();
                     let more = self
-                        .activate_from_peer(
-                            node,
-                            &job_type,
-                            &worker,
-                            want,
-                            timeout,
-                            fetch_variable.as_deref(),
-                            with_lease,
-                        )
+                        .answer_or_give_back({
+                            let server = self.clone();
+                            let (job_type, worker) = (job_type.clone(), worker.clone());
+                            let fetch_variable = fetch_variable.clone();
+                            async move {
+                                server
+                                    .activate_from_peer(
+                                        node,
+                                        &job_type,
+                                        &worker,
+                                        want,
+                                        timeout,
+                                        fetch_variable.as_deref(),
+                                        with_lease,
+                                    )
+                                    .await
+                            }
+                        })
                         .await;
-                    jobs.extend(more);
+                    jobs.absorb(more);
                 }
             }
 
@@ -1969,7 +1994,9 @@ impl ServerImpl {
                 // drained-and-gone one-shot client doesn't keep counting as a live
                 // worker until timeout + grace (masking starvation).
                 return Ok(Resp::Status200_TheListOfActivatedJobs(
-                    models::JobActivationResult::new(jobs.into_iter().map(|j| j.job).collect()),
+                    models::JobActivationResult::new(
+                        jobs.into_jobs().into_iter().map(|j| j.job).collect(),
+                    ),
                 ));
             }
 
@@ -2003,10 +2030,41 @@ impl ServerImpl {
                         remaining.min(Duration::from_millis(PEER_ACTIVATION_POLL_MS))
                     };
                     let notified = self.jobs_available.notified();
-                    let _ = tokio::time::timeout(wait, notified).await;
+                    tokio::select! {
+                        _ = tokio::time::timeout(wait, notified) => {}
+                        () = crate::shutdown::started() => {}
+                    }
                 }
             }
         }
+    }
+
+    /// Runs one step of an activation request for as long as the request may
+    /// wait. At a shutdown an engine that is busy or a peer that hangs must not
+    /// keep the request from its answer (#5138), but a job they lease must not be
+    /// lost either: the step runs on its own task, and [`HeldJobs`] gives back
+    /// what the request does not take, whether it was answered or cancelled.
+    pub(crate) async fn answer_or_give_back(
+        &self,
+        step: impl Future<Output = Vec<GrantedJob>> + Send + 'static,
+    ) -> HeldJobs {
+        let shutdown = crate::shutdown::current();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let server = self.clone();
+        nano_server_raft::caller::spawn(crate::shutdown::scope(shutdown, async move {
+            // Jobs that are not received are dropped, and so given back.
+            let _ = tx.send(HeldJobs::new(server, step.await));
+        }));
+        let held = tokio::select! {
+            biased;
+            jobs = &mut rx => jobs.ok(),
+            () = shutdown.answer_due() => {
+                // Either the step's result is here, or its send fails.
+                rx.close();
+                rx.try_recv().ok()
+            }
+        };
+        held.unwrap_or_else(|| HeldJobs::new(self.clone(), Vec::new()))
     }
 
     /// Activates up to `max_jobs` jobs of `job_type` and maps them into the
@@ -2171,8 +2229,14 @@ impl ServerImpl {
             .unwrap_or_default();
         #[cfg(feature = "console")]
         let worker_for_trace = worker.clone();
+        let shutdown = crate::shutdown::current();
         let (activated, commit) = handle
             .with(move |engine| {
+                // Checked in the engine's turn: the command may have been queued
+                // since before the shutdown (#5138).
+                if shutdown.has_started() {
+                    return (Vec::new(), Commit::ready());
+                }
                 // Leader-local activation bypasses the Raft `apply_command_at`
                 // path, so it is profiled here directly on the engine thread.
                 let timer = cmd_profile::start();
@@ -2265,12 +2329,18 @@ impl ServerImpl {
             },
         );
         let force_durable = self.replicate_activation_for(p);
+        let shutdown = crate::shutdown::current();
         let command = match handle
-            .with(move |journal| prepare_activation(journal, command, force_durable))
+            .with(move |journal| {
+                // As in `activate_on`.
+                (!shutdown.has_started())
+                    .then(|| prepare_activation(journal, command, force_durable))
+            })
             .await
         {
-            PreparedActivation::Durable(command) => *command,
-            PreparedActivation::Soft(jobs) => {
+            None => return Vec::new(),
+            Some(PreparedActivation::Durable(command)) => *command,
+            Some(PreparedActivation::Soft(jobs)) => {
                 #[cfg(feature = "console")]
                 self.record_trace_activations(&jobs, worker);
                 return jobs;
