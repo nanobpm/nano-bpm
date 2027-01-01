@@ -59,6 +59,7 @@ async fn a_gated_legacy_log_replicates_to_its_learner_after_a_restart() {
     node.resolve_lineage(p, &view).await;
     assert!(!node.lineage_held(p), "the gate let node 1 lead");
     let leader = node.raft_registry().get(p).expect("resumed");
+    leader.wait_for_self_leadership().await.expect("leads");
     leader
         .propose(deploy_cmd("after-the-restart"), 1_000)
         .await

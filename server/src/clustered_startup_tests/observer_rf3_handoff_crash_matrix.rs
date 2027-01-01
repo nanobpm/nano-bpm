@@ -422,7 +422,8 @@ async fn a_promotion_during_boot_keeps_the_newer_copy_on_disk() {
         .await
         .expect("the vote moved");
     let dir = node.raft_member_dir(p).expect("dir");
-    crate::self_promotion::stamp(&dir, 900).expect("a newer lineage");
+    crate::self_promotion::stamp(&dir, 900, crate::self_promotion::GaveUp::Nothing)
+        .expect("a newer lineage");
     restart_member(node, p).await;
     // What this process remembers of the hand-off is gone too.
     node.promotion_epoch.lock().expect("register").remove(&p);
@@ -472,6 +473,158 @@ fn kept_copies(dir: &std::path::Path) -> Vec<String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains(".diverged-"))
         .collect()
+}
+
+/// #5100: a hand-off moved the vote to node 1, whose first recovery tick has
+/// not come yet, so what it holds is not on record. Another lineage is
+/// announced or handed over: the copy is kept all the same, also when only its
+/// stamp cannot be read at first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_over_copy_is_kept_before_the_first_tick() {
+    for announced in [true, false] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let observer = u64::from(OBSERVER);
+        assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+        drive_to(node, p, 99, CrashPoint::Released)
+            .await
+            .expect("the vote moved");
+        let dir = node.raft_member_dir(p).expect("dir");
+        let stamp = dir.join("lineage.json");
+        let stamped = std::fs::read(&stamp).expect("the receiver was stamped");
+        assert_eq!(node.known_disk_copy(p), None, "no tick recorded it");
+        // The observer does not lead at epoch 200, so it cannot vouch for it.
+        let replaced = async || {
+            if announced {
+                node.handle_promotion(p, 200, observer).await
+            } else {
+                node.keep_copy_before_handoff(p, Some(observer), 200).await
+            }
+        };
+
+        std::fs::remove_file(&stamp).expect("removed");
+        std::fs::create_dir(&stamp).expect("block the stamp");
+        assert!(!replaced().await, "announced: {announced}");
+        std::fs::remove_dir(&stamp).expect("unblock");
+        std::fs::write(&stamp, stamped).expect("the stamp is back");
+
+        assert!(replaced().await, "announced: {announced}");
+        if !announced {
+            assert!(dir.with_extension("keep.json").exists(), "it is marked");
+            crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+        }
+        let kept = kept_copies(&dir);
+        assert!(
+            matches!(&kept[..], [one] if one.contains(".diverged-100-")),
+            "announced: {announced}, {kept:?}"
+        );
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// #5100 (R9503): node 1 got `p` by a hand-off, has had no recovery tick,
+/// has reserved a takeover and then adopts a newer lineage or reserves a
+/// hand-off of one. Its copy has no trusted record, so it is marked to be
+/// kept, and the boot after a crash sets it aside instead of deleting it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_over_copy_survives_a_crash_after_a_reserved_takeover() {
+    for announced in [true, false] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let observer = u64::from(OBSERVER);
+        assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+        drive_to(node, p, 99, CrashPoint::Released)
+            .await
+            .expect("the vote moved");
+        let dir = node.raft_member_dir(p).expect("dir");
+        assert_eq!(node.known_disk_copy(p), None, "no tick recorded it");
+        node.reserve_promotion_for_test(p);
+        let marked = if announced {
+            node.mark_newer_copy_kept(p, 200)
+        } else {
+            node.keep_copy_before_handoff(p, Some(observer), 200).await
+        };
+        assert!(marked, "announced: {announced}");
+        assert!(
+            dir.with_extension("keep.json").exists(),
+            "announced: {announced}: it is marked before the adoption is recorded"
+        );
+        // The crash: boot discards the directory.
+        restart_member(node, p).await;
+        crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+        let kept = kept_copies(&dir);
+        assert!(matches!(&kept[..], [_]), "announced: {announced}, {kept:?}");
+        shutdown_cluster(&nodes, handles).await;
+    }
+}
+
+/// #5100 (R9503): a nonempty directory with no record of what it holds is
+/// kept, whatever epoch is adopted over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nonempty_copy_with_no_record_is_kept() {
+    let (nodes, handles, p, _root) = owned_with_root().await;
+    let node = &nodes[1];
+    let observer = u64::from(OBSERVER);
+    assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+    drive_to(node, p, 99, CrashPoint::Released)
+        .await
+        .expect("the vote moved");
+    let dir = node.raft_member_dir(p).expect("dir");
+    restart_member(node, p).await;
+    assert_eq!(node.known_disk_copy(p), None, "no record");
+    assert!(
+        crate::self_promotion::holds_state(&dir).expect("readable"),
+        "nonempty"
+    );
+    assert!(node.mark_newer_copy_kept(p, 200), "marked");
+    assert!(dir.with_extension("keep.json").exists(), "it is marked");
+    crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+    let kept = kept_copies(&dir);
+    assert!(matches!(&kept[..], [_]), "{kept:?}");
+    shutdown_cluster(&nodes, handles).await;
+}
+
+/// #5100: a receiver that runs in memory says nothing about the
+/// directory beside it, whose record is gone. The copy there is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unrecorded_copy_beside_a_volatile_receiver_is_kept() {
+    for announced in [true, false] {
+        let (nodes, handles, p, _root) = owned_with_root().await;
+        let node = &nodes[1];
+        let observer = u64::from(OBSERVER);
+        assert!(node.handle_promotion(p, 99, observer).await, "adopted");
+        drive_to(node, p, 99, CrashPoint::Released)
+            .await
+            .expect("the vote moved");
+        let dir = node.raft_member_dir(p).expect("dir");
+        restart_member(node, p).await;
+        let engine = node.engine_handle_for(p).expect("engine");
+        let transport = node.raft_transport_for_start().await;
+        let receiver =
+            crate::raft::RaftPartition::bootstrap_fresh_receiver(ME, p, engine, transport)
+                .await
+                .expect("a fresh receiver");
+        assert!(!receiver.has_durable_log(), "it is volatile");
+        node.install_member(std::sync::Arc::new(receiver));
+        assert_eq!(node.known_disk_copy(p), None, "no record");
+
+        let marked = if announced {
+            node.mark_newer_copy_kept(p, 200)
+        } else {
+            node.keep_copy_before_handoff(p, Some(observer), 200).await
+        };
+        assert!(marked, "announced: {announced}");
+        assert!(
+            dir.with_extension("keep.json").exists(),
+            "announced: {announced}: it is marked before the adoption is recorded"
+        );
+        // The crash: boot discards the directory.
+        restart_member(node, p).await;
+        crate::self_promotion::discard_or_keep(&dir).expect("discarded");
+        let kept = kept_copies(&dir);
+        assert!(matches!(&kept[..], [_]), "announced: {announced}, {kept:?}");
+        shutdown_cluster(&nodes, handles).await;
+    }
 }
 
 /// Leaves node 1 crashed with its hand-off of `p` still reserved and a
@@ -548,7 +701,8 @@ async fn a_crash_after_the_replacement_record_keeps_the_newer_copy() {
     let (nodes, handles, p, root) = owned_with_root().await;
     let node = &nodes[1];
     let dir = crash_with_a_seeded_reservation(node, p).await;
-    crate::self_promotion::stamp(&dir, 900).expect("a newer lineage");
+    crate::self_promotion::stamp(&dir, 900, crate::self_promotion::GaveUp::Nothing)
+        .expect("a newer lineage");
     node.promotion_epoch.lock().expect("register").remove(&p);
 
     // The rebuild stops right after the record, before the copy is moved.
@@ -806,6 +960,40 @@ fn both_peers_empty(p: u64) -> LineageView {
     LineageView::default()
         .with_report(0, empty())
         .with_report(2, empty())
+}
+
+/// #5007: the first boot of an owned partition forms its group and leads it,
+/// without a promotion over it. The Raft core answers `initialize` before it
+/// publishes its metrics; on this one-thread runtime it then waits for the
+/// append of its first leader entry, so the gate runs on while the metrics
+/// still name no voter. Red before the fix: the gate read them, took the
+/// partition over and claimed an epoch.
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_boot_does_not_take_over_the_group_it_forms() {
+    let mut node = unbooted_voter();
+    node.replication_mode = ReplicationMode::LeaderDurable;
+    let root = tempfile::tempdir().expect("tempdir");
+    set_promotion_root(&node, root.path());
+    let p = node.engine.topology().local_partitions()[0];
+    node.read_lineages_at_boot(|_| false).await;
+    node.settle_lineage_peers();
+    assert!(node.lineage_held(p), "precondition: the gate decides");
+
+    let view = both_peers_empty(p);
+    assert_eq!(
+        node.resolve_lineage(p, &view).await,
+        Some(crate::lineage_gate::LineageVerdict::Lead)
+    );
+    assert!(!node.lineage_held(p), "{}", node.held_lineage_debug());
+    let claimed = node
+        .promotion_epoch
+        .lock()
+        .expect("register")
+        .get(&p)
+        .copied();
+    assert_eq!(claimed, None, "it promoted itself over its own new group");
+    assert!(eventually(|| node.i_lead_raft(p)).await, "it leads");
+    shutdown_cluster(std::slice::from_ref(&node), Vec::new()).await;
 }
 
 /// #4773 review: the first read of an owned partition's disk fails. The

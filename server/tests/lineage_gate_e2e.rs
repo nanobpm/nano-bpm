@@ -564,6 +564,10 @@ fn a_restart_with_the_override_lets_the_longest_part_left_lead() {
     c.set_env(&[WHOLE_LOG]);
     c.start(OWNER);
     assert_whole(&mut c, &mut left);
+    assert!(
+        c.kept_copy(OWNER),
+        "the returning owner's own copy of partition {P} is not kept"
+    );
 }
 
 /// A cluster that does not form names the reason (#4993): a member that exited

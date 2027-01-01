@@ -11,7 +11,10 @@ mod elements;
 mod incidents;
 mod jobs;
 mod messaging;
+mod process_definitions;
+mod process_instances;
 mod resources;
+mod user_tasks;
 
 #[cfg(test)]
 pub(crate) use cluster_admin::{
@@ -28,6 +31,13 @@ pub(crate) use jobs::JobChanges;
 pub(crate) use jobs::{BEFORE_LOCK_END, BEFORE_PROJECTION, JobPark};
 #[cfg(test)]
 pub(crate) use messaging::conditional_start_instances;
+#[cfg(test)]
+pub(crate) use process_definitions::select_definition_versions;
+#[cfg(test)]
+pub(crate) use process_instances::{
+    CallHierarchyNode, MigrateInstanceOutcome, ModifyInstanceOutcome, batch_state_filter_rejection,
+    call_hierarchy_node_from_owner, modify_instructions_from_rest,
+};
 #[cfg(test)]
 pub(crate) use resources::{
     DEPLOY_MODEL_CAPABILITY_UNAVAILABLE, DEPLOY_OWNERS_SATURATED, DEPLOY_RECEIVE_TASK_UNAVAILABLE,
@@ -50,5 +60,11 @@ pub(crate) const AREA_SOURCES: &[(&str, &str)] = &[
     ("incidents.rs", include_str!("incidents.rs")),
     ("jobs.rs", include_str!("jobs.rs")),
     ("messaging.rs", include_str!("messaging.rs")),
+    (
+        "process_definitions.rs",
+        include_str!("process_definitions.rs"),
+    ),
+    ("process_instances.rs", include_str!("process_instances.rs")),
     ("resources.rs", include_str!("resources.rs")),
+    ("user_tasks.rs", include_str!("user_tasks.rs")),
 ];

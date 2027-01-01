@@ -2,7 +2,14 @@
 //! without separate history files (ADR 0075,
 //! <https://github.com/nanobpm/nano-bpm/issues/4593>).
 //!
-//! `cargo run --release --example history_drain -- <instances> <off|split>`
+//! `cargo run --release --example history_drain -- <instances> <off|split> [batch]`
+//!
+//! With `batch`, the projection is behind from the start (#4974): instances are
+//! created and completed first, then all their events are projected in batches
+//! of that many (`0`: all that is queued), and the result says how the
+//! projection and the mover share the write lock, and what an event costs in
+//! each stage. On a busy machine the elapsed times vary more than the
+//! projector's CPU time.
 //!
 //! An engine creates all instances first, each with one job. The drain then
 //! completes the jobs in batches of 2048 and exports every batch, while a
@@ -18,11 +25,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
-use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::{ExportStages, ReadStore};
 
 const BATCH: usize = 2048;
 
@@ -62,14 +69,26 @@ fn open(path: &Path, split: bool) -> ReadStore {
     ReadStore::open(Some(path)).unwrap()
 }
 
-/// Moves what is completed until nothing is left and `done` is set.
-fn mover(store: &ReadStore, done: &AtomicBool) {
+/// Moves what is completed until nothing is left and `done` is set. When the
+/// projection is what is measured (`batch` is given), `done` alone ends it.
+/// Adds what it moves to `total`.
+fn mover(store: &ReadStore, done: &AtomicBool, total: &AtomicUsize) {
     loop {
         let last = done.load(Ordering::Acquire);
         // BEGIN split
-        while store.move_completed().unwrap().moved > 0 {}
+        let backlog = std::env::args().nth(3).is_some();
+        loop {
+            let moved = store.move_completed_sharing().unwrap().moved;
+            total.fetch_add(moved, Ordering::Relaxed);
+            if moved == 0 {
+                break;
+            }
+            if backlog && done.load(Ordering::Acquire) {
+                return;
+            }
+        }
         // END split
-        let _ = store;
+        let _ = (store, total);
         if last {
             return;
         }
@@ -79,7 +98,11 @@ fn mover(store: &ReadStore, done: &AtomicBool) {
 
 fn main() {
     let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
-    let split = std::env::args().nth(2).as_deref() == Some("split");
+    let split = match std::env::args().nth(2).as_deref() {
+        Some("split") => true,
+        Some("off") => false,
+        other => panic!("expected `off` or `split`, got {other:?}"),
+    };
     let dir = std::env::temp_dir().join(format!("nano-history-drain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(open(&dir.join("read-model.sqlite"), split));
@@ -98,11 +121,24 @@ fn main() {
         &engine.apply_command(Command::DeployProcess(def)).unwrap(),
     );
     let variables = BTreeMap::from([("data".to_string(), Value::Str("x".repeat(256)))]);
+    let create = |engine: &mut Engine| {
+        let command = Command::create_instance_with("bench", variables.clone());
+        engine.apply_command_at(command, 1_000).unwrap()
+    };
+    let behind = std::env::args().nth(3).map(|batch| {
+        let mut queued = Vec::new();
+        for i in 1..=n {
+            queued.extend(create(&mut engine));
+            if i % BATCH == 0 || i == n {
+                queued.extend(complete_all(&mut engine));
+            }
+        }
+        (queued, batch.parse().unwrap())
+    });
     let mut events = Vec::new();
     let began = Instant::now();
-    for i in 1..=n {
-        let command = Command::create_instance_with("bench", variables.clone());
-        events.extend(engine.apply_command_at(command, 1_000).unwrap());
+    for i in 1..=if behind.is_none() { n } else { 0 } {
+        events.extend(create(&mut engine));
         if i % BATCH == 0 || i == n {
             export(&store, &events);
             events.clear();
@@ -112,10 +148,22 @@ fn main() {
     eprintln!("created after {:?}", began.elapsed());
 
     let done = Arc::new(AtomicBool::new(false));
+    let total_moved = Arc::new(AtomicUsize::new(0));
     let thread = split.then(|| {
         let (store, done) = (Arc::clone(&store), Arc::clone(&done));
-        std::thread::spawn(move || mover(&store, &done))
+        let total = Arc::clone(&total_moved);
+        std::thread::spawn(move || mover(&store, &done, &total))
     });
+    if let Some((events, batch)) = behind {
+        backlog(&store, &total_moved, &events, batch);
+        done.store(true, Ordering::Release);
+        if let Some(t) = thread {
+            t.join().unwrap();
+        }
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
     let before = written();
     let start = Instant::now();
     let (mut exporting, mut completed) = (Duration::ZERO, 0);
@@ -166,6 +214,86 @@ fn main() {
     if std::env::var_os("KEEP").is_none() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Completes every job there is.
+fn complete_all(engine: &mut Engine) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        let (activated, jobs) = activate(engine);
+        events.extend(activated);
+        if jobs.is_empty() {
+            return events;
+        }
+        for job in jobs {
+            let command = Command::complete_job(job);
+            events.extend(engine.apply_command_at(command, 3_000).unwrap());
+        }
+    }
+}
+
+/// Projects the queued `events`, `batch` at a time, while the mover counts what
+/// it moves in `total_moved`.
+fn backlog(store: &Arc<ReadStore>, total_moved: &AtomicUsize, events: &[Event], batch: usize) {
+    let batch = if batch == 0 { events.len() } else { batch };
+    let encoded: usize = events
+        .iter()
+        .map(|e| serde_json::to_vec(e).unwrap().len())
+        .sum();
+    let (cpu, start) = (thread_cpu(), Instant::now());
+    let mut longest = Duration::ZERO;
+    let mut sum = ExportStages::default();
+    // Archives beside the projection, as in the server (#4495).
+    let captured = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&captured);
+    let worker = store
+        .start_capture_worker(Box::new(move |took| {
+            observed.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        }))
+        .unwrap();
+    let mut left = events.len();
+    for part in events.chunks(batch) {
+        let refs: Vec<_> = part.iter().collect();
+        store.export_at_deferring_capture(None, &refs).unwrap();
+        let stages = store.last_export_stages();
+        sum.lock_wait += stages.lock_wait;
+        sum.apply += stages.apply;
+        sum.commit += stages.commit;
+        sum.after += stages.after;
+        longest = longest.max(stages.apply + stages.commit + stages.after);
+        left -= part.len();
+        store.set_projection_behind(left > 0);
+    }
+    // Read before the mover can go on with what is left.
+    let moved = total_moved.load(Ordering::Relaxed);
+    let (took, cpu) = (start.elapsed(), thread_cpu().saturating_sub(cpu));
+    let capture = Duration::from_nanos(captured.load(Ordering::Relaxed));
+    drop(worker);
+    let secs = took.as_secs_f64();
+    let per_event = |d: Duration| d.as_secs_f64() * 1e3 / events.len() as f64;
+    println!(
+        "events={} bytes/event={} batch={batch} events/s={:.0} waited={:.1}% \
+         longest-hold={longest:.2?} moved/s={:.0} ms/event: cpu={:.4} apply={:.4} \
+         commit={:.4} after={:.4} capture={:.4}",
+        events.len(),
+        encoded / events.len(),
+        events.len() as f64 / secs,
+        100.0 * sum.lock_wait.as_secs_f64() / secs,
+        moved as f64 / secs,
+        per_event(cpu),
+        per_event(sum.apply),
+        per_event(sum.commit),
+        per_event(sum.after),
+        per_event(capture),
+    );
+}
+
+/// CPU time of this thread so far; 0 where the system does not tell.
+fn thread_cpu() -> Duration {
+    let ns = std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok());
+    Duration::from_nanos(ns.unwrap_or(0))
 }
 
 fn activate(engine: &mut Engine) -> (Vec<Event>, Vec<u64>) {

@@ -24,9 +24,15 @@ async fn pause_application(node: &ServerImpl) -> std::sync::mpsc::Sender<()> {
 
 /// The indexes `node`'s member of partition 0 has received and applied up to.
 pub(super) fn progress(node: &ServerImpl) -> (Option<u64>, Option<u64>) {
-    let part = node.raft_registry().get(0).expect("a member");
+    hosted_progress(node).expect("a member")
+}
+
+/// [`progress`], or `None` while `node` hosts no member of partition 0: a node
+/// that joins a lineage takes its old member down first.
+pub(super) fn hosted_progress(node: &ServerImpl) -> Option<(Option<u64>, Option<u64>)> {
+    let part = node.raft_registry().get(0)?;
     let m = part.raft.metrics().borrow_watched().clone();
-    (m.last_log_index, m.last_applied.map(|l| l.index))
+    Some((m.last_log_index, m.last_applied.map(|l| l.index)))
 }
 
 pub(super) async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
@@ -80,8 +86,8 @@ pub(super) async fn gate_lineages(nodes: [&ServerImpl; 3]) -> [tempfile::TempDir
             .promotion_data_root
             .lock()
             .expect("probe lock") = Some(root.path().to_path_buf());
-        // Everything is hosted already: only marks the disk as read.
-        node.read_lineages_at_boot(|_| true).await;
+        // Everything is hosted already: only reads the (empty) disk.
+        node.read_lineages_at_boot(|_| false).await;
         node.settle_lineage_peers();
     }
     roots
