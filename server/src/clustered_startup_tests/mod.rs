@@ -7,6 +7,7 @@ use crate::rest::{
     EXPORTING_REVISION_REMINT_ATTEMPTS, exporting_fanout_remints, next_exporting_revision,
     parse_host_port, parse_stale_exporting_revision, unix_millis_now,
 };
+use crate::rest::{MigrateInstanceOutcome, ModifyInstanceOutcome, modify_instructions_from_rest};
 
 mod await_completion_rf3;
 #[cfg(feature = "console")]
