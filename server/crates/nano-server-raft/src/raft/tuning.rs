@@ -424,6 +424,10 @@ pub(super) fn raft_config(retention: LogRetention) -> Config {
         // that missed heartbeats behind its own slow I/O does not depose a
         // healthy leader (#4711, #4156). 0.9 needed a vendored patch for this.
         enable_pre_vote: Some(true),
+        // On by default: a former leader campaigns as it starts, without a
+        // pre-vote, and deposes the leader elected meanwhile (#4156). Off, it
+        // waits for its election timer. A sole voter still elects at once.
+        enable_leader_restore: Some(false),
         // openraft never snapshots on its own: the app-side cadence driver
         // (`snapshot_cadence`) triggers a snapshot every N applied entries
         // (`snapshot_logs_for_partition`), scaled by the recovery multiplier
