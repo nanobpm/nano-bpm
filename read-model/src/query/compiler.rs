@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 
 use super::ReadModelError;
-use super::field::{ColumnType, FieldDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value};
+use super::field::{
+    ColumnType, FieldDecl, IndexDecl, LiteralGuard, MixedArms, Op, ResourceDecl, Value,
+};
 use super::negation::Driver;
 use super::resources::indexes_on;
 
@@ -195,11 +197,12 @@ pub fn predicate_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
 ) -> Result<WhereClauses, ReadModelError> {
-    ordered_clauses(resource, predicates, true, FloorPlan::Seek)
+    ordered_clauses(resource, predicates, true, FloorPlan::Seek, &[])
 }
 
-/// Which presence floors ([`is_presence_floor`]) are planned as `likely`, so
-/// that the read keeps its page order and filters them. Only a planner hint.
+/// Which presence floors ([`is_presence_floor`]) are planned as `likely`, and
+/// presence tests ([`is_presence_test`]) hidden from the planner, so that the
+/// read keeps its page order and filters them. Never changes which rows match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FloorPlan {
     /// None, for a count: it has no order to keep, so the hint would only make
@@ -215,16 +218,27 @@ pub(crate) enum FloorPlan {
 }
 
 /// [`predicate_clauses`] of rows read in key order (or only counted) when
-/// `key_ordered`, with the presence floors planned by `floors`. Both only
-/// decide on planner terms, never which rows match: `key_ordered` whether a
-/// `sole` [`LiteralGuard`]'s is emitted.
+/// `key_ordered`, with the presence floors and tests planned by `floors`, for a
+/// page in `order` (empty for a count). They only decide on planner terms, never
+/// which rows match: `key_ordered` whether a `sole` [`LiteralGuard`]'s is emitted.
 fn ordered_clauses(
     resource: &ResourceDecl,
     predicates: &[Predicate],
     key_ordered: bool,
     floors: FloorPlan,
+    order: &[Sort],
 ) -> Result<WhereClauses, ReadModelError> {
     let sole = key_ordered && predicates.len() == 1;
+    // The column a page is ordered by first.
+    let lead = order
+        .first()
+        .and_then(|s| resource.field(&s.field))
+        .map(|f| f.column);
+    let walked = |f: &FieldDecl| match floors {
+        FloorPlan::Seek => false,
+        FloorPlan::Page => !sought_behind_equality(resource, predicates, f),
+        FloorPlan::Walk => true,
+    };
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
     let mut residual = Vec::new();
@@ -253,12 +267,7 @@ fn ordered_clauses(
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
             _ if is_presence_floor(f, p) => {
-                let walked = match floors {
-                    FloorPlan::Seek => false,
-                    FloorPlan::Page => !sought_behind_equality(resource, predicates, f),
-                    FloorPlan::Walk => true,
-                };
-                if walked {
+                if walked(f) {
                     format!("likely({c} {op} ?)")
                 } else {
                     format!("{c} {op} ?")
@@ -266,7 +275,30 @@ fn ordered_clauses(
             }
             _ => format!("likelihood({c} {op} ?, {RANGE_LIKELIHOOD})"),
         };
+        // The only filter of a count is spelled as a range, which its index seeks
+        // (#4194). Beside others, and in a page, it stays a plain test.
+        let seek = if sole && floors == FloorPlan::Seek {
+            presence_range(resource, f, p)
+        } else {
+            None
+        };
+        let present = format!("{c} IS NOT NULL");
         let clause = match p.op {
+            _ if seek.is_some() => seek.unwrap_or_default(),
+            // Kept in the order walk like a presence floor: for a small `LIMIT`
+            // SQLite would else seek the values and sort every match. It derives
+            // that seek from the bare column, whatever the likelihood, so the
+            // `+` hides it. `negation` seeks the values when they are few (#4194).
+            // Left bare where that seek is the order walk, or where a partial
+            // index holds the present rows in another order.
+            _ if presence_range(resource, f, p).is_some()
+                && lead != Some(f.column)
+                && !has_partial_index(resource, &present, Some(f.column))
+                && walked(f) =>
+            {
+                format!("+{present}")
+            }
+            Op::NotIn if n == 0 => present,
             Op::Eq => format!("{c} = ?"),
             // Value operators never match an absent value (like the
             // `nano-search` matchers): `$neq`/`$notIn` exclude NULL.
@@ -277,7 +309,6 @@ fn ordered_clauses(
             Op::Lte => range("<="),
             Op::In if n == 0 => "0".to_owned(),
             Op::In => in_term(c, n),
-            Op::NotIn if n == 0 => format!("{c} IS NOT NULL"),
             Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
             // SQLite `GLOB` stops at an embedded NUL, so it disagrees with
             // the reference matcher on valid text: `$like` is always
@@ -286,8 +317,14 @@ fn ordered_clauses(
                 residual.push(p.clone());
                 continue;
             }
+            // An index of the absent values may hold nearly every row, so only
+            // a sole filter reads it: beside others it would displace theirs,
+            // and the `+` keeps SQLite from proving it usable (#4194).
+            Op::IsNull if !sole && has_partial_index(resource, &format!("{c} IS NULL"), None) => {
+                format!("+{c} IS NULL")
+            }
             Op::IsNull => format!("{c} IS NULL"),
-            Op::IsNotNull => format!("{c} IS NOT NULL"),
+            Op::IsNotNull => present,
         };
         clauses.push(clause);
         if floors == FloorPlan::Walk {
@@ -569,6 +606,54 @@ pub(crate) fn is_presence_floor(f: &FieldDecl, p: &Predicate) -> bool {
         && matches!(p.values.as_slice(), [Value::Int(v)] if *v <= 0)
 }
 
+/// Whether an index of `resource` holds just the rows that pass `where_clause`,
+/// other than one leading with the column `except`.
+fn has_partial_index(resource: &ResourceDecl, where_clause: &str, except: Option<&str>) -> bool {
+    indexes_on(resource.table).any(|idx| {
+        idx.where_clause == Some(where_clause) && (except.is_none() || lead_column(idx) != except)
+    })
+}
+
+/// The leading column of `idx`, without its direction.
+fn lead_column(idx: &IndexDecl) -> Option<&'static str> {
+    idx.columns
+        .first()
+        .map(|c| c.strip_suffix(" DESC").unwrap_or(c))
+}
+
+/// Whether `p` only tests that a nullable value is present: `IS NOT NULL`, or a
+/// `NOT IN` that excludes nothing. Like [`is_presence_floor`] it may match
+/// nearly every row or almost none.
+pub(crate) fn is_presence_test(p: &Predicate) -> bool {
+    p.op == Op::IsNotNull || (p.op == Op::NotIn && p.values.is_empty())
+}
+
+/// The presence test `p` on `f` as the literal range of every value of the
+/// column's type, which selects the same rows and which SQLite can seek, unlike
+/// `IS NOT NULL` on an expression (#4194). `None` when `p` is no such test, or
+/// no index leads with the column.
+pub(crate) fn presence_range(
+    resource: &ResourceDecl,
+    f: &FieldDecl,
+    p: &Predicate,
+) -> Option<String> {
+    if !is_presence_test(p) || !f.ops.contains(&p.op) {
+        return None;
+    }
+    let least = match f.ty {
+        ColumnType::Integer => "-9223372036854775808",
+        ColumnType::Text => "''",
+        ColumnType::Key => return None,
+    };
+    let c = operand(f.column);
+    let present = format!("{c} IS NOT NULL");
+    indexes_on(resource.table)
+        .any(|idx| {
+            lead_column(idx) == Some(f.column) && idx.where_clause.is_none_or(|w| w == present)
+        })
+        .then(|| format!("{c} >= {least}"))
+}
+
 /// The `FROM` source of a read of `resource`, through `driver` when there is
 /// one: its join term leads `clauses`. The driver repeats values the predicates
 /// bind, so the placeholders of both are then numbered and share one binding per
@@ -696,7 +781,8 @@ pub(crate) fn compile_driven(
     floors: FloorPlan,
 ) -> Result<CompiledQuery, ReadModelError> {
     let key = resource.key_column;
-    let key_ordered = match order_criteria(resource, &spec.sort).as_slice() {
+    let order = order_criteria(resource, &spec.sort);
+    let key_ordered = match order.as_slice() {
         [] => true,
         [s] => resource.field(&s.field).is_some_and(|f| f.column == key),
         _ => false,
@@ -705,7 +791,7 @@ pub(crate) fn compile_driven(
         mut clauses,
         mut params,
         residual,
-    } = ordered_clauses(resource, &spec.predicates, key_ordered, floors)?;
+    } = ordered_clauses(resource, &spec.predicates, key_ordered, floors, &order)?;
     let from = drive(resource, driver, &mut clauses, &mut params);
 
     let criteria = sort_fields(resource, spec)?;
