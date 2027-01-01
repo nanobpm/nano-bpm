@@ -2535,6 +2535,7 @@ fn every_writer_of_a_split_read_model_may_run_during_the_copy() {
             mode: RetentionMode::Off,
             max_bytes: 0,
             max_instances: 6,
+            max_age_ms: 0,
         });
         assert!(store.enforce_retention(None).unwrap().segments > 0);
     });
@@ -2604,6 +2605,7 @@ fn the_incomplete_records_expire_during_the_copy_and_stay_in_it() {
             mode: RetentionMode::Drop,
             max_bytes: 0,
             max_instances: 0,
+            max_age_ms: 0,
         });
         assert_eq!(store.enforce_retention(None).unwrap().incomplete, 2);
     });
