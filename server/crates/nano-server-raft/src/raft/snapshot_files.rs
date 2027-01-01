@@ -937,12 +937,20 @@ pub fn durable_log_tip(log_dir: &Path) -> std::io::Result<Option<LogId>> {
 /// vote to `me` (#4684): its newest membership, in the log or the published
 /// snapshot, names `me` as the only voter. A leader appends that membership
 /// only once the joint one before it committed, and nothing commits without
-/// `me` from there on. A learner's or a joint membership proves nothing.
+/// `me` from there on. A learner's or a joint membership proves nothing, and
+/// neither does one in an unfinished copy of a leader's log (#5131).
 pub fn durable_sole_voter(log_dir: &Path, me: NodeId) -> std::io::Result<bool> {
-    Ok(durable_membership(log_dir)?.is_some_and(|m| {
+    let sole = durable_membership(log_dir)?.is_some_and(|m| {
         let configs = m.membership().get_joint_config();
         configs.len() == 1 && configs.iter().all(|c| c.len() == 1 && c.contains(&me))
-    }))
+    });
+    if !sole {
+        return Ok(false);
+    }
+    Ok(match crate::raft_logstore::peek_copy_evidence(log_dir)? {
+        Some(copy) => !copy.is_unfinished_at(durable_log_tip(log_dir)?),
+        None => true,
+    })
 }
 
 /// Every voter of the newest membership the member directory `log_dir` holds,
