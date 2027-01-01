@@ -2504,6 +2504,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#5179): when set, the next orphan sweep takes this future and
+    /// runs it to its end right after it scanned the read model for suspects,
+    /// so a test can change the engine between the live set and the verdict.
+    #[cfg(test)]
+    after_orphan_scan_for_test: AfterOrphanScan,
     /// Test-only (#4988): when set, the orphan sweep reports each time it is
     /// about to use the read model, first to read its suspects and then to
     /// retire the orphans.
@@ -3383,6 +3388,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            after_orphan_scan_for_test: AfterOrphanScan::default(),
             #[cfg(test)]
             sweep_uses_read_model_for_test: orphan_sweep::SweepProbe::default(),
             #[cfg(test)]
@@ -4882,6 +4889,12 @@ impl ReadExporterCfg {
 /// never be proven drained, so retired keys are kept.
 type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
 
+/// What a test runs inside an orphan sweep, see
+/// [`ServerImpl::after_orphan_scan_for_test`].
+#[cfg(test)]
+type AfterOrphanScan =
+    Arc<std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
+
 /// The gauge a remote reconcile may read as a drain fence (#2634): only one
 /// the journal actually accounts exporter traffic in.
 fn drain_gauge(accounted: bool, queued: &Arc<AtomicU64>) -> Option<Arc<AtomicU64>> {
@@ -5361,17 +5374,6 @@ fn is_orphan_suspect(
 /// and with its deferred `restore_live_completed` repair already run.
 fn partition_reconcile_ready(recovering: bool, repair_pending: bool) -> bool {
     !recovering && !repair_pending
-}
-
-/// `candidates` scoped to the partitions the sweep collected (#3723).
-fn scope_orphan_candidates(
-    candidates: Vec<Key>,
-    collected: &std::collections::BTreeSet<u64>,
-) -> Vec<Key> {
-    candidates
-        .into_iter()
-        .filter(|k| orphan_candidate_in_collected(*k, collected))
-        .collect()
 }
 
 /// How long a pause request waits for the exporter's acknowledgement (#3448).
