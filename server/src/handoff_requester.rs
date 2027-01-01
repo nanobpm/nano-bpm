@@ -350,7 +350,7 @@ impl ServerImpl {
             .map(|(epoch, _)| epoch)
             .or(handoff.map(|o| o.offered));
         if let (Some(led_at), Some(epoch)) = (led_at, followed)
-            && !self.keep_newer_copy(p, led_at, epoch).await
+            && !self.keep_newer_copy(p, (led_at, leader_node), epoch).await
         {
             return false;
         }
