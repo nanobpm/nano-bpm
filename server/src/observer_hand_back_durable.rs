@@ -14,6 +14,10 @@
 //!   ([`ServerImpl::follow_moved_vote`]), so no crash leaves it without either;
 //!   the voter retires its record and resumes as the sole voter.
 //!
+//! The voter stamps the empty log with the reserved epoch before it confirms, in
+//! both replication modes. The stamp stays with the log for good, so a partition
+//! with one configured voter is told from one that was handed back.
+//!
 //! No message is needed to finish: [`ServerImpl::settle_moved_vote`] completes
 //! either side from the replicated membership alone.
 
@@ -40,10 +44,17 @@ fn effective_voters(part: &RaftPartition) -> Vec<u64> {
 }
 
 /// Whether boot resumes a member directory whose newest membership has
-/// `durable` voters as the lineage a hand-back moved to node `me`. Pure. Only
-/// a hand-back leaves `me` the sole voter of a group `configured` with others.
-pub(crate) fn resumes_handed_back(me: u64, durable: &[u64], configured: &[u64]) -> bool {
-    durable == [me] && configured != [me]
+/// `durable` voters as the lineage a hand-back moved to node `me`. Pure. `me` is
+/// then its sole voter. An ordinary group looks the same when `me` is its only
+/// `configured` voter: there only the log's `stamped` epoch, which the receiver
+/// of a hand-back writes before the vote moves, tells the two apart.
+pub(crate) fn resumes_handed_back(
+    me: u64,
+    durable: &[u64],
+    configured: &[u64],
+    stamped: bool,
+) -> bool {
+    durable == [me] && (stamped || configured != [me])
 }
 
 /// Whether a promoted observer must campaign to finish a hand-back cut short
@@ -311,6 +322,13 @@ impl ServerImpl {
                 "partition {p}: cannot resume the lineage an observer handed back: {e}"
             ))
         };
+        // Before the log is read: a hand-off that arrives during boot may have
+        // installed a member already, and an append in progress looks like a
+        // broken log.
+        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        if self.raft.get(p).is_some() {
+            return true;
+        }
         // The reservation persisted the epoch before the vote moved. Without
         // one no hand-back touched this directory: the usual path hosts it,
         // and heals an unreadable log.
@@ -320,13 +338,16 @@ impl ServerImpl {
             Err(e) => refuse(&e),
         };
         let configured: Vec<u64> = topology.replicas_of(p).into_iter().map(u64::from).collect();
+        let stamped = match crate::self_promotion::stamped_epoch(&dir) {
+            Ok(stamp) => stamp.is_some(),
+            Err(e) => refuse(&e),
+        };
         match crate::raft::durable_voters(&dir) {
-            Ok(v) if resumes_handed_back(me, &v, &configured) => {}
+            Ok(v) if resumes_handed_back(me, &v, &configured, stamped) => {}
             Ok(_) => return false,
             Err(e) => refuse(&e),
         }
-        let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
-        if self.raft.get(p).is_some() || self.boot_leaves_unhosted(p, None) {
+        if self.boot_leaves_unhosted(p, None) {
             return true;
         }
         let part = match self
@@ -558,13 +579,22 @@ mod tests {
 
     #[test]
     fn only_a_moved_vote_is_resumed() {
-        assert!(resumes_handed_back(0, &[0], &[0, 1, 2]));
-        // The configured group, a joint membership, another voter, no log.
-        for durable in [&[0, 1, 2][..], &[0, 3], &[3], &[]] {
-            assert!(!resumes_handed_back(0, durable, &[0, 1, 2]));
+        for stamped in [false, true] {
+            assert!(resumes_handed_back(0, &[0], &[0, 1, 2], stamped));
+            // The configured group, a joint membership, another voter, no log.
+            for durable in [&[0, 1, 2][..], &[0, 3], &[3], &[]] {
+                assert!(!resumes_handed_back(0, durable, &[0, 1, 2], stamped));
+            }
+            // The stamp is written before the vote moves, so it proves nothing
+            // while the observer still votes.
+            for durable in [&[0, 3][..], &[3], &[]] {
+                assert!(!resumes_handed_back(0, durable, &[0], stamped));
+            }
         }
-        // An unreplicated partition is its configured group.
-        assert!(!resumes_handed_back(0, &[0], &[0]));
+        // With one configured voter only the stamp tells. Red before the fix:
+        // the handed-back lineage was taken for the configured group.
+        assert!(!resumes_handed_back(0, &[0], &[0], false));
+        assert!(resumes_handed_back(0, &[0], &[0], true));
     }
 
     /// Every set of three answers, in every order. Red before the fix: the gate

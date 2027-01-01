@@ -2542,12 +2542,30 @@ impl ServerImpl {
     /// before the vote moves and before proposals are released: work
     /// acknowledged under a lower stamp would lose to a superseded copy after
     /// a restart. `false`: not durable, do neither.
+    ///
+    /// In `quorum` mode only the receiver of an observer's hand-back is stamped
+    /// (#4673): boot then knows the log for one that was handed back. What a
+    /// lineage gave up is not tracked there, so the stamp leaves it unknown.
     pub(crate) fn stamp_transferred_epoch(&self, p: u64, part: &RaftPartition) -> bool {
         let reserved = locked(&self.handoff_reservation).get(&p).map(|h| h.epoch);
         let (Some(epoch), Some(dir)) = (reserved, self.raft_member_dir(p)) else {
             return true;
         };
-        if !self.lineage_gated() || !part.has_durable_log() {
+        if !part.has_durable_log() {
+            return true;
+        }
+        if !self.lineage_gated() {
+            let handed_back = self
+                .handoff_source(p)
+                .is_some_and(|n| self.is_observer_node(n));
+            if handed_back && let Err(e) = self_promotion::stamp(&dir, epoch, GaveUp::Unknown) {
+                tracing::error!(
+                    partition = p,
+                    "observer hand-back: the epoch {epoch} is not durable; the vote stays with \
+                     the observer: {e} (#4673)"
+                );
+                return false;
+            }
             return true;
         }
         // The stamp may know more than this process, e.g. after a restart.

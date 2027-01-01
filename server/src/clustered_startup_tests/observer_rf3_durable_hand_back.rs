@@ -22,7 +22,12 @@ struct DurableHandBack {
 
 impl DurableHandBack {
     async fn start(mode: ReplicationMode) -> Self {
-        let cluster = start_served_cluster_in_mode(&[OBSERVER], mode).await;
+        Self::start_replicated(mode, 3).await
+    }
+
+    /// [`Self::start`] with [`start_served_cluster_replicated`]'s factor.
+    async fn start_replicated(mode: ReplicationMode, replication_factor: u32) -> Self {
+        let cluster = start_served_cluster_replicated(&[OBSERVER], mode, replication_factor).await;
         let nodes = &cluster.nodes;
         let observer = &nodes[OBSERVER as usize];
         let voter_root = tempfile::tempdir().expect("tempdir");
@@ -244,8 +249,8 @@ impl DurableHandBack {
 /// with every acknowledged write and takes new ones. The observer then
 /// restarts as an observer. Red before the fix: the hand-back was refused, and
 /// without the refusal voter 0 discarded its log at boot.
-async fn a_durable_hand_back_survives_restarts(mode: ReplicationMode) {
-    let mut t = DurableHandBack::start(mode).await;
+async fn a_durable_hand_back_survives_restarts(mode: ReplicationMode, replication_factor: u32) {
+    let mut t = DurableHandBack::start_replicated(mode, replication_factor).await;
     // #4104: no automatic request moves a durable vote either.
     for p in 0..3u64 {
         t.observer()
@@ -289,12 +294,124 @@ async fn a_durable_hand_back_survives_restarts(mode: ReplicationMode) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_durable_hand_back_survives_restarts_quorum() {
-    a_durable_hand_back_survives_restarts(ReplicationMode::Quorum).await;
+    a_durable_hand_back_survives_restarts(ReplicationMode::Quorum, 3).await;
+}
+
+/// With one configured voter the handed-back group has the same voters as the
+/// configured one. Red before the fix: voter 0 took its log for an ordinary
+/// group's and restarted without the acknowledged writes and its epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_hand_back_survives_restarts_rf1_quorum() {
+    a_durable_hand_back_survives_restarts(ReplicationMode::Quorum, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_hand_back_survives_restarts_rf1_leader_durable() {
+    a_durable_hand_back_survives_restarts(ReplicationMode::LeaderDurable, 1).await;
+}
+
+/// The observer restarts first, while voter 0 has not compacted past the
+/// hand-back. It can only learn once voter 0 restarted and resumed the lineage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_observer_restart_before_the_voters_rf1_quorum() {
+    let mut t = DurableHandBack::start_replicated(ReplicationMode::Quorum, 1).await;
+    t.node(0)
+        .rebuild_depth_probe
+        .hold_hand_back_compaction
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.voter_0_serves(2, "after the hand-back").await;
+    t.restart(OBSERVER).await;
+    t.observer_stands_down("after the observer restarted");
+    t.voter_0_serves(3, "after the observer restarted").await;
+    t.restart(0).await;
+    let moved: Vec<_> = t.promoted.iter().map(|(e, _)| Some((e + 1, 0))).collect();
+    assert_eq!(registers_of(t.node(0)), moved, "its epochs are restored");
+    t.voter_0_serves(4, "after voter 0 restarted").await;
+    assert!(
+        applies_every_log(t.observer(), t.node(0)).await,
+        "the observer learns from voter 0 again"
+    );
+    t.observer_stands_down("after both restarted");
+    t.stop().await;
+}
+
+/// The same single-voter log without the stamp of a hand-back is an ordinary
+/// group: boot leaves it to the usual path, without a register or a fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_single_voter_log_is_not_resumed_as_handed_back() {
+    let t = DurableHandBack::start_replicated(ReplicationMode::Quorum, 1).await;
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    let voter = t.node(0);
+    let dir = voter.raft_member_dir(0).expect("a data directory");
+    crash_members(voter).await;
+    assert_eq!(crate::raft::durable_voters(&dir).expect("readable"), [0]);
+    crate::self_promotion::unstamp(&dir).expect("unstamped");
+    let node = restart_process(voter);
+    set_promotion_root(&node, t.voter_root.path());
+    let engine = node.engine.local_for_partition(0).expect("owned").clone();
+    let transport = node.raft_transport();
+    assert!(
+        !node
+            .host_handed_back_partition(0, &engine, &transport)
+            .await
+    );
+    assert!(node.raft_registry().get(0).is_none(), "left to the caller");
+    assert_eq!(registers_of(&node)[0], None);
+    t.stop().await;
+}
+
+/// A hand-off installs its receiver while boot is about to host the partition.
+/// Boot waits for it and never reads the log, where an append in progress looks
+/// like a broken record. Red before the fix: boot read the log first and
+/// refused to start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boot_does_not_read_the_log_of_an_installed_member_quorum() {
+    use std::io::Write;
+    let t = DurableHandBack::start(ReplicationMode::Quorum).await;
+    t.node(0)
+        .rebuild_depth_probe
+        .hold_hand_back_compaction
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    hand_back_to_voter_0(&t.cluster.nodes).await;
+    t.voter_0_serves(2, "after the hand-back").await;
+    let voter = t.node(0);
+    let engine = voter.engine.local_for_partition(0).expect("owned").clone();
+    let transport = voter.raft_transport();
+    let dir = voter.raft_member_dir(0).expect("a data directory");
+    // The state in the middle of the installation: the lock is held, no member
+    // is registered, and the newest segment ends in half a record.
+    let guard = voter.partition_rebuild_lock(0).lock_owned().await;
+    let part = voter.raft_registry().remove_for_test(0).expect("member");
+    let segment = std::fs::read_dir(&dir)
+        .expect("readable")
+        .map(|e| e.expect("entry").path())
+        .filter(|f| f.extension().is_some_and(|e| e == "ndjson"))
+        .max()
+        .expect("a segment");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .expect("open");
+    let whole = file.metadata().expect("metadata").len();
+    file.write_all(b"{\"half\":").expect("append");
+    assert!(crate::raft::durable_voters(&dir).is_err(), "half a record");
+
+    let mut boot = Box::pin(voter.host_handed_back_partition(0, &engine, &transport));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut boot).await;
+    assert!(early.is_err(), "boot waits for the installation");
+    voter.raft_registry().insert(part.clone());
+    drop(guard);
+    assert!(boot.await, "the partition is hosted");
+    let hosted = voter.raft_registry().get(0).expect("member");
+    assert!(std::sync::Arc::ptr_eq(&hosted, &part), "the same member");
+    file.set_len(whole).expect("restored");
+    t.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_durable_hand_back_survives_restarts_leader_durable() {
-    a_durable_hand_back_survives_restarts(ReplicationMode::LeaderDurable).await;
+    a_durable_hand_back_survives_restarts(ReplicationMode::LeaderDurable, 3).await;
 }
 
 /// With `NANOBPMN_RECLAIM_HANDOFF=1` boot defers hosting what this node owns,

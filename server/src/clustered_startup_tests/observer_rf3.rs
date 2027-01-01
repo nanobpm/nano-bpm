@@ -215,6 +215,27 @@ async fn start_served_cluster_with_observers(observers: &[u32]) -> ServedCluster
 
 /// [`start_served_cluster_with_observers`] in replication `mode`.
 async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) -> ServedCluster {
+    start_served_cluster_replicated(observers, mode, 3).await
+}
+
+/// Builds a node. With one configured voter it is built in Raft mode, as
+/// production is: otherwise the owner folds a deployment differently from the
+/// observer's replica, which then stops on the divergence.
+fn build_node_as_a_process(journals: Vec<Journal>, topology: cluster::Topology) -> ServerImpl {
+    if topology.effective_rf() == 1 {
+        crate::build_in_raft_mode(|| build_server_in_memory(journals, topology))
+    } else {
+        build_server_in_memory(journals, topology)
+    }
+}
+
+/// [`start_served_cluster_in_mode`] with `replication_factor` 3, or 1: voter 0
+/// is then the only configured voter of every partition.
+async fn start_served_cluster_replicated(
+    observers: &[u32],
+    mode: ReplicationMode,
+    replication_factor: u32,
+) -> ServedCluster {
     let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
@@ -229,20 +250,26 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
         .map(|p| crate::test_peer_url::peer_url(*p))
         .collect();
     let build_node = |node_id: u32| {
-        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
-            node_id,
-            peers: peers.clone(),
-            num_partitions: 3,
-            replication_factor: 3,
-            observers: observers.to_vec(),
-        });
+        let is_observer: Vec<bool> = (0..count).map(|n| observers.contains(&n)).collect();
+        let mut layout = nano_server_runtime::cluster_layout::genesis_placement(
+            &is_observer,
+            3,
+            replication_factor,
+        )
+        .expect("a layout");
+        if replication_factor == 1 {
+            let on_voter_0 = layout.partitions[0].clone();
+            layout.partitions.fill(on_voter_0);
+        }
+        let topology =
+            cluster::Topology::from_layout(node_id, peers.clone(), replication_factor, layout);
         let journals: Vec<Journal> = topology
             .local_partitions()
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
         // `raft_bootstrap` reads the mode: set it before serving.
-        let mut node = build_server_in_memory(journals, topology);
+        let mut node = build_node_as_a_process(journals, topology);
         node.replication_mode = mode;
         node
     };
@@ -257,7 +284,7 @@ async fn start_served_cluster_in_mode(observers: &[u32], mode: ReplicationMode) 
     // On a starved host a missed heartbeat would depose that leader in between,
     // so each owner leads its partition and keeps the role. No test built on
     // this needs its voters to elect a successor.
-    for p in 0..3u64 {
+    for p in (0..3u64).filter(|_| replication_factor > 1) {
         let owner = nodes[0].engine.topology().owner_of(p) as usize;
         rf3_transfer_leadership([&nodes[0], &nodes[1], &nodes[2]], p, owner).await;
     }
@@ -5014,7 +5041,7 @@ fn restart_process(node: &ServerImpl) -> ServerImpl {
         .iter()
         .map(|p| Journal::in_memory_partition(*p))
         .collect();
-    build_server_in_memory(journals, topology)
+    build_node_as_a_process(journals, topology)
 }
 
 /// #3704: a returning voter that stepped down to a promoted observer's

@@ -417,8 +417,10 @@ voter's adoption record makes it discard its log at the next restart.
 
 1. The observer takes the partition's hand-off lease, publishes a seed snapshot and offers the
    hand-off. The lease holds back new instances of that partition until the vote has moved.
-2. The voter durably reserves the next epoch, rebuilds its member on an empty durable log, and
-   confirms. The observer waits for the confirmation and for the voter to catch up.
+2. The voter durably reserves the next epoch, rebuilds its member on an empty durable log, stamps
+   that log with the epoch (`lineage.json`), and confirms. The stamp tells a handed-back sole voter
+   from an ordinary group when the partition has only one configured voter. The observer waits for
+   the confirmation and for the voter to catch up.
 3. The observer changes the voters to that voter alone.
 4. Once its **committed** membership excludes it, the observer records whom it follows, then retires
    its promotion marker, then notes the new epoch, then moves its register, in that order. An
@@ -445,8 +447,8 @@ observer may be lost; the operator then hands back to that voter. What the remai
 does not change that: one may still be starting, or lead the superseded lineage.
 
 - **Test.** `clustered_startup_tests::observer_rf3::durable_hand_back`, in both replication modes:
-  restarts of both nodes after the hand-back, a crash at each row of the table, and a marker
-  retirement that fails.
+  restarts of both nodes after the hand-back (also with one configured voter), a crash at each row
+  of the table, and a marker retirement that fails.
 
 ### Not in this decision's first slice
 
