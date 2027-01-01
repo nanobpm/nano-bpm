@@ -6,7 +6,8 @@
 //! 2. each node in turn is killed before and after every step of the change, and
 //!    no acknowledged work is lost;
 //! 3. a cancelled grow leaves the first node working, and can be started again;
-//! 4. the three nodes can share the history archive directory of the first one.
+//! 4. the three nodes can share the history archive directory of the first one;
+//! 5. settings that a cluster refuses leave the single node as it was.
 
 #![allow(
     clippy::unwrap_used,
@@ -564,6 +565,77 @@ fn a_node_grows_to_voters_with_one_history_archive_directory() {
 #[test]
 fn a_node_that_archives_grows_with_one_history_archive_directory() {
     grow_with_one_history_archive_directory("owner");
+}
+
+/// Member `id`, started with `changes`, refuses to start and says `reason`.
+fn assert_refuses(g: &mut Grow, id: usize, changes: &[(&str, &str)], reason: &str) {
+    let mut cmd = g.c.command(id);
+    cmd.envs(changes.iter().copied());
+    let log = g.c.members[id].log_path();
+    let before = std::fs::read_to_string(&log).unwrap_or_default().len();
+    let guard = ServerGuard::new(cmd.spawn().unwrap());
+    let what = format!("node {id} with {changes:?} to refuse");
+    wait_for(&what, LIMIT, || guard.exited().is_some());
+    assert_eq!(guard.exited().unwrap().code(), Some(2), "{what}");
+    let log = std::fs::read_to_string(&log).unwrap();
+    let said = &log[before..];
+    assert!(said.contains(reason), "{what}: {said}");
+}
+
+/// A start that is refused for its settings has changed nothing: the node still
+/// starts as the single node it was. Without Raft a partition that is to grow
+/// would have no leader, and one that has grown would take writes alone.
+#[test]
+fn settings_that_a_cluster_refuses_leave_the_single_node_as_it_was() {
+    let mut g = Grow::single_node_with_history();
+    let owner = ("NANOBPMN_READ_MODEL_REPLICAS", "owner");
+    let no_raft = "NANOBPMN_GROW needs NANOBPMN_RAFT=1";
+    let cases: [(&[(&str, &str)], &str); 7] = [
+        (&[owner, ("NANOBPMN_RAFT", "")], no_raft),
+        (&[owner, ("NANOBPMN_RAFT", "off")], no_raft),
+        (
+            &[("NANOBPMN_JOURNAL_SEGMENTED", "0")],
+            "the journal is unsegmented",
+        ),
+        (
+            &[("NANOBPMN_HISTORY_RETENTION", "drop")],
+            "history retention to be off",
+        ),
+        (
+            &[("NANOBPMN_CLUSTER_SECRET", "")],
+            "NANOBPMN_CLUSTER_SECRET",
+        ),
+        (
+            &[("NANOBPMN_INTERNAL_ADDR", "127.0.0.1:1")],
+            "NANOBPMN_INTERNAL_ADDR",
+        ),
+        (&[("NANOBPMN_STANDBY_SOURCE", "1")], "is for a single node"),
+    ];
+    for (changes, reason) in cases {
+        assert_refuses(&mut g, 0, changes, reason);
+        assert_refuses(&mut g, 1, changes, reason);
+        let joined = g.c.members[1].data.join("node-identity.json");
+        assert!(!joined.exists(), "{changes:?}");
+        start_single(&mut g.c);
+        g.work(0, 1, &format!("alone, after {changes:?}"));
+        g.c.stop(0);
+    }
+    g.start_all();
+    g.wait_grown("after the refused starts");
+    for id in 0..3 {
+        g.assert_found(id, "after the refused starts");
+    }
+
+    for id in 0..3 {
+        g.c.stop(id);
+    }
+    // Also without the setting, which the docs say can go.
+    for grow in ["1", "0"] {
+        let changes = [owner, ("NANOBPMN_RAFT", "off"), ("NANOBPMN_GROW", grow)];
+        for id in 0..3 {
+            assert_refuses(&mut g, id, &changes, "needs NANOBPMN_RAFT=1");
+        }
+    }
 }
 
 #[test]

@@ -35155,8 +35155,9 @@ fn voters_without_observers(
 /// The cluster this node starts in: from its stored layout, or from the settings
 /// when it has none. Refuses to start on settings that are invalid or that must
 /// match the layout, and on observers without Raft: an observer is a Raft
-/// learner, so without Raft it would receive nothing. Also refuses a node that
-/// would hold no partition.
+/// learner, so without Raft it would receive nothing. Also refuses a cluster that
+/// grows without Raft, a node that would hold no partition, and voter read models
+/// that the other settings do not allow.
 fn cluster_or_refuse() -> layout_group::Resolved {
     let resolved = layout_group::resolve_from_env().unwrap_or_else(|e| refuse_to_start(&e));
     for difference in &resolved.differences {
@@ -35167,7 +35168,11 @@ fn cluster_or_refuse() -> layout_group::Resolved {
             &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
         );
     }
-    if let Err(e) = resolved.topology.check_holds_a_partition(raft_enabled()) {
+    let can_start = resolved
+        .check_raft(raft_enabled())
+        .and_then(|()| resolved.topology.check_holds_a_partition(raft_enabled()))
+        .and_then(|()| voter_read::wanted(&resolved.topology));
+    if let Err(e) = can_start {
         refuse_to_start(&e);
     }
     resolved
@@ -36139,6 +36144,37 @@ async fn main() {
     // Another member's directory (ADR 0076), the read model's included, is
     // refused before anything below opens or changes a file in it.
     let cluster = cluster_or_refuse();
+    // Everything that refuses a start for its settings alone comes before the
+    // first write below: a single node that is to grow (#4337) is recorded and
+    // converted there, and cannot go back.
+    if journal_path.is_some()
+        && let Err(e) = check_raft_journal_mode(raft_enabled(), seglog::segmented_enabled())
+    {
+        refuse_to_start(&e);
+    }
+    // A standby source (#4330) opens the internal listener on a single node.
+    let standby_source =
+        standby::source_plan_or_exit(cluster.topology.is_single_node(), journal_path.as_deref());
+    let topology = &cluster.topology;
+    let cluster_secret = nano_falcon_protocol::cluster_secrets();
+    let internal_addr = falcon::internal_addr_from_env().unwrap_or_else(|e| refuse_to_start(&e));
+    // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
+    // auto (secret-derived CA, the default with peers), files, off or plaintext.
+    let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let cluster_tls = cluster_transport
+        .server_config()
+        .unwrap_or_else(|e| refuse_to_start(&e));
+    let advertised_port = topology
+        .peer_addr(topology.node_id)
+        .and_then(nano_server_net::cluster_addr::advertised_port);
+    let cluster_mount = falcon::plan_cluster_channel(falcon::ChannelInputs {
+        single_node: topology.is_single_node(),
+        has_secret: cluster_secret.is_some(),
+        advertised_port,
+        configured_internal_port: internal_addr.map(|a| a.port()),
+    })
+    .unwrap_or_else(|e| refuse_to_start(&falcon::cluster_channel_error_message(e)));
+    // Here ends what needs only the settings.
     let mut layout_start = None;
     if let Some(journal) = journal_path.as_deref()
         && let Some(root) = journal.parent()
@@ -36155,17 +36191,9 @@ async fn main() {
         eprintln!("nanobpm: refusing to start: {e}");
         std::process::exit(2);
     }
-    // A standby source (#4330) opens the internal listener on a single node.
-    let standby_source =
-        standby::source_plan_or_exit(topology.is_single_node(), journal_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
-            if let Err(e) = check_raft_journal_mode(raft_enabled(), seglog::segmented_enabled()) {
-                tracing::error!("{e}");
-                eprintln!("nanobpm: refusing to start: {e}");
-                std::process::exit(2);
-            }
             // Persistent run: the read model is a per-partition sharded projection
             // of the journal(s), so reconcile every shard against the log before
             // serving. Each branch opens its shards (file-backed under `db_path`)
@@ -37135,47 +37163,10 @@ async fn main() {
     // transport, kept off the public client `/falcon` channel. Served either on
     // a dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`, for true network
     // isolation) or merged into the public app behind the shared secret.
-    let cluster_secret = nano_falcon_protocol::cluster_secrets();
-    let internal_addr = match falcon::internal_addr_from_env() {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
-    };
-    // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
-    // auto (secret-derived CA, the default with peers), files, off or plaintext.
-    let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
-    let cluster_tls = match cluster_transport.server_config() {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
-    };
     let topology = server.engine.topology();
     // Kept owned for the loopback-bind warning after the listener binds.
     let cluster_peers: Vec<String> = topology.peers.clone();
     let self_node_index = topology.node_id as usize;
-    let advertised_port = topology
-        .peer_addr(topology.node_id)
-        .and_then(nano_server_net::cluster_addr::advertised_port);
-    let cluster_mount = match falcon::plan_cluster_channel(falcon::ChannelInputs {
-        single_node: topology.is_single_node(),
-        has_secret: cluster_secret.is_some(),
-        advertised_port,
-        configured_internal_port: internal_addr.map(|a| a.port()),
-    }) {
-        Ok(mount) => mount,
-        Err(e) => {
-            let e = falcon::cluster_channel_error_message(e);
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
-    };
     // The cluster router lives on the dedicated internal listener, or nowhere
     // (single node). Never on the public listener (#2674, ADR 0070).
     let internal_cluster = match cluster_mount {

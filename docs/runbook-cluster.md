@@ -116,6 +116,7 @@ lost. It was not run on three machines
 2. Stop the existing node and start it with these settings and its own data
    directory. It converts its data and then takes work again, as a cluster of one.
    If it stops while it converts, start it again.
+   A start that is refused for one of these settings has changed nothing.
 3. Start the two new nodes. The growth starts by itself when both have answered.
 4. Watch it on any node:
 
@@ -148,6 +149,7 @@ take over when it is lost, but the load is not spread.
 | `does not have the same document directory as member 0` | Mount the shared directory on that node |
 | `has … bytes of free disk space, and the data of member 0 needs …` | Free or add disk space |
 | `needs a data directory` | Set `NANOBPMN_DATA_DIR` on that node |
+| `NANOBPMN_GROW needs NANOBPMN_RAFT=1, …` | Set it on that node, and keep it after the growth |
 | `has no data of a single node` | Node 0 must be the existing node, with its own data directory |
 | `member 0: its data is not measured: …` | Nothing if the measurement has not finished yet. For any other reason, make the data directory of that node readable. It measures again after 30 seconds |
 | `cannot read the id of its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |

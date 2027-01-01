@@ -52,6 +52,20 @@ pub(crate) struct Resolved {
 /// Asks a single node and two empty ones to become a cluster of three (#4337).
 pub(crate) const GROW_ENV: &str = "NANOBPMN_GROW";
 
+impl Resolved {
+    /// Refuses a growing or grown cluster without Raft: its partitions are hosted
+    /// by Raft only. They would never get a leader to grow with, and the first node
+    /// would take writes that the other voters never see.
+    pub(crate) fn check_raft(&self, raft: bool) -> Result<(), String> {
+        if !self.growing || raft {
+            return Ok(());
+        }
+        Err(format!(
+            "{GROW_ENV} needs NANOBPMN_RAFT=1, also after the cluster has grown"
+        ))
+    }
+}
+
 /// How many nodes a grow ends with, all of them voters of every partition.
 const GROWN_NODES: u32 = 3;
 
@@ -763,6 +777,33 @@ mod tests {
             (GROW_ENV, "1"),
             ("NANOBPMN_PARTITIONS", partitions),
         ]
+    }
+
+    /// Raft carries every partition of a cluster that grows or grew, whatever the
+    /// setting says by then.
+    #[test]
+    fn a_growing_cluster_needs_raft() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("journal.jsonl"), "").unwrap();
+        for vars in [grow("1"), join()] {
+            let first = resolve_with(dir.path(), &vars).unwrap();
+            assert!(
+                first
+                    .check_raft(false)
+                    .unwrap_err()
+                    .contains("NANOBPMN_RAFT=1")
+            );
+            assert_eq!(first.check_raft(true), Ok(()));
+        }
+        start(dir.path(), &grow("1")).unwrap().unwrap();
+        let mut unset = grow("1");
+        unset.retain(|(k, _)| *k != GROW_ENV);
+        let later = resolve_with(dir.path(), &unset).unwrap();
+        assert!(later.check_raft(false).is_err());
+        // Another cluster may still run without it.
+        let other = tempfile::tempdir().unwrap();
+        let other = resolve_with(other.path(), FIRST).unwrap();
+        assert_eq!(other.check_raft(false), Ok(()));
     }
 
     /// Without a data directory nothing would be left of the growth after a restart.
