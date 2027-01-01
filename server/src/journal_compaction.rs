@@ -10,23 +10,34 @@
 //! The read model commits without a sync, so a power loss can rewind it.
 //! [`compact`] and [`compact_multi`] are the loops' only way to compact: they
 //! make its position durable first, and when that fails they keep the whole
-//! journal. All do blocking file I/O: call them on the blocking pool.
+//! journal. These three do blocking file I/O: call them on the blocking pool.
 
 use std::io;
+use std::sync::Arc;
 
 use crate::readstore::ReadModel;
 use crate::seglog::{self, SegShared};
 
 /// Waits until the terminal archives have every completed instance the read
-/// model has now. Call it before a snapshot's capture, too: what is left for
-/// [`write_snapshot`] is then small, which waits under the checkpoint permit.
-pub(crate) fn archive_completed(store: &ReadModel) -> io::Result<()> {
+/// model has now.
+fn archive_completed(store: &ReadModel) -> io::Result<()> {
     store.archive_pending_captures().map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("archiving the completed instances it leaves out failed: {e}"),
         )
     })
+}
+
+/// Does most of [`write_snapshot`]'s wait before the snapshot is captured: what
+/// is left to archive under the checkpoint permit is then small. Runs on the
+/// blocking pool. An error is the reason to skip this snapshot.
+pub(crate) async fn archive_before_capture(store: &Arc<ReadModel>) -> Result<(), String> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || archive_completed(&store))
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)))
+        .map_err(|e| format!("journal snapshot skipped: {e}"))
 }
 
 /// Runs `write`, which publishes a snapshot captured before this call, once the
@@ -89,16 +100,14 @@ fn when_synced(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::readstore::ReadStore;
 
     /// #4520: a snapshot is written only once the archive has every exported
     /// completion, and not at all while the archive cannot take them. So the
     /// history survives the loss of the read model's file.
-    #[test]
-    fn a_snapshot_waits_for_the_archive() {
+    #[tokio::test]
+    async fn a_snapshot_waits_for_the_archive() {
         use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
 
         let dir = tempfile::tempdir().unwrap();
@@ -121,7 +130,7 @@ mod tests {
         let key = run.iter().find_map(|e| e.instance_key()).unwrap();
         events.extend(run);
         shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
-        let store = ReadModel::from_shards([(0, Arc::clone(&shard))].into_iter().collect());
+        let store = Arc::new(ReadModel::from_shards(vec![(0, Arc::clone(&shard))]));
 
         let archive = path.with_extension("terminal-archive.sqlite");
         assert!(archive.is_file());
@@ -130,9 +139,15 @@ mod tests {
         std::fs::create_dir(&archive).unwrap();
         let refused = write_snapshot(&store, || panic!("written without the archive"));
         assert!(refused.is_err());
+        let skipped = archive_before_capture(&store).await.unwrap_err();
+        assert!(
+            skipped.starts_with("journal snapshot skipped: "),
+            "{skipped}"
+        );
         std::fs::remove_dir(&archive).unwrap();
         std::fs::rename(&aside, &archive).unwrap();
 
+        archive_before_capture(&store).await.unwrap();
         write_snapshot(&store, || Ok(())).unwrap();
 
         // The engine dropped the instance, and the journal is compacted.

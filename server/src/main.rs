@@ -32339,18 +32339,14 @@ async fn async_main() {
                         ticker.tick().await;
                         // Most of the wait for the terminal archive (#4520), before
                         // the permit and the capture.
-                        let archive_store = store.clone();
-                        let archived = tokio::task::spawn_blocking(move || {
-                            journal_compaction::archive_completed(&archive_store)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-                        if let Err(e) = archived {
+                        if let Err(reason) =
+                            journal_compaction::archive_before_capture(&store).await
+                        {
                             record_snapshot_health_tick(
                                 health,
                                 std::slice::from_ref(&handle),
                                 &shared,
-                                Err(format!("journal snapshot skipped: {e}")),
+                                Err(reason),
                             )
                             .await;
                             continue;
@@ -32512,20 +32508,11 @@ async fn async_main() {
                         };
                         // Most of the wait for the terminal archive (#4520), before
                         // the permit and the capture.
-                        let archive_store = store.clone();
-                        let archived = tokio::task::spawn_blocking(move || {
-                            journal_compaction::archive_completed(&archive_store)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-                        if let Err(e) = archived {
-                            record_snapshot_health_tick(
-                                health,
-                                &handles,
-                                &shared,
-                                Err(format!("journal snapshot skipped: {e}")),
-                            )
-                            .await;
+                        if let Err(reason) =
+                            journal_compaction::archive_before_capture(&store).await
+                        {
+                            record_snapshot_health_tick(health, &handles, &shared, Err(reason))
+                                .await;
                             continue;
                         }
                         // Serialize this capture -> publish cycle with a Raft
