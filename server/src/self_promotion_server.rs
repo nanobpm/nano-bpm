@@ -277,6 +277,27 @@ impl ServerImpl {
     }
 }
 
+/// What a peer said about a partition, for a node that holds part of lineage
+/// `epoch` of it.
+fn said(peer: PeerLineage, epoch: u64) -> String {
+    let holds = |h: History| {
+        let lineage = if h.epoch == epoch {
+            "the same lineage".to_string()
+        } else {
+            format!("the lineage of epoch {}", h.epoch)
+        };
+        format!("holds {} log entries of {lineage}", h.entries)
+    };
+    match peer {
+        PeerLineage::Unknown => "does not answer".to_string(),
+        PeerLineage::Pending => "is still starting".to_string(),
+        PeerLineage::Empty => "holds nothing".to_string(),
+        PeerLineage::Holds(h) => holds(h),
+        PeerLineage::HoldsPart(h) => format!("{}, maybe only a part", holds(h)),
+        PeerLineage::Leads(h) => format!("leads and {}", holds(h)),
+    }
+}
+
 /// The replicas of `p` in the order in which they win a tie: the owner first,
 /// then the others, rotated so that one dead node's partitions spread over the
 /// survivors. Every node computes the same order.
@@ -352,18 +373,24 @@ impl ServerImpl {
         all.into_iter().map(|(_, line)| line).collect()
     }
 
-    /// The history that ends at entry `last` of the hosted member of `p`.
-    fn history_through(&self, p: u64, last: openraft::LogId<u64>) -> History {
-        let followed = locked(&self.lineage.followed).get(&p).copied().unwrap_or(0);
+    /// The epoch at which this node ranks what it hosts of `p`. `None`: it does
+    /// not know yet whose lineage that is, and ranks it below every other.
+    pub(crate) fn lineage_epoch(&self, p: u64) -> Option<u64> {
+        let followed = locked(&self.lineage.followed).get(&p).copied();
         // While an adoption is pending the register names the next lineage,
         // not the one this member still holds.
         let registered = if self.promotion_adoption_pending(p) {
-            0
+            None
         } else {
-            self.promotion_register(p).map_or(0, |(epoch, _)| epoch)
+            self.promotion_register(p).map(|(epoch, _)| epoch)
         };
+        registered.max(followed)
+    }
+
+    /// The history that ends at entry `last` of the hosted member of `p`.
+    fn history_through(&self, p: u64, last: openraft::LogId<u64>) -> History {
         History {
-            epoch: registered.max(followed),
+            epoch: self.lineage_epoch(p).unwrap_or(0),
             term: last.leader_id.term,
             entries: last.index.saturating_add(1),
         }
@@ -698,8 +725,14 @@ impl ServerImpl {
                          that node, or give the rest up: put an empty node at its address (with \
                          NANOBPMN_LEAD_FROM_EMPTY=1 if another replica is down too), or \
                          restart another replica with NANOBPMN_LEAD_FROM_EMPTY=1 (restarting \
-                         this node drops its part)",
-                        node(from)
+                         this node drops its part); the other replicas: {}",
+                        node(from),
+                        nodes
+                            .iter()
+                            .zip(&peers)
+                            .map(|(n, peer)| format!("node {n} {}", said(*peer, local.epoch)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                 )
             }

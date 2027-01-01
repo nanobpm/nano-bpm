@@ -95,7 +95,7 @@ fn wait_held(c: &Cluster, what: &str, ids: &[usize], keys: &[u64]) {
             &format!("{what}: node {id} to hold {keys:?}"),
             Duration::from_secs(60),
             || {
-                c.held_instances(id)
+                c.held_instances(id, keys)
                     .is_some_and(|held| keys.iter().all(|k| held.contains(k)))
             },
         );
