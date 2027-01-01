@@ -258,9 +258,9 @@ use crate::backpressure::{
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
 use crate::capability_latches::{CapabilityLatches, capability_activation_due};
-use crate::deepthi::{Admitted, DeepthiHandle};
+use crate::deepthi::{Admitted, DeepthiHandle, WeakDeepthiHandle};
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
-use crate::partition::Partitions;
+use crate::partition::{Partitions, WeakPartitions};
 use crate::read_authz::ReadFamily;
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadModel, ReadStore};
 use crate::serving_lock_dirs::{serving_lock_dirs, var_spill_path, var_store_path};
@@ -1864,6 +1864,8 @@ type TestHook = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// Ends the read model's maintenance threads with the last clone (#5177).
+    maintenance: read_model_maintenance::Running,
     pub(crate) layout_group: layout_group::Slot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
@@ -2504,6 +2506,11 @@ pub struct ServerImpl {
     /// window in which a proposer crash used to strand them without it.
     #[cfg(test)]
     crash_before_fanout_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#5179): when set, the next orphan sweep takes this future and
+    /// runs it to its end right after it scanned the read model for suspects,
+    /// so a test can change the engine between the live set and the verdict.
+    #[cfg(test)]
+    after_orphan_scan_for_test: AfterOrphanScan,
     /// Test-only (#4988): when set, the orphan sweep reports each time it is
     /// about to use the read model, first to read its suspects and then to
     /// retire the orphans.
@@ -3240,6 +3247,7 @@ impl ServerImpl {
                 .collect(),
         );
         let server = Self {
+            maintenance: read_model_maintenance::Running::default(),
             engine,
             layout_group: Arc::default(),
             engine_enforcement: Arc::default(),
@@ -3383,6 +3391,8 @@ impl ServerImpl {
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            after_orphan_scan_for_test: AfterOrphanScan::default(),
             #[cfg(test)]
             sweep_uses_read_model_for_test: orphan_sweep::SweepProbe::default(),
             #[cfg(test)]
@@ -4882,6 +4892,12 @@ impl ReadExporterCfg {
 /// never be proven drained, so retired keys are kept.
 type RemoteInflight = (Arc<remote_sink::InflightIndex>, Option<Arc<AtomicU64>>);
 
+/// What a test runs inside an orphan sweep, see
+/// [`ServerImpl::after_orphan_scan_for_test`].
+#[cfg(test)]
+type AfterOrphanScan =
+    Arc<std::sync::Mutex<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>>>;
+
 /// The gauge a remote reconcile may read as a drain fence (#2634): only one
 /// the journal actually accounts exporter traffic in.
 fn drain_gauge(accounted: bool, queued: &Arc<AtomicU64>) -> Option<Arc<AtomicU64>> {
@@ -5132,7 +5148,12 @@ fn build_server(
         bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
     }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
-        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+        spawn_tombstone_sweeper(
+            &server.store,
+            dir.clone(),
+            nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+            server.maintenance.pause(),
+        );
     }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
@@ -5248,7 +5269,7 @@ fn build_server(
             } else {
                 shard_retention
             },
-            server.engine.clone(),
+            server.engine.downgrade(),
             server.instances_changed.clone(),
             server.inflight.clone(),
             None,
@@ -5267,7 +5288,7 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
-    read_model_maintenance::spawn(Arc::downgrade(&server.store));
+    read_model_maintenance::spawn(&server.store, &server.maintenance);
     if split_history::enabled() {
         split_history_tasks::spawn_exchange(server.clone());
     }
@@ -5297,6 +5318,10 @@ fn export_batch_base(batches: impl IntoIterator<Item = (u64, Option<u64>)>) -> O
 
 #[cfg(test)]
 mod boot_redelivery_tests;
+
+/// #5177: a dropped server releases its threads and stores.
+#[cfg(test)]
+mod server_release_tests;
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
 /// partition.
@@ -5361,17 +5386,6 @@ fn is_orphan_suspect(
 /// and with its deferred `restore_live_completed` repair already run.
 fn partition_reconcile_ready(recovering: bool, repair_pending: bool) -> bool {
     !recovering && !repair_pending
-}
-
-/// `candidates` scoped to the partitions the sweep collected (#3723).
-fn scope_orphan_candidates(
-    candidates: Vec<Key>,
-    collected: &std::collections::BTreeSet<u64>,
-) -> Vec<Key> {
-    candidates
-        .into_iter()
-        .filter(|k| orphan_candidate_in_collected(*k, collected))
-        .collect()
 }
 
 /// How long a pause request waits for the exporter's acknowledgement (#3448).
@@ -5604,7 +5618,7 @@ fn spawn_exporter(
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
     retention: ShardRetention,
-    engine: Partitions,
+    engine: WeakPartitions,
     instances_changed: Arc<tokio::sync::Notify>,
     inflight: Arc<AtomicUsize>,
     inflight_fence: Option<Arc<PromotedGauge>>,
@@ -5613,7 +5627,7 @@ fn spawn_exporter(
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
-    promoted_engine: Option<(u64, DeepthiHandle)>,
+    promoted_engine: Option<(u64, WeakDeepthiHandle)>,
     capture_worker: Option<nanobpmn_read_model::CaptureWorker>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
@@ -8520,23 +8534,29 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the history archive's retention: at boot and then hourly, drops every
-/// tombstone whose key no retained archive segment can still hold.
-fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+/// tombstone at least `min_age_ms` old whose key no retained archive segment
+/// can still hold.
+fn spawn_tombstone_sweeper(
+    store: &Arc<ReadModel>,
+    dir: PathBuf,
+    min_age_ms: u64,
+    pause: read_model_maintenance::Pause,
+) {
+    let store = Arc::downgrade(store);
     let spawned = std::thread::Builder::new()
         .name("history-tombstone-sweep".to_string())
         .spawn(move || {
-            loop {
-                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
-                    &store,
-                    &dir,
-                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
-                ) {
+            // Holds the read model only during a sweep (#5177).
+            while let Some(store) = store.upgrade() {
+                let swept = nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store, &dir, min_age_ms,
+                );
+                drop(store);
+                let mut wait = std::time::Duration::from_secs(3600);
+                match swept {
                     // Deferred (#2716): an archive append is still in flight;
                     // retry soon rather than skipping a whole interval.
-                    Ok(None) => {
-                        std::thread::sleep(std::time::Duration::from_secs(60));
-                        continue;
-                    }
+                    Ok(None) => wait = std::time::Duration::from_secs(60),
                     Ok(Some(0)) => {}
                     Ok(Some(n)) => tracing::info!(
                         dropped = n,
@@ -8544,7 +8564,9 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     ),
                     Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+                if !pause.wait(wait) {
+                    break;
+                }
             }
         });
     if let Err(e) = spawned {
