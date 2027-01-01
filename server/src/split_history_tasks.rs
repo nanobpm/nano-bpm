@@ -159,7 +159,7 @@ const MOVE_BUDGET: Duration = Duration::from_secs(1);
 fn move_backlog(store: &ReadStore, budget: Duration) -> Result<bool, HistoryError> {
     let started = Instant::now();
     loop {
-        if store.move_completed()?.moved == 0 {
+        if store.move_completed_sharing()?.moved == 0 {
             return Ok(false);
         }
         if started.elapsed() >= budget {
