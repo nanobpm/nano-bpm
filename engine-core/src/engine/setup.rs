@@ -1521,6 +1521,12 @@ impl Engine {
         self.start_dispatch_rr
     }
 
+    /// The commands applied from here on belong to one Raft entry, which
+    /// [`set_raft_applied`](Self::set_raft_applied) completes.
+    pub fn begin_raft_entry(&mut self) {
+        self.state.ended_elements.begin_entry();
+    }
+
     /// Records that the Raft entry at `index` was applied, mirroring the
     /// [`Event::RaftEntryApplied`] record the journal writes in the entry's
     /// atomic frame, so the in-memory value tracks the durable one without a

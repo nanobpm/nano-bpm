@@ -6039,6 +6039,7 @@ impl Journal {
     pub fn begin_raft_entry(&mut self) {
         self.raft_entry = Some((Vec::new(), Vec::new()));
         self.raft_entry_at_ms = 0;
+        self.engine.begin_raft_entry();
         // Per entry, so neither a snapshot install (a new engine) nor an
         // exporter attached or detached later can leave the flag stale.
         self.engine.set_track_ended_vars(!self.has_exporter());

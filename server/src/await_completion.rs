@@ -170,7 +170,6 @@ impl ServerImpl {
         let timeout = Duration::from_millis(timeout_ms);
         let wait = self.instance_end(instance_key, held, RECHECK.min(timeout / 2));
         match crate::store_read::within(timeout, wait).await {
-            Ok(InstanceEnd::Projected) => (self.root_scope_variables(instance_key, wanted), true),
             Ok(InstanceEnd::Applied(vars)) => {
                 let vars = vars
                     .iter()
@@ -179,7 +178,7 @@ impl ServerImpl {
                     .collect();
                 (vars, true)
             }
-            Ok(InstanceEnd::Fetched(vars)) => {
+            Ok(InstanceEnd::Read(vars)) => {
                 let vars = vars
                     .into_iter()
                     .filter(|(name, _)| wanted(name))
@@ -218,21 +217,30 @@ impl ServerImpl {
             if self.store.owns_partition(p) {
                 held.ends.clear();
                 let store = self.store.clone();
-                let row = crate::store_read::read(move || store.process_instance(instance_key));
+                // The variables are read with the state, so the deadline covers both.
+                let read = crate::store_read::read(move || {
+                    let state = store.process_instance(instance_key)?.state;
+                    let vars = (state == ProcessInstanceState::Completed)
+                        .then(|| root_scope_variables(&store, instance_key));
+                    Some((state, vars.unwrap_or_default()))
+                });
                 // A read that failed is made again, like one that found no row.
-                match row.await.ok().flatten().map(|r| r.state) {
-                    Some(ProcessInstanceState::Completed) => return InstanceEnd::Projected,
+                match read.await.ok().flatten() {
+                    Some((ProcessInstanceState::Completed, vars)) => {
+                        return InstanceEnd::Read(vars);
+                    }
                     // Terminated/canceled instances never complete; stop
                     // waiting and report not-completed. A `Terminating`
                     // instance (a canceling task-listener chain draining) is
                     // on its way to `Terminated`, so it won't complete either.
-                    Some(ProcessInstanceState::Terminated | ProcessInstanceState::Terminating) => {
-                        return InstanceEnd::NotCompleted;
-                    }
+                    Some((
+                        ProcessInstanceState::Terminated | ProcessInstanceState::Terminating,
+                        _,
+                    )) => return InstanceEnd::NotCompleted,
                     // A suspended instance is still in-flight — it may resume
                     // and complete later — so keep waiting, exactly as Active.
-                    Some(ProcessInstanceState::Active | ProcessInstanceState::Suspended) | None => {
-                    }
+                    Some((ProcessInstanceState::Active | ProcessInstanceState::Suspended, _))
+                    | None => {}
                 }
                 let _ = crate::store_read::within(RECHECK, notified).await;
                 continue;
@@ -400,38 +408,35 @@ impl ServerImpl {
             return None;
         }
         let vars = answer.get("variables")?.as_object()?.clone();
-        Some(InstanceEnd::Fetched(vars))
+        Some(InstanceEnd::Read(vars))
     }
+}
 
-    /// The root-scope variables of an instance from the read model whose names
-    /// are `wanted`.
-    fn root_scope_variables(
-        &self,
-        instance_key: Key,
-        wanted: impl Fn(&str) -> bool,
-    ) -> HashMap<String, types::Object> {
-        self.store
-            .instance_variables(instance_key)
-            .into_iter()
-            // Only the root scope (scope == the instance itself) is "visible in
-            // the root scope" per the API contract.
-            .filter(|v| v.scope_key == instance_key && wanted(&v.name))
-            .map(|v| {
-                let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
-                (v.name, types::Object(value))
-            })
-            .collect()
-    }
+/// The root-scope variables of an instance from the read model. Only the root
+/// scope (scope == the instance itself) is "visible in the root scope" per the
+/// API contract. Blocks: call it on the blocking pool (#4791).
+fn root_scope_variables(
+    store: &ReadModel,
+    instance_key: Key,
+) -> serde_json::Map<String, serde_json::Value> {
+    store
+        .instance_variables(instance_key)
+        .into_iter()
+        .filter(|v| v.scope_key == instance_key)
+        .map(|v| {
+            let value = serde_json::from_str(&v.value).unwrap_or(serde_json::Value::Null);
+            (v.name, value)
+        })
+        .collect()
 }
 
 /// How an awaited instance ended, and where its variables are.
 enum InstanceEnd {
-    /// Completed; the local shard holds the variables.
-    Projected,
     /// Completed on a partition without a local shard, with these variables.
     Applied(Arc<BTreeMap<String, Value>>),
-    /// Completed; the preferred leader's shard answered with these variables.
-    Fetched(serde_json::Map<String, serde_json::Value>),
+    /// Completed; the read-model shard here or the preferred leader's answered
+    /// with these variables.
+    Read(serde_json::Map<String, serde_json::Value>),
     /// Terminated.
     NotCompleted,
 }

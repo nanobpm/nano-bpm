@@ -637,8 +637,8 @@ mod tests {
         }
     }
 
-    /// #4791: a store lock taken inside a future with a deadline is refused,
-    /// and allowed again outside it and on any other thread.
+    /// #4791: a debug build refuses a store lock taken inside a future with a
+    /// deadline, and allows it again outside it and on any other thread.
     #[test]
     fn a_lock_under_a_deadline_is_refused() {
         let lock = HeldMutex::new("test lock", ());
@@ -649,7 +649,11 @@ mod tests {
         {
             let _outer = enter_deadline();
             drop(enter_deadline());
-            assert!(refused(&lock), "the inner guard ended the outer mark");
+            assert_eq!(
+                refused(&lock),
+                cfg!(debug_assertions),
+                "the inner guard ended the outer mark"
+            );
             std::thread::scope(|s| assert!(!s.spawn(|| refused(&lock)).join().unwrap()));
         }
         assert!(!refused(&lock));

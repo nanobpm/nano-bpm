@@ -70,12 +70,46 @@ async fn a_direct_store_read_under_a_deadline_is_refused() {
             .await
         }
     });
-    assert!(direct.await.is_err_and(|e| e.is_panic()));
+    let refused = direct.await.is_err_and(|e| e.is_panic());
+    assert_eq!(refused, cfg!(debug_assertions), "only debug builds refuse");
     let moved = super::within(Duration::from_secs(60), {
         let store = Arc::clone(&store);
         super::read(move || store.process_instance(1).is_none())
     });
     assert_eq!(moved.await, Ok(Ok(true)));
+}
+
+/// The wait for a completion makes no store read of its own task, neither for
+/// the state nor, once the instance completed, for its variables: the request's
+/// deadline covers both. The outer deadline makes the runtime guard see a read
+/// that was left outside the inner one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_awaited_completion_reads_its_variables_under_the_deadline() {
+    let server = crate::build_server_in_memory(
+        vec![crate::Journal::in_memory_partition(0)],
+        crate::cluster::Topology::single(1),
+    );
+    server
+        .deploy_centralized(
+            vec![(
+                "straight.bpmn".into(),
+                crate::subscription_placement_tests::STRAIGHT_THROUGH_BPMN.into(),
+            )],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+    let vars = [("x".to_string(), nanobpmn_engine_core::Value::Int(7))].into();
+    let (key, _) = server
+        .create_for_stream(Some("straight-through".into()), None, vars)
+        .await
+        .expect("create");
+    let wait = server.await_completion_for_stream(key, None, Some(20_000), Default::default());
+    let (variables, completed) = super::within(Duration::from_secs(60), wait)
+        .await
+        .expect("ends");
+    assert!(completed);
+    assert_eq!(variables.get("x").map(|x| &x.0), Some(&7.into()));
 }
 
 /// Lines of production code in `src` that set a Tokio timeout directly.

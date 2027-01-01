@@ -349,3 +349,45 @@ fn every_replica_dates_an_ended_instance_with_its_raft_entry() {
     run(&mut alone);
     assert_eq!(ended_at(&alone), [None], "no Raft log, no entry instant");
 }
+
+/// #4791 review: the first Raft entry a partition applies dates the instances it
+/// ended too, live and on every replay path. What ended before the partition was
+/// replicated did not end in that entry.
+#[test]
+fn the_first_raft_entry_dates_what_it_ended() {
+    const PROPOSED: u64 = CANCELLED + 7;
+    let ended_at = |e: &Engine| -> Vec<Option<u64>> {
+        e.state().instances.values().map(|i| i.ended_at).collect()
+    };
+    let mut live = Engine::new();
+    live.begin_raft_entry();
+    let mut log = run(&mut live);
+    live.set_raft_applied(1, String::new(), PROPOSED);
+    log.push(Event::RaftEntryApplied {
+        index: 1,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+        at_ms: PROPOSED,
+    });
+    let mut tail = Engine::new();
+    tail.apply_replayed_events(log.clone());
+    for (case, engine) in [
+        ("live", live),
+        ("replayed", Engine::replay(log)),
+        ("tail", tail),
+    ] {
+        assert_eq!(ended_at(&engine), [Some(PROPOSED)], "{case}");
+    }
+
+    let mut alone = Engine::new();
+    let log = run(&mut alone);
+    for (case, mut engine) in [("live", alone), ("replayed", Engine::replay(log))] {
+        engine.begin_raft_entry();
+        engine.set_raft_applied(1, String::new(), PROPOSED);
+        assert_eq!(
+            ended_at(&engine),
+            [None],
+            "ended before replication: {case}"
+        );
+    }
+}
