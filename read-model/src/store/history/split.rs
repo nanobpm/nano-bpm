@@ -106,6 +106,9 @@ pub struct Split {
     pub(super) deferred: Mutex<Option<super::recovery::ReplayEnd>>,
     /// This process began the rebuild that is under way.
     pub(super) replaying: AtomicBool,
+    /// Microseconds the projection waited for the store's locks since the mover
+    /// last looked; see [`ReadStore::move_completed_sharing`].
+    pub(super) projection_waited_us: AtomicU64,
     /// Test-only: called at every step of a move or removal.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) on_step: Mutex<Option<StepHook>>,
@@ -116,6 +119,12 @@ pub struct Split {
 pub type StepHook = Box<dyn FnMut(&'static str) -> Result<(), HistoryError> + Send>;
 
 impl Split {
+    /// The projection waited `waited` for the store's locks.
+    pub(crate) fn projection_waited(&self, waited: std::time::Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.projection_waited_us.fetch_add(us, Ordering::Relaxed);
+    }
+
     pub(super) fn new(store: Box<dyn HistoryStore>, config: SplitConfig, log: LogRange) -> Self {
         let limits = RetentionLimits {
             mode: config.retention,
@@ -131,6 +140,7 @@ impl Split {
             live: Mutex::default(),
             deferred: Mutex::default(),
             replaying: AtomicBool::new(false),
+            projection_waited_us: AtomicU64::new(0),
             mover: Mutex::new(()),
             confirmed: AtomicU64::new(0),
             log: Mutex::new(log),
