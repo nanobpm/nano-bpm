@@ -2,6 +2,7 @@
 //! <https://github.com/nanobpm/nano-bpm/issues/4593>): the server is started
 //! with `NANOBPMN_HISTORY_SPLIT`, killed, and started again, and the files are
 //! checked from outside. `.github/workflows/raft-windows.yml` runs them on NTFS.
+//! `cross_release` runs the previous release on the same files.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,6 +12,8 @@ non-#[test] helper fns in tests/*.rs"
 )]
 
 mod common;
+#[path = "history_split/cross_release.rs"]
+mod cross_release;
 #[path = "support/ports.rs"]
 mod ports;
 #[path = "../benches/search_routes/mod.rs"]
@@ -21,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -60,14 +64,18 @@ struct Server {
 
 impl Server {
     fn spawn(data: &Path, port: u16, env: &[(&str, &str)]) -> Self {
-        std::fs::create_dir_all(data).unwrap();
         let mut command = common::server_command();
+        command.stdout(std::process::Stdio::null());
+        Self::start(command, data, port, env)
+    }
+
+    fn start(mut command: Command, data: &Path, port: u16, env: &[(&str, &str)]) -> Self {
+        std::fs::create_dir_all(data).unwrap();
         command
             .env("NANOBPMN_DATA_DIR", data)
             .env("PORT", port.to_string())
             // The host's free disk space is not under test.
-            .env("NANOBPMN_HISTORY_RESERVE_MB", "0")
-            .stdout(std::process::Stdio::null());
+            .env("NANOBPMN_HISTORY_RESERVE_MB", "0");
         for (k, v) in env {
             command.env(k, v);
         }
@@ -168,6 +176,13 @@ fn hot_files(dir: &Path) -> Vec<PathBuf> {
     })
 }
 
+/// The history files, without the ownership record.
+fn history_files(dir: &Path) -> Vec<PathBuf> {
+    files(dir, |n| {
+        n.contains(".history.") && n.ends_with(".sqlite") && !n.contains(".ledger.")
+    })
+}
+
 /// The first column of `sql` in every given database that has the table.
 fn column(paths: &[PathBuf], sql: &str) -> Vec<u64> {
     let mut out = Vec::new();
@@ -187,9 +202,8 @@ fn column(paths: &[PathBuf], sql: &str) -> Vec<u64> {
 }
 
 fn moved(dir: &Path) -> Vec<u64> {
-    let history = files(dir, |n| n.contains(".history.") && n.ends_with(".sqlite"));
     column(
-        &history,
+        &history_files(dir),
         "SELECT key FROM split_units WHERE kind = 0 AND body IS NULL",
     )
 }
@@ -205,10 +219,15 @@ fn completed_instances_move_once_and_survive_a_kill_and_the_loss_of_the_read_mod
     let env = [SPLIT, ("NANOBPMN_HISTORY_SPLIT_FILE_INSTANCES", "10")];
 
     let server = Server::boot(&scratch.0, port, &env);
+    // They fill a file of their own: one batch may take a whole backlog.
+    let mut done = server.complete_demo(12);
+    wait("the first instances have moved", || {
+        moved(&scratch.0).len() == done.len()
+    });
     let running = server.create("demo", "{}");
     // The job of the running instance is completed with the others, so one
     // more instance is started afterwards and left alone.
-    let mut done = server.complete_demo(25);
+    done.extend(server.complete_demo(13));
     done.insert(running);
     let open = server.create("demo", "{}");
     let settled = |done: &BTreeSet<u64>| {
@@ -222,9 +241,7 @@ fn completed_instances_move_once_and_survive_a_kill_and_the_loss_of_the_read_mod
         in_hot(&scratch.0) == [open]
     });
     settled(&done);
-    let sealed = files(&scratch.0, |n| {
-        n.contains(".history.") && n.ends_with(".sqlite")
-    });
+    let sealed = history_files(&scratch.0);
     assert!(sealed.len() >= 2, "one file for all: {sealed:?}");
 
     drop(server);
@@ -411,7 +428,7 @@ fn correlations_of_instances_on_another_node_move_with_their_definition() {
     let correlations = || {
         let mut out = Vec::new();
         for dir in &dirs {
-            for file in files(dir, |n| n.contains(".history.") && n.ends_with(".sqlite")) {
+            for file in history_files(dir) {
                 let conn =
                     Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
                 let Ok(mut stmt) = conn.prepare(
@@ -811,6 +828,56 @@ fn assert_same(expected: &BTreeMap<String, String>, seen: &BTreeMap<String, Stri
     assert_eq!(expected.len(), seen.len(), "{when}: other questions");
 }
 
+/// [`answers`], once they do not change any more.
+fn settled_answers(server: &Server) -> BTreeMap<String, String> {
+    let mut last = answers(server);
+    wait("the answers have settled", || {
+        let again = answers(server);
+        let same = again == last;
+        last = again;
+        same
+    });
+    last
+}
+
+fn await_ended(server: &Server, count: usize) {
+    let filter = json!({ "state": { "$in": ["COMPLETED", "TERMINATED"] } });
+    wait("every instance has ended", || {
+        server.all("/v2/process-instances/search", &filter).len() == count
+    });
+}
+
+/// Fills the store with something for every search route to find. Returns the
+/// instances that have ended and those that have not.
+fn fill(server: &Server) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    server.deploy("everything.bpmn", EVERYTHING);
+    server.deploy("greeting.dmn", GREETING);
+    // One to cancel by a batch operation, and one waiting at every stage.
+    let mut done = BTreeSet::new();
+    for n in 0..6 {
+        done.insert(drive(server, &format!("done{n}"), 4));
+        done.insert(drive(server, &format!("done{n}i"), 4));
+    }
+    let cancelled = drive(server, "cancelled", 1);
+    done.insert(cancelled);
+    let open: BTreeSet<u64> = [1, 2, 0]
+        .into_iter()
+        .map(|stage| drive(server, &format!("open{stage}"), stage))
+        .collect();
+    server.post(
+        "/v2/process-instances/cancellation",
+        &json!({ "filter": { "processInstanceKey": cancelled.to_string() } }).to_string(),
+    );
+    await_ended(server, done.len());
+    wait("the batch operation has ended", || {
+        server
+            .all("/v2/batch-operations/search", &json!({}))
+            .iter()
+            .all(|b| b["state"] == "COMPLETED")
+    });
+    (done, open)
+}
+
 /// Placement parity over the real server: the same data, served first by one
 /// store and then while and after its completed instances move into history
 /// files, gives byte for byte the same answers on every search route.
@@ -819,42 +886,8 @@ fn every_search_route_answers_the_same_after_the_split() {
     let scratch = Scratch::new();
     let [port] = ports::reserve_node_ports::<1>();
     let server = Server::boot(&scratch.0, port, &[]);
-    server.deploy("everything.bpmn", EVERYTHING);
-    server.deploy("greeting.dmn", GREETING);
-    // One to cancel by a batch operation, and one waiting at every stage.
-    let mut done = BTreeSet::new();
-    for n in 0..6 {
-        done.insert(drive(&server, &format!("done{n}"), 4));
-        done.insert(drive(&server, &format!("done{n}i"), 4));
-    }
-    let cancelled = drive(&server, "cancelled", 1);
-    done.insert(cancelled);
-    let open: BTreeSet<u64> = [1, 2, 0]
-        .into_iter()
-        .map(|stage| drive(&server, &format!("open{stage}"), stage))
-        .collect();
-    server.post(
-        "/v2/process-instances/cancellation",
-        &json!({ "filter": { "processInstanceKey": cancelled.to_string() } }).to_string(),
-    );
-    let ended = |server: &Server| {
-        let filter = json!({ "state": { "$in": ["COMPLETED", "TERMINATED"] } });
-        server.all("/v2/process-instances/search", &filter).len()
-    };
-    wait("every instance has ended", || ended(&server) == done.len());
-    wait("the batch operation has ended", || {
-        server
-            .all("/v2/batch-operations/search", &json!({}))
-            .iter()
-            .all(|b| b["state"] == "COMPLETED")
-    });
-    let mut expected = answers(&server);
-    wait("the answers have settled", || {
-        let again = answers(&server);
-        let same = again == expected;
-        expected = again;
-        same
-    });
+    let (done, open) = fill(&server);
+    let expected = settled_answers(&server);
     drop(server);
 
     let env = [SPLIT, ("NANOBPMN_HISTORY_SPLIT_FILE_INSTANCES", "4")];

@@ -1,7 +1,7 @@
 //! A job activated for a worker together with the identity of its activation, and
 //! how both travel between peers (#4902).
 
-use super::{ActivatedJobWithIdentity, activated_job_result, decode_peer_vec, models};
+use super::{ActivatedJobWithIdentity, ServerImpl, activated_job_result, decode_peer_vec, models};
 
 /// A job activated for a worker, with the instant its leader granted the lock.
 /// That instant identifies the activation (#4902). It is carried from the leader
@@ -54,5 +54,51 @@ impl GrantedJob {
                 job,
             })
             .collect()
+    }
+}
+
+/// Jobs leased for a request that has not returned them yet. Dropping it gives
+/// them back, so none stays leased when the request is cancelled or already
+/// answered, wherever they are at that moment (#5138).
+pub(crate) struct HeldJobs {
+    server: ServerImpl,
+    jobs: Vec<GrantedJob>,
+}
+
+impl HeldJobs {
+    pub(crate) fn new(server: ServerImpl, jobs: Vec<GrantedJob>) -> Self {
+        Self { server, jobs }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Moves the jobs of `more` into this holder.
+    pub(crate) fn absorb(&mut self, mut more: Self) {
+        self.jobs.append(&mut more.jobs);
+    }
+
+    /// The jobs, for the answer: they are no longer given back.
+    pub(crate) fn into_jobs(mut self) -> Vec<GrantedJob> {
+        std::mem::take(&mut self.jobs)
+    }
+}
+
+impl Drop for HeldJobs {
+    fn drop(&mut self) {
+        // Without a runtime the process is exiting: the locks time out.
+        if self.jobs.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let server = self.server.clone();
+        let jobs = std::mem::take(&mut self.jobs);
+        nano_server_raft::caller::spawn(async move {
+            crate::falcon::give_back_jobs(&server, &jobs).await;
+        });
     }
 }

@@ -11,11 +11,18 @@ use http::StatusCode;
 ///   - leader `last_log` flat            → propose/append stall (nothing enters the log)
 ///   - follower `last_log` lags leader's → replication stall (followers not appending)
 ///   - `applied` lags `last_log`         → state-machine/apply (engine-actor) stall
+///
+/// `lineage_epoch` is the promotion epoch at which the node ranks its copy, from
+/// `epoch_of`; -1 until it knows whose lineage it holds.
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
-pub(crate) fn raft_debug_body(reg: &crate::raft::RaftRegistry, held: &str) -> Response {
+pub(crate) fn raft_debug_body(
+    reg: &crate::raft::RaftRegistry,
+    epoch_of: impl Fn(u64) -> Option<u64>,
+    held: &str,
+) -> Response {
     use std::fmt::Write as _;
     let mut body = String::new();
     for part in reg.all() {
@@ -27,7 +34,7 @@ pub(crate) fn raft_debug_body(reg: &crate::raft::RaftRegistry, held: &str) -> Re
         let leader = m.current_leader.map(|n| n as i128).unwrap_or(-1);
         let _ = writeln!(
             body,
-            "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={}",
+            "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={} lineage_epoch={}",
             part.partition_id,
             part.node_id,
             m.state,
@@ -38,6 +45,7 @@ pub(crate) fn raft_debug_body(reg: &crate::raft::RaftRegistry, held: &str) -> Re
             last_log - applied,
             snapshot,
             purged,
+            epoch_of(part.partition_id).map_or(-1, i128::from),
         );
     }
     body.push_str(held);

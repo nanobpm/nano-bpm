@@ -646,6 +646,8 @@ test("no older build is chosen when Git cannot list or place the candidates (#45
     };
     const seglog = "server/crates/nano-server-storage/src/seglog.rs";
     const event = "engine-core/src/event.rs";
+    const history = "read-model/src/store/history/sqlite.rs";
+    write(history, "// none\n");
     write(seglog, "// none\n");
     write(event, "pub enum Event {\n    Other,\n}\n");
     write("engine-core/src/model.rs", "// none\n");
@@ -657,6 +659,7 @@ test("no older build is chosen when Git cannot list or place the candidates (#45
     write(seglog, "const STAGED_BASE_PREFIX: &str = \"\";\n");
     write(event, "pub enum Event {\n    EnforcementPolicyFenced,\n}\n");
     write("engine-core/src/model.rs", "Compensating(\n");
+    write(history, 'const SEGMENT_WITH_ROWIDS: &str = "x";\n');
     write("server/src/standby/history_check.rs", "added");
     git("add", "-A");
     git("commit", "-qm", "all features");
@@ -688,7 +691,7 @@ exec "${real}" "$@"
       assert.equal(r.stdout, "", `${cmd} without ${failing}`);
       assert.ok(r.stderr.includes(`fatal: ${failing} is broken`), `${cmd}: ${r.stderr}`);
     };
-    for (const cmd of ["old-ref", "tls-ref", "downgrade-ref", "adoption-ref", "adhoc-ref", "go-live-ref"]) {
+    for (const cmd of ["old-ref", "tls-ref", "downgrade-ref", "adoption-ref", "adhoc-ref", "go-live-ref", "history-split-ref"]) {
       // The control: it resolves with a git that works. v0.1.0 lacks feat-x.
       const ok = run(cmd, "none", cmd === "old-ref" ? "0.1.5" : "0.2.5");
       assert.equal(ok.status, 0, `${cmd}: ${ok.stderr}`);
@@ -797,6 +800,7 @@ function publishedFixture() {
   };
   const asset = "nanobpm-gateway-rest-server-testos-x64";
   write(".github/c8ctl-build-matrix.json", JSON.stringify([{ target: "x86_64-testos", asset }]));
+  write("read-model/src/store/history/sqlite.rs", "// no mark\n");
   write("server/src/standby/history_check.rs", "added");
   write("server/src/standby/handover.rs", 'const DRAIN_PATH: &str = "/standby/v1/handover/drain";\n');
   git("add", "-A");
@@ -818,6 +822,7 @@ if [ -f "$FIXTURE/files/\${1##*/}" ]; then cp "$FIXTURE/files/\${1##*/}" "$to"; 
     chmod +x "$CARGO_TARGET_DIR/debug/nanobpm-gateway-rest-server"; echo built >> "$FIXTURE/builds" ;;
   test) case "$*" in
     *--list*) [ -z "\${NO_TESTS:-}" ] || exit 0
+      case "$*" in *history_split_e2e*) echo "cross_release::cross_release_files: test"; exit 0 ;; esac
       echo "standby_go_live::cross_release::cross_release_one: test"
       echo "standby_go_live::move_node::a_loaded_node_upgrades_through_a_standby: test" ;;
     *) old="\${NANO_UPGRADE_OLD_BIN:-$NANOBPMN_PREVIOUS_RELEASE_BIN}"; [ -x "$old" ]
@@ -881,6 +886,31 @@ test("the go-live scenarios are found in any module, and none found is an error 
       assert.doesNotMatch(none.stdout, /ran with/, cmd);
     }
   } finally { f.cleanup(); }
+});
+
+test("history-split-run takes the newest release without the rowid mark, as published (#5141)", () => {
+  const f = publishedFixture();
+  try {
+    writeFileSync(resolve(f.dir, "read-model/src/store/history/sqlite.rs"), 'const SEGMENT_WITH_ROWIDS: &str = "x";\n');
+    f.git("add", "-A");
+    f.git("commit", "-qm", "rowids");
+    f.git("tag", "v0.2.2");
+    f.git("push", "-q", "origin", "v0.2.2");
+    const r = f.harness("history-split-run");
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /ran with: published binary/);
+    assert.match(r.stderr, /all run with the published binary of v0\.2\.1 as the older source:\n {2}cross_release::cross_release_files\n/);
+    assert.match(f.lines("tests").at(-1), /--test history_split_e2e -- --ignored .*cross_release_$/);
+    const none = f.harness("history-split-run", [], { NO_TESTS: "1" });
+    assert.notEqual(none.status, 0);
+    assert.ok(none.stderr.includes("history_split_e2e has no cross_release_ tests"), none.stderr);
+  } finally { f.cleanup(); }
+});
+
+test("the mark that history-split-ref looks for is in the source (#5141)", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  const src = readFileSync(resolve(root, /^HISTORY_SPLIT_SRC=(.+)$/m.exec(sh)[1]), "utf8");
+  assert.ok(src.includes(/^HISTORY_SPLIT_MARK='(.+)'$/m.exec(sh)[1]));
 });
 
 test("go-live-run fails on a missing or different published binary, and never builds the release instead (#5033)", () => {
