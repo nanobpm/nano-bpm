@@ -1,6 +1,6 @@
 // Guards `make server-test-build` (#5236): the gateway crate's binary and its
-// unit-test binary each need 6-7 GB of rustc memory, so the target compiles them
-// in separate cargo commands. That only helps while the later commands reuse the
+// unit-test binary need about 6 and 9 GB of rustc memory, so the target compiles
+// them in separate cargo commands. That only helps while the later commands reuse the
 // earlier ones' output instead of building the plain binary again.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';

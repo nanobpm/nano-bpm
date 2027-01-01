@@ -273,11 +273,15 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   | To | Run | Peak from a clean target |
   |---|---|---|
   | type-check / lint | `cargo check`, `cargo clippy` | 4 GB |
-  | build the binary | `cargo build -p nanobpm-gateway-rest-server` | 6.5 GB |
+  | build the binary | `cargo build -p nanobpm-gateway-rest-server` | 6 GB |
   | run gateway unit tests | `cargo nextest run -p nanobpm-gateway-rest-server --bin nanobpm-gateway-rest-server <filter>` | 9 GB |
   | run one gateway e2e file | `cargo nextest run -p nanobpm-gateway-rest-server --test <file> <filter>` | 6 GB |
   | compile / run the full suite | `make server-test-build` / `make server-test` | 9 GB |
-  | optimized binary | `cargo build --release -p nanobpm-gateway-rest-server` | 10 GB |
+  | optimized binary | `cargo build --release -p nanobpm-gateway-rest-server` | 9 GB |
+
+  Run only one of these at a time. Do not run `make server-test-release` under a
+  12 GB limit: it compiles the binary and the unit tests together with fat LTO,
+  and the binary alone needs 9 GB.
 - **Keep the full log.** Write long output to a file and read the end
   (`cargo nextest run > /tmp/test.log 2>&1; echo "exit $?"; tail -40 /tmp/test.log`)
   rather than `| tail`, so a failure can be inspected without re-running.
