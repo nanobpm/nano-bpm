@@ -169,6 +169,7 @@ impl ReadStore {
                 }
                 // Mirrored below, and so before the archive is renamed.
                 hot::set(tx, hot::INCOMPLETE, i64::from(incomplete))?;
+                hot::settle_earlier_release(tx)?;
                 hot::mark_format(tx)?;
                 Ok(())
             })?;

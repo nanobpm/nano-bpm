@@ -213,11 +213,6 @@ impl ReadStore {
     ) -> Result<(), HistoryError> {
         let (split, path) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
-        if archive.is_some() {
-            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            hot::void_archive_cursor(&mut conn)?;
-        }
         let config = split.limits();
         // What an earlier pass could not delete still takes space. While that
         // stays so, dropping more would lose history and free nothing.

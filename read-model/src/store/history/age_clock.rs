@@ -97,6 +97,15 @@ pub(super) fn forget(conn: &Connection, segment: u64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Forgets the segments that a release without this table dropped.
+pub(super) fn forget_unlisted(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM split_segment_ran WHERE segment NOT IN (SELECT id FROM split_segments)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// The time to measure ages with.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AgeNow {

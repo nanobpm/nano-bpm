@@ -155,14 +155,15 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
     format!("(({column} >> {LOCAL_BITS}) & {MAX_PARTITION_ID}) <> {partition}")
 }
 
-/// Voids the archive cursor that an earlier release keeps in the store. This
-/// one does not use it ([`super::ArchiveProgress`]). After a rollback it must
-/// not say that the archive configured then holds what went to another one.
-pub(super) fn void_archive_cursor(conn: &mut Connection) -> Result<(), HistoryError> {
-    if control(conn, "archived_seq")? != 0 {
-        durably(conn, |tx| Ok(set(tx, "archived_seq", 0)?))?;
-    }
-    Ok(())
+/// Settles what an earlier release left here that this one records differently.
+/// It can have run on this store before every opening, so this runs on every
+/// one, whatever the configuration.
+pub(super) fn settle_earlier_release(conn: &Connection) -> rusqlite::Result<()> {
+    // Its archive cursor, which this release does not use
+    // ([`super::ArchiveProgress`]). After a rollback it must not say that the
+    // archive configured then holds what went to another one.
+    conn.execute("DELETE FROM split_control WHERE k = 'archived_seq'", [])?;
+    super::age_clock::forget_unlisted(conn)
 }
 
 /// Creates what is missing. Idempotent.

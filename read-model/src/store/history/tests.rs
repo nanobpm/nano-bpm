@@ -999,10 +999,13 @@ fn a_newly_opened_archive_is_sent_the_whole_file() {
         let conn = rig.store().conn.lock().unwrap();
         hot::set(&conn, "archived_seq", 1_000).unwrap();
     }
+    // Gone once this release opened the store, with or without an archive. So
+    // the next rollback, perhaps to another archive, sends the file from its
+    // beginning.
     rig.open().unwrap();
+    assert_eq!(cursor(&rig), 0);
     let mut b = ArchiveProgress::default();
     assert_eq!(send(&rig, &mut b, 1), (first, 0));
-    assert_eq!(cursor(&rig), 0);
     // While it stays open it goes on where it was.
     assert_eq!(send(&rig, &mut b, usize::MAX), (n - first, n));
 

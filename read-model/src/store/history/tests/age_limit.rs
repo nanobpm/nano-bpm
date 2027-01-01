@@ -692,6 +692,37 @@ fn what_an_older_release_handed_off_waits_a_whole_limit() {
     }
 }
 
+/// An earlier release drops a file and leaves the record of its hand-off.
+#[test]
+fn what_an_older_release_dropped_leaves_no_record() {
+    // Opened again with an age limit, and without one.
+    for limit in [LIMIT, 0] {
+        let mut a = Aged::new(config(RetentionMode::Drop));
+        let records = |a: &Aged| -> i64 {
+            let conn = a.rig.store().conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM split_segment_ran", [], |r| r.get(0))
+                .unwrap()
+        };
+        for key in 1..=3 {
+            a.rig.config.max_age_ms = LIMIT;
+            a.restart(0);
+            a.complete(key..=key);
+            a.sql("DELETE FROM split_segments");
+            assert_eq!(records(&a), 1, "as an older release leaves it");
+            a.rig.config.max_age_ms = limit;
+            a.restart(0);
+            assert_eq!(records(&a), 0);
+            assert_eq!(a.rig.files("segment").len(), 0);
+        }
+        // The record of a file that is still there stays.
+        a.rig.config.max_age_ms = LIMIT;
+        a.restart(0);
+        a.complete(4..=4);
+        a.restart(0);
+        assert_eq!(records(&a), 1);
+    }
+}
+
 #[test]
 fn a_limit_that_is_new_removes_nothing_before_the_node_ran_for_it() {
     let mut a = Aged::new(SplitConfig {
