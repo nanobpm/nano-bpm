@@ -257,9 +257,9 @@ use crate::backpressure::{
     parse_backpressure_setting, parse_sla_mode, parse_tier2_enabled,
 };
 use crate::capability_latches::{CapabilityLatches, capability_activation_due};
-use crate::deepthi::{Admitted, DeepthiHandle};
+use crate::deepthi::{Admitted, DeepthiHandle, WeakDeepthiHandle};
 use crate::journal::{Commit, ExportBatch, Journal, SharedWriter};
-use crate::partition::Partitions;
+use crate::partition::{Partitions, WeakPartitions};
 use crate::read_authz::ReadFamily;
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadModel, ReadStore};
 use crate::serving_lock_dirs::{serving_lock_dirs, var_spill_path, var_store_path};
@@ -1863,6 +1863,8 @@ type TestHook = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// Ends the read model's maintenance threads with the last clone (#5177).
+    maintenance: read_model_maintenance::Running,
     pub(crate) layout_group: layout_group::Slot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
@@ -3244,6 +3246,7 @@ impl ServerImpl {
                 .collect(),
         );
         let server = Self {
+            maintenance: read_model_maintenance::Running::default(),
             engine,
             layout_group: Arc::default(),
             engine_enforcement: Arc::default(),
@@ -5144,7 +5147,12 @@ fn build_server(
         bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
     }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
-        spawn_tombstone_sweeper(server.store.clone(), dir.clone());
+        spawn_tombstone_sweeper(
+            &server.store,
+            dir.clone(),
+            nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
+            server.maintenance.pause(),
+        );
     }
     // Wire the exporter-queue gauges into the create-admission path (steer +
     // shed) once the engine exists. Ordered by ascending partition id to match
@@ -5260,7 +5268,7 @@ fn build_server(
             } else {
                 shard_retention
             },
-            server.engine.clone(),
+            server.engine.downgrade(),
             server.instances_changed.clone(),
             server.inflight.clone(),
             None,
@@ -5279,7 +5287,7 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
-    read_model_maintenance::spawn(Arc::downgrade(&server.store));
+    read_model_maintenance::spawn(&server.store, &server.maintenance);
     if split_history::enabled() {
         split_history_tasks::spawn_exchange(server.clone());
     }
@@ -5309,6 +5317,10 @@ fn export_batch_base(batches: impl IntoIterator<Item = (u64, Option<u64>)>) -> O
 
 #[cfg(test)]
 mod boot_redelivery_tests;
+
+/// #5177: a dropped server releases its threads and stores.
+#[cfg(test)]
+mod server_release_tests;
 
 /// Convenience for the in-memory / test paths: one in-memory shard per journal
 /// partition.
@@ -5605,7 +5617,7 @@ fn spawn_exporter(
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
     retention: ShardRetention,
-    engine: Partitions,
+    engine: WeakPartitions,
     instances_changed: Arc<tokio::sync::Notify>,
     inflight: Arc<AtomicUsize>,
     inflight_fence: Option<Arc<PromotedGauge>>,
@@ -5614,7 +5626,7 @@ fn spawn_exporter(
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
     suffix_reader: Option<exporting_gate::ChunkReader>,
-    promoted_engine: Option<(u64, DeepthiHandle)>,
+    promoted_engine: Option<(u64, WeakDeepthiHandle)>,
     capture_worker: Option<nanobpmn_read_model::CaptureWorker>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
@@ -8519,23 +8531,29 @@ fn retention_from_env(high_bytes: u64) -> RetentionCfg {
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the history archive's retention: at boot and then hourly, drops every
-/// tombstone whose key no retained archive segment can still hold.
-fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
+/// tombstone at least `min_age_ms` old whose key no retained archive segment
+/// can still hold.
+fn spawn_tombstone_sweeper(
+    store: &Arc<ReadModel>,
+    dir: PathBuf,
+    min_age_ms: u64,
+    pause: read_model_maintenance::Pause,
+) {
+    let store = Arc::downgrade(store);
     let spawned = std::thread::Builder::new()
         .name("history-tombstone-sweep".to_string())
         .spawn(move || {
-            loop {
-                match nano_server_storage::history_cold::sweep_instance_history_tombstones(
-                    &store,
-                    &dir,
-                    nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
-                ) {
+            // Holds the read model only during a sweep (#5177).
+            while let Some(store) = store.upgrade() {
+                let swept = nano_server_storage::history_cold::sweep_instance_history_tombstones(
+                    &store, &dir, min_age_ms,
+                );
+                drop(store);
+                let mut wait = std::time::Duration::from_secs(3600);
+                match swept {
                     // Deferred (#2716): an archive append is still in flight;
                     // retry soon rather than skipping a whole interval.
-                    Ok(None) => {
-                        std::thread::sleep(std::time::Duration::from_secs(60));
-                        continue;
-                    }
+                    Ok(None) => wait = std::time::Duration::from_secs(60),
                     Ok(Some(0)) => {}
                     Ok(Some(n)) => tracing::info!(
                         dropped = n,
@@ -8543,7 +8561,9 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     ),
                     Err(e) => tracing::warn!(error = %e, "instance-history tombstone sweep failed"),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+                if !pause.wait(wait) {
+                    break;
+                }
             }
         });
     if let Err(e) = spawned {
