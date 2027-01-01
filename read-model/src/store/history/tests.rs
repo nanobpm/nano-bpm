@@ -12,6 +12,7 @@ use super::split::{LogRange, Place, RetentionMode, Split, SplitConfig};
 use super::{HistoryError, Scope, TableRows, UnitId, codec, hot, sqlite};
 use crate::store::ReadStore;
 
+mod age_limit;
 mod failure_cases;
 mod reads;
 
@@ -2955,6 +2956,7 @@ fn the_byte_budget_covers_the_hot_store_and_the_history() {
             mode: RetentionMode::Drop,
             max_bytes,
             max_instances: 0,
+            max_age_ms: 0,
         });
         store.enforce_retention(None).unwrap().segments
     };
@@ -3068,6 +3070,7 @@ fn an_empty_file_left_by_a_crash_does_not_stop_retention() {
                 mode: RetentionMode::Drop,
                 max_bytes: 0,
                 max_instances: 0,
+                max_age_ms: 0,
             });
         }
         let done = rig.store().enforce_retention(None).unwrap();
@@ -3121,6 +3124,7 @@ fn a_move_and_the_removal_of_a_file_work_with_the_sync_of_production() {
             mode: RetentionMode::Off,
             max_bytes: 0,
             max_instances: 1,
+            max_age_ms: 0,
         });
         let done = rig.store().enforce_retention(None).unwrap();
         assert!(done.segments > 0);

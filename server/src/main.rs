@@ -4658,6 +4658,10 @@ fn open_sharded_read_model(
             split_history::ENV_SPLIT
         ));
     }
+    // Before anything is written.
+    if let Err(e) = split_history::max_age_ms() {
+        refuse_to_start(&e);
+    }
     // The history files grow only while this much of the disk stays free.
     let reserve = if split_history::enabled() {
         history_reserve_bytes(&history_disk_inputs(0, 0))
@@ -5045,6 +5049,10 @@ fn build_server(
             }
         }
     };
+    let max_age_ms = split_history::max_age_ms().unwrap_or_else(|e| refuse_to_start(&e));
+    if let Some(age) = max_age_ms {
+        split_history_tasks::report_age_limit(&shard_retention, archive_target.is_some(), age);
+    }
     match (&shard_retention, &archive_target) {
         (ShardRetention::Off, _) => tracing::info!(
             "read-model retention: off — history is never deleted; creates are rejected \
@@ -5185,6 +5193,7 @@ fn build_server(
             shard.set_split_limits(split_history_tasks::limits(
                 shard_retention,
                 archive_target.is_some(),
+                max_age_ms,
             ));
             let raft = server.raft.clone();
             let me = server.engine.topology().node_id as u64;

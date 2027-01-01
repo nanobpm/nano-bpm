@@ -1,7 +1,7 @@
 //! Retention of the history (L2): whole segments, oldest first.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use nanobpmn_engine_core::Key;
@@ -28,6 +28,11 @@ pub struct RetentionSummary {
     pub archived: u64,
     /// Incomplete records of the old terminal archive that expired.
     pub incomplete: u64,
+    /// Those of `segments` that went because of the age limit alone.
+    pub aged_segments: usize,
+    /// Those of `instances` and `incomplete` that went because of the age limit
+    /// alone.
+    pub aged_instances: u64,
 }
 
 /// A segment's number, last batch and last removals: together they say what is
@@ -47,8 +52,14 @@ pub(super) struct Live {
     of: Vec<SegmentState>,
     /// The distinct instances in all of them, and in all but the oldest.
     totals: [Option<u64>; 2],
-    /// The segment that waits because the archive cannot take a correlation.
-    unarchivable: Option<SegmentState>,
+    /// The segments that wait because the archive cannot take a correlation.
+    unarchivable: BTreeSet<SegmentState>,
+    /// Per segment the end of one of its units: before that is past the age
+    /// limit, there is no need to look at the segment again. Units that are
+    /// added do not change that.
+    ends: BTreeMap<u64, i64>,
+    /// The same for the incomplete records.
+    incomplete_end: Option<i64>,
 }
 
 impl Split {
@@ -104,9 +115,10 @@ impl ReadStore {
     }
 
     /// Archives what the mode asks for, then drops the oldest segments while
-    /// the history exceeds its limits. In `Archive` mode a segment is dropped
-    /// only once every unit in it was acknowledged; without a `sink` nothing
-    /// is archived, and so nothing is dropped.
+    /// the history exceeds its limits, and every segment past the age limit. In
+    /// `Archive` mode a segment is dropped only once every unit in it was
+    /// acknowledged; without a `sink` nothing is archived, and so nothing is
+    /// dropped.
     pub fn enforce_retention(
         &self,
         mut sink: Option<ArchiveSink<'_>>,
@@ -120,6 +132,11 @@ impl ReadStore {
         if !self.sweep_unlisted(split)? {
             return Ok(out);
         }
+        // What ended at this time or before is past the age limit.
+        let expiry = self
+            .age_now(split)?
+            .and_then(|now| now.checked_sub(config.max_age_ms))
+            .and_then(|t| i64::try_from(t).ok());
         loop {
             if self.split_rebuilding()? {
                 return Ok(out);
@@ -163,20 +180,44 @@ impl ReadStore {
                     && units >= config.max_instances
                     && split.live_instances(&segments, committed, newer)? >= config.max_instances)
             };
-            if record_bytes > 0
-                && ((config.mode == RetentionMode::Drop && bytes + record_bytes > config.max_bytes)
-                    || (records > 0 && reached(false)?))
-            {
-                out.incomplete += self.expire_incomplete(split)?;
-                continue;
+            if record_bytes > 0 {
+                let over = (config.mode == RetentionMode::Drop
+                    && bytes + record_bytes > config.max_bytes)
+                    || (records > 0 && reached(false)?);
+                if over || self.incomplete_past(split, expiry)? {
+                    let expired = self.expire_incomplete(split)?;
+                    out.incomplete += expired;
+                    if !over {
+                        out.aged_instances += expired;
+                    }
+                    continue;
+                }
             }
             let over_bytes = config.mode != RetentionMode::Off && bytes > config.max_bytes;
-            let Some(oldest) = segments.first() else {
+            let archives = config.mode == RetentionMode::Archive;
+            // For space the oldest goes, for its age any: one that is newer or
+            // cannot be archived does not keep the others.
+            let mut due = None;
+            if let Some(oldest) = segments.first()
+                && (over_bytes || reached(true)?)
+                && !(archives && self.holds_unarchivable(split, oldest)?)
+            {
+                due = Some((0, false));
+            }
+            if let (None, Some(expiry)) = (due, expiry) {
+                for (i, s) in segments.iter().enumerate() {
+                    if self.segment_past(split, s, committed, expiry)?
+                        && !(archives && self.holds_unarchivable(split, s)?)
+                    {
+                        due = Some((i, true));
+                        break;
+                    }
+                }
+            }
+            let Some((at, aged)) = due else {
                 return Ok(out);
             };
-            if !over_bytes && !reached(true)? {
-                return Ok(out);
-            }
+            let segment = &segments[at];
             // The old copy of a recalled instance is what recovery needs: the
             // mover hands the instance off again first. A copy that could not
             // be removed yet makes the counts too high. A segment without a
@@ -185,23 +226,28 @@ impl ReadStore {
             if busy {
                 return Ok(out);
             }
-            if !oldest.sealed {
+            if !segment.sealed {
                 self.seal_segments(split)?;
             }
-            if config.mode == RetentionMode::Archive {
+            if archives {
                 let Some(sink) = sink.as_mut() else {
                     return Ok(out);
                 };
-                if self.holds_unarchivable(split, oldest)? {
-                    return Ok(out);
+                // The archive's position is one number: what comes before the
+                // segment is archived with it, also when it stays.
+                for s in &segments[..=at] {
+                    out.archived += self.archive_segment(split, path, s, sink)?;
                 }
-                out.archived += self.archive_segment(split, path, oldest, sink)?;
             }
-            let Some(instances) = self.drop_segment(split, oldest)? else {
+            let Some(instances) = self.drop_segment(split, segment)? else {
                 return Ok(out);
             };
             out.segments += 1;
             out.instances += instances;
+            if aged {
+                out.aged_segments += 1;
+                out.aged_instances += instances;
+            }
             // Until a running request ends, the file stays and takes space.
             if !self.sweep_unlisted(split)? {
                 return Ok(out);
@@ -209,17 +255,49 @@ impl ReadStore {
         }
     }
 
+    /// Whether everything in `segment` ended at `expiry` or before.
+    fn segment_past(
+        &self,
+        split: &Split,
+        segment: &Segment,
+        committed: u64,
+        expiry: i64,
+    ) -> Result<bool, HistoryError> {
+        let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.ends.get(&segment.id).is_some_and(|end| *end > expiry) {
+            return Ok(false);
+        }
+        let newer = split.store.end_after(segment.id, committed, expiry)?;
+        match newer {
+            Some(end) => live.ends.insert(segment.id, end),
+            None => live.ends.remove(&segment.id),
+        };
+        Ok(newer.is_none())
+    }
+
+    /// [`Self::segment_past`] for the incomplete records.
+    fn incomplete_past(&self, split: &Split, expiry: Option<i64>) -> Result<bool, HistoryError> {
+        let Some(expiry) = expiry else {
+            return Ok(false);
+        };
+        let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.incomplete_end.is_none() {
+            live.incomplete_end = self.incomplete_end()?;
+        }
+        Ok(live.incomplete_end.is_none_or(|end| end <= expiry))
+    }
+
     /// Whether `segment` holds a remote correlation. The archive has records of
     /// process instances only, so such a segment is not dropped in `Archive`
     /// mode: its correlations would be gone without a copy.
     fn holds_unarchivable(&self, split: &Split, segment: &Segment) -> Result<bool, HistoryError> {
-        let now = Some(state(segment));
+        let now = state(segment);
         if split
             .live
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .unarchivable
-            == now
+            .contains(&now)
         {
             return Ok(true);
         }
@@ -233,11 +311,9 @@ impl ReadStore {
                 "history retention waits: the archive cannot take the remote message \
                  correlations in this file"
             );
-            split
-                .live
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .unarchivable = now;
+            let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.unarchivable.retain(|s| s.0 != segment.id);
+            live.unarchivable.insert(now);
         }
         Ok(found)
     }

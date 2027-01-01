@@ -159,6 +159,7 @@ pub(super) fn foreign(column: &str, partition: u64) -> String {
 pub(super) fn ensure(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(DDL)?;
     conn.execute_batch(super::ranges::DDL)?;
+    conn.execute_batch(super::age_clock::DDL)?;
     conn.execute_batch(&triggers())
 }
 

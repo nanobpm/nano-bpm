@@ -12,7 +12,7 @@ use nano_server_storage::history_archive::{
 };
 use nano_server_storage::metrics;
 use nano_server_storage::readstore::{ReadModel, ReadStore};
-use nano_server_storage::split_history::LogRange;
+use nano_server_storage::split_history::{ENV_MAX_AGE, LogRange};
 use nanobpmn_read_model::history::HistoryError;
 use nanobpmn_read_model::history::exchange::PeerUpdate;
 use nanobpmn_read_model::history::split::{RetentionLimits, RetentionMode};
@@ -135,7 +135,11 @@ pub(crate) fn open_history_archive(
 }
 
 /// The limits of one shard's history for the resolved retention policy.
-pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> RetentionLimits {
+pub(crate) fn limits(
+    retention: crate::ShardRetention,
+    archive: bool,
+    max_age_ms: Option<u64>,
+) -> RetentionLimits {
     use crate::ShardRetention as R;
     let (mode, max_bytes, max_instances) = match retention {
         R::Off => (RetentionMode::Off, 0, 0),
@@ -147,6 +151,27 @@ pub(crate) fn limits(retention: crate::ShardRetention, archive: bool) -> Retenti
         mode,
         max_bytes,
         max_instances,
+        max_age_ms: max_age_ms.unwrap_or(0),
+    }
+}
+
+/// Says at startup what the age limit does under `retention`.
+pub(crate) fn report_age_limit(retention: &crate::ShardRetention, archive: bool, max_age_ms: u64) {
+    let hours = max_age_ms as f64 / 3_600_000.0;
+    match retention {
+        crate::ShardRetention::Off => tracing::warn!(
+            "{ENV_MAX_AGE} is set ({hours:.2} h) but has NO EFFECT: history retention is off, so \
+             history is never removed. Set an archive target, or NANOBPMN_HISTORY_RETENTION=drop \
+             to delete old history without an archive"
+        ),
+        _ if archive => tracing::info!(
+            "history age limit: {hours:.2} h after an instance ended its history is removed, \
+             once it is archived"
+        ),
+        _ => tracing::warn!(
+            "history age limit: {hours:.2} h after an instance ended its history is DELETED \
+             without an archive"
+        ),
     }
 }
 
@@ -198,6 +223,9 @@ fn pass(
         metrics::set_history_archive_stalled(partition, false);
         metrics::record_history_archive_success(unix_now_ms() / 1000);
     }
+    if summary.aged_instances > 0 {
+        metrics::record_history_age_eviction(archived, summary.aged_instances);
+    }
     if summary.segments > 0 {
         metrics::record_history_eviction(archived, summary.instances);
         if archived {
@@ -205,6 +233,7 @@ fn pass(
                 partition,
                 files = summary.segments,
                 instances = summary.instances,
+                files_past_age_limit = summary.aged_segments,
                 "history retention: dropped archived history files"
             );
         } else {
@@ -212,6 +241,7 @@ fn pass(
                 partition,
                 files = summary.segments,
                 instances = summary.instances,
+                files_past_age_limit = summary.aged_segments,
                 "history retention: DELETED history files without an archive"
             );
         }
@@ -449,6 +479,7 @@ mod tests {
         store.set_split_limits(limits(
             crate::ShardRetention::Adaptive { high_bytes: budget },
             false,
+            None,
         ));
         assert_eq!(store.enforce_retention(None).unwrap().segments, 0);
 
@@ -492,6 +523,7 @@ mod tests {
         store.set_split_limits(limits(
             crate::ShardRetention::Adaptive { high_bytes: 0 },
             true,
+            None,
         ));
         let shown = || {
             let view = store.split_view(Scope::All).unwrap();
@@ -567,7 +599,7 @@ mod tests {
             )
             .unwrap();
             drop(conn);
-            store.set_split_limits(limits(retention, false));
+            store.set_split_limits(limits(retention, false, None));
             let log = Log::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt()

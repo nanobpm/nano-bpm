@@ -55,6 +55,8 @@ pub struct SplitConfig {
     /// Fixed cap on process instances in the history; `0` for none. Applies in
     /// every mode; in `Archive` only to archived segments.
     pub max_instances: u64,
+    /// See [`RetentionLimits::max_age_ms`].
+    pub max_age_ms: u64,
     /// The operator accepts that ownership cannot be proven (H5), or that the
     /// log no longer reaches back far enough.
     pub accept_loss: bool,
@@ -70,6 +72,7 @@ impl Default for SplitConfig {
             retention: RetentionMode::Off,
             max_bytes: u64::MAX,
             max_instances: 0,
+            max_age_ms: 0,
             accept_loss: false,
         }
     }
@@ -85,6 +88,25 @@ pub struct RetentionLimits {
     pub max_bytes: u64,
     /// See [`SplitConfig::max_instances`].
     pub max_instances: u64,
+    /// A segment goes once everything in it ended longer ago than this; `0`
+    /// for no age limit. Has no effect where nothing may be deleted: in `Off`
+    /// without a cap.
+    pub max_age_ms: u64,
+}
+
+impl RetentionLimits {
+    /// The age limit, when there is one that applies.
+    pub(super) fn age_limit(&self) -> Option<u64> {
+        let deletes = self.mode != RetentionMode::Off || self.max_instances > 0;
+        (deletes && self.max_age_ms > 0).then_some(self.max_age_ms)
+    }
+
+    /// How far apart the ends in one segment may be: what the age limit can
+    /// keep a unit longer because of its neighbours.
+    pub(super) fn age_span(&self) -> Option<u64> {
+        const HOUR_MS: u64 = 3_600_000;
+        self.age_limit().map(|limit| (limit / 10).max(HOUR_MS))
+    }
 }
 
 /// The split of one shard. Lock order: `mover`, the history's own lock, the
@@ -101,6 +123,11 @@ pub struct Split {
     pub(super) log: Mutex<LogRange>,
     limits: Mutex<RetentionLimits>,
     pub(super) live: Mutex<super::retention::Live>,
+    /// See [`super::age_clock`].
+    pub(super) clock: Mutex<Option<super::age_clock::Watched>>,
+    /// Stands in for the wall clock and the running time.
+    #[cfg(test)]
+    pub(super) test_clocks: Mutex<Option<(u64, u64)>>,
     /// The end of a rebuild that waits for the exporter to deliver the rest of
     /// the log.
     pub(super) deferred: Mutex<Option<super::recovery::ReplayEnd>>,
@@ -121,6 +148,7 @@ impl Split {
             mode: config.retention,
             max_bytes: config.max_bytes,
             max_instances: config.max_instances,
+            max_age_ms: config.max_age_ms,
         };
         let store: Arc<dyn HistoryStore> = Arc::from(store);
         Self {
@@ -129,6 +157,9 @@ impl Split {
             config,
             limits: Mutex::new(limits),
             live: Mutex::default(),
+            clock: Mutex::default(),
+            #[cfg(test)]
+            test_clocks: Mutex::default(),
             deferred: Mutex::default(),
             replaying: AtomicBool::new(false),
             mover: Mutex::new(()),

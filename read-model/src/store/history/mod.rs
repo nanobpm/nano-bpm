@@ -19,6 +19,7 @@
 //!
 //! See `docs/history-retention.md` for the operator's view.
 
+mod age_clock;
 pub(crate) mod codec;
 pub mod copy;
 pub mod exchange;
@@ -396,6 +397,17 @@ pub trait HistoryStore: Send + Sync {
     /// The process instances segment `id` holds a unit of, by the batches up
     /// to `committed_seq`: its own, and those of its remote correlations.
     fn instance_keys(&self, id: u64, committed_seq: u64) -> Result<Vec<Key>, HistoryError>;
+
+    /// The end ([`Unit::end_ms`]) of a unit in segment `id` that ended after
+    /// `end_ms`, the most recently handed off first; `None` if there is none by
+    /// the batches up to `committed_seq`. A unit without an end counts as one
+    /// that never ends. Void copies count too.
+    fn end_after(
+        &self,
+        id: u64,
+        committed_seq: u64,
+        end_ms: i64,
+    ) -> Result<Option<i64>, HistoryError>;
 
     /// [`Ownership::committed_seq`] and [`Ownership::log_bound`] of the mirrored
     /// record, `0` if there is none.

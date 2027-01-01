@@ -124,6 +124,7 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
 | `NANOBPMN_HISTORY_SPLIT` | `1`, `true`, `on` or `yes` turns it on. It needs a read model on disk and the segmented journal; otherwise the node refuses to start. On Windows the read model must be on NTFS: no other filesystem there is known to keep a renamed file through a power failure. |
 | `NANOBPMN_HISTORY_SPLIT_FILE_INSTANCES` | A history file is sealed at this many instances. |
 | `NANOBPMN_HISTORY_SPLIT_FILE_MB` | A history file is sealed at this many MiB. |
+| `NANOBPMN_HISTORY_MAX_AGE` | Removes history this long after the instance ended, for example `30d`. See [Age limit](#age-limit). Not set by default. |
 | `NANOBPMN_HISTORY_SPLIT_ACCEPT_LOSS` | Lets a node start although it cannot prove which history it owns. Set it only after you accept that loss. |
 
 - The modes above keep their meaning, but retention is less precise: it drops
@@ -204,6 +205,57 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
 - If an upgrade cannot migrate the read model's schema, the node refuses to
   start when the journal cannot rebuild completed instances that did not move
   yet. Start the previous version until they moved, or accept the loss.
+
+### Age limit
+
+`NANOBPMN_HISTORY_MAX_AGE` removes the history of an instance once it ended
+longer ago than this. The value is a whole number and a unit: `d` (days), `h`,
+`m` or `s`, for example `30d` or `12h`. **It is not set by default, and then no
+history is removed because of its age.**
+
+It needs `NANOBPMN_HISTORY_SPLIT=1`. The node refuses to start when it is set
+without the split, or when the value is not an age.
+
+It works together with the byte budget and the fixed cap: whichever limit is
+reached first applies. The retention mode says what may happen:
+
+| Mode | At the age limit |
+|---|---|
+| `off` | Nothing is removed. The node logs a warning at startup that the age limit has no effect. This is also the mode when nothing else is configured. |
+| `archive` | Removed once the archive target acknowledged it. While the target cannot be reached, nothing is removed. |
+| `drop` or a fixed cap | Deleted without an archive, logged at WARN and counted. |
+
+**History can stay longer than the limit, never shorter.** Retention deletes
+whole files, and only when everything in the file is past the limit. With an age
+limit, a file takes only instances that ended within a tenth of the limit of its
+first one, but at least one hour. So with `30d` an instance goes at most 3 days
+late, and with `12h` at most 1 hour late. It can take longer in these cases:
+
+- Files from before the limit was set can span any time. They go when their
+  newest instance is past the limit.
+- Time the node was not running, and changes of its clock, count late (see below).
+- In `archive` mode, a file with message correlations of instances on another
+  partition stays. It does not keep other files from being removed.
+- An instance without an end date never gets too old.
+
+Running instances are never affected. Each instance is measured by its own end:
+a called instance that ended can go while its parent still runs. The node does
+not keep a hierarchy together. The records of the old terminal archive go
+together, when the newest of them is past the limit, and only where history is
+deleted without an archive.
+
+**A wrong clock does not remove history early.** The node compares its wall clock
+with its running time. When the wall clock moves ahead of the running time, the
+node does not trust the difference until it has run for a whole age limit since.
+A clock that jumps forwards, or one that was behind and is set right, therefore
+changes nothing at first; if it jumps back, nothing happened. This state survives
+a restart. If it is lost, or when the limit is first set, the node starts from the
+newest end date in its history. The node cannot tell the time it was stopped from
+a jump, so that time counts late too: after a stop of one day, history goes up to
+one day late until the node has run for one age limit.
+
+This protects against the node's own clock. End dates written by another node of
+the cluster come from that node's clock, so keep the clocks synchronised.
 
 ## Archive format (local or mounted directory)
 
@@ -471,6 +523,7 @@ deletes nothing if no floor was recorded.
 | `nanobpm_history_retention_mode{mode}` | `1` on the active mode (`off`, `archive`, `drop` or `fixed`) |
 | `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup; with its separate history files), `terminal_archive` (at startup; the never-pruned #831 terminal-audit archive, #2274), `budget`, `disk_free`, `reserve` |
 | `nanobpm_history_evicted_instances_total{mode}` | Evicted instances: `archive` (archived first) or `drop` (deleted without an archive) |
+| `nanobpm_history_age_evicted_instances_total{mode}` | Instances removed only because of [the age limit](#age-limit), with the same modes. Unlike the metric above it also counts the records of the old terminal archive. |
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
 | `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |

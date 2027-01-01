@@ -609,6 +609,26 @@ impl HistoryStore for SqliteHistory {
         Ok(keys)
     }
 
+    fn end_after(
+        &self,
+        id: u64,
+        committed_seq: u64,
+        end_ms: i64,
+    ) -> Result<Option<i64>, HistoryError> {
+        let conn = self.open_segment(id)?;
+        Ok(conn
+            .prepare(
+                "SELECT CASE WHEN end_ms > 0 THEN end_ms ELSE ?3 END \
+                 FROM split_units INDEXED BY idx_split_units_seq \
+                 WHERE seq <= ?1 AND (end_ms > ?2 OR end_ms <= 0) ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row(
+                rusqlite::params![committed_seq as i64, end_ms, i64::MAX],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     fn confirmed_log_bound(&self) -> Result<(u64, u64), HistoryError> {
         let _w = self.lock();
         let Some(conn) = self.open_ledger(false)? else {

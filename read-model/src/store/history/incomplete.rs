@@ -252,6 +252,26 @@ impl ReadStore {
         Ok((count_in(&conn)?, bytes))
     }
 
+    /// The newest end among the incomplete records. A record that has none
+    /// counts as one that never ends.
+    pub(super) fn incomplete_end(&self) -> Result<Option<i64>, HistoryError> {
+        let Some(conn) = self.open_incomplete()? else {
+            return Ok(None);
+        };
+        let dated = conn
+            .prepare("SELECT 1 FROM pragma_table_info('process_instances') WHERE name = ?1")?
+            .exists(["end_date_ms"])?;
+        if !dated {
+            return Ok(Some(i64::MAX));
+        }
+        Ok(conn.query_row(
+            "SELECT MAX(CASE WHEN end_date_ms > 0 THEN end_date_ms ELSE ?1 END) \
+             FROM process_instances",
+            [i64::MAX],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Carries out user deletions in the incomplete records.
     pub(super) fn delete_incomplete(&self, split: &Split) -> Result<(), HistoryError> {
         let (_, path) = self.split_on()?;

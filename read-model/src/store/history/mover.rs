@@ -13,6 +13,9 @@ use super::{
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
+/// The end of the first unit of the open segment.
+const OPENED_WITH: &str = "opened_with";
+
 /// What one pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MoveSummary {
@@ -97,27 +100,42 @@ impl ReadStore {
     pub fn move_completed(&self) -> Result<MoveSummary, HistoryError> {
         let (split, _) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
+        self.age_now(split)?;
         self.apply_queued_changes(split)?;
         self.move_completed_locked(split)
     }
 
     pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
-        let units: Vec<Unit> = {
+        let (mut units, opened_with): (Vec<Unit>, i64) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if hot::control(&conn, "rebuilding")? != 0 {
                 return Ok(MoveSummary::default());
             }
-            candidates(&conn, split)?
+            let units = candidates(&conn, split)?
                 .into_iter()
                 .filter_map(|id| read_hot(&conn, id).transpose())
-                .collect::<Result<_, _>>()?
+                .collect::<Result<_, _>>()?;
+            (units, hot::control(&conn, OPENED_WITH)?)
         };
         if units.is_empty() {
             self.apply_pending_removals(split)?;
             return Ok(MoveSummary::default());
         }
         split.step("units read from hot")?;
-        let open = self.open_segment(split)?;
+        let mut open = self.open_segment(split)?;
+        let oldest = units.iter().map(|u| u.end_ms).min().unwrap_or(0);
+        // Under an age limit a segment takes only what ended soon after its
+        // first unit: the newest one keeps all the others.
+        if let Some(span) = split.limits().age_span() {
+            let span = i64::try_from(span).unwrap_or(i64::MAX);
+            // Without an end, a unit never gets too old, so those stay apart.
+            let fits = |from: i64, u: &Unit| {
+                (u.end_ms > 0) == (from > 0) && u.end_ms <= from.saturating_add(span)
+            };
+            open = open.filter(|_| units.iter().any(|u| fits(opened_with, u)));
+            let from = if open.is_some() { opened_with } else { oldest };
+            units.retain(|u| fits(from, u));
+        }
         // Deleting hot rows frees nothing for the history files, so the copy
         // needs room of its own; indexes roughly double it.
         let mut needed = bytes_of(&units).saturating_mul(3);
@@ -144,7 +162,7 @@ impl ReadStore {
         split.step("leftovers discarded")?;
         let segment = match open {
             Some(s) => s,
-            None => self.start_segment(split)?,
+            None => self.start_segment(split, oldest)?,
         };
         // Taken for good before anything is staged under it (H2).
         let (seq, version) = {
@@ -278,8 +296,9 @@ impl ReadStore {
         Ok(())
     }
 
-    /// Creates and lists a segment, and seals the others.
-    fn start_segment(&self, split: &Split) -> Result<Segment, HistoryError> {
+    /// Creates and lists a segment, and seals the others. Its first unit ended
+    /// at `oldest`.
+    fn start_segment(&self, split: &Split, oldest: i64) -> Result<Segment, HistoryError> {
         let write = |body: &dyn Fn(&Connection) -> Result<Segment, HistoryError>| {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,6 +329,7 @@ impl ReadStore {
             };
             hot::put_segment(tx, &fresh)?;
             ranges::begin(tx, fresh.id)?;
+            hot::set(tx, OPENED_WITH, oldest)?;
             Ok(fresh)
         })?;
         split.step("segment listed, ledger behind")?;
