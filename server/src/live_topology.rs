@@ -20,9 +20,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nano_server_runtime::cluster::Topology;
+use openraft::Instant as _;
+use openraft::async_runtime::WatchReceiver as _;
 use serde::{Deserialize, Serialize};
 
 use crate::ServerImpl;
+use crate::raft::RaftConfig;
 
 /// How often each peer is asked.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -176,12 +179,16 @@ fn static_status(topology: &Topology, node: u32) -> NodeStatus {
 }
 
 /// Whether a Raft member leads with a quorum, given what its core reports.
-fn leads_with_quorum(metrics: &openraft::RaftMetrics<u64, openraft::BasicNode>, me: u64) -> bool {
+///
+/// A sole voter is its own quorum. openraft stamps an acknowledgement only when
+/// another member answers, so such a leader may have an old one, or none.
+fn leads_with_quorum(metrics: &openraft::RaftMetrics<RaftConfig>, me: u64) -> bool {
     metrics.state == openraft::ServerState::Leader
-        && crate::live_current_leader(metrics) == Some(me)
-        && metrics
-            .millis_since_quorum_ack
-            .is_some_and(|ms| Duration::from_millis(ms) <= QUORUM_ACK_TTL)
+        && crate::raft::running_leader(metrics) == Some(me)
+        && (metrics.membership_config.voter_ids().eq([me])
+            || metrics
+                .last_quorum_acked
+                .is_some_and(|at| at.elapsed() <= QUORUM_ACK_TTL))
 }
 
 impl ServerImpl {
@@ -200,7 +207,7 @@ impl ServerImpl {
                 let Some(part) = self.raft_registry().get(p) else {
                     return (p, ReplicaStatus::default());
                 };
-                let metrics = part.raft.metrics().borrow().clone();
+                let metrics = part.raft.metrics().borrow_watched().clone();
                 let running = metrics.running_state.is_ok()
                     && metrics.state != openraft::ServerState::Shutdown;
                 let claims = metrics.state == openraft::ServerState::Leader;
@@ -262,7 +269,7 @@ impl ServerImpl {
     fn legacy_leader(&self, p: u64, nodes: &[Option<NodeView>]) -> Option<u32> {
         let leader = if self.raft_replicated() {
             let part = self.raft_registry().get(p)?;
-            let leader = crate::live_current_leader(&part.raft.metrics().borrow())?;
+            let leader = part.current_leader()?;
             u32::try_from(leader).ok()?
         } else {
             self.engine.topology().leader_of(p)
@@ -378,18 +385,40 @@ mod tests {
         assert_eq!(live.replica(3, 0), view("inactive", "unhealthy"));
     }
 
-    #[test]
-    fn a_leader_needs_a_recent_quorum() {
-        let mut m = openraft::RaftMetrics::<u64, openraft::BasicNode>::new_initial(1);
+    /// Metrics of member 1 leading a group of `voters`.
+    fn leading(voters: &[u64]) -> openraft::RaftMetrics<RaftConfig> {
+        let voters: std::collections::BTreeSet<u64> = voters.iter().copied().collect();
+        let nodes: BTreeMap<u64, _> = (1..=3)
+            .map(|n| (n, openraft::BasicNode::default()))
+            .collect();
+        let membership = crate::oraft::Membership::new(vec![voters], nodes).expect("known voters");
+        let mut m = openraft::RaftMetrics::<RaftConfig>::new_initial(1);
+        m.membership_config = Arc::new(crate::oraft::StoredMembership::new(None, membership));
         m.state = openraft::ServerState::Leader;
         m.current_leader = Some(1);
+        m
+    }
+
+    /// Red before the fix on openraft 0.10: it never stamps an acknowledgement
+    /// for a leader that is alone, such as a promoted observer.
+    #[tokio::test]
+    async fn a_sole_voter_is_its_own_quorum() {
+        assert!(leads_with_quorum(&leading(&[1]), 1), "learners don't count");
+        assert!(!leads_with_quorum(&leading(&[2]), 1), "no longer a voter");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_needs_a_recent_quorum() {
+        let mut m = leading(&[1, 2, 3]);
+        let now = || Some(openraft::alias::InstantOf::<RaftConfig>::now().into());
         assert!(!leads_with_quorum(&m, 1), "never acknowledged");
-        m.millis_since_quorum_ack = Some(100);
+        m.last_quorum_acked = now();
+        tokio::time::advance(QUORUM_ACK_TTL).await;
         assert!(leads_with_quorum(&m, 1));
         assert!(!leads_with_quorum(&m, 2));
-        m.millis_since_quorum_ack = Some(60_000);
+        tokio::time::advance(Duration::from_millis(1)).await;
         assert!(!leads_with_quorum(&m, 1), "cut off");
-        m.millis_since_quorum_ack = Some(100);
+        m.last_quorum_acked = now();
         m.state = openraft::ServerState::Follower;
         assert!(!leads_with_quorum(&m, 1));
     }

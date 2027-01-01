@@ -24,6 +24,8 @@
 
 use std::sync::Arc;
 
+use openraft::async_runtime::WatchReceiver as _;
+
 use crate::{ServerImpl, voters_without_observers};
 
 /// One partition's outcome of an operator hand-back (#4104).
@@ -404,8 +406,13 @@ impl ServerImpl {
         };
         // The metrics only publish the EFFECTIVE membership, which may be a
         // later uncommitted one: the committed one is the applied one.
-        let effective_sole =
-            sole_voter_of(part.raft.metrics().borrow().membership_config.membership());
+        let effective_sole = sole_voter_of(
+            part.raft
+                .metrics()
+                .borrow_watched()
+                .membership_config
+                .membership(),
+        );
         let committed_sole = sole_voter_of(part.applied_membership().membership());
         let sole_voter = vote_holder(me, effective_sole, committed_sole);
         let Some((epoch, voter)) = moved_vote_register(
@@ -533,7 +540,7 @@ impl ServerImpl {
         let unmatched: Vec<u32> = part
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .replication
             .iter()
             .flatten()
@@ -563,7 +570,7 @@ impl ServerImpl {
         self.raft.get(p).is_some_and(|part| {
             part.raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .membership_config
                 .membership()
                 .voter_ids()
@@ -862,7 +869,7 @@ pub(crate) fn observer_voting_view(
     let voters: Vec<u64> = part
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .membership()
         .voter_ids()
@@ -872,13 +879,13 @@ pub(crate) fn observer_voting_view(
     // caught-up eligible learner instead of keeping the observer voting.
     let (last_log, learners): (u64, Vec<(u64, u64)>) = {
         let metrics = part.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         let last_log = m.last_log_index.unwrap_or(0);
         let repl = m.replication.as_ref();
         let learners = m
             .membership_config
             .membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .map(|n| {
                 let matched = repl
                     .and_then(|r| r.get(&n))

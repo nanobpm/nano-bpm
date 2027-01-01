@@ -207,7 +207,7 @@ pub(super) struct Batcher {
     /// The group and transport the batcher's capability gates read, kept so
     /// [`RaftPartition::capability_gate_open`] answers from the SAME
     /// predicate the batcher stamps envelopes with (#1986).
-    gate_raft: openraft::Raft<RaftConfig>,
+    gate_raft: crate::oraft::Raft,
     gate_transport: Arc<dyn RaftTransport>,
     /// Whether every submission is refused (#3590, #3772). It lives here, at
     /// the one boundary every proposer shares, so an internal proposer (the
@@ -221,7 +221,7 @@ pub(super) struct Batcher {
 /// idle-activation tick asks through
 /// [`RaftPartition::capability_gate_open`] (#1986), so the two never disagree.
 pub(super) async fn cluster_capability_gate(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> bool {
@@ -248,7 +248,7 @@ const GROUP_SCOPED_LATCHABLE: [&str; 3] = [
 /// The live, per-entry verdict of a latchable capability's gate: what the
 /// batcher asked before #4237, and still asks until the partition latches it.
 pub(super) async fn live_latchable_gate(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> bool {
@@ -268,7 +268,7 @@ pub(super) async fn live_latchable_gate(
 ///
 /// Returns the leadership term the gates are gathered for: `Some(term)`
 /// only when this node is leader of `term` and applied its entry.
-async fn wait_for_current_term_applied(raft: &openraft::Raft<RaftConfig>) -> Option<u64> {
+async fn wait_for_current_term_applied(raft: &crate::oraft::Raft) -> Option<u64> {
     let mut rx = raft.metrics();
     loop {
         let (ready, term) = {
@@ -293,11 +293,8 @@ async fn wait_for_current_term_applied(raft: &openraft::Raft<RaftConfig>) -> Opt
 /// Whether gates gathered for `gathered_term` may still gate a proposal
 /// from this node now (#4237 review): see
 /// [`super::capability_activation::gates_bound_to_term`].
-pub(super) fn latchable_gates_bound(
-    raft: &openraft::Raft<RaftConfig>,
-    gathered_term: Option<u64>,
-) -> bool {
-    let m = raft.metrics().borrow().clone();
+pub(super) fn latchable_gates_bound(raft: &crate::oraft::Raft, gathered_term: Option<u64>) -> bool {
+    let m = raft.metrics().borrow_watched().clone();
     super::capability_activation::gates_bound_to_term(
         gathered_term,
         m.state == openraft::ServerState::Leader,
@@ -376,6 +373,9 @@ pub(super) fn claim_for_proposal(
 pub(super) struct LatchableGates {
     open: [bool; LATCHABLE_FEATURES.len()],
     due: Vec<&'static str>,
+    /// Whether this partition has staged a signal output (#4052): one-way, in
+    /// the applied state, and refused by members that cannot decode it.
+    signal_output_staging_latched: bool,
     /// The leadership term the verdicts were gathered for (`None`: not
     /// leader at gather time); a proposal is refused unless still bound.
     term: Option<u64>,
@@ -385,13 +385,18 @@ impl LatchableGates {
     /// Gathers the verdicts: the impure collector around
     /// [`due_activations`], the pure decision kernel.
     pub(super) async fn gather(
-        raft: &openraft::Raft<RaftConfig>,
+        raft: &crate::oraft::Raft,
         transport: &dyn RaftTransport,
         engine: &DeepthiHandle,
     ) -> Self {
         let term = wait_for_current_term_applied(raft).await;
-        let latched: [bool; LATCHABLE_FEATURES.len()] = engine
-            .with(|journal| LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)))
+        let (latched, signal_output_staging_latched) = engine
+            .with(|journal| {
+                (
+                    LATCHABLE_FEATURES.map(|f| journal.capability_activated(f)),
+                    journal.engine().signal_output_staging_required(),
+                )
+            })
             .await;
         let mut live = [false; LATCHABLE_FEATURES.len()];
         for (i, feature) in LATCHABLE_FEATURES.iter().enumerate() {
@@ -422,11 +427,16 @@ impl LatchableGates {
         for i in 0..open.len() {
             open[i] = latched[i] || live[i];
         }
-        Self { open, due, term }
+        Self {
+            open,
+            due,
+            signal_output_staging_latched,
+            term,
+        }
     }
 
     /// Whether these verdicts may still gate a proposal from this node.
-    pub(super) fn bound(&self, raft: &openraft::Raft<RaftConfig>) -> bool {
+    pub(super) fn bound(&self, raft: &crate::oraft::Raft) -> bool {
         latchable_gates_bound(raft, self.term)
     }
 
@@ -461,7 +471,7 @@ impl LatchableGates {
 /// disk is degraded and every member honours the stamp. The single predicate
 /// for both the batcher stamp and the tick's held-start-timer gate.
 pub(super) async fn start_admission_shed_gate(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
 ) -> bool {
     nano_server_storage::disk_pressure::global().degraded()
@@ -505,7 +515,7 @@ pub(super) async fn applied_policy_in_force(
 /// (#2585) — is known (via `transport`) to support `feature` (#1664).
 /// Unknown counts as unsupported.
 pub(super) async fn all_members_support(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> bool {
@@ -518,13 +528,13 @@ pub(super) async fn all_members_support(
 /// the write — so a member that joins while a check is suspended is never
 /// recorded as cut over (#1715 review).
 pub(super) async fn checked_members_support(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> (bool, BTreeSet<NodeId>) {
     let (me, members): (NodeId, Vec<NodeId>) = {
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         (
             m.id,
             m.membership_config
@@ -589,12 +599,12 @@ impl Batcher {
     /// The Raft handle and transport the capability gates read — the exact
     /// pair the batcher stamps entries with, so a caller's gate check can
     /// never disagree with the batcher's.
-    pub(crate) fn gate(&self) -> (&openraft::Raft<RaftConfig>, &dyn RaftTransport) {
+    pub(crate) fn gate(&self) -> (&crate::oraft::Raft, &dyn RaftTransport) {
         (&self.gate_raft, self.gate_transport.as_ref())
     }
 
     pub(super) fn spawn(
-        raft: openraft::Raft<RaftConfig>,
+        raft: crate::oraft::Raft,
         engine: DeepthiHandle,
         digest: DigestLedger,
         transport: Arc<dyn RaftTransport>,
@@ -627,7 +637,7 @@ impl Batcher {
             // write landed) leaves the latch set on the batcher that survives
             // the transition, so watch for this node's leadership start.
             let mut metrics = raft.metrics();
-            let my_id = metrics.borrow().id;
+            let my_id = metrics.borrow_watched().id;
             let mut was_leader = false;
             // A staged install batch dequeued while filling another entry,
             // held back to be proposed alone as the next entry (#2387 review).
@@ -861,19 +871,24 @@ impl Batcher {
                 {
                     stamp_commands(&subs, ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
-                // #4237 audit: not latched. A false close delivers count-capped
-                // chunks only (and, below, the recipient output whole); the
-                // delivered result is the same.
+                // #4237 audit: a false close delivers count-capped chunks only
+                // (and, below, the recipient output whole); the delivered
+                // result is the same. Not so once an output is staged: an
+                // unbounded chunk would deliver its recipient whole and orphan
+                // the staging, which halts the instance for good. So the
+                // staging latch keeps the bound on. Every member that decodes
+                // a staged record (`CLUSTER_VERSION` 21) splits by bytes.
                 // Rolling-upgrade boundary of the #2584 fan-out emitted-bytes
                 // bound (`CLUSTER_VERSION` 9): a broadcast is split by bytes
                 // only once every member splits it too. Until then every
                 // replica delivers it in count-capped chunks only.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS,
-                )
-                .await
+                if latchable.signal_output_staging_latched
+                    || cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS,
+                    )
+                    .await
                 {
                     stamp_commands(&subs, ReplicatedCommand::enable_fanout_byte_bounds);
                     // Rolling-upgrade boundary of the #3611 staged signal
@@ -1128,7 +1143,8 @@ impl Batcher {
                 // change applied since the last committed cutover (an idle
                 // join, or one replicated by another leader while this batcher
                 // saw no submissions — #1715 review).
-                let is_leader = metrics.borrow_and_update().current_leader == Some(my_id);
+                let is_leader =
+                    super::live_leader::named_leader(&metrics.borrow_and_update()) == Some(my_id);
                 if is_leader && !was_leader {
                     cutover_done = None;
                 }
@@ -1175,7 +1191,15 @@ impl Batcher {
                 let batch = ReplicatedBatch::new(items)
                     .with_digest(claim)
                     .with_digest_cutover(cutover);
-                let written = raft.client_write(batch).await;
+                let mut written = raft.client_write(batch.clone()).await;
+                let mut lease_retries = 0;
+                while lease_retries < LEASE_RETRY_LIMIT
+                    && written.as_ref().is_err_and(is_lease_expired)
+                {
+                    lease_retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(LEASE_RETRY_STEP_MS)).await;
+                    written = raft.client_write(batch.clone()).await;
+                }
                 cutover_done = next_cutover_latch(
                     cutover_done,
                     cutover_gate_open,
@@ -1205,9 +1229,21 @@ impl Batcher {
                         // (this node is not / no longer the leader) is a retryable
                         // leadership race, not an internal fault — classify it so
                         // the HTTP layer can answer 503 instead of 500. #1306.
+                        let discarded = is_discarded(&e);
                         let err = ProposeError::from_client_write(e);
-                        for s in subs {
-                            let _ = s.resp.send(Err(err.clone()));
+                        let refuse = |subs: Vec<Submission>, err: ProposeError| {
+                            for s in subs {
+                                let _ = s.resp.send(Err(err.clone()));
+                            }
+                        };
+                        if discarded {
+                            // Off the serial loop: it may wait for a commit.
+                            let raft = raft.clone();
+                            tokio::spawn(async move {
+                                refuse(subs, discarded_write::settle(raft, batch, err).await);
+                            });
+                        } else {
+                            refuse(subs, err);
                         }
                     }
                 }

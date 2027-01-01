@@ -30,7 +30,7 @@ fn thread_bytes() -> (u64, u64) {
 /// leader does not know it and sends the deploy again.
 struct LosesAnswers {
     cluster: LocalCluster,
-    member: Arc<OnceLock<(NodeId, openraft::Raft<RaftConfig>)>>,
+    member: Arc<OnceLock<(NodeId, crate::oraft::Raft)>>,
 }
 
 impl RaftTransport for LosesAnswers {
@@ -51,7 +51,7 @@ impl RaftTransport for LosesAnswers {
             };
             let lost = oversized.is_some_and(|deploy| {
                 self.member.get().is_some_and(|(id, raft)| {
-                    *id == target && raft.metrics().borrow().last_applied < Some(deploy)
+                    *id == target && raft.metrics().borrow_watched().last_applied < Some(deploy)
                 })
             });
             let answer = self.cluster.send(target, partition, req).await;
@@ -91,7 +91,7 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
         .map(|id| (id, BasicNode::new(format!("local-{id}"))))
         .collect::<BTreeMap<_, _>>();
     parts[0].initialize(members).await.expect("form group");
-    let leads = || parts[0].raft.metrics().borrow().current_leader == Some(0);
+    let leads = || parts[0].raft.metrics().borrow_watched().current_leader == Some(0);
     assert!(wait_until(20_000, leads).await, "member 0 leads");
 
     let end = "e".repeat(ELEMENT_ID);
@@ -106,9 +106,9 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
         .await
         .expect("deploy");
     let all_applied = || {
-        let last = parts[0].raft.metrics().borrow().last_log_index;
+        let last = parts[0].raft.metrics().borrow_watched().last_log_index;
         parts.iter().all(|p| {
-            let applied = p.raft.metrics().borrow().last_applied;
+            let applied = p.raft.metrics().borrow_watched().last_applied;
             applied.map(|l| l.index) == last
         })
     };
@@ -117,7 +117,7 @@ async fn oversized_events_are_neither_copied_nor_freed_on_the_async_worker() {
     // applied deploy may still be unacknowledged (#5037), so wait until the
     // leader knows that all have it.
     let all_acknowledged = || {
-        let metrics = parts[0].raft.metrics().borrow().clone();
+        let metrics = parts[0].raft.metrics().borrow_watched().clone();
         let sent = metrics.replication.unwrap_or_default();
         (0..3).all(|id| {
             let matched = sent.get(&id).copied().flatten();

@@ -17,18 +17,21 @@ const CORE_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// sender is used, and then for `stall`. The hold is bounded, and dropping the
 /// sender ends it. A stall that is never started is skipped, which a test sees
 /// as a short wait (#5061).
-fn queue_core_stall(
+async fn queue_core_stall(
     part: &crate::raft::RaftPartition,
     stall: std::time::Duration,
 ) -> std::sync::mpsc::Sender<()> {
     let (start, until_started) = std::sync::mpsc::channel::<()>();
-    part.raft.external_request(move |_| {
-        tokio::task::block_in_place(|| {
-            if until_started.recv_timeout(CORE_HOLD_LIMIT).is_ok() {
-                std::thread::sleep(stall);
-            }
-        });
-    });
+    part.raft
+        .external_request(move |_| {
+            tokio::task::block_in_place(|| {
+                if until_started.recv_timeout(CORE_HOLD_LIMIT).is_ok() {
+                    std::thread::sleep(stall);
+                }
+            });
+        })
+        .await
+        .expect("a running core");
     start
 }
 
@@ -51,7 +54,7 @@ impl ServerImpl {
     /// Initializes `part`, stalling its core before it counts its own vote when
     /// a test armed `stall_election` for `p` (#5061). The core handles queued
     /// requests before votes, so a stall queued right behind the initialization
-    /// delays the election and not the initialization's answer. The core is held
+    /// delays the election. The core is held
     /// until both are queued, and the stall lasts its duration from the start of
     /// the leadership wait ([`Self::start_election_stall_once_waiting`]), so no
     /// scheduling of this task can shorten what that wait has to outlast.
@@ -71,21 +74,34 @@ impl ServerImpl {
             return part.initialize(members).await;
         };
         let (queued, until_queued) = std::sync::mpsc::channel::<()>();
-        part.raft.external_request(move |_| {
-            tokio::task::block_in_place(|| until_queued.recv_timeout(CORE_HOLD_LIMIT).ok());
-        });
-        // `join!` first polls in order: the initialization is queued before the
-        // stall.
-        let (initialized, ()) = tokio::join!(part.raft.initialize(members), async {
-            let start = queue_core_stall(part, stall);
+        part.raft
+            .external_request(move |_| {
+                tokio::task::block_in_place(|| until_queued.recv_timeout(CORE_HOLD_LIMIT).ok());
+            })
+            .await
+            .expect("a running core");
+        // Since openraft 0.10 an initialization answers only once its entry is
+        // flushed, which the stalled core cannot see: it is left to finish on its
+        // own, and one that fails shows as a member that never leads.
+        let raft = part.raft.clone();
+        let mut initializing = Box::pin(async move { raft.initialize(members).await });
+        let stall_queued = async {
+            let start = queue_core_stall(part, stall).await;
             *self
                 .rebuild_depth_probe
                 .election_stall_start
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some((p, start));
             queued.send(()).ok();
-        });
-        Ok(initialized?)
+        };
+        // Polled in order: the initialization is queued before the stall.
+        tokio::select! {
+            biased;
+            initialized = &mut initializing => return Ok(initialized?),
+            () = stall_queued => {}
+        }
+        tokio::spawn(initializing);
+        Ok(())
     }
 
     /// Awaits `leading`, the leadership wait of `p`. When its election is
@@ -133,7 +149,7 @@ impl ServerImpl {
         let Some((_, stall)) = armed else {
             return compacting.await;
         };
-        let start = queue_core_stall(part, stall);
+        let start = queue_core_stall(part, stall).await;
         let (compacted, waited) = start_stall_once_waiting(start, compacting).await;
         *self
             .rebuild_depth_probe

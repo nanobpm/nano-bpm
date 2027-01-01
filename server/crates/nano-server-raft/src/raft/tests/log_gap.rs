@@ -1,27 +1,30 @@
 //! #4497 (review): a durable log with a gap no local recovery point covers.
 //! openraft reads a range's first and last entry only, so before the boot guard
-//! and the vendored range checks a gap inside one range was applied across
+//! and the range checks a gap inside one range was applied across
 //! without an error.
 
-use openraft::CommittedLeaderId;
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest};
+use openraft::raft::AppendEntriesRequest;
 use openraft::storage::RaftLogStorage;
+use openraft_legacy::network_v1::{ChunkedSnapshotReceiver, InstallSnapshotRequest};
 
 use super::*;
 use crate::raft_logstore::RaftLogStore;
 
 pub(super) const LEADER: NodeId = 9;
 
-pub(super) fn lid(index: u64) -> LogId<NodeId> {
-    LogId::new(CommittedLeaderId::new(1, LEADER), index)
+pub(super) fn lid(index: u64) -> LogId {
+    LogId::new(crate::oraft::leader_id(1, LEADER), index)
 }
 
 /// Entry 0 forms a two-voter group, so the member under test never elects
 /// itself and applies nothing beyond what its boot re-applies.
-pub(super) fn entry(index: u64) -> Entry<RaftConfig> {
+pub(super) fn entry(index: u64) -> Entry {
     let payload = if index == 0 {
         let voters = BTreeSet::from([0, LEADER]);
-        EntryPayload::Membership(openraft::Membership::new(vec![voters], None))
+        EntryPayload::Membership(crate::oraft::Membership::new_with_defaults(
+            vec![voters],
+            [],
+        ))
     } else {
         EntryPayload::Blank
     };
@@ -32,7 +35,7 @@ pub(super) fn entry(index: u64) -> Entry<RaftConfig> {
 }
 
 /// Writes a durable log holding `indices` with the given commit point.
-async fn write_log(dir: &Path, indices: &[u64], committed: u64) {
+pub(super) async fn write_log(dir: &Path, indices: &[u64], committed: u64) {
     let mut store = RaftLogStore::open(dir).expect("open store");
     let entries: Vec<_> = indices.iter().copied().map(entry).collect();
     store.append_for_test(&entries).expect("append");
@@ -62,15 +65,19 @@ pub(super) async fn boot_follower(dir: &Path) -> anyhow::Result<RaftPartition> {
 /// Waits until the member's core reports the state it booted with.
 pub(super) async fn assert_boot_state(member: &RaftPartition, applied: u64, purged: Option<u64>) {
     let booted = || {
-        let metrics = member.raft.metrics().borrow().clone();
+        let metrics = member.raft.metrics().borrow_watched().clone();
         metrics.last_applied == Some(lid(applied)) && metrics.purged == purged.map(lid)
     };
     let metrics = member.raft.metrics();
-    assert!(wait_until(5_000, booted).await, "{:?}", metrics.borrow());
+    assert!(
+        wait_until(5_000, booted).await,
+        "{:?}",
+        metrics.borrow_watched()
+    );
 }
 
 /// Builds a real snapshot covering `applied` in `snap_dir` and publishes it.
-pub(super) async fn build_snapshot(snap_dir: &Path, applied: LogId<NodeId>) -> StoredSnapshot {
+pub(super) async fn build_snapshot(snap_dir: &Path, applied: LogId) -> StoredSnapshot {
     let mut sm = Arc::new(
         PartitionStateMachine::new(engine(), 0, snap_dir.to_path_buf(), None, 0)
             .expect("state machine"),
@@ -95,7 +102,7 @@ fn on_disk_indices(dir: &Path) -> Vec<u64> {
             .expect("segment")
             .lines()
         {
-            let entry: Entry<RaftConfig> = serde_json::from_str(line).expect("entry");
+            let entry: Entry = serde_json::from_str(line).expect("entry");
             out.push(entry.log_id.index);
         }
     }
@@ -157,20 +164,20 @@ async fn a_member_boots_over_a_gap_its_snapshot_covers() {
     }
 }
 
-/// The vendored openraft's own range checks, on a store without the boot
-/// guard: both reject a gap whose range has its first and last entry, for a
+/// The store's own range checks (openraft 0.10 has none), without the boot
+/// guard: they reject a gap whose range has its first and last entry, for a
 /// bounded and an open-ended read alike. An empty range stays valid.
 #[tokio::test]
-async fn openraft_rejects_a_gap_in_the_middle_of_a_range() {
-    use openraft::storage::RaftLogReaderExt;
-
+async fn the_store_rejects_a_gap_in_the_middle_of_a_range() {
     let dir = unique_log_dir("4497-gap-ranges");
     write_log(&dir, &[0, 1, 2, 6, 7], 7).await;
     let mut store = RaftLogStore::open(&dir).expect("open store");
-    assert!(store.get_log_entries(0..8).await.is_err(), "bounded");
-    assert!(store.get_log_entries(1..).await.is_err(), "open-ended");
-    assert_eq!(store.get_log_entries(0..3).await.expect("whole").len(), 3);
-    assert_eq!(store.get_log_entries(3..3).await.expect("empty").len(), 0);
+    assert!(store.try_get_log_entries(0..8).await.is_err(), "bounded");
+    assert!(store.try_get_log_entries(1..).await.is_err(), "open-ended");
+    let whole = store.try_get_log_entries(0..3).await.expect("whole");
+    assert_eq!(whole.len(), 3);
+    let empty = store.try_get_log_entries(3..3).await.expect("empty");
+    assert_eq!(empty.len(), 0);
 
     // The boot-time re-apply.
     let mut sm = Arc::new(
@@ -178,6 +185,7 @@ async fn openraft_rejects_a_gap_in_the_middle_of_a_range() {
             .expect("state machine"),
     );
     let booted = openraft::storage::StorageHelper::new(&mut store, &mut sm)
+        .with_id(0)
         .get_initial_state()
         .await;
     assert!(booted.is_err(), "the re-apply range has a gap");
@@ -208,7 +216,7 @@ async fn entries_above_an_unpublished_install_never_reach_the_disk() {
         let raft = member.raft.clone();
         let request = InstallSnapshotRequest {
             vote: Vote::new_committed(2, LEADER),
-            meta: donor.meta().clone(),
+            meta: transfer_meta(donor.meta().clone()),
             offset: 0,
             data: body,
             done: true,

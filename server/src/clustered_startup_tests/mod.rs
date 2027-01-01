@@ -15361,7 +15361,7 @@ async fn forwarded_user_task_and_ad_hoc_mutations_preserve_a_retryable_503() {
         .position(|n| {
             n.raft_registry()
                 .get(partition)
-                .and_then(|part| part.raft.metrics().borrow().current_leader)
+                .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
                 == Some(n.engine.topology().node_id as u64)
         })
         .expect("partition 0 has an elected leader");
@@ -15461,7 +15461,7 @@ async fn user_task_and_ad_hoc_handlers_map_unavailable_to_503_direct_and_forward
         .position(|n| {
             n.raft_registry()
                 .get(partition)
-                .and_then(|part| part.raft.metrics().borrow().current_leader)
+                .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
                 == Some(n.engine.topology().node_id as u64)
         })
         .expect("partition 0 has an elected leader");
@@ -16324,7 +16324,7 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
 
     let wait_until = |part: Arc<RaftPartition>, want: u64| async move {
         for _ in 0..300 {
-            if part.raft.metrics().borrow().current_leader == Some(want) {
+            if part.raft.metrics().borrow_watched().current_leader == Some(want) {
                 return true;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -16358,7 +16358,7 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
     let target = part0
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -16371,7 +16371,7 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
         let idx = part1
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .map(|l| l.index)
             .unwrap_or(0);
@@ -16566,7 +16566,7 @@ async fn two_node_p0_group_with(
     // Wait for node 0 to be the established leader.
     let mut leader_ok = false;
     for _ in 0..300 {
-        if part0.raft.metrics().borrow().current_leader == Some(0) {
+        if part0.raft.metrics().borrow_watched().current_leader == Some(0) {
             leader_ok = true;
             break;
         }
@@ -16654,7 +16654,7 @@ async fn wait_follower_applied(node: &ServerImpl, leader: &crate::raft::RaftPart
     let target = leader
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -16662,7 +16662,13 @@ async fn wait_follower_applied(node: &ServerImpl, leader: &crate::raft::RaftPart
         let idx = node
             .raft_registry()
             .get(0)
-            .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index))
+            .and_then(|p| {
+                p.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            })
             .unwrap_or(0);
         if idx >= target {
             return true;
@@ -16746,7 +16752,7 @@ async fn shutdown_observer_recovers_and_catches_up(mode: ReplicationMode) {
     let voters: Vec<u64> = part0
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .membership_config
         .membership()
         .voter_ids()
@@ -17045,7 +17051,7 @@ async fn a_shutdown_partition_is_auto_recovered_in_place() {
     let target = part0
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -17055,7 +17061,13 @@ async fn a_shutdown_partition_is_auto_recovered_in_place() {
         let idx = node1
             .raft_registry()
             .get(0)
-            .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index))
+            .and_then(|p| {
+                p.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            })
             .unwrap_or(0);
         if idx >= target {
             caught_up = true;
@@ -17182,7 +17194,7 @@ async fn a_fenced_predecessor_journal_is_rebuilt_not_reused() {
     let target = part0
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -17191,7 +17203,13 @@ async fn a_fenced_predecessor_journal_is_rebuilt_not_reused() {
         let idx = node1
             .raft_registry()
             .get(0)
-            .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index))
+            .and_then(|p| {
+                p.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            })
             .unwrap_or(0);
         if idx >= target {
             caught_up = true;
@@ -17291,7 +17309,7 @@ async fn a_dead_predecessor_engine_actor_is_rebuilt_not_reused() {
     let target = part0
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -17300,7 +17318,13 @@ async fn a_dead_predecessor_engine_actor_is_rebuilt_not_reused() {
         let idx = node1
             .raft_registry()
             .get(0)
-            .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index))
+            .and_then(|p| {
+                p.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            })
             .unwrap_or(0);
         if idx >= target {
             caught_up = true;
@@ -17339,7 +17363,7 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
         .expect("propose deploy via the leader");
     let mut applied = false;
     for _ in 0..500 {
-        if part1.raft.metrics().borrow().last_applied.is_some() {
+        if part1.raft.metrics().borrow_watched().last_applied.is_some() {
             applied = true;
             break;
         }
@@ -17593,7 +17617,12 @@ async fn the_leader_survives_a_rebuilt_followers_log_reversion() {
     // The follower must genuinely hold these entries (the leader's progress
     // records a non-zero `matching` for it), or the rebuild below is no
     // reversion at all. A bounded metrics-watch barrier, not a sleep loop.
-    let leader_idx = part0.raft.metrics().borrow().last_applied.map(|l| l.index);
+    let leader_idx = part0
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map(|l| l.index);
     part1
         .raft
         .wait(Some(std::time::Duration::from_secs(10)))
@@ -17627,7 +17656,12 @@ async fn the_leader_survives_a_rebuilt_followers_log_reversion() {
     // follower has applied the new entry: that requires the leader to have
     // replicated to it, meeting its reverted (empty) log and re-syncing it,
     // which is exactly the path the loosened guard handles.
-    let after_idx = part0.raft.metrics().borrow().last_applied.map(|l| l.index);
+    let after_idx = part0
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map(|l| l.index);
     node1
         .raft_registry()
         .get(0)
@@ -18068,7 +18102,9 @@ async fn raft_bootstrap_forms_every_group_and_elects_leaders_across_two_nodes() 
     let leader_of = |node: &ServerImpl, p: u64| -> Option<u64> {
         node.raft_registry()
             .get(p)
-            .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+            .and_then(|part: Arc<RaftPartition>| {
+                part.raft.metrics().borrow_watched().current_leader
+            })
     };
     for p in 0..4u64 {
         let owner = p % 2; // owner_of(p) for 2 nodes
@@ -18167,7 +18203,9 @@ async fn raft_routed_create_and_complete_commit_via_quorum_across_two_nodes() {
     let leads = |node: &ServerImpl, p: u64, who: u64| -> bool {
         node.raft_registry()
             .get(p)
-            .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+            .and_then(|part: Arc<RaftPartition>| {
+                part.raft.metrics().borrow_watched().current_leader
+            })
             == Some(who)
     };
     for p in [0u64, 2] {
@@ -18380,7 +18418,9 @@ async fn raft_job_completion_converges(
     let leads = |node: &ServerImpl, p: u64, who: u64| -> bool {
         node.raft_registry()
             .get(p)
-            .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+            .and_then(|part: Arc<RaftPartition>| {
+                part.raft.metrics().borrow_watched().current_leader
+            })
             == Some(who)
     };
     for p in [0u64, 2] {
@@ -18770,12 +18810,20 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
     let leader_of = |node: &ServerImpl, p: u64| -> Option<u64> {
         node.raft_registry()
             .get(p)
-            .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+            .and_then(|part: Arc<RaftPartition>| {
+                part.raft.metrics().borrow_watched().current_leader
+            })
     };
     let applied = |node: &ServerImpl, p: u64| -> u64 {
         node.raft_registry()
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index))
+            .and_then(|part| {
+                part.raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .map(|l| l.index)
+            })
             .unwrap_or(0)
     };
     let mut leaders = [None, None];
@@ -19047,7 +19095,9 @@ async fn killing_the_leader_keeps_the_partition_serving_on_the_new_leader() {
     let leader_of = |node: &ServerImpl, p: u64| -> Option<u64> {
         node.raft_registry()
             .get(p)
-            .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+            .and_then(|part: Arc<RaftPartition>| {
+                part.raft.metrics().borrow_watched().current_leader
+            })
     };
 
     // Node 0 must lead partition 0 before we create through it.
@@ -19464,7 +19514,7 @@ async fn boot_rf3_intake_cluster_inner(
         nodes[p]
             .raft_registry()
             .get(p as u64)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(p as u64)
     };
     let mut ok = false;
@@ -19958,7 +20008,7 @@ async fn idle_tick_activates_capability_latches_once_the_gate_opens() {
         for node in nodes {
             for &p in parts {
                 if let Some(part) = node.raft_registry().get(p) {
-                    out.push(part.raft.metrics().borrow().last_log_index);
+                    out.push(part.raft.metrics().borrow_watched().last_log_index);
                 }
             }
         }
@@ -20150,7 +20200,7 @@ async fn parity_barrier(nodes: [&ServerImpl; 3]) {
             .raft_registry()
             .get(p)
             .expect("owner hosts its partition");
-        let metrics = leader.raft.metrics().borrow().clone();
+        let metrics = leader.raft.metrics().borrow_watched().clone();
         assert_eq!(
             metrics.current_leader,
             Some(p),
@@ -20601,7 +20651,7 @@ pub(super) async fn transfer_leadership_among(members: &[&ServerImpl], p: u64, t
 
 /// The id of a member's last log entry. Voters compare these ids whole, the
 /// term first, so the longest log is not always the most up to date one.
-type Rf3LastLog = Option<openraft::LogId<u64>>;
+type Rf3LastLog = Option<nano_server_raft::oraft::LogId>;
 
 /// Whether the transfer target should call an election now (#3055).
 ///
@@ -20639,7 +20689,7 @@ fn rf3_campaigner(target_at: usize, last_logs: &[Rf3LastLog]) -> usize {
 
 fn rf3_last_log(term: u64, index: u64) -> Rf3LastLog {
     Some(openraft::LogId::new(
-        openraft::CommittedLeaderId::new(term, 0),
+        nano_server_raft::oraft::leader_id(term, 0),
         index,
     ))
 }
@@ -20714,7 +20764,7 @@ async fn transfer_leadership_polling(
     let metrics_of = |n: &ServerImpl| {
         n.raft_registry()
             .get(p)
-            .map(|part| part.raft.metrics().borrow().clone())
+            .map(|part| part.raft.metrics().borrow_watched().clone())
     };
     // Only the target may campaign while leadership moves, or, while it lags,
     // the member that can bring it up to date (`rf3_campaigner`). A follower's
@@ -20791,7 +20841,7 @@ async fn transfer_leadership_polling(
             .iter()
             .map(|n| {
                 let part = n.raft_registry().get(p)?;
-                part.raft.data_metrics().borrow().last_log
+                part.raft.data_metrics().borrow_watched().last_log
             })
             .collect();
         let max_peer_last_log = last_logs.iter().copied().max().flatten();
@@ -20807,7 +20857,7 @@ async fn transfer_leadership_polling(
             && let Some(part) = members[target_at].raft_registry().get(p)
         {
             pending = Some((target.current_term, std::time::Instant::now()));
-            part.raft.trigger().elect().await.ok();
+            part.raft.trigger().elect(false).await.ok();
         }
         tokio::time::sleep(poll).await;
         tokio::task::yield_now().await;
@@ -20932,19 +20982,25 @@ async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership
     // Commit through the new leader so the follower owner has to catch up to
     // a position past its own last leadership term.
     rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
-    let leader_applied = n1
-        .raft_registry()
-        .get(0)
-        .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
+    let leader_applied = n1.raft_registry().get(0).and_then(|p| {
+        p.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index)
+    });
     assert_eq!(
         rf3_harness::settled_owned_fence(&n0).await,
         Ok(()),
         "the follower owner confirms the leader's position and catches up"
     );
-    let owner_applied = n0
-        .raft_registry()
-        .get(0)
-        .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
+    let owner_applied = n0.raft_registry().get(0).and_then(|p| {
+        p.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .map(|l| l.index)
+    });
     assert!(
         owner_applied >= leader_applied,
         "after the fence the owner applied through the leader's position \
@@ -21411,7 +21467,7 @@ async fn rf3_install_from_a_non_leader_reaches_the_partition_leader() {
     let leader = n0
         .raft_registry()
         .get(1)
-        .and_then(|part| part.raft.metrics().borrow().current_leader)
+        .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
         .expect("partition 1 has a leader");
     let follower = nodes
         .into_iter()
@@ -21582,7 +21638,7 @@ async fn a_learner_caught_up_by_snapshot_install_agrees_with_the_leader() {
     let applied = leader
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .expect("p0 applied the workload");
@@ -21651,7 +21707,7 @@ async fn a_learner_caught_up_by_snapshot_install_agrees_with_the_leader() {
         .expect("rebuilt p0 member")
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .snapshot
         .map(|s| s.index);
     assert!(
@@ -21728,7 +21784,7 @@ async fn a_follower_with_an_unreadable_cold_row_never_diverges_silently() {
         .expect("leader p0")
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_log_index
         .expect("leader has a log after the completion");
     let follower_p0 = node1.raft_registry().get(0).expect("follower p0");
@@ -21807,7 +21863,9 @@ async fn wait_new_leader<'a>(n1: &'a ServerImpl, n2: &'a ServerImpl, p: u64) -> 
     let leader_of = |node: &ServerImpl, p: u64| -> Option<u64> {
         node.raft_registry()
             .get(p)
-            .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+            .and_then(|part: Arc<RaftPartition>| {
+                part.raft.metrics().borrow_watched().current_leader
+            })
     };
     let nodes = [n1, n2];
     for _ in 0..500 {
@@ -21821,19 +21879,9 @@ async fn wait_new_leader<'a>(n1: &'a ServerImpl, n2: &'a ServerImpl, p: u64) -> 
 }
 
 /// Blocks until `node` has *observed* a peer as the leader of at least one
-/// partition (`leader_node_for_create()` is `Some`).
-///
-/// The "leads nothing" forward tests make `node0` lead nothing by shutting
-/// down its Raft groups. Once shut down those groups stop receiving
-/// AppendEntries, so `node0` can no longer learn who leads a partition — the
-/// forward path then relies entirely on the peer-leader view `node0` *already*
-/// held when it was still a live follower. `boot_rf3_intake_cluster` only
-/// guarantees "node `p` leads partition `p`"; it does NOT guarantee `node0`
-/// (a voter/follower for the partitions it doesn't lead) has yet recorded
-/// their leaders. On a contended CI runner that record can lag, leaving
-/// `node0` blind after the shutdown and shedding a spurious 503. Waiting for
-/// the view here — while the groups are still up, so heartbeats keep it
-/// converging — makes the forward deterministic without touching production.
+/// partition (`leader_node_for_create()` is `Some`). `boot_rf3_intake_cluster`
+/// only guarantees that node `p` leads partition `p`, not that `node` has
+/// recorded it yet.
 async fn wait_until_observes_peer_leader(node: &ServerImpl) {
     for _ in 0..LEADER_SHIP_POLL_ITERS {
         if node.leader_node_for_create().is_some() {
@@ -21842,6 +21890,19 @@ async fn wait_until_observes_peer_leader(node: &ServerImpl) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("node must observe a peer partition leader before it leads nothing");
+}
+
+/// Moves every partition's leadership off `node0` (which stays a live voter)
+/// and asserts it leads nothing.
+async fn make_node0_lead_nothing(node0: &ServerImpl, node1: &ServerImpl, node2: &ServerImpl) {
+    wait_until_observes_peer_leader(node0).await;
+    for p in 0..3u64 {
+        rf3_transfer_leadership([node0, node1, node2], p, 1 + (p as usize % 2)).await;
+    }
+    assert!(
+        node0.led_partitions().is_empty(),
+        "node 0 must lead no partition before the request"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -22080,7 +22141,7 @@ async fn rest_mutations_follow_leadership_across_a_failover() {
         if other
             .raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(new_leader_id as u64)
         {
             other_converged = true;
@@ -22232,29 +22293,15 @@ async fn history_deletion_follows_leadership_to_a_non_owning_replica() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_on_a_node_that_leads_nothing_forwards_to_a_peer_leader() {
-    // s3-create-forward: when a node leads NO partition (here because its Raft
-    // groups were shut down while its gateway/peer links stay up), a stream
-    // create must FORWARD to a peer that leads a partition and commit there,
-    // instead of shedding a retryable 503. Exercises both the leads-nothing
+    // s3-create-forward: when a node leads NO partition (here because
+    // leadership moved to its peers), a stream create must FORWARD to a peer that
+    // leads a partition and commit there, instead of shedding a retryable 503. Exercises both the leads-nothing
     // forward and the Raft-aware peer-side create_forwarded path.
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
-    // Shut down node 0's Raft groups: node 0 now leads nothing, but its
-    // ServerImpl and peer uplinks remain alive. Survivors re-elect.
-    //
-    // First wait until node 0 has observed a peer leader while its groups are
-    // still up: once shut down it can no longer learn one, and the forward
-    // relies on the view it already holds (see `wait_until_observes_peer_leader`).
-    wait_until_observes_peer_leader(&node0).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
-    // Every partition must have a survivor leader before node 0 forwards.
-    for p in 0..3u64 {
-        let _ = wait_new_leader(&node1, &node2, p).await;
-    }
+    // Node 0 stays a live voter, so it knows who leads. A node whose Raft groups
+    // stopped knows no leader and sheds a retryable 503.
+    make_node0_lead_nothing(&node0, &node1, &node2).await;
 
     // The create on node 0 (which leads nothing) must succeed by forwarding to
     // a peer leader rather than returning 503/500.
@@ -22340,7 +22387,7 @@ async fn a_rest_create_replicates_through_raft_and_awaits_completion() {
         .raft_registry()
         .get(p)
         .expect("node 0 hosts partition p");
-    let follower_part = if leader_part.raft.metrics().borrow().current_leader == Some(1) {
+    let follower_part = if leader_part.raft.metrics().borrow_watched().current_leader == Some(1) {
         node2.raft_registry().get(p)
     } else {
         node1.raft_registry().get(p)
@@ -22349,7 +22396,7 @@ async fn a_rest_create_replicates_through_raft_and_awaits_completion() {
     let target = leader_part
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .unwrap_or(0);
@@ -22358,7 +22405,7 @@ async fn a_rest_create_replicates_through_raft_and_awaits_completion() {
         let applied = follower_part
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .map(|l| l.index)
             .unwrap_or(0);
@@ -22384,24 +22431,15 @@ async fn a_rest_create_replicates_through_raft_and_awaits_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rest_create_on_a_node_that_leads_nothing_forwards_to_a_peer_leader() {
-    // s3-rest-create: a REST create on a node that leads NO partition (its Raft
-    // groups shut down while its gateway stays up) must FORWARD to a peer
+    // s3-rest-create: a REST create on a node that leads NO partition (leadership
+    // moved to its peers) must FORWARD to a peer
     // leader and commit there, returning 200 — not shed a 503.
     use apis::process_instance::CreateProcessInstanceResponse as Resp;
     let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
-    // Wait until node 0 has observed a peer leader before its groups go down,
-    // so the leads-nothing forward has a target it can no longer learn once
-    // shut down (see `wait_until_observes_peer_leader`).
-    wait_until_observes_peer_leader(&node0).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
-    for p in 0..3u64 {
-        let _ = wait_new_leader(&node1, &node2, p).await;
-    }
+    // Node 0 stays a live voter, so it knows who leads. A node whose Raft groups
+    // stopped knows no leader and sheds a retryable 503.
+    make_node0_lead_nothing(&node0, &node1, &node2).await;
 
     let body = models::ProcessInstanceCreationInstruction::from(
         models::ProcessInstanceCreationInstructionById::new("intake".to_string()),
@@ -22457,12 +22495,28 @@ fn raft_applied_total(node: &ServerImpl) -> u64 {
         .map(|part| {
             part.raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_applied
                 .map(|l| l.index)
                 .unwrap_or(0)
         })
         .sum()
+}
+
+/// openraft publishes `last_applied` on its metrics watch asynchronously,
+/// after the `client_write` that applied the entry has already returned, so a
+/// read straight after the write can observe the previous value. Wait
+/// (bounded) for the published total to pass `floor`; return the last value.
+async fn wait_raft_applied_above(node: &ServerImpl, floor: u64) -> u64 {
+    let mut total = raft_applied_total(node);
+    for _ in 0..250 {
+        if total > floor {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        total = raft_applied_total(node);
+    }
+    total
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -22512,7 +22566,7 @@ async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
         Resp::Status200_TheDecisionWasEvaluated(r) => r,
         other => panic!("evaluate through raft should be 200, got {other:?}"),
     };
-    let after_eval = raft_applied_total(&node0);
+    let after_eval = wait_raft_applied_above(&node0, before).await;
     assert!(
         after_eval > before,
         "the evaluation entered the Raft log ({before} -> {after_eval})"
@@ -22553,7 +22607,7 @@ async fn standalone_decision_evaluate_and_delete_replicate_through_raft() {
         ),
         "{deleted:?}"
     );
-    let after_delete = raft_applied_total(&node0);
+    let after_delete = wait_raft_applied_above(&node0, after_eval).await;
     assert!(
         after_delete > after_eval,
         "the deletion entered the Raft log ({after_eval} -> {after_delete})"
@@ -22594,7 +22648,7 @@ async fn cross_partition_message_routing_replicates_through_raft_and_survives_fa
         nodes.iter().find_map(|n| {
             let part = n.raft_registry().get(p)?;
             let metrics = part.raft.metrics();
-            let metrics = metrics.borrow();
+            let metrics = metrics.borrow_watched();
             (metrics.current_leader == Some(n.engine.topology().node_id as u64))
                 .then(|| metrics.last_applied.map(|l| l.index).unwrap_or(0))
         })
@@ -22644,7 +22698,17 @@ async fn cross_partition_message_routing_replicates_through_raft_and_survives_fa
         replicated,
         "the routed subscription open must replicate to every partition-1 replica"
     );
-    let p1_after_open = leader_applied(&all, sub_partition).expect("partition 1 leader");
+    // The applied-index metric is published after the state machine applies
+    // the entry (openraft 0.10 streams `apply`), so the subscription can be
+    // visible in the engine a moment before the metric moves: poll it.
+    let mut p1_after_open = p1_before;
+    for _ in 0..250 {
+        p1_after_open = leader_applied(&all, sub_partition).expect("partition 1 leader");
+        if p1_after_open > p1_before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
         p1_after_open > p1_before,
         "the routed subscription open entered partition 1's Raft log ({p1_before} -> {p1_after_open})"
@@ -22679,7 +22743,7 @@ async fn cross_partition_message_routing_replicates_through_raft_and_survives_fa
         node0_view = node0
             .raft_registry()
             .get(sub_partition)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             .and_then(|leader| u32::try_from(leader).ok());
         if node0_view.is_some_and(|l| l != 1) {
             break;
@@ -22945,7 +23009,7 @@ async fn cancel_instance_replicates_through_raft() {
         nodes.iter().find_map(|n| {
             let part = n.raft_registry().get(p)?;
             let metrics = part.raft.metrics();
-            let metrics = metrics.borrow();
+            let metrics = metrics.borrow_watched();
             (metrics.current_leader == Some(n.engine.topology().node_id as u64))
                 .then(|| metrics.last_applied.map(|l| l.index).unwrap_or(0))
         })
@@ -23000,7 +23064,7 @@ async fn cancel_instance_replicates_through_raft() {
         let replicas_caught_up = nodes.iter().all(|n| {
             n.raft_registry()
                 .get(partition)
-                .and_then(|part| part.raft.metrics().borrow().last_applied)
+                .and_then(|part| part.raft.metrics().borrow_watched().last_applied)
                 .is_some_and(|l| l.index > before)
         });
         if replicas_caught_up {
@@ -23876,12 +23940,12 @@ async fn leader_durable_acks_on_the_sole_voter_and_ships_to_learners() {
         let membership = part0
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .clone();
         voters = membership.voter_ids().collect();
-        learners = membership.learner_ids().collect();
+        learners = membership.non_write_voter_ids().collect();
         voters.sort_unstable();
         learners.sort_unstable();
         if voters == vec![0] && learners == vec![1, 2] {
@@ -24372,10 +24436,10 @@ async fn leader_durable_recovery_tick_reconciles_a_dropped_learner() {
         let mut l: Vec<u64> = part0
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
-            .learner_ids()
+            .non_write_voter_ids()
             .collect();
         l.sort_unstable();
         l
@@ -24534,7 +24598,7 @@ async fn leader_durable_auto_recovers_a_leaderless_partition_without_manual_inte
         if node1
             .raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(1)
         {
             promoted = true;
@@ -24552,10 +24616,11 @@ async fn leader_durable_auto_recovers_a_leaderless_partition_without_manual_inte
     );
     // node 2 must NOT also promote (single promoter — deterministic successor).
     assert_ne!(
-        node2
-            .raft_registry()
-            .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader),
+        node2.raft_registry().get(0).and_then(|part| part
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader),
         Some(2),
         "only the deterministic successor promotes; node 2 stands down"
     );
@@ -24679,7 +24744,7 @@ async fn rejoined_owner_reclaims_a_partition_a_peer_leads() {
         if node1
             .raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(1)
         {
             promoted = true;
@@ -24714,7 +24779,7 @@ async fn rejoined_owner_reclaims_a_partition_a_peer_leads() {
         if node0
             .raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(1)
         {
             learner_ready = true;
@@ -24744,7 +24809,7 @@ async fn rejoined_owner_reclaims_a_partition_a_peer_leads() {
         if node0
             .raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(0)
         {
             reclaimed = true;
@@ -25331,8 +25396,21 @@ async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() 
 
     // ONE lineage: the incumbent stepped down, and the fence advanced to
     // (incumbent_epoch + 1, owner) — never a fresh self-promote at epoch 1.
+    // The step-down is eventual, not simultaneous: the incumbent's raft metrics
+    // only flip once it observes the owner's higher term (the next heartbeat or
+    // vote), which can land a moment after the owner's own metrics report
+    // leadership. Asserting it at the same instant raced that propagation, so
+    // wait (bounded) for the incumbent to observe it.
+    let mut incumbent_stepped_down = false;
+    for _ in 0..300 {
+        if !node1.i_lead_raft(0) {
+            incumbent_stepped_down = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
-        !node1.i_lead_raft(0),
+        incumbent_stepped_down,
         "the incumbent stepped down to a learner after handing off"
     );
     assert_eq!(
@@ -25361,7 +25439,7 @@ async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() 
     // incumbent's — the split that, once a follower-log reversion no longer
     // panics the stale leader (#53's `loosen-follower-log-revert`), never heals.
     let owner_core = node0.raft_registry().get(0).expect("partition 0 hosted");
-    let m = owner_core.raft.metrics().borrow().clone();
+    let m = owner_core.raft.metrics().borrow_watched().clone();
     assert!(
         m.current_term >= 2,
         "the owner inherited the incumbent's lineage (term {}), not a fresh group",
@@ -25405,7 +25483,7 @@ async fn rebuilt_receiver_starts_empty_and_the_handoff_converges() {
     for _ in 0..300 {
         committed = old
             .raft
-            .with_raft_state(|s| s.committed)
+            .with_raft_state(|s| s.local_committed().cloned())
             .await
             .ok()
             .flatten();
@@ -25433,7 +25511,7 @@ async fn rebuilt_receiver_starts_empty_and_the_handoff_converges() {
     assert_eq!(
         fresh
             .raft
-            .with_raft_state(|s| s.committed)
+            .with_raft_state(|s| s.local_committed().cloned())
             .await
             .expect("state"),
         None,
@@ -26181,7 +26259,7 @@ async fn leader_durable_split_brain_reconverges_to_one_leader_via_epoch_tiebreak
     let leads = |node: &ServerImpl, who: u64| -> bool {
         node.raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             == Some(who)
     };
     let mut both = false;
@@ -26537,7 +26615,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
         node0
             .raft_registry()
             .get(1)
-            .and_then(|p| p.raft.metrics().borrow().current_leader),
+            .and_then(|p| p.raft.metrics().borrow_watched().current_leader),
         None,
         "the partition stays leaderless — recovery leaves initial formation alone"
     );
@@ -28807,7 +28885,7 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
     let leader_seen = |node: &ServerImpl| {
         node.raft_registry()
             .get(0u64)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
     };
     let mut leader = None;
     for _ in 0..500 {
@@ -28937,7 +29015,7 @@ async fn status_is_down_when_leader_loses_quorum() {
     let metrics = |node: &ServerImpl, p: u64| {
         node.raft_registry()
             .get(p)
-            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow_watched().clone())
     };
     let mut led = false;
     for _ in 0..400 {
@@ -28965,7 +29043,10 @@ async fn status_is_down_when_leader_loses_quorum() {
     let mut settled = false;
     for _ in 0..400 {
         let followers_leaderless = (0..2u64).all(|p| match metrics(&node0, p) {
-            Some(m) if m.state != openraft::ServerState::Leader => m.current_leader.is_none(),
+            Some(m) if m.state != openraft::ServerState::Leader => node0
+                .raft_registry()
+                .get(p)
+                .is_none_or(|part| part.current_leader().is_none()),
             _ => true,
         });
         if followers_leaderless {
@@ -29052,7 +29133,7 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
     let metrics = |node: &ServerImpl| {
         node.raft_registry()
             .get(0u64)
-            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow_watched().clone())
     };
     // Every node agrees on one leader.
     let mut leader = None;
@@ -29120,18 +29201,23 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
 /// #2925 review: a shut-down (or failed) Raft core keeps its last
 /// `current_leader`, so `getStatus` must not count it as led.
 #[test]
-fn live_current_leader_ignores_shut_down_and_failed_cores() {
-    use openraft::{BasicNode, RaftMetrics, ServerState};
-    let mut m = RaftMetrics::<u64, BasicNode>::new_initial(1);
+fn running_leader_ignores_shut_down_and_failed_cores() {
+    use openraft::{RaftMetrics, ServerState};
+    let mut m = RaftMetrics::<crate::raft::RaftConfig>::new_initial(1);
+    // Only a voter counts as leader, so member 1 needs a vote.
+    let voters = vec![std::collections::BTreeSet::from([1])];
+    let nodes = std::collections::BTreeMap::from([(1, openraft::BasicNode::new("n"))]);
+    let membership = openraft::Membership::new(voters, nodes).expect("membership");
+    m.membership_config = std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     m.current_leader = Some(1);
     m.state = ServerState::Leader;
-    assert_eq!(crate::live_current_leader(&m), Some(1));
+    assert_eq!(crate::raft::running_leader(&m), Some(1));
     let mut shut = m.clone();
     shut.state = ServerState::Shutdown;
-    assert_eq!(crate::live_current_leader(&shut), None);
+    assert_eq!(crate::raft::running_leader(&shut), None);
     let mut failed = m.clone();
     failed.running_state = Err(openraft::error::Fatal::Stopped);
-    assert_eq!(crate::live_current_leader(&failed), None);
+    assert_eq!(crate::raft::running_leader(&failed), None);
 }
 
 /// #2925 review (Camunda `StatusController` parity): status is UP as soon
@@ -30503,7 +30589,7 @@ async fn watermark_bumped_self_promotion_announces_the_effective_epoch() {
         let leader = node0
             .raft_registry()
             .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
         if node0.promotion_epoch.lock().unwrap().get(&0).copied() == Some((1, 1))
             && leader == Some(1)
         {

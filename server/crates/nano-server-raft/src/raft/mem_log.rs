@@ -16,10 +16,10 @@ pub struct MemLogStore {
 
 #[derive(Default)]
 struct MemLogInner {
-    log: BTreeMap<u64, Entry<RaftConfig>>,
-    last_purged: Option<LogId<NodeId>>,
-    committed: Option<LogId<NodeId>>,
-    vote: Option<Vote<NodeId>>,
+    log: BTreeMap<u64, Entry>,
+    last_purged: Option<LogId>,
+    committed: Option<LogId>,
+    vote: Option<Vote>,
 }
 
 /// Normalize an openraft log-entry range request into an inclusive `lo..=hi`,
@@ -57,7 +57,7 @@ impl RaftLogReader<RaftConfig> for MemLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         // Guard against a degenerate (inverted/empty) range before touching the
         // BTreeMap, which would otherwise panic and unwind this partition's raft
         // task (losing the partition on this node). See `clamp_log_range`.
@@ -67,12 +67,16 @@ impl RaftLogReader<RaftConfig> for MemLogStore {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(inner.log.range(bounds).map(|(_, e)| e.clone()).collect())
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote)
+    }
 }
 
 impl RaftLogStorage<RaftConfig> for MemLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, std::io::Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let last_log_id = inner
             .log
@@ -90,43 +94,41 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote = Some(*vote);
         Ok(())
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote)
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<RaftConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for entry in entries {
+                ReplicatedBatch::note_log_id(&entry);
                 inner.log.insert(entry.log_id.index, entry);
             }
         }
         // In-memory: the write is immediately "durable", so report completion now.
-        callback.log_io_completed(Ok(()));
+        callback.io_completed(Ok(()));
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        // Remove everything from `log_id.index` onward (inclusive).
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), std::io::Error> {
+        // Remove everything after `last_log_id` (exclusive); `None` removes all.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _removed = inner.log.split_off(&log_id.index);
+        let keep_through = last_log_id.map_or(0, |id| id.index.saturating_add(1));
+        let _removed = inner.log.split_off(&keep_through);
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         // Drop everything up to and including `log_id.index`, keep the rest.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.last_purged = Some(log_id);
@@ -134,10 +136,7 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         Ok(())
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -145,7 +144,7 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         Ok(())
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         Ok(self
             .inner
             .lock()
@@ -156,12 +155,11 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
 
 #[cfg(test)]
 mod tests {
-    use openraft::{CommittedLeaderId, EntryPayload};
 
     use super::*;
 
-    fn log_id(index: u64) -> LogId<NodeId> {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+    fn log_id(index: u64) -> LogId {
+        LogId::new(crate::oraft::leader_id(1, 0), index)
     }
 
     /// Purge invariant: the log map is private to this module, so `purge` is

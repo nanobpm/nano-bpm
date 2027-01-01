@@ -26,19 +26,6 @@ pub(super) fn conditional_start_process() -> ProcessDefinition {
         .expect("valid conditional start process")
 }
 
-/// Moves every partition's leadership off `node0` (which stays a live voter)
-/// and asserts it leads nothing.
-async fn make_node0_lead_nothing(node0: &ServerImpl, node1: &ServerImpl, node2: &ServerImpl) {
-    wait_until_observes_peer_leader(node0).await;
-    for p in 0..3u64 {
-        rf3_transfer_leadership([node0, node1, node2], p, 1 + (p as usize % 2)).await;
-    }
-    assert!(
-        node0.led_partitions().is_empty(),
-        "node 0 must lead no partition before evaluating"
-    );
-}
-
 async fn shutdown_all(nodes: [&ServerImpl; 3]) {
     for node in nodes {
         for p in 0..3u64 {

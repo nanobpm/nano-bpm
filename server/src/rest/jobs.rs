@@ -1714,7 +1714,7 @@ impl ServerImpl {
             .lock()
             .await;
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             return Err(not_led());
         }
         let ended_here = self
@@ -2304,7 +2304,7 @@ impl ServerImpl {
             return Vec::new();
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.current_leader() != Some(node_id) {
             return Vec::new();
         }
         let Some(handle) = self.engine_handle_for(p) else {

@@ -3,6 +3,7 @@
 use axum::body::Body;
 use axum::response::Response;
 use http::StatusCode;
+use openraft::async_runtime::WatchReceiver as _;
 
 /// Read-on-demand diagnostic dump of every hosted Raft partition's replication
 /// indices, for root-causing load-induced commit stalls. Deliberately reads the
@@ -26,12 +27,12 @@ pub(crate) fn raft_debug_body(
     use std::fmt::Write as _;
     let mut body = String::new();
     for part in reg.all() {
-        let m = part.raft.metrics().borrow().clone();
+        let m = part.raft.metrics().borrow_watched().clone();
         let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
         let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
         let snapshot = m.snapshot.map(|l| l.index as i128).unwrap_or(-1);
         let purged = m.purged.map(|l| l.index as i128).unwrap_or(-1);
-        let leader = m.current_leader.map(|n| n as i128).unwrap_or(-1);
+        let leader = part.current_leader().map(|n| n as i128).unwrap_or(-1);
         let _ = writeln!(
             body,
             "partition={} node={} state={:?} term={} leader={} last_log={} applied={} apply_lag={} snapshot={} purged={} lineage_epoch={}",
