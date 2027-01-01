@@ -8,7 +8,7 @@ use nanobpmn_engine_core::Key;
 
 use super::split::is_visible;
 use super::split::{RetentionMode, Split, SplitView};
-use super::{Expired, HistoryError, Scope, Segment, UnitId, hot};
+use super::{Expired, HistoryError, Scope, Segment, UnitId, age_clock, hot};
 use crate::store::{ReadStore, archive_line, page_stats};
 
 /// Takes archive records. What it returned `Ok` for is archived durably.
@@ -54,11 +54,11 @@ pub(super) struct Live {
     totals: [Option<u64>; 2],
     /// The segments that wait because the archive cannot take a correlation.
     unarchivable: BTreeSet<SegmentState>,
-    /// Per segment the end of one of its units: before that is past the age
-    /// limit, there is no need to look at the segment again. Units that are
-    /// added do not change that.
-    ends: BTreeMap<u64, i64>,
-    /// The same for the incomplete records.
+    /// Per segment and its last removals, the end of one of its units: before
+    /// that is past the age limit, there is no need to look at the segment
+    /// again. Units that are added do not change that, a removal does.
+    ends: BTreeMap<(u64, u64), i64>,
+    /// The same for the incomplete records, until one is deleted.
     incomplete_end: Option<i64>,
 }
 
@@ -97,6 +97,20 @@ impl Split {
         live.totals[which] = Some(total);
         Ok(total)
     }
+
+    pub(super) fn forget_incomplete_end(&self) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.incomplete_end = None;
+    }
+}
+
+/// What is past the age limit.
+#[derive(Clone, Copy)]
+struct Expiry {
+    /// What ended at this time or before,
+    end: i64,
+    /// and was handed off when the node had run for this long, or less.
+    ran: u64,
 }
 
 impl ReadStore {
@@ -121,25 +135,37 @@ impl ReadStore {
     /// dropped.
     pub fn enforce_retention(
         &self,
-        mut sink: Option<ArchiveSink<'_>>,
+        sink: Option<ArchiveSink<'_>>,
     ) -> Result<RetentionSummary, HistoryError> {
+        let mut out = RetentionSummary::default();
+        self.enforce_retention_into(sink, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::enforce_retention`] that adds to `out` what it did when it did
+    /// it: what is gone before an error is counted, as no later pass can.
+    pub fn enforce_retention_into(
+        &self,
+        mut sink: Option<ArchiveSink<'_>>,
+        out: &mut RetentionSummary,
+    ) -> Result<(), HistoryError> {
         let (split, path) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = RetentionSummary::default();
         let config = split.limits();
         // What an earlier pass could not delete still takes space. While that
         // stays so, dropping more would lose history and free nothing.
         if !self.sweep_unlisted(split)? {
-            return Ok(out);
+            return Ok(());
         }
-        // What ended at this time or before is past the age limit.
-        let expiry = self
-            .age_now(split)?
-            .and_then(|now| now.checked_sub(config.max_age_ms))
-            .and_then(|t| i64::try_from(t).ok());
+        let expiry = self.age_now(split)?.and_then(|now| {
+            Some(Expiry {
+                end: i64::try_from(now.wall.checked_sub(config.max_age_ms)?).ok()?,
+                ran: now.ran.checked_sub(config.max_age_ms)?,
+            })
+        });
         loop {
             if self.split_rebuilding()? {
-                return Ok(out);
+                return Ok(());
             }
             // Void copies must not count as history.
             self.apply_pending_removals(split)?;
@@ -185,11 +211,12 @@ impl ReadStore {
                     && bytes + record_bytes > config.max_bytes)
                     || (records > 0 && reached(false)?);
                 if over || self.incomplete_past(split, expiry)? {
-                    let expired = self.expire_incomplete(split)?;
-                    out.incomplete += expired;
-                    if !over {
-                        out.aged_instances += expired;
-                    }
+                    self.expire_incomplete(split, &mut |expired| {
+                        out.incomplete += expired;
+                        if !over {
+                            out.aged_instances += expired;
+                        }
+                    })?;
                     continue;
                 }
             }
@@ -205,6 +232,10 @@ impl ReadStore {
                 due = Some((0, false));
             }
             if let (None, Some(expiry)) = (due, expiry) {
+                let of: BTreeSet<_> = segments.iter().map(|s| (s.id, s.applied)).collect();
+                let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+                live.ends.retain(|k, _| of.contains(k));
+                drop(live);
                 for (i, s) in segments.iter().enumerate() {
                     if self.segment_past(split, s, committed, expiry)?
                         && !(archives && self.holds_unarchivable(split, s)?)
@@ -215,7 +246,7 @@ impl ReadStore {
                 }
             }
             let Some((at, aged)) = due else {
-                return Ok(out);
+                return Ok(());
             };
             let segment = &segments[at];
             // The old copy of a recalled instance is what recovery needs: the
@@ -224,59 +255,61 @@ impl ReadStore {
             // committed batch goes like any other: what a crash left staged in
             // it is still owned by the hot store.
             if busy {
-                return Ok(out);
+                return Ok(());
             }
             if !segment.sealed {
                 self.seal_segments(split)?;
             }
             if archives {
                 let Some(sink) = sink.as_mut() else {
-                    return Ok(out);
+                    return Ok(());
                 };
                 // The archive's position is one number: what comes before the
                 // segment is archived with it, also when it stays.
                 for s in &segments[..=at] {
-                    out.archived += self.archive_segment(split, path, s, sink)?;
+                    self.archive_segment(split, path, s, sink, &mut out.archived)?;
                 }
             }
-            let Some(instances) = self.drop_segment(split, segment)? else {
-                return Ok(out);
-            };
-            out.segments += 1;
-            out.instances += instances;
-            if aged {
-                out.aged_segments += 1;
-                out.aged_instances += instances;
+            if !self.drop_segment(split, segment, aged, out)? {
+                return Ok(());
             }
             // Until a running request ends, the file stays and takes space.
             if !self.sweep_unlisted(split)? {
-                return Ok(out);
+                return Ok(());
             }
         }
     }
 
-    /// Whether everything in `segment` ended at `expiry` or before.
+    /// Whether everything in `segment` is past the age limit.
     fn segment_past(
         &self,
         split: &Split,
         segment: &Segment,
         committed: u64,
-        expiry: i64,
+        expiry: Expiry,
     ) -> Result<bool, HistoryError> {
-        let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
-        if live.ends.get(&segment.id).is_some_and(|end| *end > expiry) {
+        let handed_off = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            age_clock::handed_off_at(&conn, segment.id)?
+        };
+        if handed_off.is_some_and(|ran| ran > expiry.ran) {
             return Ok(false);
         }
-        let newer = split.store.end_after(segment.id, committed, expiry)?;
+        let known = (segment.id, segment.applied);
+        let mut live = split.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.ends.get(&known).is_some_and(|end| *end > expiry.end) {
+            return Ok(false);
+        }
+        let newer = split.store.end_after(segment.id, committed, expiry.end)?;
         match newer {
-            Some(end) => live.ends.insert(segment.id, end),
-            None => live.ends.remove(&segment.id),
+            Some(end) => live.ends.insert(known, end),
+            None => live.ends.remove(&known),
         };
         Ok(newer.is_none())
     }
 
     /// [`Self::segment_past`] for the incomplete records.
-    fn incomplete_past(&self, split: &Split, expiry: Option<i64>) -> Result<bool, HistoryError> {
+    fn incomplete_past(&self, split: &Split, expiry: Option<Expiry>) -> Result<bool, HistoryError> {
         let Some(expiry) = expiry else {
             return Ok(false);
         };
@@ -284,7 +317,7 @@ impl ReadStore {
         if live.incomplete_end.is_none() {
             live.incomplete_end = self.incomplete_end()?;
         }
-        Ok(live.incomplete_end.is_none_or(|end| end <= expiry))
+        Ok(live.incomplete_end.is_none_or(|end| end <= expiry.end))
     }
 
     /// Whether `segment` holds a remote correlation. The archive has records of
@@ -338,15 +371,16 @@ impl ReadStore {
         Ok(out)
     }
 
-    /// Archives the units of `segment` that were not acknowledged yet.
+    /// Archives the units of `segment` that were not acknowledged yet, and adds
+    /// them to `archived` once they are.
     fn archive_segment(
         &self,
         split: &Split,
         path: &Path,
         segment: &Segment,
         sink: &mut ArchiveSink<'_>,
-    ) -> Result<u64, HistoryError> {
-        let mut archived = 0;
+        archived: &mut u64,
+    ) -> Result<(), HistoryError> {
         loop {
             let after = {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -357,7 +391,7 @@ impl ReadStore {
             // Batches are acknowledged whole, so the position is exact.
             let Some((upto, due)) = view.next_batches(after, segment.last_seq, ARCHIVE_BATCH)?
             else {
-                return Ok(archived);
+                return Ok(());
             };
             let mut lines = Vec::new();
             for h in &due {
@@ -372,7 +406,7 @@ impl ReadStore {
                     HistoryError::Blocked(format!("the archive did not take the history: {e}"))
                 })?;
             }
-            archived += lines.len() as u64;
+            *archived += lines.len() as u64;
             split.step("archived, not recorded")?;
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -384,9 +418,15 @@ impl ReadStore {
 
     /// Unlists a segment in both records, then deletes its file. A reader that
     /// started before keeps the file until it ends.
-    /// Returns how many instances expired; `None` when a late change or a
+    /// Adds what expired to `out`. Returns `false` when a late change or a
     /// deletion came first and the segment stays.
-    fn drop_segment(&self, split: &Split, segment: &Segment) -> Result<Option<u64>, HistoryError> {
+    fn drop_segment(
+        &self,
+        split: &Split,
+        segment: &Segment,
+        aged: bool,
+        out: &mut RetentionSummary,
+    ) -> Result<bool, HistoryError> {
         let expired = self.expiring(split, segment)?;
         split.store.announce_drop(segment.id, &expired)?;
         split.step("drop announced")?;
@@ -402,6 +442,7 @@ impl ReadStore {
                     [segment.id as i64],
                 )?;
                 super::ranges::forget(tx, segment.id)?;
+                age_clock::forget(tx, segment.id)?;
                 let version = hot::bump_version(tx)?;
                 for e in &expired {
                     hot::put_expired(tx, "split_expired", &Expired { version, ..*e })?;
@@ -409,18 +450,28 @@ impl ReadStore {
                 Ok(true)
             })?
         };
+        if dropped {
+            // From here on no later pass sees the segment.
+            let instances = expired
+                .iter()
+                .filter(|e| matches!(e.id, UnitId::Instance(_)))
+                .count() as u64;
+            out.segments += 1;
+            out.instances += instances;
+            if aged {
+                out.aged_segments += 1;
+                out.aged_instances += instances;
+            }
+        }
         split.step("segment unlisted, file left")?;
         // Also takes the announcement back when the segment stays.
         self.confirm_split(split)?;
         if !dropped {
-            return Ok(None);
+            return Ok(false);
         }
         if self.sweep_unlisted(split)? {
             split.step("segment file deleted")?;
         }
-        let instances = expired
-            .iter()
-            .filter(|e| matches!(e.id, UnitId::Instance(_)));
-        Ok(Some(instances.count() as u64))
+        Ok(true)
     }
 }

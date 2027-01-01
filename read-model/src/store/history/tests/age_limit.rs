@@ -113,7 +113,7 @@ fn a_file_goes_when_its_newest_instance_is_past_the_limit() {
     let mut a = Aged::new(config(RetentionMode::Drop));
     a.export(created(9, None));
     a.complete(1..=1);
-    a.run_for(SPAN);
+    a.run_for(SPAN - 1);
     a.complete(2..=2);
     assert_eq!(a.rig.files("segment").len(), 1);
     // The first is past the limit, the second is just inside.
@@ -327,6 +327,9 @@ fn a_late_change_to_an_expiring_file_loses_and_revives_nothing() {
         a.restart(0);
         a.rig.drain();
         assert_eq!(a.keys(), keys, "step {step}: changed by a restart");
+        // The change moved it again, which starts the wait again. The restart
+        // may have lost a sixteenth of the limit.
+        a.run_for(2 * LIMIT);
         a.retain();
         assert_eq!(a.keys(), [0; 0], "step {step}");
         a.rig.push([updated(1, 10)]);
@@ -360,4 +363,151 @@ fn the_incomplete_records_go_by_age_only_where_history_is_deleted() {
         assert_eq!(a.retain().incomplete, gone);
         assert_eq!(incomplete(&a.rig), 2 - gone);
     }
+}
+
+/// An archive that was away while a short limit released the jump.
+#[test]
+fn a_longer_limit_does_not_trust_a_jump_a_shorter_one_released() {
+    let mut a = Aged::new(SplitConfig {
+        max_age_ms: HOUR,
+        ..config(RetentionMode::Archive)
+    });
+    a.complete(1..=1);
+    a.set_wall(START + 50 * LIMIT);
+    a.run_for(2 * HOUR);
+    assert_eq!(a.retain().segments, 0, "no archive");
+    a.rig.config.max_age_ms = LIMIT;
+    a.restart(0);
+    let store = a.rig.store();
+    let done = store.enforce_retention(Some(&mut |_| Ok(()))).unwrap();
+    assert_eq!(done.segments, 0, "two hours old");
+}
+
+/// The clock is wrong only between two readings of it.
+#[test]
+fn an_instance_that_ended_during_an_unseen_jump_is_not_removed_early() {
+    for restart in [false, true] {
+        let mut a = Aged::new(config(RetentionMode::Drop));
+        a.wall = START - 50 * LIMIT;
+        a.export(created(1, None));
+        a.export(completed(1));
+        a.wall = START;
+        a.set_clocks();
+        a.rig.drain();
+        if restart {
+            a.restart(0);
+        }
+        assert_eq!(a.retain().segments, 0);
+        a.run_for(LIMIT - 1);
+        assert_eq!(a.retain().segments, 0);
+        a.run_for(LIMIT / 16 + 1);
+        assert_eq!(a.retain().segments, 1);
+    }
+}
+
+#[test]
+fn a_limit_that_is_new_also_starts_from_the_old_archive() {
+    let mut a = Aged {
+        rig: with_archive(config(RetentionMode::Drop)),
+        wall: 1_000 + 50 * LIMIT,
+        ran: 0,
+    };
+    a.rig.open().unwrap();
+    // Nothing else is dated.
+    let conn = a.rig.store().conn.lock().unwrap();
+    codec::delete_rows(&conn, UnitId::Instance(1)).unwrap();
+    drop(conn);
+    a.set_clocks();
+    a.rig.drain();
+    assert_eq!(incomplete(&a.rig), 2);
+    assert_eq!(a.retain().incomplete, 0);
+    a.run_for(LIMIT / 2);
+    assert_eq!(a.retain().incomplete, 0);
+}
+
+/// This partition does not know when the instance that consumed it ended.
+#[test]
+fn a_correlation_of_another_partition_does_not_go_by_age() {
+    let mut a = Aged {
+        rig: only_correlations(config(RetentionMode::Drop), 1),
+        wall: START,
+        ran: 0,
+    };
+    a.set_clocks();
+    a.rig.drain();
+    let key = compose_key(a.rig.config.partition, 900);
+    a.complete(key..=key);
+    a.run_for(3 * LIMIT);
+    assert_eq!(a.retain().aged_instances, 1);
+    assert_eq!(correlations(&a.rig), 1);
+}
+
+/// As after an audit entry that settled late.
+#[test]
+fn an_instance_that_moves_late_does_not_join_a_newer_file() {
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    let now = a.wall;
+    a.complete(1..=1);
+    a.wall = now - 5 * SPAN;
+    a.export(created(2, None));
+    a.export(completed(2));
+    a.wall = now;
+    a.rig.drain();
+    assert_eq!(a.rig.files("segment").len(), 1, "it waits");
+    a.run_for(HOUR);
+    a.rig.drain();
+    assert_eq!(a.rig.files("segment").len(), 2);
+    assert_eq!(a.keys(), [1, 2]);
+}
+
+/// What was learned about a row does not outlive it.
+#[test]
+fn history_goes_once_the_undated_row_beside_it_is_deleted() {
+    let mut a = Aged::new(SplitConfig {
+        max_age_ms: 0,
+        ..config(RetentionMode::Drop)
+    });
+    for k in [1, 2] {
+        a.export(created(k, None));
+        a.export(completed(k));
+    }
+    let conn = a.rig.store().conn.lock().unwrap();
+    conn.execute(
+        "UPDATE process_instances SET end_date_ms = NULL WHERE key = 2",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    a.rig.drain();
+    a.rig.config.max_age_ms = LIMIT;
+    a.restart(0);
+    a.rig.drain();
+    a.run_for(2 * LIMIT);
+    assert_eq!(a.retain().segments, 0, "one never gets too old");
+    a.export(deleted(2));
+    a.rig.drain();
+    assert_eq!(a.retain().aged_segments, 1);
+
+    // The same for the old archive.
+    let mut a = Aged {
+        rig: with_archive(config(RetentionMode::Drop)),
+        wall: 1_000,
+        ran: 0,
+    };
+    a.rig.open().unwrap();
+    a.set_clocks();
+    a.rig.drain();
+    let file = a.rig.dir.join("shard.incomplete.sqlite");
+    let conn = rusqlite::Connection::open(file).unwrap();
+    conn.execute(
+        "UPDATE process_instances SET end_date_ms = NULL WHERE key = 9",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    a.run_for(2 * LIMIT);
+    assert_eq!(a.retain().incomplete, 0);
+    a.export(deleted(9));
+    a.rig.drain();
+    assert_eq!(a.retain().incomplete, 1);
 }

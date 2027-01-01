@@ -497,7 +497,7 @@ pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, Hi
                 epoch,
                 revision: position,
                 created: position,
-                end_ms: int("correlation_time_ms").unwrap_or(0),
+                end_ms: 0,
                 definition,
                 rows,
             }))

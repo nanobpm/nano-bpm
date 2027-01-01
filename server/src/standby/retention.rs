@@ -12,6 +12,9 @@ use crate::archive_target::ArchiveTarget;
 /// A budget derived from the disk is named as such: its size differs by host.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct RetentionSettings {
+    /// With an age limit another name ([`AGED`]), not only another field: a
+    /// source of a release without the limit ignores the field, but refuses a
+    /// mode that is not its own.
     mode: String,
     /// `NANOBPMN_HISTORY_MAX_INSTANCES`, in the `fixed` mode.
     max_instances: Option<u64>,
@@ -24,16 +27,17 @@ pub(super) struct RetentionSettings {
     max_age_ms: Option<u64>,
 }
 
+const AGED: &str = "age-limited ";
+
 impl RetentionSettings {
-    /// This process's settings.
-    pub(super) fn configured() -> Self {
+    /// This process's settings. An error says why no server starts with them.
+    pub(super) fn configured() -> Result<Self, String> {
         // The mode does not depend on the budget's size.
-        Self::of(
+        Ok(Self::of(
             &crate::retention_from_env(0),
             crate::configured_history_mb(),
-            // The start checked it.
-            crate::split_history::max_age_ms().ok().flatten(),
-        )
+            crate::split_history::max_age_ms()?,
+        ))
     }
 
     fn of(cfg: &RetentionCfg, configured_mb: Option<u64>, max_age_ms: Option<u64>) -> Self {
@@ -50,12 +54,14 @@ impl RetentionSettings {
                 (None, configured_mb, Some(kind.to_string()))
             }
         };
+        let max_age_ms = max_age_ms.filter(|_| *cfg != RetentionCfg::Off);
+        let aged = if max_age_ms.is_some() { AGED } else { "" };
         Self {
-            mode: cfg.mode_label().to_string(),
+            mode: format!("{aged}{}", cfg.mode_label()),
             max_instances,
             budget_mb,
             archive,
-            max_age_ms: max_age_ms.filter(|_| *cfg != RetentionCfg::Off),
+            max_age_ms,
         }
     }
 
@@ -86,7 +92,7 @@ impl std::fmt::Display for RetentionSettings {
         }
         match self.budget_mb {
             Some(mb) => write!(f, ", {mb} MiB"),
-            None if matches!(self.mode.as_str(), "drop" | "archive") => {
+            None if self.mode.ends_with("drop") || self.mode.ends_with("archive") => {
                 f.write_str(", budget from the disk")
             }
             None => Ok(()),
@@ -141,6 +147,12 @@ mod tests {
         assert_eq!(aged(&RetentionCfg::Off, Some(5), Some(5)), distinct[0]);
         let why = distinct[0].check(&distinct[4]).unwrap_err();
         assert!(why.contains("source: off; standby: drop, 5 MiB"), "{why}");
+        // A source without the age limit ignores the field, but not the mode.
+        let mut sent = serde_json::to_value(&distinct[6]).unwrap();
+        assert!(sent.as_object_mut().unwrap().remove("max_age_ms").is_some());
+        let read: RetentionSettings = serde_json::from_value(sent).unwrap();
+        let why = distinct[3].check(&read).unwrap_err();
+        assert!(why.contains("standby: age-limited drop"), "{why}");
         // A release without the age limit sends and takes the same settings.
         let json = serde_json::to_string(&distinct[4]).unwrap();
         assert!(!json.contains("age"), "{json}");

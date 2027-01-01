@@ -32,6 +32,7 @@ pub(super) mod recovery;
 pub use recovery::ReplayEnd;
 pub mod ranges;
 mod retention;
+pub use retention::RetentionSummary;
 pub(crate) mod shadow;
 pub(crate) mod sources;
 pub mod split;
@@ -115,7 +116,8 @@ pub struct Unit {
     pub revision: u64,
     /// Log position of its creation, `0` when unknown (from before the split).
     pub created: u64,
-    /// End time, for the catalogue's ranges.
+    /// End time, `0` when unknown. A remote correlation never has one: only the
+    /// owning partition knows when the instance ended.
     pub end_ms: i64,
     /// A remote correlation's consumption-time process definition (H7).
     pub definition: Option<String>,
@@ -408,6 +410,9 @@ pub trait HistoryStore: Send + Sync {
         committed_seq: u64,
         end_ms: i64,
     ) -> Result<Option<i64>, HistoryError>;
+
+    /// The newest known end in segment `id`. Reads the whole segment.
+    fn newest_end(&self, id: u64, committed_seq: u64) -> Result<Option<i64>, HistoryError>;
 
     /// [`Ownership::committed_seq`] and [`Ownership::log_bound`] of the mirrored
     /// record, `0` if there is none.

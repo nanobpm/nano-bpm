@@ -1037,7 +1037,10 @@ fn an_age_limit_removes_old_history_and_leaves_running_instances() {
         ("NANOBPMN_HISTORY_ARCHIVE_DIR", archive.to_str().unwrap()),
     ];
     let server = Server::boot(&scratch.0, port, &env);
-    wait("the old history is gone", || moved(&scratch.0).is_empty());
+    // By name: the node may delete a file before the test has opened it.
+    wait("the old history is gone", || {
+        history_files(&scratch.0).is_empty()
+    });
     let counter = "nanobpm_history_age_evicted_instances_total{mode=\"archive\"}";
     wait("the removals are counted", || {
         history_metric(&server, counter) == "3"

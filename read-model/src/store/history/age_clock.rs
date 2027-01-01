@@ -13,8 +13,16 @@
 //! released, either it was already part of `s`, or the unit is as old as the
 //! limit in running time alone. This also covers a clock that was behind when
 //! the unit ended: setting it right again is a jump forwards.
+//!
+//! Two things the jumps alone do not cover:
+//! - The limit can be raised later. The jumps that a shorter one released are
+//!   therefore kept as one, and withheld again until the longer one has passed.
+//! - The clock can jump and come back between two readings, and an instance that
+//!   ended in between has a wrong end. So each segment also records the running
+//!   time of its last hand-off ([`handed_off`]), and stays until the node has run
+//!   for the limit since.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::split::Split;
 use super::{HistoryError, hot};
@@ -23,6 +31,8 @@ use crate::store::{ReadStore, now_ms};
 pub(super) const DDL: &str = "
 -- Jumps of the wall clock that are not trusted yet, see `age_clock.rs`.
 CREATE TABLE IF NOT EXISTS split_clock_jumps (at INTEGER PRIMARY KEY, ms INTEGER NOT NULL);
+-- The running time at the last hand-off to a segment under an age limit.
+CREATE TABLE IF NOT EXISTS split_segment_ran (segment INTEGER PRIMARY KEY, ran INTEGER NOT NULL);
 ";
 
 /// Jumps are recorded in steps of this part of the limit, so that there are
@@ -33,7 +43,39 @@ const JUMP_MS: u64 = 1_000;
 /// How much running time a crash may lose. It counts as a jump then.
 const SAVE_EVERY_MS: u64 = 60_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Records that `segment` took units when the node had run for `ran`.
+pub(super) fn handed_off(conn: &Connection, segment: u64, ran: u64) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO split_segment_ran VALUES (?1, ?2)")?
+        .execute([segment as i64, i64::try_from(ran).unwrap_or(i64::MAX)])?;
+    Ok(())
+}
+
+/// What [`handed_off`] recorded; `None` for a segment from before the limit.
+pub(super) fn handed_off_at(conn: &Connection, segment: u64) -> rusqlite::Result<Option<u64>> {
+    conn.prepare_cached("SELECT ran FROM split_segment_ran WHERE segment = ?1")?
+        .query_row([segment as i64], |r| r.get::<_, i64>(0).map(|r| r as u64))
+        .optional()
+}
+
+/// Forgets a dropped segment.
+pub(super) fn forget(conn: &Connection, segment: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM split_segment_ran WHERE segment = ?1",
+        [segment as i64],
+    )?;
+    Ok(())
+}
+
+/// The time to measure ages with.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AgeNow {
+    /// For end dates.
+    pub(super) wall: u64,
+    /// For [`handed_off_at`].
+    pub(super) ran: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Jump {
     /// The running time by which it had happened.
     at: u64,
@@ -49,6 +91,9 @@ pub(super) struct AgeClock {
     ran: u64,
     /// Oldest first.
     jumps: Vec<Jump>,
+    /// Those that proved themselves, as one at the time of the latest. A limit
+    /// that is longer than the one they passed withholds them again.
+    released: Jump,
 }
 
 impl AgeClock {
@@ -58,6 +103,7 @@ impl AgeClock {
             wall: known,
             ran: 0,
             jumps: Vec::new(),
+            released: Jump::default(),
         }
     }
 
@@ -71,8 +117,15 @@ impl AgeClock {
         } else {
             self.take_back(expected - wall);
         }
-        let ran = self.ran;
-        self.jumps.retain(|j| j.at.saturating_add(limit) > ran);
+        let (ran, released) = (self.ran, &mut self.released);
+        self.jumps.retain(|j| {
+            let keep = j.at.saturating_add(limit) > ran;
+            if !keep {
+                released.at = released.at.max(j.at);
+                released.ms = released.ms.saturating_add(j.ms);
+            }
+            keep
+        });
     }
 
     fn withhold(&mut self, ms: u64, limit: u64) {
@@ -99,8 +152,9 @@ impl AgeClock {
         }
     }
 
-    fn now(&self) -> u64 {
-        let withheld = self.jumps.iter().map(|j| j.ms);
+    fn now(&self, limit: u64) -> u64 {
+        let again = Some(self.released).filter(|j| j.at.saturating_add(limit) > self.ran);
+        let withheld = self.jumps.iter().chain(&again).map(|j| j.ms);
         self.wall
             .saturating_sub(withheld.fold(0, u64::saturating_add))
     }
@@ -122,12 +176,19 @@ impl AgeClock {
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?,
+            released: Jump {
+                at: hot::control(conn, "clock_released_at")? as u64,
+                ms: hot::control(conn, "clock_released_ms")? as u64,
+            },
         }))
     }
 
     fn save(&self, conn: &Connection) -> rusqlite::Result<()> {
         hot::set(conn, "clock_wall", self.wall as i64)?;
         hot::set(conn, "clock_ran", self.ran as i64)?;
+        hot::set(conn, "clock_released_at", self.released.at as i64)?;
+        let released = i64::try_from(self.released.ms).unwrap_or(i64::MAX);
+        hot::set(conn, "clock_released_ms", released)?;
         conn.execute("DELETE FROM split_clock_jumps", [])?;
         for j in &self.jumps {
             conn.prepare_cached("INSERT INTO split_clock_jumps VALUES (?1, ?2)")?
@@ -157,12 +218,20 @@ fn ticks() -> u64 {
 
 impl Split {
     /// The wall clock, and the running time of this process.
-    fn read_clocks(&self) -> (u64, u64) {
+    pub(super) fn read_clocks(&self) -> (u64, u64) {
         #[cfg(test)]
         if let Some(set) = *self.test_clocks.lock().unwrap_or_else(|e| e.into_inner()) {
             return set;
         }
         (now_ms(), ticks())
+    }
+
+    /// How long the node has run by now; `None` while there is no age limit.
+    pub(super) fn running_time(&self) -> Option<u64> {
+        let slot = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+        let w = slot.as_ref()?;
+        let since = self.read_clocks().1.saturating_sub(w.ticks);
+        Some(w.clock.ran.saturating_add(since))
     }
 }
 
@@ -170,7 +239,7 @@ impl ReadStore {
     /// Reads the clock and returns the time to measure ages with, `None`
     /// without an age limit. Called on every pass of the mover, so that no
     /// jump goes unseen for long.
-    pub(super) fn age_now(&self, split: &Split) -> Result<Option<u64>, HistoryError> {
+    pub(super) fn age_now(&self, split: &Split) -> Result<Option<AgeNow>, HistoryError> {
         let Some(limit) = split.limits().age_limit() else {
             // What happens to the clock from here on is not seen.
             *split.clock.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -199,7 +268,7 @@ impl ReadStore {
             hot::durably(&mut conn, |tx| Ok(w.clock.save(tx)?))?;
             w.saved = w.clock.ran;
         }
-        let now = w.clock.now();
+        let now = w.clock.now(limit);
         if first || jumped {
             tracing::info!(
                 withheld_ms = wall.saturating_sub(now),
@@ -208,8 +277,9 @@ impl ReadStore {
             );
         }
         // Not kept after an error: the next pass starts from what is on disk.
+        let ran = w.clock.ran;
         *slot = Some(w);
-        Ok(Some(now))
+        Ok(Some(AgeNow { wall: now, ran }))
     }
 
     /// The clock as it was left. Without one, the newest end of any history is
@@ -233,13 +303,9 @@ impl ReadStore {
             )
         };
         for s in segments {
-            while let Some(end) = split.store.end_after(s.id, committed, newest)? {
-                if end == i64::MAX {
-                    break;
-                }
-                newest = end;
-            }
+            newest = newest.max(split.store.newest_end(s.id, committed)?.unwrap_or(0));
         }
+        newest = newest.max(self.newest_incomplete_end()?.unwrap_or(0));
         let known = u64::try_from(newest).ok().filter(|n| *n > 0);
         Ok(AgeClock::new(known.map_or(wall, |n| n.min(wall))))
     }
@@ -256,13 +322,13 @@ mod tests {
     fn a_jump_counts_after_the_limit_of_running_time() {
         let mut c = AgeClock::new(10 * YEAR);
         c.observe(11 * YEAR, 0, LIMIT);
-        assert_eq!(c.now(), 10 * YEAR);
+        assert_eq!(c.now(LIMIT), 10 * YEAR);
         c.observe(11 * YEAR + LIMIT - 1, LIMIT - 1, LIMIT);
-        assert_eq!(c.now(), 10 * YEAR + LIMIT - 1);
+        assert_eq!(c.now(LIMIT), 10 * YEAR + LIMIT - 1);
         // At the latest one recording step after the limit.
         let late = LIMIT / STEPS + 1;
         c.observe(11 * YEAR + LIMIT - 1 + late, late, LIMIT);
-        assert_eq!(c.now(), 11 * YEAR + LIMIT - 1 + late);
+        assert_eq!(c.now(LIMIT), 11 * YEAR + LIMIT - 1 + late);
         assert_eq!(c.jumps, []);
     }
 
@@ -271,11 +337,22 @@ mod tests {
         let mut c = AgeClock::new(10 * YEAR);
         c.observe(11 * YEAR, 0, LIMIT);
         c.observe(10 * YEAR + 5, 5, LIMIT);
-        assert_eq!((c.now(), c.jumps.len()), (10 * YEAR + 5, 0));
+        assert_eq!((c.now(LIMIT), c.jumps.len()), (10 * YEAR + 5, 0));
     }
 
-    /// The property the module promises, under random jumps and restarts: a
-    /// unit that looks as old as the limit has existed for that long.
+    #[test]
+    fn a_longer_limit_withholds_a_released_jump_again() {
+        let mut c = AgeClock::new(10 * YEAR);
+        c.observe(11 * YEAR, 0, LIMIT);
+        c.observe(11 * YEAR + 2 * LIMIT, 2 * LIMIT, LIMIT);
+        assert_eq!(c.now(LIMIT), 11 * YEAR + 2 * LIMIT);
+        assert_eq!(c.now(30 * LIMIT), 10 * YEAR + 2 * LIMIT);
+        c.observe(11 * YEAR + 31 * LIMIT, 29 * LIMIT, 30 * LIMIT);
+        assert_eq!(c.now(30 * LIMIT), 11 * YEAR + 31 * LIMIT);
+    }
+
+    /// The property the module promises, under random jumps, restarts and
+    /// limits: a unit that looks as old as the limit has existed for that long.
     #[test]
     fn nothing_ever_looks_older_than_it_is_by_a_wrong_clock() {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -292,6 +369,7 @@ mod tests {
             let mut clock = AgeClock::new(wall);
             // (when it ended by the wall clock, and really)
             let mut units = vec![(wall, real)];
+            let mut limit = LIMIT;
             for _ in 0..400 {
                 let passed = random(LIMIT / 20);
                 real += passed;
@@ -304,11 +382,15 @@ mod tests {
                 }
                 // Not running, the node does not know how long it was away.
                 let ran = if random(15) == 0 { 0 } else { passed };
-                clock.observe(wall, ran, LIMIT);
-                assert!(clock.jumps.len() as u64 <= STEPS + 2);
+                if random(40) == 0 {
+                    limit = [LIMIT / 4, LIMIT, 3 * LIMIT][random(3) as usize];
+                }
+                clock.observe(wall, ran, limit);
+                // Those a shorter limit recorded are closer together.
+                assert!(clock.jumps.len() as u64 <= 12 * STEPS + 2);
                 units.retain(|(end, really)| {
-                    let old = clock.now().saturating_sub(*end) >= LIMIT;
-                    assert!(!old || real - really >= LIMIT, "{clock:?}");
+                    let old = clock.now(limit).saturating_sub(*end) >= limit;
+                    assert!(!old || real - really >= limit, "{clock:?}");
                     expired += u32::from(old);
                     !old
                 });
@@ -330,6 +412,7 @@ mod tests {
             c.observe(YEAR + i * LIMIT, LIMIT / 5, LIMIT);
         }
         assert!(c.jumps.len() > 1);
+        c.released = Jump { at: 5, ms: 7 };
         c.save(&conn).unwrap();
         assert_eq!(AgeClock::load(&conn).unwrap(), Some(c));
     }

@@ -9,12 +9,56 @@ use rusqlite::{Connection, params};
 use super::split::{Split, audit_settled, is_movable, is_owned, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
-    codec, hot, ranges,
+    age_clock, codec, hot, ranges,
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
-/// The end of the first unit of the open segment.
+/// Where the window of the open segment starts, see [`window`].
 const OPENED_WITH: &str = "opened_with";
+/// [`OPENED_WITH`] of a segment that took units of any time.
+const ANY_TIME: i64 = -1;
+/// How often the mover may leave the open segment for units that are not newer.
+const DETOUR_MS: u64 = 3_600_000;
+
+/// The start of the window of `span` milliseconds that `end_ms` is in. Under an
+/// age limit a segment takes the units of one window: the newest one keeps all
+/// the others. Without an end, a unit never gets too old, so those stay apart,
+/// as window `0`.
+fn window(end_ms: i64, span: i64) -> i64 {
+    if end_ms > 0 {
+        (end_ms - end_ms % span).max(1)
+    } else {
+        0
+    }
+}
+
+/// Whether a unit that ended at `end_ms` belongs in the window from `start`.
+fn fits(start: i64, end_ms: i64, span: i64) -> bool {
+    match start {
+        0 => end_ms <= 0,
+        1.. => (start..start.saturating_add(span)).contains(&end_ms),
+        _ => false,
+    }
+}
+
+/// The window the next batch is for, of units that ended at `ends`. `open` is
+/// the window of the open segment. Batches are archived in their order, so only
+/// one segment is open, and another window closes it. Time goes on, so a newer
+/// one may do that always. A unit that is late or has no end waits in the hot
+/// store until `detour`, or each of them would make two small files. `None`
+/// when all wait.
+fn next_window(ends: &[i64], open: Option<i64>, span: i64, detour: bool) -> Option<i64> {
+    let of = |end: &i64| window(*end, span);
+    let Some(open) = open else {
+        return ends.first().map(of);
+    };
+    if ends.iter().any(|e| fits(open, *e, span)) {
+        return Some(open);
+    }
+    let newer = ends.iter().filter(|e| **e > 0 && **e >= open);
+    let other = || ends.first().filter(|_| detour);
+    newer.min().or_else(other).map(of)
+}
 
 /// What one pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -106,7 +150,7 @@ impl ReadStore {
     }
 
     pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
-        let (mut units, opened_with): (Vec<Unit>, i64) = {
+        let (mut units, mut start): (Vec<Unit>, i64) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if hot::control(&conn, "rebuilding")? != 0 {
                 return Ok(MoveSummary::default());
@@ -123,19 +167,26 @@ impl ReadStore {
         }
         split.step("units read from hot")?;
         let mut open = self.open_segment(split)?;
-        let oldest = units.iter().map(|u| u.end_ms).min().unwrap_or(0);
-        // Under an age limit a segment takes only what ended soon after its
-        // first unit: the newest one keeps all the others.
         if let Some(span) = split.limits().age_span() {
             let span = i64::try_from(span).unwrap_or(i64::MAX);
-            // Without an end, a unit never gets too old, so those stay apart.
-            let fits = |from: i64, u: &Unit| {
-                (u.end_ms > 0) == (from > 0) && u.end_ms <= from.saturating_add(span)
+            let ends: Vec<i64> = units.iter().map(|u| u.end_ms).collect();
+            let now = split.read_clocks().0;
+            let detour = units.len() >= split.config.batch_units
+                || open
+                    .as_ref()
+                    .is_none_or(|s| now.abs_diff(s.opened_ms as u64) >= DETOUR_MS);
+            let Some(next) = next_window(&ends, open.as_ref().map(|_| start), span, detour) else {
+                self.apply_pending_removals(split)?;
+                return Ok(MoveSummary::default());
             };
-            open = open.filter(|_| units.iter().any(|u| fits(opened_with, u)));
-            let from = if open.is_some() { opened_with } else { oldest };
-            units.retain(|u| fits(from, u));
+            open = open.filter(|_| next == start);
+            start = next;
+            units.retain(|u| fits(start, u.end_ms, span));
+        } else {
+            start = ANY_TIME;
         }
+        // Everything in the batch had ended by now.
+        let ran = split.running_time();
         // Deleting hot rows frees nothing for the history files, so the copy
         // needs room of its own; indexes roughly double it.
         let mut needed = bytes_of(&units).saturating_mul(3);
@@ -162,7 +213,7 @@ impl ReadStore {
         split.step("leftovers discarded")?;
         let segment = match open {
             Some(s) => s,
-            None => self.start_segment(split, oldest)?,
+            None => self.start_segment(split)?,
         };
         // Taken for good before anything is staged under it (H2).
         let (seq, version) = {
@@ -172,6 +223,8 @@ impl ReadStore {
                 let seq = hot::control(tx, "next_seq")?.max(1);
                 hot::set(tx, "next_seq", seq + 1)?;
                 hot::set(tx, "staging_segment", segment.id as i64)?;
+                // Before the units: the segment never holds one it does not say.
+                hot::set(tx, OPENED_WITH, start)?;
                 Ok((seq as u64, hot::control(tx, "version")? as u64))
             })?
         };
@@ -184,7 +237,7 @@ impl ReadStore {
         let moved = batch.units.len();
         let handed = split.store.hand_off(&batch, version, &mut || {
             split.step("copy synced, hot still owns")?;
-            self.release(&batch)
+            self.release(&batch, ran)
         })?;
         split.step("hot released, ledger behind")?;
         self.confirm_split(split)?;
@@ -204,7 +257,7 @@ impl ReadStore {
 
     /// The commit that moves ownership. Declines when a unit is no longer what
     /// was copied.
-    fn release(&self, batch: &Batch) -> Result<bool, HistoryError> {
+    fn release(&self, batch: &Batch, ran: Option<u64>) -> Result<bool, HistoryError> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         hot::durably(&mut conn, |tx| {
@@ -261,6 +314,9 @@ impl ReadStore {
             ranges::record(tx, &recorded, batch.seq, &batch.units)?;
             segment.last_seq = batch.seq;
             hot::put_segment(tx, &segment)?;
+            if let Some(ran) = ran {
+                age_clock::handed_off(tx, segment.id, ran)?;
+            }
             hot::set(tx, "committed_seq", batch.seq as i64)?;
             Ok(true)
         })
@@ -296,15 +352,14 @@ impl ReadStore {
         Ok(())
     }
 
-    /// Creates and lists a segment, and seals the others. Its first unit ended
-    /// at `oldest`.
-    fn start_segment(&self, split: &Split, oldest: i64) -> Result<Segment, HistoryError> {
+    /// Creates and lists a segment, and seals the others.
+    fn start_segment(&self, split: &Split) -> Result<Segment, HistoryError> {
         let write = |body: &dyn Fn(&Connection) -> Result<Segment, HistoryError>| {
             let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             hot::durably(&mut conn, body)
         };
-        let now = now_ms() as i64;
+        let now = split.read_clocks().0 as i64;
         // The number is taken for good first, so a file left by a crash before
         // it is listed is never mistaken for a later one.
         let segment = write(&|tx| {
@@ -329,7 +384,6 @@ impl ReadStore {
             };
             hot::put_segment(tx, &fresh)?;
             ranges::begin(tx, fresh.id)?;
-            hot::set(tx, OPENED_WITH, oldest)?;
             Ok(fresh)
         })?;
         split.step("segment listed, ledger behind")?;

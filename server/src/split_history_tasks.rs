@@ -13,9 +13,9 @@ use nano_server_storage::history_archive::{
 use nano_server_storage::metrics;
 use nano_server_storage::readstore::{ReadModel, ReadStore};
 use nano_server_storage::split_history::{ENV_MAX_AGE, LogRange};
-use nanobpmn_read_model::history::HistoryError;
 use nanobpmn_read_model::history::exchange::PeerUpdate;
 use nanobpmn_read_model::history::split::{RetentionLimits, RetentionMode};
+use nanobpmn_read_model::history::{HistoryError, RetentionSummary};
 
 use crate::{
     ArchiveTarget, ReadExporterCfg, ServerImpl, archive_epoch_path,
@@ -201,8 +201,10 @@ fn pass(
 ) -> Result<bool, HistoryError> {
     let moved = move_backlog(store, MOVE_BUDGET);
     // Retention also runs when moving failed: it is what makes room again.
+    let archived = archive.is_some();
+    let mut summary = RetentionSummary::default();
     let retained = match archive {
-        None => store.enforce_retention(None).map(|s| (s, false)),
+        None => store.enforce_retention_into(None, &mut summary),
         Some(a) => {
             if matches!(a.stalled(), Ok(true)) {
                 metrics::set_history_archive_stalled(partition, true);
@@ -212,13 +214,13 @@ fn pass(
             // archive.
             match a.begin_capture() {
                 Err(_) => return moved,
-                Ok(_capture) => store
-                    .enforce_retention(Some(&mut |lines| a.append(lines)))
-                    .map(|s| (s, true)),
+                Ok(_capture) => {
+                    store.enforce_retention_into(Some(&mut |lines| a.append(lines)), &mut summary)
+                }
             }
         }
     };
-    let (summary, archived) = retained?;
+    // An error later in the pass does not undo what was done before it.
     if summary.archived > 0 {
         metrics::set_history_archive_stalled(partition, false);
         metrics::record_history_archive_success(unix_now_ms() / 1000);
@@ -246,6 +248,7 @@ fn pass(
             );
         }
     }
+    retained?;
     moved
 }
 
@@ -422,6 +425,10 @@ mod tests {
     /// A split store in a directory of its own with three completed instances,
     /// none of them moved.
     fn completed(name: &str) -> (std::path::PathBuf, ReadStore) {
+        completed_with(name, SplitConfig::default())
+    }
+
+    fn completed_with(name: &str, config: SplitConfig) -> (std::path::PathBuf, ReadStore) {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -448,7 +455,7 @@ mod tests {
             &dir.join("read-model.sqlite"),
             SplitConfig {
                 batch_units: 1,
-                ..SplitConfig::default()
+                ..config
             },
             LogRange { floor: 0, end: 0 },
             0,
@@ -564,6 +571,56 @@ mod tests {
         }
         assert_eq!(archived.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that is gone is counted although the archive fails at a later
+    /// one: no later pass sees it.
+    #[test]
+    fn a_pass_that_fails_counts_what_it_removed_before() {
+        let (dir, store) = completed_with(
+            "split-pass-partial",
+            SplitConfig {
+                segment_instances: 1,
+                ..SplitConfig::default()
+            },
+        );
+        while move_backlog(&store, Duration::ZERO).unwrap() {}
+        let limit = |ms| {
+            let high_bytes = u64::MAX;
+            let retention = crate::ShardRetention::Adaptive { high_bytes };
+            store.set_split_limits(limits(retention, true, Some(ms)));
+        };
+        let mut taken = 0;
+        let mut archive = BoundedArchive::spawn(
+            Box::new(move |_: &[String]| {
+                taken += 1;
+                if taken > 1 {
+                    return Err(std::io::Error::other("no acknowledgement"));
+                }
+                Ok(())
+            }),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        // The first pass starts the clock.
+        limit(3_600_000);
+        pass(&store, 0, Some(&mut archive)).unwrap();
+        // Then all three get past the limit.
+        limit(1);
+        std::thread::sleep(Duration::from_millis(50));
+        let counted = || -> u64 {
+            let name = "nanobpm_history_age_evicted_instances_total{mode=\"archive\"} ";
+            let metrics = metrics::gather();
+            let line = metrics.lines().find_map(|l| l.strip_prefix(name));
+            line.map_or(0, |v| v.parse().unwrap())
+        };
+        let before = counted();
+        assert!(pass(&store, 0, Some(&mut archive)).is_err());
+        let view = store.split_view(Scope::All).unwrap();
+        assert_eq!(view.instances().unwrap().len(), 2);
+        assert_eq!(counted() - before, 1);
+        drop((view, store));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
