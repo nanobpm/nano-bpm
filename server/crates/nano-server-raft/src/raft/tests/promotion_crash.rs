@@ -77,7 +77,7 @@ async fn promote(
     last: Stage,
     reached: impl Fn(Stage),
 ) -> Option<RaftPartition> {
-    begin(dir, EPOCH, from).expect("begin");
+    begin(dir, EPOCH, from, crate::self_promotion::GaveUp::Nothing).expect("begin");
     reached(Stage::Swapped);
     if last == Stage::Swapped {
         return None;
@@ -248,6 +248,7 @@ async fn power_loss_anywhere(replica: bool) {
         LocalLineage {
             history: History::default(),
             kind: LocalKind::Original,
+            gave_up: crate::self_promotion::GaveUp::Nothing,
         }
     };
     let recorder = Recorder::start(root.path());

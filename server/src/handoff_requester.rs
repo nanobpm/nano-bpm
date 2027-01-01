@@ -59,9 +59,21 @@ impl ServerImpl {
                 );
                 return;
             }
-            self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
+            // #5100: reserving can discard this node's own copy.
+            if self
+                .keep_copy_before_handoff(partition, incumbent_node, incumbent_epoch)
+                .await
+            {
+                self.reserve_handoff_epoch(
+                    partition,
+                    incumbent_epoch.saturating_add(1),
+                    incumbent_node,
+                )
                 .ok()
                 .map(|e| (e, seen))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -266,6 +278,17 @@ impl ServerImpl {
         if expected.is_some() && self.raft.get(p).is_none() && !self.lineage_readable(p).await {
             return false;
         }
+        // The epoch at which `leader_node` leads the lineage to follow.
+        let led_at = expected
+            .map(|(epoch, _)| epoch)
+            .or(handoff.map(|o| o.offered.saturating_sub(1)));
+        let gave_up = match led_at {
+            Some(epoch) => match self.learn_what_was_given_up(p, leader_node, epoch).await {
+                Some(gave_up) => Some(gave_up),
+                None => return false,
+            },
+            None => None,
+        };
         if let Some((epoch, _)) = expected
             && !self.persist_adopted_lineage(p, epoch, leader_node)
         {
@@ -321,7 +344,8 @@ impl ServerImpl {
             );
             return false;
         };
-        // #4684: this node's own newer copy is never lost to the receiver.
+        // #4684: a copy this lineage does not supersede is never lost to the
+        // receiver.
         let followed = expected
             .map(|(epoch, _)| epoch)
             .or(handoff.map(|o| o.offered));
@@ -354,6 +378,9 @@ impl ServerImpl {
         match rebuilt {
             Ok(part) => {
                 let part = Arc::new(part);
+                if let Some(gave_up) = gave_up {
+                    self.follow_loss(p, gave_up);
+                }
                 if replacement_durable {
                     self.note_durable_handoff_receiver(
                         p,

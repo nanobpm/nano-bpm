@@ -530,7 +530,7 @@ pub(super) fn snapshot_bytes_threshold() -> i64 {
 /// How often the compaction governor evaluates each partition for a byte-based or
 /// quiescence-triggered snapshot. (`NANOBPMN_RAFT_COMPACT_TICK_MS`, default 5 s;
 /// `0` disables the governor entirely.)
-pub(super) fn compaction_tick_ms() -> u64 {
+pub fn compaction_tick_ms() -> u64 {
     raft_env_u64("NANOBPMN_RAFT_COMPACT_TICK_MS", 5000)
 }
 

@@ -333,7 +333,7 @@ async fn the_exporter_tells_the_sink_whether_batches_wait() {
         Arc::new(StepSink { steps }),
         Arc::new(AtomicU64::new(0)),
         ShardRetention::Off,
-        server.engine.clone(),
+        server.engine.downgrade(),
         server.instances_changed.clone(),
         Arc::new(AtomicUsize::new(0)),
         None,
@@ -378,7 +378,7 @@ fn metrics_after_exporting(
         sink,
         Arc::new(AtomicU64::new(0)),
         ShardRetention::Off,
-        server.engine.clone(),
+        server.engine.downgrade(),
         server.instances_changed.clone(),
         Arc::new(AtomicUsize::new(0)),
         None,
@@ -402,6 +402,90 @@ fn metrics_after_exporting(
         idle += usize::from(step == "idle");
     }
     crate::metrics::gather()
+}
+
+/// A [`StepSink`] that also reports the base and size of each export.
+struct SizeSink {
+    steps: StepSink,
+    sizes: mpsc::Sender<(Option<u64>, usize)>,
+}
+
+impl ProjectionSink for SizeSink {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        self.sizes.send((base, events.len())).unwrap();
+        self.steps.export_at(base, events)
+    }
+    fn set_projection_behind(&self, behind: bool) {
+        self.steps.set_projection_behind(behind);
+    }
+}
+
+/// #4974: one export is one hold of the write lock, so a backlog is projected
+/// in batches of limited size, whatever the sink: the history mover competes
+/// for the lock with the history split on, the capture worker with it off
+/// (#5095). In order and without a gap.
+#[tokio::test]
+async fn the_exporter_limits_its_batches_for_every_sink() {
+    let per_command = tail().len();
+    let commands = 3 * 16_000 / per_command;
+    let (steps, seen) = mpsc::channel();
+    let (sizes, exports) = mpsc::channel();
+    let batches = (1..=commands).map(|n| {
+        let mut batch = ExportBatch::events(Arc::new(tail()), 1);
+        batch.position = Some((n * per_command) as u64);
+        batch
+    });
+    let sink = SizeSink {
+        steps: StepSink { steps },
+        sizes,
+    };
+    metrics_after_exporting(4974, Arc::new(sink), &seen, batches.collect());
+    let (mut next, mut largest) = (0, 0);
+    for (base, events) in exports.try_iter() {
+        assert_eq!(base, Some(next as u64));
+        next += events;
+        largest = largest.max(events);
+    }
+    assert_eq!(next, commands * per_command);
+    assert!(
+        (4_000..4_000 + per_command).contains(&largest),
+        "{largest} events in one export"
+    );
+}
+
+/// #4974: a command that reaches the limit alone is exported alone, between
+/// the commands queued before and after it.
+#[tokio::test]
+async fn the_exporter_projects_an_oversized_command_alone() {
+    let small = tail().len();
+    let large: Vec<Event> = std::iter::repeat_with(tail)
+        .take(5_000 / small)
+        .flatten()
+        .collect();
+    let large_len = large.len();
+    let (steps, seen) = mpsc::channel();
+    let (sizes, exports) = mpsc::channel();
+    let mut end = 0;
+    let batches = [tail(), tail(), large, tail(), tail()].map(|events| {
+        end += events.len();
+        let mut batch = ExportBatch::events(Arc::new(events), 1);
+        batch.position = Some(end as u64);
+        batch
+    });
+    let sink = SizeSink {
+        steps: StepSink { steps },
+        sizes,
+    };
+    metrics_after_exporting(4975, Arc::new(sink), &seen, batches.into());
+    let before = 2 * small;
+    assert_eq!(
+        exports.try_iter().collect::<Vec<_>>(),
+        [
+            (Some(0), before),
+            (Some(before as u64), large_len),
+            (Some((before + large_len) as u64), before),
+        ]
+    );
 }
 
 /// The value of the metric line `name` (with its labels), if there is one.
@@ -621,7 +705,7 @@ async fn a_fixed_count_sweep_projects_between_its_chunks() {
         sink.clone(),
         Arc::new(AtomicU64::new(0)),
         ShardRetention::Fixed(KEEP),
-        server.engine.clone(),
+        server.engine.downgrade(),
         server.instances_changed.clone(),
         Arc::new(AtomicUsize::new(0)),
         None,
@@ -696,7 +780,7 @@ async fn an_idle_exporter_prunes_again_once_the_worker_archived() {
         store.clone(),
         Arc::new(AtomicU64::new(0)),
         ShardRetention::Fixed(KEEP),
-        server.engine.clone(),
+        server.engine.downgrade(),
         server.instances_changed.clone(),
         Arc::new(AtomicUsize::new(0)),
         None,

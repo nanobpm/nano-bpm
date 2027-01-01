@@ -831,12 +831,6 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
     },
     crate::query::cost_scaling::CostGap {
         resource: "decision_instances",
-        shape: "filter evaluationDate Gt",
-        reason: "an open range in the key order walks the history below the first match",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/5072",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
         shape: "filter decisionDefinitionId Like",
         reason: "a residual predicate is decided in memory: paging traverses non-matching history",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
@@ -846,12 +840,6 @@ pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
         shape: "filter decisionDefinitionName Like",
         reason: "a residual predicate is decided in memory: paging traverses non-matching history",
         issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter decisionDefinitionVersion Gt",
-        reason: "an open range in the key order walks the history below the first match",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/5072",
     },
     crate::query::cost_scaling::CostGap {
         resource: "decision_instances",

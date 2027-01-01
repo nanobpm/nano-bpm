@@ -201,6 +201,7 @@ impl ServerImpl {
             );
             return Ok(());
         }
+        self.follow_recorded_loss(p);
         tracing::warn!(
             "observer promotion: node {me} resumed its promoted lineage of partition {p} \
              (epoch {epoch}) as sole voter (#3703)"
@@ -276,6 +277,7 @@ impl ServerImpl {
         self.retire_superseded_adoption_record();
         for &(p, epoch, _) in promoted_parts {
             self.clear_superseded_adoption_pin(p, epoch);
+            self.follow_recorded_loss(p);
         }
         // #3732: project every promoted partition locally before it accepts
         // a write, so recovered and new instances are readable here.
@@ -2116,6 +2118,11 @@ pub(crate) fn membership_provably_committed(
 /// Whether `part` is a live core whose committed membership names `me` the
 /// sole voter (the leader-durable sole-voter election, #4280). A suspended
 /// core never is, even while it still stops (#4312).
+///
+/// Reads the metrics, which lag the core: right after a core is built or
+/// `initialize` returns they may still name no voter, so `false` proves nothing
+/// there. Ask [`effective_voter_ids`](crate::raft::RaftPartition::effective_voter_ids)
+/// instead (#5007).
 pub(crate) fn is_live_sole_voter(part: &crate::raft::RaftPartition, me: u64) -> bool {
     if part.is_suspended() || part.is_shutdown() {
         return false;

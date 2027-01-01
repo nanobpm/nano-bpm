@@ -59,6 +59,8 @@ async fn a_gated_legacy_log_replicates_to_its_learner_after_a_restart() {
     node.resolve_lineage(p, &view).await;
     assert!(!node.lineage_held(p), "the gate let node 1 lead");
     let leader = node.raft_registry().get(p).expect("resumed");
+    let leads = leader.wait_for_self_leadership(std::time::Duration::from_secs(30));
+    assert!(leads.await.expect("the raft core runs"), "leads");
     leader
         .propose(deploy_cmd("after-the-restart"), 1_000)
         .await
