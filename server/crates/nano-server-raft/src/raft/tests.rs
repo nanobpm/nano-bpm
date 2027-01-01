@@ -35,6 +35,9 @@ mod replayed_sole_voter;
 /// #4797: writes still waiting when a snapshot covers them.
 mod snapshot_over_pending_write;
 
+/// #3406: an old term's entry sent with a later term's commit (openraft#2245).
+mod stale_stream_commit;
+
 /// #3675: the app-side snapshot sender across real Raft groups.
 mod snapshot_transfer;
 
