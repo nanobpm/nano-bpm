@@ -2694,29 +2694,52 @@ fn deploy_attempt_at(port: u16, filename: &str, content: &str) -> Option<(u16, S
     Some((status, raw))
 }
 
-/// Creates instances of `process` through `via` until the created keys cover
-/// every partition (each create may land on any partition), so a definition
-/// missing from ANY partition's engine fails the call instead of hiding behind
-/// another partition. Attempts count only once `via` knows every partition's
-/// leader ([`wait_ingress_knows_every_leader`]). Returns the keys.
-fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+/// Runs `create` (one committed create through `via`, returning its key) until
+/// the keys cover every partition; each create may land on any of them.
+/// Starts only once `via` knows every partition's leader
+/// ([`wait_ingress_knows_every_leader`]). A partition can still lose its leader
+/// after that, and creates then all land on the others, so the bound is time,
+/// not a number of attempts: past the usual number they are paced and go on
+/// until an election has had its time. `detail` is added to the failure.
+fn cover_every_partition(
+    c: &Cluster,
+    via: usize,
+    what: &str,
+    mut create: impl FnMut() -> String,
+    detail: impl Fn() -> String,
+) -> Vec<String> {
     wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
+    let deadline = Instant::now() + c.through_elections(Duration::from_secs(90));
     let mut keys = Vec::new();
     let mut landed = vec![0usize; PARTITIONS as usize];
-    let mut refused: Vec<String> = Vec::new();
-    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
-    let mut attempts = 0;
     while landed.contains(&0) {
-        attempts += 1;
-        if attempts > 20 * PARTITIONS as usize {
+        if keys.len() >= 20 * PARTITIONS as usize {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if Instant::now() >= deadline {
             panic!(
-                "creates of {process} through node {via} never covered every partition \
-                 (creates landed per partition: {landed:?}; refused attempts: {refused:?})\n\
-                 {}\n{}",
+                "{what} through node {via} never covered every partition \
+                 (creates landed per partition: {landed:?}{})\n{}\n{}",
+                detail(),
                 placement_diagnostics(c),
                 tail(&c.all_logs())
             );
         }
+        let key = create();
+        landed[nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap()) as usize] += 1;
+        keys.push(key);
+    }
+    keys
+}
+
+/// Creates instances of `process` through `via` until the created keys cover
+/// every partition ([`cover_every_partition`]), so a definition missing from
+/// ANY partition's engine fails the call instead of hiding behind another
+/// partition. Returns the keys.
+fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+    let refused = std::cell::RefCell::new(Vec::<String>::new());
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
+    let create = || {
         let mut key = None;
         wait_for(
             &format!("a committed create of {process} through node {via}"),
@@ -2730,6 +2753,7 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
                 other => {
                     // Keep the first few refusals verbatim: a create that never
                     // reaches a partition is either refused here or rerouted.
+                    let mut refused = refused.borrow_mut();
                     if refused.len() < 8 {
                         refused.push(format!("{other:?}"));
                     }
@@ -2738,12 +2762,11 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
             },
             c,
         );
-        let key = key.unwrap();
-        let p = nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
-        landed[p as usize] += 1;
-        keys.push(key);
-    }
-    keys
+        key.unwrap()
+    };
+    cover_every_partition(c, via, &format!("creates of {process}"), create, || {
+        format!("; refused attempts: {:?}", refused.borrow())
+    })
 }
 
 /// Serves member `via`'s port in this process: `answer` maps each request line
@@ -2820,6 +2843,32 @@ fn creates_wait_for_the_ingress_to_know_every_partition_leader() {
     });
     let keys = create_on_every_partition(&c, 0, "demo");
     assert_eq!(keys.len(), PARTITIONS as usize, "{keys:?}");
+}
+
+/// A partition that loses its leader after the ingress knew every leader takes
+/// no create until its election ends, however many land on the others.
+#[test]
+fn creates_outlast_an_election_that_starts_after_the_leader_check() {
+    let c = Cluster::new("late-election");
+    let usual = 20 * PARTITIONS;
+    let mut creates = 0u64;
+    stub_ingress(&c, 0, move |line| {
+        if line.starts_with("GET /debug/raft") {
+            return (0..PARTITIONS)
+                .map(|p| format!("partition={p} node=0 leader=1 applied=1\n"))
+                .collect();
+        }
+        creates += 1;
+        // Partition 1 is led again only after more than the usual attempts.
+        let p = match creates % PARTITIONS {
+            1 if creates <= usual + 3 => 0,
+            p => p,
+        };
+        let key = nanobpmn_engine_core::compose_key(p, creates);
+        format!(r#"{{"processInstanceKey":"{key}"}}"#)
+    });
+    let keys = create_on_every_partition(&c, 0, "demo");
+    assert!(keys.len() > usual as usize, "{}", keys.len());
 }
 
 /// #4575: a timed-out wait reports how far every member got, so the failure
@@ -6303,26 +6352,11 @@ fn create_signal_waiter(c: &Cluster, via: usize, n: usize) -> String {
 }
 
 /// Small probe waiters (`chunk` = 1 character) until one waits on every
-/// partition, so every partition's fan-out delivers recipient output. Like
-/// [`create_on_every_partition`], counts only once `via` knows every leader.
+/// partition ([`cover_every_partition`]), so every partition's fan-out delivers
+/// recipient output.
 fn small_waiters_on_every_partition(c: &Cluster, via: usize) -> Vec<String> {
-    wait_ingress_knows_every_leader(Duration::from_secs(90), c, via);
-    let mut keys = Vec::new();
-    let mut landed = vec![false; PARTITIONS as usize];
-    for _ in 0..20 * PARTITIONS {
-        if landed.iter().all(|l| *l) {
-            return keys;
-        }
-        let key = create_signal_waiter(c, via, 1);
-        landed[nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap()) as usize] = true;
-        keys.push(key);
-    }
-    assert!(
-        landed.iter().all(|l| *l),
-        "signal waiters never covered every partition ({landed:?})\n{}",
-        placement_diagnostics(c)
-    );
-    keys
+    let create = || create_signal_waiter(c, via, 1);
+    cover_every_partition(c, via, "signal waiters", create, String::new)
 }
 
 /// The state (`ACTIVE`, `COMPLETED`, ...) member `id` answers for `key`.

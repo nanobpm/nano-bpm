@@ -22,7 +22,7 @@ unsupported, so **one member that is down closes every
 | STORED_VALUE_BOUNDS | no | requests judged by the previous release's limits |
 | STORED_VALUE_BOUNDS_V2 | no | DMN evaluated with the v1 budget |
 | FANOUT_BOUNDS | no | none visible (unbounded fan-out; resource risk only) |
-| FANOUT_BYTE_BOUNDS | no | none visible (count-capped chunks only) |
+| FANOUT_BYTE_BOUNDS | with SIGNAL_OUTPUT_STAGING (once staged) | none visible (count-capped chunks only). Before it followed that latch, a close between two staged chunks delivered the recipient whole and orphaned its staging, halting the instance |
 | SIGNAL_OUTPUT_STAGING | partial (once staged) | none visible (output delivered whole) |
 | ADHOC_TOOL_BOUNDARIES | no | different data: previous tool routing |
 | ADHOC_SCRIPT_TOOLS | no (only a "required" marker) | refused deploy of script tools; tool result routed the old way |

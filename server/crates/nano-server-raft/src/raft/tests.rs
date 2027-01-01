@@ -11228,6 +11228,7 @@ async fn scope_teardown_stages_mark_reaches_raft_apply() {
 async fn signal_output_staging_on_group(
     cluster: crate::raft_net::LocalCluster,
     transport: Arc<dyn RaftTransport>,
+    after_broadcast: impl FnOnce(),
 ) -> (bool, bool, Vec<bool>) {
     use nanobpmn_engine_core::{IoMapping, Mapping, Value};
     let mut parts = Vec::new();
@@ -11308,6 +11309,7 @@ async fn signal_output_staging_on_group(
             .await
             .expect("broadcast"),
     );
+    after_broadcast();
     let mut rounds = 0;
     loop {
         let pending = engines[0]
@@ -11322,6 +11324,21 @@ async fn signal_output_staging_on_group(
             .expect("continue");
         staged |= staged_record(&events);
     }
+    // Delivered with its whole output, and nothing staged is left behind:
+    // an orphaned staging would halt the instance for good.
+    let (copies, orphaned) = engines[0]
+        .with(|j| {
+            let state = j.engine().state();
+            let copies = state
+                .instances
+                .values()
+                .flat_map(|i| i.variables.keys())
+                .filter(|k| k.starts_with("copy"))
+                .count();
+            (copies, state.staged_signal_outputs.len())
+        })
+        .await;
+    assert_eq!((copies, orphaned), (12, 0), "(copies, orphaned stagings)");
     let idx = last_log_index(&parts[0]);
     for p in &parts {
         assert!(applied_at_least(p, idx).await, "every replica applies");
@@ -11365,7 +11382,7 @@ async fn signal_output_staging_mark_reaches_raft_apply() {
         legacy: 2,
         feature: nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
     });
-    let (marked, staged, latched) = signal_output_staging_on_group(cluster, mixed).await;
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, mixed, || ()).await;
     assert!(!marked, "a mixed-version group never marks an entry");
     assert!(
         !staged,
@@ -11375,10 +11392,60 @@ async fn signal_output_staging_mark_reaches_raft_apply() {
 
     let cluster = LocalCluster::default();
     let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
-    let (marked, staged, latched) = signal_output_staging_on_group(cluster, all_new).await;
+    let (marked, staged, latched) = signal_output_staging_on_group(cluster, all_new, || ()).await;
     assert!(marked, "an all-new group marks the entry");
     assert!(staged, "the marked entry stages the output");
     assert_eq!(latched, vec![true; 3]);
+}
+
+/// A member the leader cannot reach between two chunks of a staged output
+/// closes the live capability gates. The staging has latched, so the remaining
+/// chunks stay byte-bounded and commit it; an unbounded chunk would deliver the
+/// recipient whole and orphan its staging, which halts the instance for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_signal_output_commits_while_the_live_gate_is_closed() {
+    let cluster = crate::raft_net::LocalCluster::default();
+    let closed = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn RaftTransport> = Arc::new(GateCloses {
+        inner: cluster.clone(),
+        closed: closed.clone(),
+    });
+    let (marked, staged, latched) =
+        signal_output_staging_on_group(cluster, transport, || closed.store(true, Ordering::SeqCst))
+            .await;
+    assert!(!marked, "the live gate is closed");
+    assert!(staged, "the broadcast staged the output before it closed");
+    assert_eq!(latched, vec![true; 3]);
+}
+
+/// A transport whose peers stop being known to support any capability once
+/// `closed` is set, while RPCs keep flowing.
+struct GateCloses {
+    inner: crate::raft_net::LocalCluster,
+    closed: Arc<AtomicBool>,
+}
+
+impl RaftTransport for GateCloses {
+    fn send<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: crate::raft_net::RaftRpcRequest,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+    > {
+        self.inner.send(target, partition, req)
+    }
+
+    fn peer_supports<'a>(
+        &'a self,
+        _target: NodeId,
+        _feature: &'static str,
+    ) -> futures_util::future::BoxFuture<'a, bool> {
+        let open = !self.closed.load(Ordering::SeqCst);
+        Box::pin(async move { open })
+    }
 }
 
 /// A transport over which one member is unreachable once `down` names it:
