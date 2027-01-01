@@ -724,6 +724,188 @@ async fn retry_the_last_retirement(mode: ReplicationMode, tick_first: bool) {
     t.stop().await;
 }
 
+/// Voter 0 restarted after its first reservation, so it holds the handed-back
+/// lineage above the epoch the observer derives. The last marker retirement
+/// failed, a tick finished it, and voter 0's announcement moved the register
+/// on. Red before the fix (#5244): the retry answered 409 and kept the
+/// completed promotion.
+async fn a_retry_after_a_second_reservation_succeeds(mode: ReplicationMode) {
+    use crate::observer_hand_back::ObserverHandBackError::NotPromoted;
+    use crate::promoted_lineage::faults;
+    let mut t = DurableHandBack::start(mode).await;
+    for p in 0..3u64 {
+        t.prepare(p).await;
+    }
+    t.restart(0).await;
+    t.observer_serves("after voter 0 crashed").await;
+    let observer = t.observer();
+    let marker = crate::promoted_lineage::marker_path(t.observer_root.path());
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        if p == 2 {
+            // The last partition: its retirement removes the marker file.
+            faults::arm(&marker, faults::Op::Remove);
+        }
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        let reserved = observer
+            .drive_durable_hand_back(p, &part, 0, std::time::Duration::from_secs(30))
+            .await;
+        observer.release_handoff_lease(p);
+        assert_eq!(reserved, Ok(epoch + 2), "p{p} is reserved above the first");
+        let applied = || part.applied_membership().membership().voter_ids().eq([0]);
+        assert!(eventually(applied).await, "p{p}: applied");
+        observer.follow_moved_vote(p);
+    }
+    assert_eq!(
+        observer.promotion_register(2),
+        Some(t.promoted[2]),
+        "the last retirement failed"
+    );
+    faults::clear(&marker);
+    observer.follow_moved_vote(2);
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        t.node(0).settle_moved_vote(p).await;
+        assert!(
+            observer.handle_promotion(p, epoch + 2, 0).await,
+            "the observer follows voter 0's announcement of p{p}"
+        );
+        assert_eq!(observer.promotion_register(p), Some((epoch + 2, 0)));
+    }
+    let retried = observer.hand_back_observer_promotion().await;
+    assert_eq!(retried, Ok(Vec::new()));
+    assert!(
+        observer.observer_promotion.lock().await.is_none(),
+        "the completed promotion is dropped"
+    );
+    t.observer_stands_down("after the retry");
+    let repeated = observer.hand_back_observer_promotion().await;
+    assert_eq!(repeated, Err(NotPromoted), "nothing is left to finish");
+    t.voter_0_serves(2, "after the retry").await;
+    t.stop().await;
+}
+
+/// The vote of every partition moved to voter 0 and a tick finished the last
+/// retirement. Voter 0 then passed the inherited log on to voter 1, whose
+/// announcement reaches the observer: the lineage descends from the hand-back
+/// at a later epoch under another leader, so the retry still succeeds (#5244).
+async fn a_retry_after_an_onward_hand_off_succeeds(mode: ReplicationMode) {
+    use crate::observer_hand_back::ObserverHandBackError::NotPromoted;
+    let t = DurableHandBack::start(mode).await;
+    for p in 0..3u64 {
+        t.prepare(p).await;
+    }
+    let observer = t.observer();
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        let reserved = observer
+            .drive_durable_hand_back(p, &part, 0, std::time::Duration::from_secs(30))
+            .await;
+        observer.release_handoff_lease(p);
+        assert_eq!(reserved, Ok(epoch + 1), "p{p}");
+        let applied = || part.applied_membership().membership().voter_ids().eq([0]);
+        assert!(eventually(applied).await, "p{p}: applied");
+        observer.follow_moved_vote(p);
+        assert!(observer.handle_promotion(p, epoch + 2, 1).await, "p{p}");
+        assert_eq!(observer.promotion_register(p), Some((epoch + 2, 1)));
+    }
+    let retried = observer.hand_back_observer_promotion().await;
+    assert_eq!(retried, Ok(Vec::new()));
+    assert!(observer.observer_promotion.lock().await.is_none());
+    let repeated = observer.hand_back_observer_promotion().await;
+    assert_eq!(repeated, Err(NotPromoted), "nothing is left to finish");
+    t.stop().await;
+}
+
+/// The register and the proof that its vote moved are one snapshot, for the
+/// tick that publishes them and for the retry that reads them: no announcement
+/// gets in between and leaves the retry with a later register and no proof.
+/// Each side is stopped at the proof by holding its lock; the register must
+/// then be locked too. Red before the fix, on either side (#5244).
+async fn a_moved_register_is_never_seen_without_its_proof(mode: ReplicationMode) {
+    use std::time::{Duration, Instant};
+
+    use crate::promoted_lineage::faults;
+    let t = DurableHandBack::start(mode).await;
+    for p in 0..3u64 {
+        t.prepare(p).await;
+    }
+    let observer = t.observer();
+    let marker = crate::promoted_lineage::marker_path(t.observer_root.path());
+    for (p, &(epoch, _)) in (0u64..).zip(&t.promoted) {
+        if p == 2 {
+            // Nothing follows the last vote until its proof's lock is held.
+            faults::arm(&marker, faults::Op::Remove);
+        }
+        let part = observer.raft_registry().get(p).expect("member");
+        assert!(observer.lease_operator_hand_back(p));
+        let reserved = observer
+            .drive_durable_hand_back(p, &part, 0, Duration::from_secs(30))
+            .await;
+        observer.release_handoff_lease(p);
+        assert_eq!(reserved, Ok(epoch + 1), "p{p}");
+        let applied = || part.applied_membership().membership().voter_ids().eq([0]);
+        assert!(eventually(applied).await, "p{p}: applied");
+        observer.follow_moved_vote(p);
+    }
+    // Whether the register stays locked for a second within the next 30. No
+    // `await` here: the caller holds the proof's lock.
+    let register_stays_locked = || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut locked_since = None;
+        while Instant::now() < deadline {
+            if observer.promotion_epoch.try_lock().is_ok() {
+                locked_since = None;
+            } else if locked_since.get_or_insert_with(Instant::now).elapsed()
+                > Duration::from_secs(1)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+
+    let (tick, atomic) = {
+        let _proof = observer.lineage.moved_votes.lock().expect("proof");
+        faults::clear(&marker);
+        let node = observer.clone();
+        let tick = tokio::task::spawn_blocking(move || node.follow_moved_vote(2));
+        (tick, register_stays_locked())
+    };
+    tick.await.expect("tick");
+    assert!(atomic, "the tick published the register before its proof");
+    let (epoch, _) = t.promoted[2];
+    assert_eq!(observer.promotion_register(2), Some((epoch + 1, 0)));
+
+    let (retry, atomic) = {
+        let _proof = observer.lineage.moved_votes.lock().expect("proof");
+        let node = observer.clone();
+        let retry = tokio::spawn(async move { node.hand_back_observer_promotion().await });
+        (retry, register_stays_locked())
+    };
+    assert_eq!(retry.await.expect("retry"), Ok(Vec::new()));
+    assert!(atomic, "the register could move on while the retry read");
+    t.stop().await;
+}
+
+/// Voter 0 promotes itself with a fresh log over the observer, at the epoch a
+/// second reservation would also get. No vote was handed back, so the command
+/// does not report a completed hand-back (#5244).
+async fn a_fresh_lineage_is_not_a_finished_hand_back(mode: ReplicationMode) {
+    use crate::observer_hand_back::ObserverHandBackError::NotPromoted;
+    let t = DurableHandBack::start(mode).await;
+    let observer = t.observer();
+    for (p, &(epoch, leader)) in (0u64..).zip(&t.promoted) {
+        let fresh = t.node(0).self_promotion_claim((epoch, leader));
+        assert_eq!(fresh, epoch + 2, "the epoch alone does not tell them apart");
+        assert!(observer.handle_promotion(p, fresh, 0).await, "p{p}");
+    }
+    let refused = observer.hand_back_observer_promotion().await;
+    assert_eq!(refused, Err(NotPromoted));
+    t.stop().await;
+}
+
 /// Voter 0's announcement reaches the observer while the observer still
 /// applies the old membership, so it adopts voter 0's lineage instead of
 /// following the vote. Whom it follows is durable before its marker goes, so a
@@ -1254,6 +1436,18 @@ in_both_modes! {
     a_retry_with_only_a_retirement_left_succeeds:
         a_durable_hand_back_last_retirement_quorum,
         a_durable_hand_back_last_retirement_leader_durable;
+    a_retry_after_a_second_reservation_succeeds:
+        a_durable_hand_back_retry_second_reservation_quorum,
+        a_durable_hand_back_retry_second_reservation_leader_durable;
+    a_retry_after_an_onward_hand_off_succeeds:
+        a_durable_hand_back_retry_onward_hand_off_quorum,
+        a_durable_hand_back_retry_onward_hand_off_leader_durable;
+    a_moved_register_is_never_seen_without_its_proof:
+        a_durable_hand_back_register_with_proof_quorum,
+        a_durable_hand_back_register_with_proof_leader_durable;
+    a_fresh_lineage_is_not_a_finished_hand_back:
+        a_durable_hand_back_fresh_lineage_quorum,
+        a_durable_hand_back_fresh_lineage_leader_durable;
     an_early_announcement_keeps_the_sender_fence:
         a_durable_hand_back_early_announcement_quorum,
         a_durable_hand_back_early_announcement_leader_durable;
