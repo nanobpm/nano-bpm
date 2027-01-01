@@ -239,7 +239,7 @@ impl Harness {
             max_lag_events: u64::MAX,
             comparison: id.into(),
             documents: None,
-            retention: RetentionSettings::configured(),
+            retention: RetentionSettings::configured().unwrap(),
         })
         .unwrap()
     }

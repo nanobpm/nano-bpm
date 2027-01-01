@@ -4669,6 +4669,10 @@ fn open_sharded_read_model(
             split_history::ENV_SPLIT
         ));
     }
+    // Before anything is written.
+    if let Err(e) = split_history::max_age_ms() {
+        refuse_to_start(&e);
+    }
     // The history files grow only while this much of the disk stays free.
     let reserve = if split_history::enabled() {
         history_reserve_bytes(&history_disk_inputs(0, 0))
@@ -5062,6 +5066,8 @@ fn build_server(
             }
         }
     };
+    let max_age_ms = split_history::max_age_ms().unwrap_or_else(|e| refuse_to_start(&e));
+    split_history_tasks::report_age_limit(&shard_retention, archive_target.is_some(), max_age_ms);
     match (&shard_retention, &archive_target) {
         (ShardRetention::Off, _) => tracing::info!(
             "read-model retention: off — history is never deleted; creates are rejected \
@@ -5207,24 +5213,20 @@ fn build_server(
             shard.set_split_limits(split_history_tasks::limits(
                 shard_retention,
                 archive_target.is_some(),
+                max_age_ms,
             ));
-            let raft = server.raft.clone();
-            let me = server.engine.topology().node_id as u64;
-            let owner_check: nano_server_storage::history_archive::OwnerCheck =
-                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
-            let archive = archive_target.as_ref().and_then(|target| {
-                split_history_tasks::open_history_archive(&shard, pid, target, owner_check)
+            let leads = split_history_tasks::leadership_check(&server, pid);
+            let open = archive_target.clone().map(|target| {
+                split_history_tasks::archive_opener(&shard, pid, target, Arc::new(leads))
             });
-            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, archive) {
+            if let Err(e) = split_history_tasks::spawn_worker(shard.clone(), pid, open) {
                 refuse_to_start(&format!("cannot start the history thread: {e}"));
             }
         } else if let ShardRetention::Adaptive { high_bytes } = shard_retention {
             // #3507: after a 409 the archive re-confirms that this node still
             // leads the partition before it reserves another writer epoch.
-            let raft = server.raft.clone();
-            let me = server.engine.topology().node_id as u64;
             let owner_check: nano_server_storage::history_archive::OwnerCheck =
-                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
+                Box::new(split_history_tasks::leadership_check(&server, pid));
             spawn_adaptive_pruner(
                 shard.clone(),
                 pid,
@@ -6220,10 +6222,9 @@ fn record_deletion_coverage_boundary_with(
 /// boundary of an exporter archive; an exporter without the handshake leaves
 /// coverage pending.
 fn exporter_deletion_coverage_sink(
-    store: &Arc<ReadStore>,
+    store: std::sync::Weak<ReadStore>,
     partition: u64,
 ) -> nano_server_storage::history_archive::BoundarySink {
-    let store = Arc::downgrade(store);
     Box::new(move |entries| {
         record_deletion_coverage_boundary_with(&store, partition, || Ok(entries))
     })
@@ -6370,8 +6371,7 @@ fn spawn_adaptive_pruner(
         // Fail closed: no archive, no pruning. Disk-pressure degradation
         // bounds growth instead.
         Some(target) => {
-            match split_history_tasks::open_history_archive(&store, partition, target, owner_check)
-            {
+            match split_history_tasks::open_or_log(&store, partition, target, owner_check) {
                 Some(a) => Some(a),
                 None => return,
             }
