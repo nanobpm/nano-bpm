@@ -47,6 +47,8 @@ use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
 use nanobpmn_read_model::{EvictionSummary, RetentionSweep};
 
+use crate::export_limit::{Fill, Limit};
+
 /// How often an idle exporter looks whether the archiving a retention sweep
 /// waits for is finished (#4495).
 const CAPTURE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -127,11 +129,52 @@ pub(crate) type ChunkReader = Arc<dyn Fn(u64, u64) -> std::io::Result<Vec<Event>
 /// A journal-backed run of the held suffix (#3624): the partition's events at
 /// positions `[from, to)`, plus the exporter-queue bytes their dropped batches
 /// were charged (released once the re-read events are exported).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 struct JournalRun {
     from: u64,
     to: u64,
     bytes: u64,
+    /// The exports the run is handed out in (#4974), in order and covering it
+    /// whole. Put together on intake, from whole batches: the events read back
+    /// do not say where a command ends. One entry per export, not per command,
+    /// so a long pause still holds little.
+    exports: VecDeque<PlannedExport>,
+}
+
+/// One export of a [`JournalRun`].
+#[derive(Debug)]
+struct PlannedExport {
+    fill: Fill,
+    /// The position behind its last event.
+    to: u64,
+}
+
+impl JournalRun {
+    /// An empty run at position `at`.
+    fn new(at: u64) -> Self {
+        Self {
+            from: at,
+            to: at,
+            bytes: 0,
+            exports: VecDeque::new(),
+        }
+    }
+
+    /// Adds `batch`, whose events start where the run ends.
+    fn push(&mut self, batch: &ExportBatch, position: u64) {
+        self.to = position;
+        self.bytes = self.bytes.saturating_add(u64::from(batch.bytes));
+        if let Some(last) = self.exports.back_mut()
+            && last.fill.take(batch)
+        {
+            last.to = position;
+            return;
+        }
+        let mut fill = Fill::new(Limit::EXPORT);
+        // An empty one takes anything.
+        fill.take(batch);
+        self.exports.push_back(PlannedExport { fill, to: position });
+    }
 }
 
 /// One held entry, in channel order.
@@ -179,6 +222,9 @@ pub(crate) struct ExportingGate {
     /// Re-reads the journal for journal-backed runs (#3624); `None` keeps
     /// every held batch in memory.
     reader: Option<ChunkReader>,
+    /// What is left of the last chunk read for the run at the front of
+    /// `ready`: a chunk can be larger than one export may be (#4974).
+    chunk: VecDeque<Event>,
     /// Whether the current pause may still drop batches in favour of the
     /// journal: cleared by a snapshot adoption marker held in the pause.
     journal_backed: bool,
@@ -249,6 +295,7 @@ impl ExportingGate {
             held_boot: Vec::new(),
             held: VecDeque::new(),
             reader: None,
+            chunk: VecDeque::new(),
             journal_backed: true,
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
@@ -490,17 +537,13 @@ impl ExportingGate {
             && plain_events(&batch)
         {
             let start = position.saturating_sub(batch.events.len() as u64);
-            let bytes = u64::from(batch.bytes);
             match self.held.back_mut() {
-                Some(Held::Journal(run)) if run.to == start => {
-                    run.to = position;
-                    run.bytes = run.bytes.saturating_add(bytes);
+                Some(Held::Journal(run)) if run.to == start => run.push(&batch, position),
+                _ => {
+                    let mut run = JournalRun::new(start);
+                    run.push(&batch, position);
+                    self.held.push_back(Held::Journal(run));
                 }
-                _ => self.held.push_back(Held::Journal(JournalRun {
-                    from: start,
-                    to: position,
-                    bytes,
-                })),
             }
             self.signals.set_held_suffix_pending(true);
             return;
@@ -548,7 +591,10 @@ impl ExportingGate {
     }
 
     /// The next released item, if one is ready. A journal-backed run is
-    /// re-read one chunk at a time; it is popped once fully delivered.
+    /// re-read one chunk at a time and handed out in the exports planned for it;
+    /// it is popped once fully delivered. A chunk that ends inside an export
+    /// ends that export early: a chunk ends with a journal segment, and a
+    /// segment never ends inside a command or a Raft entry.
     pub(crate) fn pop(&mut self) -> Option<GateItem> {
         let run = match self.ready.front_mut()? {
             Ready::Journal(run) => run,
@@ -560,16 +606,30 @@ impl ExportingGate {
                 return Some(item);
             }
         };
-        let events = match self.reader.as_ref() {
-            Some(reader) if run.from < run.to => read_chunk(reader.as_ref(), run.from, run.to),
-            _ => Vec::new(),
-        };
+        if let Some(reader) = self.reader.as_ref()
+            && self.chunk.is_empty()
+            && run.from < run.to
+        {
+            self.chunk = read_chunk(reader.as_ref(), run.from, run.to).into();
+        }
+        let planned = run.exports.front();
+        let len = planned
+            .and_then(|p| usize::try_from(p.to.saturating_sub(run.from)).ok())
+            .map_or(self.chunk.len(), |left| left.min(self.chunk.len()));
+        // Known for a whole export only; a part is measured when it is needed.
+        let encoded_bytes = planned
+            .filter(|p| p.fill.events() == len)
+            .map(|p| p.fill.bytes());
+        let events: Vec<Event> = self.chunk.drain(..len).collect();
         run.from = if events.is_empty() {
             // Nothing left to read: release the queue charge only.
             run.to
         } else {
             run.from.saturating_add(events.len() as u64)
         };
+        if run.exports.front().is_some_and(|p| p.to <= run.from) {
+            run.exports.pop_front();
+        }
         // The run keeps its queue charge until its final chunk is read, so
         // the queue cannot refill while the rest of the run is still pending.
         let charge = if run.from >= run.to {
@@ -579,6 +639,7 @@ impl ExportingGate {
         };
         run.bytes -= u64::from(charge);
         let mut batch = ExportBatch::events(Arc::new(events), charge);
+        batch.encoded_bytes = encoded_bytes;
         batch.position = Some(run.from);
         // Its original queue time is gone, and a deliberate pause is not
         // projection lag (#4571).
@@ -733,6 +794,34 @@ impl ExportingGate {
             let batch = rx.try_recv().ok()?;
             self.intake(batch, sink);
         }
+    }
+
+    /// Non-blocking: `first` and the released live batches after it that are
+    /// projected together with it, and the one taken out that starts the next
+    /// batch instead: a reseed marker (#2589), or a command that is a batch of
+    /// its own.
+    ///
+    /// Limited (#4974), so that the other writers of the read model do not wait
+    /// longer the further behind the projection is.
+    pub(crate) fn fill_batch(
+        &mut self,
+        first: ExportBatch,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+    ) -> (Vec<ExportBatch>, Option<ExportBatch>) {
+        let mut fill = Fill::new(Limit::EXPORT);
+        // The first is always taken.
+        fill.take(&first);
+        let mut batch = vec![first];
+        while !fill.is_full()
+            && let Some(next) = self.try_recv_batch(rx, sink)
+        {
+            if next.adopted_state.is_some() || !fill.take(&next) {
+                return (batch, Some(next));
+            }
+            batch.push(next);
+        }
+        (batch, None)
     }
 }
 
@@ -1615,6 +1704,30 @@ mod tests {
         assert!(gate.try_recv_batch(&rx, &sink).is_some());
     }
 
+    /// #2589, #4974: a reseed marker and a command that reaches the limit alone
+    /// start the next batch, and a full batch leaves the rest in the queue.
+    #[test]
+    fn fill_batch_ends_at_a_marker_an_oversized_command_and_the_limit() {
+        let sink = Recorder::default();
+        let sized = |events: usize| ExportBatch::events(Arc::new(vec![marker(1); events]), 0);
+        let limit = Limit::EXPORT.events;
+        for (next, taken, carries, waiting) in [
+            (plain(2), 3, false, false),
+            (adopted(ExportingPhase::Exporting), 1, true, true),
+            (sized(limit), 1, true, true),
+            (sized(limit - 1), 2, false, true),
+        ] {
+            let mut gate = ExportingGate::new(&sink);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(next).ok();
+            tx.send(plain(3)).ok();
+            let (batch, carried) = gate.fill_batch(plain(1), &rx, &sink);
+            assert_eq!(batch.len(), taken);
+            assert_eq!(carried.is_some(), carries);
+            assert_eq!(gate.has_waiting(&rx, &sink), waiting);
+        }
+    }
+
     // ---- #3624: the held suffix is journal-backed ----
 
     /// #3624 review: the exporter loop merges `try_recv_batch` results into
@@ -1656,6 +1769,112 @@ mod tests {
         }
         assert_eq!(sizes, vec![2, 2, 2]);
         assert_eq!(charges, vec![0, 0, 60]);
+    }
+
+    /// Resumes a pause that held one batch per entry of `commands` (events,
+    /// encoded bytes), read back `chunk` events at a time, and returns each
+    /// export's events, encoded bytes, position and queue charge, and the
+    /// number of reads.
+    #[allow(clippy::type_complexity, reason = "one row per export")]
+    fn resumed(commands: &[(u64, u64)], chunk: usize) -> (Vec<(u64, Option<u64>, u64, u32)>, u64) {
+        let sink = Recorder::default();
+        let n = commands.iter().map(|c| c.0).sum();
+        let (reads, reader) = journal(n, chunk);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        let mut last = 0;
+        for &(events, encoded) in commands {
+            let mut batch = positioned(last + 1, last + events, 1);
+            batch.encoded_bytes = Some(encoded);
+            gate.intake(batch, &sink);
+            last += events;
+        }
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        let (mut exports, mut next) = (Vec::new(), 1);
+        while let Some(GateItem::Batch(b)) = gate.pop() {
+            if phase_change(&b.events).is_some() {
+                continue;
+            }
+            for e in b.events.iter() {
+                assert_eq!(*e, marker(next));
+                next += 1;
+            }
+            let events = b.events.len() as u64;
+            exports.push((events, b.encoded_bytes, b.position.unwrap(), b.bytes));
+        }
+        assert_eq!(next, n + 1, "every event once");
+        assert!(!gate.held_suffix_pending());
+        let reads = *reads.lock().unwrap();
+        (exports, reads)
+    }
+
+    /// #4974: a journal chunk can be a whole segment. It is read once and
+    /// handed out in exports of limited size, in order, whatever the sink (the
+    /// capture worker competes for the lock without the history split, #5095);
+    /// its queue charge goes with the last one. The encoded size is handed on,
+    /// so nothing serializes the events to measure them.
+    #[test]
+    fn a_long_journal_chunk_is_cut_for_every_sink() {
+        let (exports, reads) = resumed(&[(5, 50); 1_601], usize::MAX);
+        assert_eq!(
+            exports,
+            [
+                (4_000, Some(40_000), 4_000, 0),
+                (4_000, Some(40_000), 8_000, 0),
+                (5, Some(50), 8_005, 1_601),
+            ]
+        );
+        assert_eq!(reads, 1);
+        // The byte limit cuts as well.
+        let mib = 1024 * 1024;
+        let (exports, _) = resumed(&[(1, mib); 5], usize::MAX);
+        assert_eq!(exports, [(4, Some(4 * mib), 4, 0), (1, Some(mib), 5, 5)]);
+    }
+
+    /// The events read back do not say where a command ends, and the limit must
+    /// not cut one: it is one atomic journal frame, or one Raft entry, whose
+    /// last record dates its events (#4603). An oversized one is an export of
+    /// its own.
+    #[test]
+    fn a_journal_chunk_is_never_cut_inside_a_command() {
+        let sizes = |commands: &[(u64, u64)], chunk| -> Vec<u64> {
+            let (exports, _) = resumed(commands, chunk);
+            exports.iter().map(|e| e.0).collect()
+        };
+        assert_eq!(sizes(&[(5_000, 1)], usize::MAX), [5_000]);
+        assert_eq!(
+            sizes(&[(10, 1), (5_000, 1), (10, 1)], usize::MAX),
+            [10, 5_000, 10]
+        );
+        assert_eq!(
+            sizes(&[(3_000, 1), (3_000, 1), (10, 1)], usize::MAX),
+            [6_000, 10]
+        );
+    }
+
+    /// A chunk ends with its journal segment, which may be inside an export but
+    /// never inside a command. The parts do not claim the size of the whole.
+    #[test]
+    fn a_segment_end_inside_an_export_ends_it_early() {
+        let (exports, reads) = resumed(&[(2, 7), (2, 7), (2, 7)], 4);
+        assert_eq!(exports, [(4, None, 4, 0), (2, None, 6, 3)]);
+        assert_eq!(reads, 2);
+    }
+
+    /// A long pause keeps one entry per export, not one per command.
+    #[test]
+    fn a_long_pause_holds_one_entry_per_export() {
+        let sink = Recorder::default();
+        let (_, reader) = journal(9_000, usize::MAX);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        for n in 1..=9_000 {
+            gate.intake(positioned(n, n, 1), &sink);
+        }
+        let Some(Held::Journal(run)) = gate.held.front() else {
+            panic!("held as a journal run");
+        };
+        assert_eq!((gate.held.len(), run.exports.len()), (1, 3));
     }
 
     /// #4603: the last record of a Raft entry dates its events, so a phase

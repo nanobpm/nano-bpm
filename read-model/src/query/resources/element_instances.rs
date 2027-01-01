@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::query::compiler::drive;
-use crate::query::negation;
+use crate::query::negation::{self, Floors, Purpose};
 use crate::query::read::where_sql;
 use crate::query::step_budget::settle;
 use crate::query::testing::QueryShape;
@@ -561,12 +561,16 @@ pub fn count_matched_capped(
         &|_| false,
         &mut |c, named, left| {
             let room = left.rows().min(cap);
-            let budget = left.steps();
+            // On the planning steps first, not those the count runs in.
+            let (driver, planned) = left.choose(
+                c,
+                &mut negation::candidates(named, &spec.predicates, Purpose::Count),
+                Floors::All,
+            )?;
+            stats.add(&planned);
             let more = left.pay(|cost| {
                 // What SQL cannot decide, `matches` does.
                 let mut w = predicate_clauses(named, &spec.predicates)?;
-                let (driver, probe) = negation::choose(c, named, &spec.predicates, budget)?;
-                cost.vm_steps = probe.cost();
                 let from = drive(named, driver.as_ref(), &mut w.clauses, &mut w.params);
                 // One candidate more shows that the count is not complete.
                 let mut stmt = c.prepare(&format!(
@@ -604,7 +608,10 @@ pub fn count_matched_capped(
         r => r?,
     }
     // Also what opening the files took.
-    stats.vm_steps = stats.vm_steps.max(steps.saturating_sub(split.steps()));
+    let executed = steps.saturating_sub(split.steps());
+    stats.vm_steps = stats
+        .vm_steps
+        .max(executed.saturating_add(stats.planning_steps));
     Ok((matched, complete, stats))
 }
 
