@@ -62,7 +62,7 @@ impl Partitions {
         if part.current_leader() != Some(me) {
             return None;
         }
-        tokio::time::timeout(LEADS_TIMEOUT, part.ensure_linearizable())
+        crate::store_read::within(LEADS_TIMEOUT, part.ensure_linearizable())
             .await
             .ok()?
             .ok()?;
@@ -119,7 +119,7 @@ impl Partitions {
                 MembershipStep::Voters(voters.into_iter().map(u64::from).collect())
             }
         };
-        tokio::time::timeout(CHANGE_TIMEOUT, part.change_membership_once(step, expected))
+        crate::store_read::within(CHANGE_TIMEOUT, part.change_membership_once(step, expected))
             .await
             .map_err(|_| format!("partition {p} did not commit the change in time"))?
             .map(|_| ())
