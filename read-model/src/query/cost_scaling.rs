@@ -26,6 +26,7 @@ use rusqlite::Connection;
 use super::ReadModelError;
 use super::compiler::{
     PageDirection, Predicate, QuerySpec, ROWID, Sort, compile, is_presence_floor,
+    sought_behind_equality,
 };
 use super::field::{ColumnType, ExprSeed, FieldDecl, Op, ResourceDecl, Value};
 use super::negation::SPARSE_ROWS;
@@ -63,6 +64,15 @@ pub enum CostShape {
         range: &'static str,
         op: Op,
     },
+    /// A `$eq` on `eq` plus the presence floor `floor op 0`, where an index
+    /// seeks the floor behind the `$eq` (#5229), default key order. Measured
+    /// over a group of rows that all have a value and grows, and over one
+    /// where only a fixed few have.
+    EqFloor {
+        eq: &'static str,
+        floor: &'static str,
+        op: Op,
+    },
     /// No filter, sorted by `field`.
     Sort {
         field: &'static str,
@@ -78,6 +88,7 @@ impl CostShape {
             Self::Filter { field, op } => format!("filter {field} {op:?}"),
             Self::Pair { a, b } => format!("filter {a} Eq + {b} Eq"),
             Self::EqRange { eq, range, op } => format!("filter {eq} Eq + {range} {op:?}"),
+            Self::EqFloor { eq, floor, op } => format!("filter {eq} Eq + {floor} {op:?} 0"),
             Self::Sort { field, descending } => {
                 format!("sort {field} {}", if *descending { "desc" } else { "asc" })
             }
@@ -149,6 +160,46 @@ pub fn eq_range_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
         }
     }
     out
+}
+
+/// Every `$eq` × presence floor combination of `resource` that an index seeks
+/// (#5229): the planner can then read the whole group and sort it.
+pub fn eq_floor_shapes(resource: &ResourceDecl) -> Vec<CostShape> {
+    let mut out = Vec::new();
+    for shape in eq_range_shapes(resource) {
+        let CostShape::EqRange { eq, range, op } = shape else {
+            continue;
+        };
+        if has_dense_floor(resource, range, op) && !eq_floor_sides(resource, eq, range).is_empty() {
+            out.push(CostShape::EqFloor {
+                eq,
+                floor: range,
+                op,
+            });
+        }
+    }
+    out
+}
+
+/// The `(matching, other)` values of `eq` an [`CostShape::EqFloor`] is measured
+/// with: those whose group an index seeks `floor` in. A partial index serves
+/// only the values of its guard, so this asks for each orientation, not once per
+/// field. The one definition of which pairs and values the guards cover.
+fn eq_floor_sides(resource: &ResourceDecl, eq: &str, floor: &str) -> Vec<(Cell, Cell)> {
+    let (Some(e), Some(f)) = (resource.field(eq), resource.field(floor)) else {
+        return Vec::new();
+    };
+    let mut sides: Vec<(Cell, Cell)> = guard_sides(resource, eq)
+        .into_iter()
+        .map(|(m, x)| (Cell::Int(m), Cell::Int(x)))
+        .collect();
+    if sides.is_empty() {
+        sides.push((band(e.ty, false, 0), band(e.ty, true, 0)));
+    }
+    sides.retain(|(m, _)| {
+        sought_behind_equality(resource, &[Predicate::new(eq, Op::Eq, vec![m.value()])], f)
+    });
+    sides
 }
 
 /// The outcome of measuring one shape.
@@ -457,6 +508,11 @@ pub fn variant_count(resource: &ResourceDecl, shape: &CostShape) -> usize {
             let sides = if resource.seed(eq).is_some() { 2 } else { 1 };
             n.saturating_mul(sides)
         }
+        CostShape::EqFloor { eq, floor, op } => {
+            let n = eq_floor_sides(resource, eq, floor).len();
+            let sparse = presence_floor(resource, floor, op).is_some();
+            n.saturating_mul(1 + usize::from(sparse))
+        }
     }
 }
 
@@ -663,6 +719,74 @@ fn eq_range_fixture(
     })
 }
 
+/// The fixture of a [`CostShape::EqFloor`]. Even variants are dense, odd ones
+/// sparse, for each of [`eq_floor_sides`]. Half of the history
+/// has lower keys than the matches and half has higher ones, so neither page
+/// direction starts at a match.
+#[allow(clippy::too_many_arguments, reason = "one fixture's inputs")]
+fn eq_floor_fixture(
+    resource: &ResourceDecl,
+    eq: &FieldDecl,
+    te: Column,
+    ff: &FieldDecl,
+    tf: Column,
+    op: Op,
+    n: usize,
+    variant: usize,
+) -> Result<Fixture, CostError> {
+    if te.name == tf.name || te.unique || tf.unique || te.seed.is_some() || tf.seed.is_some() {
+        return Err(CostError::Unseedable(
+            "the rows of a group cannot be written column by column".into(),
+        ));
+    }
+    let absent = presence_floor(resource, ff.name, op);
+    let (side, sparse) = match absent {
+        Some(_) => (variant / 2, variant % 2 == 1),
+        None => (variant, false),
+    };
+    let (group, other) = eq_floor_sides(resource, eq.name, ff.name)
+        .into_iter()
+        .nth(side)
+        .ok_or_else(|| failed("no index seeks this side of the floor"))?;
+    let matches = if sparse {
+        MATCHING
+    } else {
+        n.saturating_add(DENSE_BASE)
+    };
+    // Values fall as keys rise, as in [`dense_floor`].
+    let matching = (0..matches)
+        .rev()
+        .map(|i| vec![group.clone(), band(ff.ty, false, i)]);
+    // Rows of another group that have a value, so the floor on its own matches
+    // many, and in a sparse group its rows without one.
+    let history: Vec<Vec<Cell>> = (0..n)
+        .flat_map(|i| {
+            let outside = vec![other.clone(), band(ff.ty, false, i)];
+            let unset = absent
+                .clone()
+                .filter(|_| sparse)
+                .map(|a| vec![group.clone(), a]);
+            std::iter::once(outside).chain(unset)
+        })
+        .collect();
+    let (before, after) = history.split_at(history.len() / 2);
+    let rows = before
+        .iter()
+        .cloned()
+        .chain(matching)
+        .chain(after.iter().cloned())
+        .collect();
+    Ok(Fixture {
+        targets: vec![te, tf],
+        rows,
+        predicates: vec![
+            Predicate::new(eq.name, Op::Eq, vec![group.value()]),
+            floor(ff.name, op),
+        ],
+        dense: !sparse,
+    })
+}
+
 /// Value of the "low" (`lo = true`) or "high" band at position `i`. Integer
 /// bands are disjoint and ordered (low < high); text bands are `m…` (high)
 /// and `a…` (low), so `m*` matches only the high band.
@@ -736,7 +860,7 @@ fn shape_plan(
     variant: usize,
 ) -> Result<Plan, CostError> {
     let (field, op) = match *shape {
-        CostShape::Pair { .. } | CostShape::EqRange { .. } => {
+        CostShape::Pair { .. } | CostShape::EqRange { .. } | CostShape::EqFloor { .. } => {
             return Err(failed("a pair has its own fixture"));
         }
         CostShape::Sort { .. } if target.seed.is_some() => {
@@ -913,7 +1037,7 @@ fn sort_ty(resource: &ResourceDecl, shape: &CostShape) -> ColumnType {
     let name = match shape {
         CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => *field,
         CostShape::Pair { a, .. } => *a,
-        CostShape::EqRange { eq, .. } => *eq,
+        CostShape::EqRange { eq, .. } | CostShape::EqFloor { eq, .. } => *eq,
     };
     resource.field(name).map_or(ColumnType::Integer, |f| f.ty)
 }
@@ -1247,6 +1371,11 @@ pub fn shape_cost_window(
                 let (_, tr) = target_of(range)?;
                 eq_range_fixture(resource, fe, te, tr, range, *op, n, variant)?
             }
+            CostShape::EqFloor { eq, floor, op } => {
+                let (fe, te) = target_of(eq)?;
+                let (ff, tf) = target_of(floor)?;
+                eq_floor_fixture(resource, fe, te, ff, tf, *op, n, variant)?
+            }
             CostShape::Sort { field, .. } | CostShape::Filter { field, .. } => {
                 let (_, target) = target_of(field)?;
                 let plan = shape_plan(resource, shape, &target, n, variant)?;
@@ -1273,7 +1402,10 @@ pub fn shape_cost_window(
                 field: (*field).into(),
                 descending: *descending,
             }),
-            CostShape::Filter { .. } | CostShape::Pair { .. } | CostShape::EqRange { .. } => None,
+            CostShape::Filter { .. }
+            | CostShape::Pair { .. }
+            | CostShape::EqRange { .. }
+            | CostShape::EqFloor { .. } => None,
         };
         let predicates = fixture.predicates;
         let mut total = 0u64;
@@ -1367,6 +1499,7 @@ pub fn measure_variant(
         CostShape::Filter { field, op } if has_dense_floor(resource, field, op) => {
             n.max(TRIAL_HISTORY)
         }
+        CostShape::EqFloor { .. } => n.max(TRIAL_HISTORY),
         _ => n,
     };
     let small = match shape_cost(conn, resource, shape, n, variant) {
@@ -1663,6 +1796,85 @@ mod tests {
             }
         }
         assert!(floors > 0);
+        assert!(sorted.is_empty(), "{}", sorted.join("\n"));
+    }
+
+    /// #5229 review: a pair that only a partial index serves is found, with
+    /// exactly the values of its guard.
+    #[test]
+    fn eq_floor_shapes_include_partial_indexes() {
+        use crate::query::resources::jobs::{CLOSED_STATES, JOBS};
+        let shapes: Vec<String> = eq_floor_shapes(&JOBS).iter().map(CostShape::id).collect();
+        for (eq, values) in [
+            ("state", CLOSED_STATES),
+            ("hasFailedWithRetriesLeft", &[1][..]),
+        ] {
+            let id = format!("filter {eq} Eq + creationTime Gt 0");
+            assert!(shapes.contains(&id), "{id} in {shapes:?}");
+            let sides = eq_floor_sides(&JOBS, eq, "creationTime");
+            assert!(!sides.is_empty());
+            for (m, _) in sides {
+                assert!(
+                    matches!(m.value(), Value::Int(v) if values.contains(&v)),
+                    "{eq} {m:?}"
+                );
+            }
+        }
+    }
+
+    /// #5229: on trial, no page size makes SQLite sort the group of an equality
+    /// beside a floor, in either direction.
+    #[test]
+    fn no_page_size_sorts_a_group_on_trial() {
+        use crate::query::compiler::{FloorPlan, compile_driven};
+        use crate::query::read::explain;
+        use crate::query::resources::FAMILIES;
+        let store = crate::ReadStore::open(None).unwrap();
+        let mut sorted = Vec::new();
+        let mut checked = 0;
+        for r in FAMILIES
+            .iter()
+            .flat_map(|f| f.resources.iter().chain(f.cost_twins.iter().map(|t| &t.1)))
+        {
+            for shape in eq_floor_shapes(r) {
+                let CostShape::EqFloor { eq, floor: f, op } = shape else {
+                    continue;
+                };
+                let mut values: Vec<Value> = eq_floor_sides(r, eq, f)
+                    .iter()
+                    .map(|(m, _)| m.value())
+                    .collect();
+                values.dedup();
+                for value in values {
+                    checked += 1;
+                    for direction in [PageDirection::After, PageDirection::Before] {
+                        for rows in (1..=51).chain([101, 1_001]) {
+                            let spec = QuerySpec {
+                                predicates: vec![
+                                    Predicate::new(eq, Op::Eq, vec![value.clone()]),
+                                    floor(f, op),
+                                ],
+                                direction,
+                                ..QuerySpec::default()
+                            };
+                            let q = compile_driven(r, &spec, None, rows, None, FloorPlan::Walk)
+                                .unwrap();
+                            let plan = store
+                                .with_read_conn(|c| explain(c, &q.sql, &q.params))
+                                .unwrap();
+                            if plan.iter().any(|l| l.contains("TEMP B-TREE")) {
+                                sorted.push(format!(
+                                    "{} {} {value:?} {direction:?} {rows}",
+                                    r.name,
+                                    shape.id()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
         assert!(sorted.is_empty(), "{}", sorted.join("\n"));
     }
 
