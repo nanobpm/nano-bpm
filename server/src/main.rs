@@ -92,6 +92,7 @@ mod documents;
 mod engine_forbidden;
 mod granted_job;
 use granted_job::{GrantedJob, HeldJobs};
+mod handed_over_log;
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
@@ -22600,7 +22601,7 @@ impl ServerImpl {
                 // actor drains (and this returns instantly) once load subsides.
                 Err(_) => continue,
             };
-            let projected = projected.map(|index| origin.mark(index));
+            let projected = projected.map(|index| self.outbound_mark(p, origin, index));
             // Every follower AND observer (ADR 0072): an observer replica
             // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
@@ -22691,6 +22692,7 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
             .cloned();
+        self.follow_handed_over_log(p, projected);
         let origins = self.mark_origins();
         if let Some(handle) = handle {
             handle.spawn_job(move |journal| {
