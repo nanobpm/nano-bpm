@@ -20594,11 +20594,15 @@ pub(super) async fn transfer_leadership_among(members: &[&ServerImpl], p: u64, t
     transfer_leadership_polling(members, p, to, std::time::Duration::from_millis(20)).await;
 }
 
+/// The id of a member's last log entry. Voters compare these ids whole, the
+/// term first, so the longest log is not always the most up to date one.
+type Rf3LastLog = Option<openraft::LogId<u64>>;
+
 /// Whether the transfer target should call an election now (#3055).
 ///
 /// Only a FOLLOWER whose log is at least every replica's may campaign:
 /// - re-electing a CANDIDATE bumps its term and abandons the vote in flight;
-/// - a LAGGING target can never win a vote (every peer holds a longer log),
+/// - a LAGGING target can never win a vote (every peer holds a newer log),
 ///   yet each election still raises its term, deposing whichever peer leads
 ///   — the only node that could replicate the missing entries to it. A poll
 ///   faster than an election timeout then runs the target's term away from
@@ -20607,18 +20611,18 @@ pub(super) async fn transfer_leadership_among(members: &[&ServerImpl], p: u64, t
 ///   runner).
 fn rf3_should_campaign(
     state: openraft::ServerState,
-    last_log: Option<u64>,
-    max_peer_last_log: Option<u64>,
+    last_log: Rf3LastLog,
+    max_peer_last_log: Rf3LastLog,
 ) -> bool {
     state == openraft::ServerState::Follower && last_log >= max_peer_last_log
 }
 
 /// The one member whose election timer runs during a transfer: the target, or
-/// the member with the longest log while the target lags behind it.
+/// the member with the most up-to-date log while the target lags behind it.
 ///
 /// A lagging target can win no vote. If the group has no leader either, only
 /// another member's election gives it one that sends the target what it misses.
-fn rf3_campaigner(target_at: usize, last_logs: &[Option<u64>]) -> usize {
+fn rf3_campaigner(target_at: usize, last_logs: &[Rf3LastLog]) -> usize {
     let mut campaigner = target_at;
     for (i, last_log) in last_logs.iter().enumerate() {
         if *last_log > last_logs[campaigner] {
@@ -20628,12 +20632,24 @@ fn rf3_campaigner(target_at: usize, last_logs: &[Option<u64>]) -> usize {
     campaigner
 }
 
+fn rf3_last_log(term: u64, index: u64) -> Rf3LastLog {
+    Some(openraft::LogId::new(
+        openraft::CommittedLeaderId::new(term, 0),
+        index,
+    ))
+}
+
 #[test]
 fn rf3_campaigner_is_the_target_unless_it_lags() {
-    assert_eq!(rf3_campaigner(1, &[Some(6), Some(6), Some(5)]), 1);
+    let at = |index| rf3_last_log(1, index);
+    assert_eq!(rf3_campaigner(1, &[at(6), at(6), at(5)]), 1);
     assert_eq!(rf3_campaigner(1, &[None, None, None]), 1);
-    assert_eq!(rf3_campaigner(1, &[Some(6), Some(5), Some(7)]), 2);
-    assert_eq!(rf3_campaigner(1, &[Some(6), None, Some(6)]), 0);
+    assert_eq!(rf3_campaigner(1, &[at(6), at(5), at(7)]), 2);
+    assert_eq!(rf3_campaigner(1, &[at(6), None, at(6)]), 0);
+    // A longer suffix from an older term is not more up to date.
+    let (newer, longer) = (rf3_last_log(2, 9), rf3_last_log(1, 10));
+    assert_eq!(rf3_campaigner(1, &[newer, newer, longer]), 1);
+    assert_eq!(rf3_campaigner(2, &[newer, newer, longer]), 0);
 }
 
 /// Whether an earlier election trigger is still unacknowledged (#3055).
@@ -20665,13 +20681,18 @@ fn rf3_trigger_outstanding_until_the_core_acknowledges_it() {
 #[test]
 fn rf3_should_campaign_only_as_an_up_to_date_follower() {
     use openraft::ServerState as S;
-    assert!(rf3_should_campaign(S::Follower, Some(7), Some(7)));
+    let at = |index| rf3_last_log(1, index);
+    assert!(rf3_should_campaign(S::Follower, at(7), at(7)));
     assert!(rf3_should_campaign(S::Follower, None, None));
-    assert!(!rf3_should_campaign(S::Follower, Some(6), Some(7)));
-    assert!(!rf3_should_campaign(S::Follower, None, Some(1)));
-    assert!(!rf3_should_campaign(S::Candidate, Some(7), Some(7)));
-    assert!(!rf3_should_campaign(S::Leader, Some(7), Some(7)));
-    assert!(!rf3_should_campaign(S::Learner, Some(7), Some(7)));
+    assert!(!rf3_should_campaign(S::Follower, at(6), at(7)));
+    assert!(!rf3_should_campaign(S::Follower, None, at(1)));
+    assert!(!rf3_should_campaign(S::Candidate, at(7), at(7)));
+    assert!(!rf3_should_campaign(S::Leader, at(7), at(7)));
+    assert!(!rf3_should_campaign(S::Learner, at(7), at(7)));
+    // A longer suffix from an older term is not more up to date.
+    let (newer, longer) = (rf3_last_log(2, 9), rf3_last_log(1, 10));
+    assert!(rf3_should_campaign(S::Follower, newer, newer.max(longer)));
+    assert!(!rf3_should_campaign(S::Follower, longer, newer.max(longer)));
 }
 
 /// [`transfer_leadership_among`] with an explicit poll interval.
@@ -20759,9 +20780,14 @@ async fn transfer_leadership_polling(
             tokio::time::sleep(poll).await;
             continue;
         }
-        let last_logs: Vec<Option<u64>> = views
+        // The core publishes these before the metrics, so they are at least as
+        // recent as `views`.
+        let last_logs: Vec<Rf3LastLog> = members
             .iter()
-            .map(|m| m.as_ref().and_then(|m| m.last_log_index))
+            .map(|n| {
+                let part = n.raft_registry().get(p)?;
+                part.raft.data_metrics().borrow().last_log
+            })
             .collect();
         let max_peer_last_log = last_logs.iter().copied().max().flatten();
         only_elect(rf3_campaigner(target_at, &last_logs));
@@ -20772,7 +20798,7 @@ async fn transfer_leadership_polling(
                 target.current_term,
                 pending.is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(2)),
             )
-            && rf3_should_campaign(target.state, target.last_log_index, max_peer_last_log)
+            && rf3_should_campaign(target.state, last_logs[target_at], max_peer_last_log)
             && let Some(part) = members[target_at].raft_registry().get(p)
         {
             pending = Some((target.current_term, std::time::Instant::now()));

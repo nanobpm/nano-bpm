@@ -245,11 +245,28 @@ async fn a_transfer_to_a_lagging_target_converges_without_a_leader() {
     for x in 0..3 {
         cut(nodes, x).await;
     }
-    for n in nodes {
+    stand_in_vain(&nodes, P).await;
+    assert!(last_log(&n1) < last_log(&n0), "node 1 lags");
+
+    for x in 0..3 {
+        rejoin(nodes, x).await;
+    }
+    rf3_transfer_leadership(nodes, P, 1).await;
+    // The cuts disrupted every partition, not only the one transferred.
+    await_agreed_leaders(&nodes).await;
+    applied_barrier(&nodes).await;
+    shutdown(nodes, handles).await;
+}
+
+/// Each of the cut-off `members` of partition `p` calls one election it cannot
+/// win, and no further one, so none of them leads or knows a leader.
+async fn stand_in_vain(members: &[&ServerImpl], p: u64) {
+    let part = |n: &ServerImpl| n.raft_registry().get(p).expect("hosted");
+    for n in members {
         part(n).raft.runtime_config().elect(false);
         part(n).raft.trigger().elect().await.expect("stands");
     }
-    for n in nodes {
+    for n in members {
         part(n)
             .raft
             .wait(Some(std::time::Duration::from_secs(20)))
@@ -257,13 +274,71 @@ async fn a_transfer_to_a_lagging_target_converges_without_a_leader() {
             .await
             .expect("no leader");
     }
-    assert!(last_log(&n1) < last_log(&n0), "node 1 lags");
+}
+
+/// Voters compare whole log ids: the term of the last entry first, its index
+/// only within a term. A deposed leader's unreplicated entries can make its log
+/// the longest, yet it wins no vote from members that hold a newer term's
+/// entry. The transfer must not wait for that member to lead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_ignores_a_longer_log_from_an_older_term() {
+    const P: u64 = 0;
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    let part = |n: &ServerImpl| n.raft_registry().get(P).expect("hosted");
+    let last_log = |n: &ServerImpl| part(n).raft.data_metrics().borrow().last_log;
+    rf3_transfer_leadership(nodes, P, 2).await;
+    applied_barrier(&nodes).await;
+
+    // Nodes 0 and 1 replace node 2, which still leads in its own view.
+    cut(nodes, 2).await;
+    let survivors = [&n0, &n1];
+    await_agreed_leaders(&survivors).await;
+    applied_barrier(&survivors).await;
+    cut(nodes, 0).await;
+    stand_in_vain(&survivors, P).await;
+    let newer = last_log(&n1).expect("node 1 has a log");
+    assert_eq!(last_log(&n0), Some(newer), "nodes 0 and 1 agree");
+
+    // Node 2 logs entries that no other member gets, until its log is longest.
+    let start = last_log(&n2).expect("node 2 has a log").index;
+    let writes: Vec<_> = (start..=newer.index)
+        .map(|_| {
+            let part = part(&n2);
+            tokio::spawn(async move {
+                let entry = crate::raft::ReplicatedCommand::new(
+                    nanobpmn_engine_core::Command::create_instance("intake"),
+                    now_millis(),
+                );
+                part.raft
+                    .client_write(crate::raft::ReplicatedBatch::new(vec![entry]))
+                    .await
+            })
+        })
+        .collect();
+    part(&n2)
+        .raft
+        .wait(Some(std::time::Duration::from_secs(20)))
+        .log_index_at_least(Some(newer.index + 1), "logs its suffix")
+        .await
+        .expect("node 2 logs the entries");
+    stand_in_vain(&[&n2], P).await;
+    let longer = last_log(&n2).expect("node 2 has a log");
+    assert!(
+        longer.index > newer.index && longer < newer,
+        "node 2's log is longer but older: {longer} against {newer}"
+    );
 
     for x in 0..3 {
         rejoin(nodes, x).await;
     }
     rf3_transfer_leadership(nodes, P, 1).await;
+    await_agreed_leaders(&nodes).await;
     applied_barrier(&nodes).await;
+    for write in writes {
+        write.abort();
+    }
     shutdown(nodes, handles).await;
 }
 
