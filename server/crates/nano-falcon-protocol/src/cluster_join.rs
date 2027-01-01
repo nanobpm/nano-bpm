@@ -703,6 +703,10 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Raft pre-vote (#4156): this binary answers the `PreVote` Raft RPC. A peer
+/// that does not advertise it cannot decode one, so its answer counts as
+/// granted, and the election goes on as it does without pre-vote.
+pub const FEATURE_RAFT_PRE_VOTE: &str = "raft-pre-vote-v1";
 /// Read-model peer requests (#4603): this binary answers the intra-cluster
 /// `ReadModelPeer` frame: a voter's request for a copy of a complete read
 /// model, and a client read forwarded to a voter that can answer it. A peer
@@ -729,6 +733,12 @@ pub const FEATURE_LAYOUT_GROUP: &str = "layout-group-v1";
 /// hand-off to a requester that does not advertise this (safety over
 /// availability: the vote is never moved on an unconfirmed reservation).
 pub const FEATURE_HANDOFF_RESERVATION: &str = "handoff-reservation-v1";
+/// Durable operator hand-back (#4673): this binary, as a returning voter with
+/// a data directory, takes a promoted observer's vote onto a durable log in
+/// every replication mode, and resumes it after a restart. The hand-back is
+/// refused to a disk-backed voter that does not advertise this: it would
+/// discard its log at its next restart.
+pub const FEATURE_DURABLE_HAND_BACK: &str = "durable-hand-back-v1";
 /// Sliced deployment installs (#3166): this binary reassembles the
 /// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
 /// too large for one cluster WebSocket frame (the identity whole-state
@@ -939,11 +949,13 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ELEMENT_LIFECYCLE_INSTANTS,
     FEATURE_SIGNAL_OUTPUT_STAGING,
     FEATURE_RAFT_READ_INDEX,
+    FEATURE_RAFT_PRE_VOTE,
     FEATURE_READ_MODEL_PEER,
     FEATURE_LAYOUT_GROUP,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_HANDOFF_RESERVATION,
+    FEATURE_DURABLE_HAND_BACK,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
     FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,

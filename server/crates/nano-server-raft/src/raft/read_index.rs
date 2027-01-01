@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use super::{LogId, NodeId, RaftConfig};
+use super::LogId;
 
 /// How many read-index checks one gate may have outstanding in its Raft core.
 pub const MAX_OUTSTANDING_READ_INDEX_CHECKS: usize = 1024;
@@ -20,12 +20,12 @@ pub const MAX_OUTSTANDING_READ_INDEX_CHECKS: usize = 1024;
 /// The capped read-index checks of one Raft group. Clones share the cap.
 #[derive(Clone)]
 pub(crate) struct ReadIndexGate {
-    raft: openraft::Raft<RaftConfig>,
+    raft: crate::oraft::Raft,
     permits: Arc<Semaphore>,
 }
 
 impl ReadIndexGate {
-    pub(crate) fn new(raft: openraft::Raft<RaftConfig>) -> Self {
+    pub(crate) fn new(raft: crate::oraft::Raft) -> Self {
         Self {
             raft,
             permits: Arc::new(Semaphore::new(MAX_OUTSTANDING_READ_INDEX_CHECKS)),
@@ -35,9 +35,7 @@ impl ReadIndexGate {
     /// openraft's `get_read_log_id`: `(read_log_id, applied)` once a quorum
     /// confirmed this node's leadership. Refused at once, without queueing,
     /// while [`MAX_OUTSTANDING_READ_INDEX_CHECKS`] checks are outstanding.
-    pub(crate) async fn read_log_id(
-        &self,
-    ) -> Result<(Option<LogId<NodeId>>, Option<LogId<NodeId>>), String> {
+    pub(crate) async fn read_log_id(&self) -> Result<(Option<LogId>, Option<LogId>), String> {
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
             .map_err(|_| "too many leadership checks are outstanding".to_string())?;
@@ -50,18 +48,21 @@ impl ReadIndexGate {
                 clippy::disallowed_methods,
                 reason = "the gate's own call, under a permit"
             )]
-            let checked = raft.get_read_log_id().await;
+            let checked = raft
+                .get_read_log_id(openraft::raft::ReadPolicy::ReadIndex)
+                .await;
             checked
         })
         .await
         .map_err(|e| format!("the leadership check failed: {e}"))?
+        .map(|(read, applied)| (Some(*read.log_id()), applied))
         .map_err(|e| e.to_string())
     }
 
     /// openraft's `ensure_linearizable`: [`read_log_id`](Self::read_log_id),
     /// then wait until this member applied through it. The wait is unbounded,
     /// so callers set the timeout; it holds no permit and ends with the caller.
-    pub(crate) async fn ensure_linearizable(&self) -> Result<Option<LogId<NodeId>>, String> {
+    pub(crate) async fn ensure_linearizable(&self) -> Result<Option<LogId>, String> {
         let (read_log_id, applied) = self.read_log_id().await?;
         let index = read_log_id.map(|l| l.index);
         if index > applied.map(|l| l.index) {
@@ -102,10 +103,13 @@ mod tests {
 
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
-        part.raft.external_request(move |_| {
-            let _ = in_tx.send(());
-            let _ = gate_rx.recv();
-        });
+        part.raft
+            .external_request(move |_| {
+                let _ = in_tx.send(());
+                let _ = gate_rx.recv();
+            })
+            .await
+            .expect("the core runs");
         in_rx.await.expect("the core is stalled");
         for i in 0..MAX_OUTSTANDING_READ_INDEX_CHECKS {
             // Both entry points share one cap.

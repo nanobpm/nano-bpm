@@ -255,7 +255,7 @@ impl ServerImpl {
         timeout: Duration,
     ) -> Result<(u16, Option<serde_json::Value>), String> {
         check_request_size(&request)?;
-        let link = tokio::time::timeout(timeout, self.peers.link(node))
+        let link = crate::store_read::within(timeout, self.peers.link(node))
             .await
             .map_err(|_| format!("node {node} did not answer the connection"))?
             .map_err(|e| format!("node {node} is unreachable: {e}"))?;

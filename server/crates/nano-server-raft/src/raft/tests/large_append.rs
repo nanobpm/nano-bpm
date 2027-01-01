@@ -137,7 +137,7 @@ impl std::fmt::Display for History {
     }
 }
 
-fn describe(m: &openraft::RaftMetrics<NodeId, BasicNode>) -> String {
+fn describe(m: &openraft::RaftMetrics<RaftConfig>) -> String {
     format!(
         "term {}, vote {}, leader {:?}, {:?}, last log {:?}, applied {:?}",
         m.current_term,
@@ -199,7 +199,7 @@ async fn boot_group(tag: &str) -> Group {
         .map(|id| (id, BasicNode::new(format!("local-{id}"))))
         .collect::<BTreeMap<_, _>>();
     parts[0].initialize(members).await.expect("form group");
-    let leads = || parts[0].raft.metrics().borrow().current_leader == Some(0);
+    let leads = || parts[0].raft.metrics().borrow_watched().current_leader == Some(0);
     history.wait_for(leads, "member 0 leads").await;
     parts[0]
         .propose(deploy_command(), 1_000)
@@ -208,7 +208,7 @@ async fn boot_group(tag: &str) -> Group {
     let index = last_index(&parts[0]);
     let caught_up = || parts.iter().all(|p| applied_index(p) >= index);
     history.wait_for(caught_up, "every member applied").await;
-    let term = parts[0].raft.metrics().borrow().current_term;
+    let term = parts[0].raft.metrics().borrow_watched().current_term;
     Group {
         history,
         cluster,
@@ -221,11 +221,15 @@ async fn boot_group(tag: &str) -> Group {
 }
 
 fn last_index(part: &RaftPartition) -> u64 {
-    part.raft.metrics().borrow().last_log_index.unwrap_or(0)
+    part.raft
+        .metrics()
+        .borrow_watched()
+        .last_log_index
+        .unwrap_or(0)
 }
 
 fn applied_index(part: &RaftPartition) -> u64 {
-    let applied = part.raft.metrics().borrow().last_applied;
+    let applied = part.raft.metrics().borrow_watched().last_applied;
     applied.map_or(0, |l| l.index)
 }
 
@@ -254,7 +258,7 @@ fn deploy_named(id: &str) -> Command {
 }
 
 fn voters(part: &RaftPartition) -> Vec<NodeId> {
-    let metrics = part.raft.metrics().borrow().clone();
+    let metrics = part.raft.metrics().borrow_watched().clone();
     metrics.membership_config.membership().voter_ids().collect()
 }
 
@@ -289,7 +293,7 @@ impl Group {
     /// Waits until `members` follow one of them in a later term; returns it.
     async fn new_leader_among(&self, members: [usize; 2]) -> usize {
         let elected = || {
-            let [a, b] = members.map(|id| self.parts[id].raft.metrics().borrow().clone());
+            let [a, b] = members.map(|id| self.parts[id].raft.metrics().borrow_watched().clone());
             let leader = usize::try_from(a.current_leader?).ok()?;
             (a.current_term > self.term
                 && (a.current_term, a.current_leader) == (b.current_term, b.current_leader)
@@ -319,7 +323,10 @@ impl Group {
     /// state, which holds each process in `acknowledged` and none in `absent`.
     async fn assert_same_state(&self, acknowledged: &[&'static str], absent: &[&'static str]) {
         let settled = || {
-            let all = self.parts.iter().map(|p| p.raft.metrics().borrow().clone());
+            let all = self
+                .parts
+                .iter()
+                .map(|p| p.raft.metrics().borrow_watched().clone());
             let mut views = all.map(|m| {
                 let applied_all = m.last_applied.map(|l| l.index) == m.last_log_index;
                 let view = (m.current_term, m.current_leader, m.last_applied);
@@ -353,7 +360,7 @@ impl Group {
     fn assert_followed_leader(&self, parts: &[Arc<RaftPartition>], what: &str) {
         self.history.note(format!("check: {what}"));
         for (id, part) in parts.iter().enumerate() {
-            let m = part.raft.metrics().borrow().clone();
+            let m = part.raft.metrics().borrow_watched().clone();
             assert_eq!(
                 (m.current_term, m.current_leader),
                 (self.term, Some(0)),
@@ -529,7 +536,7 @@ async fn a_leader_whose_append_hangs_is_replaced() {
     let proposal = tokio::spawn(async move { leader.propose(deploy_command(), 2_000).await });
     group.wait_for(|| gate.reached(), "append started").await;
     let replaced = || {
-        let m = group.parts[1].raft.metrics().borrow().clone();
+        let m = group.parts[1].raft.metrics().borrow_watched().clone();
         m.current_term > group.term && m.current_leader.is_some_and(|id| id != 0)
     };
     group.wait_for(replaced, "another member leads").await;
@@ -586,7 +593,7 @@ async fn a_leader_whose_replication_reads_hang_is_replaced() {
     tokio::time::sleep(HELD).await;
     group.assert_leader_kept("while the replication reads are merely slow");
     let replaced = || {
-        let m = group.parts[1].raft.metrics().borrow().clone();
+        let m = group.parts[1].raft.metrics().borrow_watched().clone();
         m.current_term > group.term && m.current_leader.is_some_and(|id| id != 0)
     };
     group.wait_for(replaced, "another member leads").await;
@@ -633,8 +640,8 @@ async fn a_membership_change_completes_after_the_leaders_slow_append_of_it() {
 }
 
 /// Slow read x membership change: a member is removed while the replication
-/// task that serves it waits for a read. The leader joins that task before it
-/// goes on, so a task that kept waiting would block the whole group.
+/// task that serves it waits for a read. The leader closes that task and goes
+/// on: it must not wait for the read, which ends the task only when it returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_is_removed_while_its_replication_read_is_held() {
     let mut group = boot_group("4793-removal").await;
@@ -668,13 +675,10 @@ async fn a_member_is_removed_while_its_replication_read_is_held() {
     changed
         .expect("the change does not wait for the removed member's read")
         .expect("the change commits");
-    let none_waiting = || reads.waiting() == 0;
-    group
-        .wait_for(
-            none_waiting,
-            "no replication task waits for the removed member's read",
-        )
-        .await;
+    // The group also commits while the closed task still waits for its read.
+    let write = group.propose(0, deploy_named("during"));
+    write.await.expect("join").expect("the new voters commit");
+    assert_eq!(reads.waiting(), 1, "the read still waits");
     drop(reads);
 
     // The removed member is decommissioned; the other two carry on.
@@ -686,12 +690,12 @@ async fn a_member_is_removed_while_its_replication_read_is_held() {
     let write = group.propose(0, deploy_named("after"));
     write.await.expect("join").expect("the new voters commit");
     group
-        .assert_same_state(&["p", "missed", "after"], &[])
+        .assert_same_state(&["p", "missed", "during", "after"], &[])
         .await;
     for part in &group.parts {
         assert_eq!(voters(part), [0, 1]);
     }
-    let replication = raft.metrics().borrow().replication.clone();
+    let replication = raft.metrics().borrow_watched().replication.clone();
     let targets: Vec<_> = replication.expect("leader").into_keys().collect();
     assert!(!targets.contains(&2), "still replicates to member 2");
     let index = last_index(&group.parts[0]);
@@ -723,7 +727,7 @@ async fn a_leader_replaced_during_its_slow_append_steps_down() {
     let answer = answer.expect("the proposal is answered").expect("join");
     assert!(answer.is_err(), "acknowledged without a quorum: {answer:?}");
     group.assert_same_state(&["p", "kept"], &["lost"]).await;
-    let old = group.parts[0].raft.metrics().borrow().clone();
+    let old = group.parts[0].raft.metrics().borrow_watched().clone();
     assert!(old.current_term > group.term);
     assert_ne!(old.current_leader, Some(0), "it did not step down");
     group.stop().await;
@@ -836,9 +840,9 @@ async fn unanswered_append_requests_are_counted() {
     }
 
     let group = boot_group("4988-timeouts").await;
-    let (heartbeats, _) = openraft::append_entries_timeouts();
+    let (heartbeats, _) = crate::raft::append_timeouts::counts();
     group.cut(1, Cut::Unanswered);
-    let more_heartbeats = |than: u64| openraft::append_entries_timeouts().0 >= than + 2;
+    let more_heartbeats = |than: u64| crate::raft::append_timeouts::counts().0 >= than + 2;
     group
         .wait_for(|| more_heartbeats(heartbeats), "idle heartbeats time out")
         .await;
@@ -849,7 +853,7 @@ async fn unanswered_append_requests_are_counted() {
     group
         .wait_for(|| reads.waiting() == 2, "the replication reads are held")
         .await;
-    let (heartbeats, _) = openraft::append_entries_timeouts();
+    let (heartbeats, _) = crate::raft::append_timeouts::counts();
     group
         .wait_for(
             || more_heartbeats(heartbeats),
@@ -858,11 +862,11 @@ async fn unanswered_append_requests_are_counted() {
         .await;
 
     // No request with the entry is sent before the reads are released.
-    let (_, entries) = openraft::append_entries_timeouts();
+    let (_, entries) = crate::raft::append_timeouts::counts();
     drop(reads);
     group
         .wait_for(
-            || openraft::append_entries_timeouts().1 > entries,
+            || crate::raft::append_timeouts::counts().1 > entries,
             "a request with the entry times out",
         )
         .await;

@@ -1014,10 +1014,7 @@ impl ServerImpl {
                 .collect();
             let (fallback, local_leader) = match self.raft.get(p) {
                 None => (PartitionLeaderHealth::NotHosted, None),
-                Some(part) => (
-                    PartitionLeaderHealth::Leaderless,
-                    live_current_leader(&part.raft.metrics().borrow()),
-                ),
+                Some(part) => (PartitionLeaderHealth::Leaderless, part.current_leader()),
             };
             let targets = status_probe_targets(local_leader, &replicas, me);
             if targets.is_empty() {
@@ -1034,7 +1031,7 @@ impl ServerImpl {
             let deadline = tokio::time::Instant::now() + write_forward_timeout();
             let probes = pending.iter().map(|&(idx, p, leader)| async move {
                 let ok = matches!(
-                    tokio::time::timeout_at(
+                    crate::store_read::within_at(
                         deadline,
                         self.leader_quorum_confirmed(p, leader, me, deadline)
                     )

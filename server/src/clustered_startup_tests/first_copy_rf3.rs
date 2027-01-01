@@ -778,7 +778,8 @@ async fn a_newer_lineage_does_not_relabel_a_reserved_handoff() {
     node.handle_handoff_ack(0, 1, true, Some(0)).await;
     let receiver = node.raft_registry().get(0).expect("a receiver");
     assert!(receiver.has_durable_log());
-    let follows = || receiver.raft.metrics().borrow().current_leader == Some(0);
+    let follows =
+        || crate::raft::named_leader(&receiver.raft.metrics().borrow_watched()) == Some(0);
     assert!(eventually(follows).await, "node 0 sends it the copy");
     // No announcement named the lineage that the incumbent hands over.
     node.promotion_epoch.lock().expect("register").remove(&0);
@@ -885,7 +886,7 @@ async fn a_recovery_does_not_take_the_former_leaders_word() {
     let receiver = node.raft_registry().get(0).expect("a receiver");
     receiver.raft.shutdown().await.expect("stopped");
     assert_eq!(
-        receiver.raft.metrics().borrow().current_leader,
+        crate::raft::named_leader(&receiver.raft.metrics().borrow_watched()),
         Some(0),
         "it still names its former leader"
     );
@@ -1013,10 +1014,14 @@ async fn an_empty_owner_that_leads_with_the_override_records_the_loss() {
 /// newer vote: that leader steps down on this answer, but retries an error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
-    use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest};
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, SnapshotMeta, Vote};
+    use openraft::async_runtime::WatchReceiver as _;
+    use openraft::raft::AppendEntriesRequest;
 
-    use crate::raft_net::{RaftRpcRequest, RaftRpcResponse};
+    use crate::oraft::{Entry, EntryPayload, LogId, StoredMembership, Vote, leader_id};
+    use crate::raft_net::{
+        AppendEntriesResponse, InstallSnapshotRequest, RaftRpcRequest, RaftRpcResponse,
+        TransferMeta,
+    };
 
     let c = Cluster::boot().await;
     let node = &c.nodes[1];
@@ -1027,17 +1032,17 @@ async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
         .raft
         .metrics();
     let (vote, last) = {
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         (m.vote, m.last_log_index.expect("entries"))
     };
     c.cut(1, Some(last + 1));
-    let append = |vote: Vote<u64>, prev_log_id| {
+    let append = |vote: Vote, prev_log_id| {
         let req = RaftRpcRequest::AppendEntries(AppendEntriesRequest {
             vote,
             prev_log_id,
             entries: vec![Entry {
                 log_id: LogId::new(
-                    CommittedLeaderId::new(vote.leader_id.term, vote.leader_id.node_id),
+                    leader_id(vote.leader_id.term, vote.leader_id.node_id),
                     last + 1,
                 ),
                 payload: EntryPayload::Blank,
@@ -1068,13 +1073,14 @@ async fn a_follower_with_a_stopped_copy_still_rejects_a_stale_leader() {
     assert_eq!((status, why.as_str()), (500, "the first copy is cut off"));
 
     // The same for a snapshot past the limit, none of which is received.
-    let snapshot = |vote: Vote<u64>| {
-        let leader = CommittedLeaderId::new(vote.leader_id.term, vote.leader_id.node_id);
+    let snapshot = |vote: Vote| {
+        let leader = leader_id(vote.leader_id.term, vote.leader_id.node_id);
         let req = RaftRpcRequest::InstallSnapshot(InstallSnapshotRequest {
             vote,
-            meta: SnapshotMeta {
+            meta: TransferMeta {
                 last_log_id: Some(LogId::new(leader, last + 1)),
-                ..SnapshotMeta::default()
+                last_membership: StoredMembership::default(),
+                snapshot_id: String::new(),
             },
             offset: 0,
             data: vec![0; 8],

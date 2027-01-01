@@ -15,6 +15,12 @@
 //! ([`superseded`]), or in a count through an index that also serves the
 //! equalities ([`index_seeks`]).
 //!
+//! In a page, such an index has the same two sides within its group (#5229): the
+//! seek sorts every row of the group that has a value, and the order walk passes
+//! every one that has none. So that floor is probed as a [`scoped`] candidate,
+//! which counts the matches of its group only, and its trials walk
+//! ([`trial_plan`]). A page that must run to its end seeks, as before.
+//!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks at the [`candidates`]: it reads at most
 //! [`SPARSE_ROWS`] entries of the ranges. Negations are always probed, before
@@ -22,6 +28,13 @@
 //! page first tries the ordinary plan within [`trial_steps`], which is enough
 //! whenever that plan seeks its rows or finds them densely, and probes its
 //! floors only when that runs out.
+//!
+//! A floor with more matches than that, behind a long run of absent rows, suits
+//! neither bound: the walk passes every absent row (#5108). So a page that is
+//! read in one chunk goes on in turns, a longer trial and then a probe
+//! [`widened`] in step, until either plan ends. That costs a small multiple of
+//! the cheaper plan, however much the other one would. A page read in many
+//! chunks keeps the ordinary plan: a driven one sorts its matches once a chunk.
 //!
 //! If the entries end within that bound, the read is *driven* by the ranges
 //! and sorts at most that many rows; of several such filters the one with the
@@ -32,8 +45,10 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Predicate, ROWID, is_presence_floor, operand};
-use super::field::{ColumnType, Op, ResourceDecl, Value};
+use super::compiler::{
+    FloorPlan, GroupIndex, Predicate, ROWID, indexes_behind_equality, is_presence_floor, operand,
+};
+use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
 use super::resources::indexes_on;
 use super::step_budget::{
     STEP_GRANULARITY, STEPS_PER_ROW, is_interrupt, steps_for_rows, with_step_budget,
@@ -51,6 +66,10 @@ const MAX_EXCLUDED: usize = 64;
 /// drive, so a driven read cannot spend a budget the order walk would fit.
 const BUDGET_STEPS_PER_ROW: u64 = 128;
 
+/// The same for a floor probed on its own. The order walk then already ran out
+/// of its trial, so less is kept for it: a driven read takes about 20 per row.
+const FLOOR_STEPS_PER_ROW: u64 = 32;
+
 /// Alias of the key a [`Driver`] yields; no table has such a column.
 const DRIVER_KEY: &str = "nano_drv_k";
 
@@ -61,7 +80,11 @@ pub(crate) struct Driver {
     table: &'static str,
     /// Of a negation, not of a presence floor.
     pub(crate) negation: bool,
+    /// Of a presence floor within the group of an equality ([`scoped`]).
+    pub(crate) scoped: bool,
     sql: String,
+    /// Each is a value its predicates bind too, so that
+    /// [`drive`](super::compiler::drive) can share their bindings.
     pub(crate) params: Vec<Value>,
 }
 
@@ -87,6 +110,17 @@ fn arm(resource: &ResourceDecl, term: &str) -> String {
     )
 }
 
+/// The term of the presence floor `floor` on `f`, with a literal: the original
+/// predicate already binds the cutoff, and a second binding could pass SQLite's
+/// variable limit.
+fn floor_term(f: &FieldDecl, floor: &Predicate) -> Option<String> {
+    let [Value::Int(cutoff)] = floor.values.as_slice() else {
+        return None;
+    };
+    let op = if floor.op == Op::Gt { ">" } else { ">=" };
+    Some(format!("{} {op} {cutoff}", operand(f.column)))
+}
+
 /// The ranges `predicate` selects, or `None` when it is not a negation or a
 /// presence floor the field pushes down. The arms are disjoint, so no key repeats, and like the
 /// negation itself none of them matches NULL.
@@ -96,16 +130,11 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
         return None;
     }
     if is_presence_floor(f, predicate) {
-        let [Value::Int(cutoff)] = predicate.values.as_slice() else {
-            return None;
-        };
-        let op = if predicate.op == Op::Gt { ">" } else { ">=" };
-        // A literal: the original predicate already binds the cutoff, and a
-        // second binding could pass SQLite's variable limit.
-        let term = format!("{} {op} {cutoff}", operand(f.column));
+        let term = floor_term(f, predicate)?;
         return Some(Driver {
             table: resource.table,
             negation: false,
+            scoped: false,
             sql: arm(resource, &term),
             params: Vec::new(),
         });
@@ -129,10 +158,10 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     // The guard's own values are seeked one by one: beside its `IN`, a range
     // could be planned as a filter over every guarded row.
     let beside = split.map_or_else(String::new, |g| {
-        for v in g.values.iter().map(|v| Value::Int(*v)) {
-            if !excluded.contains(&v) {
-                terms.push(format!("{} AND {c} = ?", g.sql(&c)));
-                params.push(v);
+        for v in g.values {
+            // A literal: the predicate binds only the excluded values.
+            if !excluded.contains(&Value::Int(*v)) {
+                terms.push(format!("{c} = {v} AND {}", g.sql(&c)));
             }
         }
         format!("{} AND ", g.complement_sql(&c))
@@ -153,9 +182,79 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     Some(Driver {
         table: resource.table,
         negation: true,
+        scoped: false,
         sql,
         params,
     })
+}
+
+/// The rows `floor` selects within the group of the equalities beside it, where
+/// a declared index leads with their columns and continues with the floor's
+/// (#5229). `None` without such an index, or with more than [`MAX_EXCLUDED`]
+/// values. Beside an equality on a key field the group must be one of a key:
+/// any other holds more rows than the ordinary plan reads.
+fn scoped(resource: &ResourceDecl, predicates: &[Predicate], floor: &Predicate) -> Option<Driver> {
+    let f = resource
+        .field(&floor.field)
+        .filter(|f| is_presence_floor(f, floor) && f.ops.contains(&floor.op))?;
+    let bound = floor_term(f, floor)?;
+    let key = |p: &&Predicate| {
+        resource
+            .field(&p.field)
+            .is_some_and(|g| g.ty == ColumnType::Key)
+    };
+    let by_key = scoped_by_key(resource, predicates);
+    // The one with the most equalities has the smallest group.
+    let GroupIndex { group, arms, split } = indexes_behind_equality(resource, predicates, f)
+        .filter(|i| !by_key || i.group.iter().any(key))
+        .max_by_key(|i| i.group.len())?;
+    let values: usize = group.iter().map(|p| p.values.len()).sum();
+    if values.saturating_mul(arms.len()) > MAX_EXCLUDED {
+        return None;
+    }
+    let mut sql = Vec::new();
+    let mut params = Vec::new();
+    for literal in arms {
+        let mut terms = Vec::new();
+        for p in &group {
+            let c = operand(resource.field(&p.field)?.column);
+            let marks = vec!["?"; p.values.len()].join(", ");
+            // Inert beside the literal it is split by, as in the page itself.
+            let inert = if split.is_some_and(|s| std::ptr::eq(s, *p)) {
+                "+"
+            } else {
+                ""
+            };
+            terms.push(match p.op {
+                Op::Eq => format!("{c} = ?"),
+                _ => format!("{inert}{c} IN ({marks})"),
+            });
+            params.extend(p.values.iter().cloned());
+        }
+        if !literal.is_empty() {
+            terms.push(literal);
+        }
+        terms.push(bound.clone());
+        sql.push(arm(resource, &terms.join(" AND ")));
+    }
+    Some(Driver {
+        table: resource.table,
+        negation: false,
+        scoped: true,
+        sql: sql.join(" UNION ALL "),
+        params,
+    })
+}
+
+/// How a page plans its presence floors. On trial beside a [`scoped`]
+/// candidate it walks: the trial ends a long walk, and the seek it would
+/// otherwise take is what sorts a dense group.
+pub(crate) fn trial_plan(trial: bool, candidates: &[Driver]) -> FloorPlan {
+    if trial && candidates.iter().any(|d| d.scoped) {
+        FloorPlan::Walk
+    } else {
+        FloorPlan::Page
+    }
 }
 
 /// Whether an equality on a key field already narrows the read to that key's
@@ -284,7 +383,11 @@ pub(crate) fn candidates(
                 .is_some_and(|f| f.ops.contains(&p.op))
     });
     // A bare `rowid` cannot be told apart across the join.
-    if nothing || resource.key_column == ROWID || scoped_by_key(resource, predicates) {
+    if nothing || resource.key_column == ROWID {
+        return Vec::new();
+    }
+    let by_key = scoped_by_key(resource, predicates);
+    if by_key && purpose == Purpose::Count {
         return Vec::new();
     }
     let useful: Vec<&Predicate> = predicates
@@ -301,40 +404,70 @@ pub(crate) fn candidates(
         .partition(|p| matches!(p.op, Op::Neq | Op::NotIn));
     let floors = floors
         .into_iter()
-        .filter(|p| purpose == Purpose::Page || !index_seeks(resource, &useful, p));
+        .filter(|p| purpose == Purpose::Page || !index_seeks(resource, &useful, p))
+        .filter_map(|p| {
+            let in_group = (purpose == Purpose::Page)
+                .then(|| scoped(resource, predicates, p))
+                .flatten();
+            // All matches of the floor say nothing of a key's few rows.
+            in_group.or_else(|| ranges(resource, p).filter(|_| !by_key))
+        });
     negations
         .into_iter()
-        .chain(floors)
+        .filter(|_| !by_key)
         .filter_map(|p| ranges(resource, p))
+        .chain(floors)
         .collect()
 }
 
+/// How much wider each probe of a floor is than the last one, which it passed.
+const WIDEN: u64 = 4;
+
+/// The bound of the next probe of a floor that has more than `bound` matches.
+pub(crate) fn widened(bound: u64) -> u64 {
+    bound.saturating_mul(WIDEN)
+}
+
 /// The VM instructions the ordinary plan may spend on `rows` rows before the
-/// [`candidates`] are probed, of `steps` left for planning: what a plan that
-/// finds its rows without a long walk needs, and at most an eighth of `steps`.
-pub(crate) fn trial_steps(rows: usize, steps: u64) -> u64 {
+/// [`candidates`] are probed for up to `bound` matches, of `steps` left for
+/// planning: what a plan that finds its rows without a long walk needs, or once
+/// a narrower probe was passed, what reading that many matches could cost. At
+/// most an eighth of `steps`.
+pub(crate) fn trial_steps(rows: usize, bound: u64, steps: u64) -> u64 {
+    let passed = if bound > SPARSE_ROWS {
+        bound / WIDEN
+    } else {
+        0
+    };
     u64::try_from(rows)
         .unwrap_or(u64::MAX)
         .min(SPARSE_ROWS)
+        .max(passed)
         .saturating_mul(STEPS_PER_ROW)
         .min(steps / 8)
 }
 
-/// The most the probes of one store may spend when `steps` are left for them.
-fn probe_steps(steps: u64) -> u64 {
-    (steps / 4).min(steps_for_rows(SPARSE_ROWS))
+/// The most the probes of one store for up to `bound` matches may spend when
+/// `steps` are left for them.
+fn probe_steps(steps: u64, bound: u64) -> u64 {
+    (steps / 4).min(steps_for_rows(bound))
 }
 
 /// Whether `planning` steps pay for the probe of a floor: one that runs until
 /// the progress handler is called once, as no shorter one can be bounded.
 pub(crate) fn can_probe(planning: u64) -> bool {
-    probe_steps(planning) >= STEP_GRANULARITY
+    probe_steps(planning, SPARSE_ROWS) >= STEP_GRANULARITY
 }
 
 /// Which presence floors [`choose`] probes. Negations are always probed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Floors {
-    All,
+    /// All, and one with at most this many matches can drive. Admitted as
+    /// conservatively as a negation: no trial of the ordinary plan ran first.
+    UpTo(u64),
+    /// Like [`Floors::UpTo`], after a trial of the ordinary plan ran out. As
+    /// that plan already failed, a floor alone is admitted on fewer steps.
+    AfterTrial(u64),
     /// Only to beat a negation that can drive. Otherwise they stay candidates,
     /// for after a trial of the ordinary plan.
     BesideDriver,
@@ -342,8 +475,9 @@ pub(crate) enum Floors {
 
 /// The driver for a read that may spend `steps` VM instructions: the one of
 /// `candidates` with the fewest matches, when they are few enough, or `None`
-/// for the ordinary plan. Leaves in `candidates` what is still undecided. Also
-/// returns the steps the probes took: about a quarter of `planning` at most, but
+/// for the ordinary plan. Leaves in `candidates` what is still undecided: floors
+/// not probed yet, or that passed the bound where a wider one could still be
+/// paid. Also returns the steps the probes took: about a quarter of `planning` at most, but
 /// up to a quarter of `steps` to find a first negation that can drive, however
 /// little planning is left. [`Allowance::choose`](super::read::Allowance::choose)
 /// takes what `planning` cannot pay from `steps`.
@@ -357,19 +491,30 @@ pub(crate) fn choose(
     let mut worked = 0u64;
     // A probe reads up to `limit` keys, and its filter drives the read if it
     // ends sooner. The next one then only has to beat it.
-    let mut limit = SPARSE_ROWS
-        .min(steps / BUDGET_STEPS_PER_ROW)
-        .saturating_add(1);
+    let (bound, per_row) = match floors {
+        Floors::AfterTrial(rows) if candidates.iter().all(|d| !d.negation) => {
+            (rows, FLOOR_STEPS_PER_ROW)
+        }
+        Floors::UpTo(rows) | Floors::AfterTrial(rows) => (rows, BUDGET_STEPS_PER_ROW),
+        Floors::BesideDriver => (SPARSE_ROWS, BUDGET_STEPS_PER_ROW),
+    };
+    let payable = steps / per_row;
+    let mut limit = bound.min(payable).saturating_add(1);
+    let mut passed = Vec::new();
+    // Floors a probe could not finish, or never started, for lack of steps:
+    // a later, wider round can still find them narrow (#5108).
+    let mut unfinished = Vec::new();
     let mut best = None;
-    let share = probe_steps(planning);
+    let share = probe_steps(planning, bound);
     let mut left = share;
     // However little is left, a negation is worth a probe: the ordinary plan can
     // need far more to pass the rows it excludes.
     if candidates.first().is_some_and(|d| d.negation) {
-        left = left.max(probe_steps(steps)).max(STEP_GRANULARITY);
+        left = left.max(probe_steps(steps, bound)).max(STEP_GRANULARITY);
     }
     let mut rest = std::mem::take(candidates).into_iter().peekable();
-    while let Some(driver) = rest.next_if(|d| d.negation || floors == Floors::All || best.is_some())
+    while let Some(driver) =
+        rest.next_if(|d| d.negation || floors != Floors::BesideDriver || best.is_some())
     {
         // Only the first negation found is worth steps of the read.
         if !driver.negation || best.is_some() {
@@ -377,7 +522,11 @@ pub(crate) fn choose(
         }
         let least = if driver.negation { 1 } else { STEP_GRANULARITY };
         // A view over a history segment (ADR 0075) is read whole for each key.
-        if left < least || !sources::is_indexed(conn, driver.table) {
+        if !sources::is_indexed(conn, driver.table) {
+            break;
+        }
+        if left < least {
+            unfinished.push(driver);
             break;
         }
         let mut stmt = conn.prepare_cached(&format!("{} LIMIT ?", driver.sql))?;
@@ -407,14 +556,27 @@ pub(crate) fn choose(
                     break;
                 }
             }
+            Ok(()) if !driver.negation && bound < payable => passed.push(driver),
             Ok(()) => {}
             // No index seeks these ranges: the order walk is no worse.
-            Err(e) if spent.exhausted && is_interrupt(&e) => break,
+            Err(e) if spent.exhausted && is_interrupt(&e) => {
+                unfinished.push(driver);
+                break;
+            }
             Err(e) => return Err(e),
         }
     }
-    if best.is_none() && floors == Floors::BesideDriver {
-        candidates.extend(rest.filter(|d| !d.negation));
+    if best.is_none() {
+        // Unprobed floors first, so a later round reaches a narrow one before
+        // the floor that used up this round's steps. Retained only while a
+        // wider round can still be paid, so the rounds end.
+        if floors == Floors::BesideDriver || bound < payable {
+            candidates.extend(rest.filter(|d| !d.negation));
+        }
+        if bound < payable {
+            candidates.extend(unfinished.into_iter().filter(|d| !d.negation));
+        }
+        candidates.extend(passed);
     }
     Ok((best, worked))
 }
@@ -423,7 +585,7 @@ pub(crate) fn choose(
 mod tests {
     use super::*;
     use crate::ReadStore;
-    use crate::query::compiler::{Sort, compile, compile_driven};
+    use crate::query::compiler::{Cursor, Sort, compile, compile_driven, sought_behind_equality};
     use crate::query::field::FieldDecl;
     use crate::query::read::{exact_where, explain};
     use crate::query::resources::FAMILIES;
@@ -475,7 +637,7 @@ mod tests {
 
     fn driver(c: &Connection, p: &[Predicate]) -> Option<Driver> {
         let mut of = candidates(&JOBS, p, Purpose::Page);
-        choose(c, &mut of, Floors::All, u64::MAX, u64::MAX)
+        choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), u64::MAX, u64::MAX)
             .unwrap()
             .0
     }
@@ -643,7 +805,7 @@ mod tests {
                         choose(
                             c,
                             &mut candidates(&DECISION_INSTANCES, &[floor(op)], Purpose::Page),
-                            Floors::All,
+                            Floors::UpTo(SPARSE_ROWS),
                             u64::MAX,
                             u64::MAX,
                         )
@@ -682,6 +844,382 @@ mod tests {
             assert!(!dense(2_000).0, "{field}");
             assert_eq!(dense(2_000), dense(8_000), "{field} dense");
         }
+    }
+
+    /// Matches just past [`SPARSE_ROWS`] do not send a page back to walking the
+    /// whole absent history (#5108): no page size costs more as it grows, nor
+    /// runs out of a budget that a read of the matches fits. Of two such floors
+    /// the one with fewer matches drives.
+    #[test]
+    fn a_floor_past_the_bound_does_not_walk_the_absent_rows() {
+        let floor = |f: &str| Predicate::new(f, Op::Gt, vec![Value::Int(0)]);
+        let run = |n: i64, dated: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    // The dated jobs have the highest keys, and values that fall
+                    // as keys rise. Three times as many were updated.
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms, last_update_ms) \
+                         WITH RECURSIVE k(key) AS \
+                         (SELECT 1 UNION ALL SELECT key + 1 FROM k WHERE key < ?1 + ?2) \
+                         SELECT key, 1, 2, 'e', 'a', 4, 3, 'p', '7', \
+                         iif(key > ?1, ?1 + ?2 + 1 - key, 0), key > ?3 FROM k",
+                        [n + 2 * dated, dated, n],
+                    )?;
+                    let first = n + 2 * dated + 1;
+                    let mut costs = Vec::new();
+                    for p in [
+                        vec![floor("creationTime")],
+                        vec![floor("lastUpdateTime"), floor("creationTime")],
+                    ] {
+                        for limit in [1, 5, 10, 20, 50] {
+                            let s = QuerySpec {
+                                predicates: p.clone(),
+                                limit,
+                                ..QuerySpec::default()
+                            };
+                            let want: Vec<i64> = (first..).take(limit).collect();
+                            let opts = ReadOptions {
+                                budget: RowBudget(5_000),
+                                explain: false,
+                                split: None,
+                            };
+                            let (got, stats) = select_page(
+                                c,
+                                &JOBS,
+                                &s,
+                                opts,
+                                |_, _, _| Ok(true),
+                                |_, k| Ok(k.to_vec()),
+                            )?;
+                            assert_eq!(got.items, want);
+                            costs.push(stats.vm_steps);
+                            let (keys, stats) = candidate_keys(c, &JOBS, &s)?;
+                            assert_eq!(keys, want);
+                            costs.push(stats.vm_steps);
+                        }
+                    }
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        let past = i64::try_from(SPARSE_ROWS).unwrap() + 1;
+        assert_eq!(run(80_000, past), run(160_000, past));
+    }
+
+    /// A page with the least budget there is, as agent and process searches
+    /// use, still reads a floor just past [`SPARSE_ROWS`] (#5108).
+    #[test]
+    fn a_small_budget_reads_a_floor_past_the_bound() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 31_001, |_| ("a".into(), 4));
+                c.execute("UPDATE jobs SET created_at_ms = max(key - 30000, 0)", [])?;
+                for limit in [5, 50] {
+                    let s = QuerySpec {
+                        limit,
+                        ..spec(Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]))
+                    };
+                    let opts = ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                        split: None,
+                    };
+                    let (got, _) = select_page(
+                        c,
+                        &JOBS,
+                        &s,
+                        opts,
+                        |_, _, _| Ok(true),
+                        |_, k| Ok(k.to_vec()),
+                    )?;
+                    assert_eq!(got.items, (30_001..).take(limit).collect::<Vec<_>>());
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A count has no order to keep, so a floor beside another filter seeks its
+    /// matches, however many absent rows there are (#5108).
+    #[test]
+    fn a_count_of_a_floor_never_walks_the_absent_rows() {
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n + 1_500, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = max(key - ?1, 0), last_update_ms = 5",
+                        [n],
+                    )?;
+                    let p = [
+                        Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]),
+                        Predicate::new("lastUpdateTime", Op::Gte, vec![Value::Int(0)]),
+                    ];
+                    let (count, capped, stats) = count_matching_capped_stats(c, &JOBS, &p, 10_000)?;
+                    assert_eq!((count, capped), (1_500, false));
+                    Ok(stats.vm_steps)
+                })
+                .unwrap()
+        };
+        assert_eq!(run(10_000), run(20_000));
+    }
+
+    /// The other side: behind a short absent start, a page of a dense floor
+    /// walks on instead of reading ever more matches (#5108), also when an
+    /// in-memory filter makes it read many chunks.
+    #[test]
+    fn a_dense_floor_behind_absent_rows_keeps_the_order_walk() {
+        let run = |n: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = iif(key > 2000, ?1 + 1 - key, 0)",
+                        [n],
+                    )?;
+                    let mut s = spec(Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]));
+                    let mut costs = Vec::new();
+                    for limit in [5, 50] {
+                        s.limit = limit;
+                        let (keys, stats) = page(c, &s);
+                        assert_eq!(keys, (2_001..).take(limit).collect::<Vec<_>>());
+                        costs.push(stats.vm_steps);
+                    }
+                    let like = vec![Value::Text("*".into())];
+                    s.predicates.push(Predicate::new("type", Op::Like, like));
+                    let (p, stats) = select_page(
+                        c,
+                        &JOBS,
+                        &s,
+                        ReadOptions {
+                            budget: RowBudget(100_000),
+                            explain: false,
+                            split: None,
+                        },
+                        |_, k, _| Ok(k > 4_000),
+                        |_, k| Ok(k.to_vec()),
+                    )?;
+                    assert_eq!(p.items, (4_001..=4_050).collect::<Vec<_>>());
+                    costs.push(stats.vm_steps);
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        assert_eq!(run(8_000), run(16_000));
+    }
+
+    /// An equality whose index continues into the floor's column keeps its
+    /// seek (#5108): few dated rows in a large group are found without walking
+    /// the group. The probe cannot stand in for that seek: an equality on a
+    /// key field is never probed, and it counts the dated rows of every group.
+    #[test]
+    fn a_floor_behind_an_equality_is_sought_in_its_index() {
+        let run = |n: i64, eq: &Predicate| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    // Group 1 / `a` has five dated jobs, at the end of its keys;
+                    // the other one is dated throughout.
+                    seed(c, n + 2_000, |k| {
+                        ((if k <= n { "a" } else { "b" }).into(), 4)
+                    });
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = CASE WHEN key > ?1 - 5 THEN key \
+                         ELSE 0 END, instance_key = CASE WHEN key > ?1 THEN 2 ELSE 1 END",
+                        [n],
+                    )?;
+                    let p = vec![
+                        eq.clone(),
+                        Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]),
+                    ];
+                    let mut costs = Vec::new();
+                    for limit in [5, 10, 50] {
+                        let (keys, stats) = page(
+                            c,
+                            &QuerySpec {
+                                predicates: p.clone(),
+                                limit,
+                                ..QuerySpec::default()
+                            },
+                        );
+                        assert_eq!(keys, (n - 4..=n).collect::<Vec<_>>());
+                        costs.push(stats.vm_steps);
+                    }
+                    let (count, _, cost) = count_matching_capped_stats(c, &JOBS, &p, 1_000)?;
+                    assert_eq!(count, 5);
+                    costs.push(cost.vm_steps);
+                    Ok(costs)
+                })
+                .unwrap()
+        };
+        for eq in [
+            Predicate::new("type", Op::Eq, vec![Value::Text("a".into())]),
+            Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(1)]),
+        ] {
+            assert_eq!(run(2_000, &eq), run(8_000, &eq), "{}", eq.field);
+        }
+    }
+
+    /// #5229: every plan of a floor behind an equality, its [`scoped`] driver
+    /// included, returns exactly the matching rows in page order.
+    #[test]
+    fn a_floor_in_a_group_returns_exactly_its_matches() {
+        // Negative keys are the largest ones, as unsigned.
+        let keys = || (1..=180_i64).chain(-60..=-1);
+        let ty = |k: i64| ["a", "b", "c"][usize::try_from(k.rem_euclid(3)).unwrap()];
+        let state = |k: i64| k.rem_euclid(7);
+        let instance = |k: i64| if k.rem_euclid(2) == 0 { 1 } else { -2 };
+        let created = |k: i64| if k.rem_euclid(5) < 2 { 500 - k } else { 0 };
+        let text = |v: &[&str]| v.iter().map(|t| Value::Text((*t).into())).collect();
+        let ints = |v: &[i64]| v.iter().map(|i| Value::Int(*i)).collect();
+        let groups: Vec<Vec<Predicate>> = vec![
+            vec![Predicate::new("type", Op::Eq, text(&["a"]))],
+            vec![Predicate::new("type", Op::In, text(&["a", "c", "a"]))],
+            vec![Predicate::new("processInstanceKey", Op::Eq, ints(&[1]))],
+            vec![Predicate::new("processInstanceKey", Op::Eq, ints(&[-2]))],
+            vec![Predicate::new("state", Op::In, ints(CLOSED_STATES))],
+            // Mixes open and closed states, so it is split into arms.
+            vec![Predicate::new("state", Op::In, ints(&[0, 3, 4, 6]))],
+            vec![
+                Predicate::new("state", Op::In, ints(&[0, 3, 4])),
+                Predicate::new("type", Op::Eq, text(&["b"])),
+            ],
+        ];
+        let holds = |p: &Predicate, k: i64| {
+            let v = match p.field.as_str() {
+                "type" => Value::Text(ty(k).into()),
+                "state" => Value::Int(state(k)),
+                "processInstanceKey" => Value::Int(instance(k)),
+                _ => Value::Int(created(k)),
+            };
+            match (p.op, &v, p.values.as_slice()) {
+                (Op::Gt, Value::Int(v), [Value::Int(c)]) => v > c,
+                (Op::Gte, Value::Int(v), [Value::Int(c)]) => v >= c,
+                _ => p.values.contains(&v),
+            }
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 180, |k| (ty(k).into(), state(k)));
+                for k in -60..=-1 {
+                    c.execute("UPDATE jobs SET key = ?1 WHERE key = ?2", [k, 181 + k])?;
+                    c.execute(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, \
+                         process_definition_key, created_at_ms) \
+                         SELECT ?1, 1, 2, 'e', 'x', 0, 3, 'p', '7', 0",
+                        [181 + k],
+                    )?;
+                }
+                for k in keys() {
+                    c.execute(
+                        "UPDATE jobs SET job_type = ?2, state = ?3, instance_key = ?4, \
+                         created_at_ms = ?5 WHERE key = ?1",
+                        rusqlite::params![k, ty(k), state(k), instance(k), created(k)],
+                    )?;
+                }
+                for group in &groups {
+                    for (op, cutoff) in [(Op::Gt, 0), (Op::Gte, 1), (Op::Gte, 0)] {
+                        let mut p = group.clone();
+                        p.push(Predicate::new("creationTime", op, vec![Value::Int(cutoff)]));
+                        let want: Vec<i64> =
+                            keys().filter(|k| p.iter().all(|p| holds(p, *k))).collect();
+                        assert!(!want.is_empty());
+                        let drivers = candidates(&JOBS, &p, Purpose::Page);
+                        let floor = p.last().unwrap();
+                        let f = JOBS.field("creationTime").unwrap();
+                        assert_eq!(
+                            drivers.iter().any(|d| d.scoped),
+                            is_presence_floor(f, floor) && sought_behind_equality(&JOBS, group, f),
+                            "{p:?}"
+                        );
+                        for driver in std::iter::once(None).chain(drivers.iter().map(Some)) {
+                            for floors in [FloorPlan::Page, FloorPlan::Walk] {
+                                let s = QuerySpec {
+                                    predicates: p.clone(),
+                                    ..QuerySpec::default()
+                                };
+                                let q = compile_driven(&JOBS, &s, None, 1_000, driver, floors)?;
+                                let got = c
+                                    .prepare(&q.sql)?
+                                    .query_map(rusqlite::params_from_iter(&q.params), |r| r.get(0))?
+                                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+                                assert_eq!(got, want, "{p:?} {floors:?} {}", q.sql);
+                            }
+                        }
+                        // And over the pages of a whole read.
+                        let mut s = QuerySpec {
+                            predicates: p.clone(),
+                            limit: 7,
+                            ..QuerySpec::default()
+                        };
+                        let mut got = Vec::new();
+                        loop {
+                            let opts = ReadOptions {
+                                budget: RowBudget(10_000),
+                                explain: false,
+                                split: None,
+                            };
+                            let (r, _) = select_page(
+                                c,
+                                &JOBS,
+                                &s,
+                                opts,
+                                |_, _, _| Ok(true),
+                                |_, k| Ok(k.to_vec()),
+                            )?;
+                            got.extend(r.items);
+                            if !r.has_more {
+                                break;
+                            }
+                            s.cursor = r.last;
+                        }
+                        assert_eq!(got, want, "{p:?}");
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// #5229: a filter decided in memory beside them (`$like`) changes
+    /// neither side: a page costs the same however large the group is.
+    #[test]
+    fn a_floor_in_a_group_is_flat_beside_a_residual_filter() {
+        let run = |n: i64, dated: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    seed(c, n, |_| ("a".into(), 4));
+                    c.execute(
+                        "UPDATE jobs SET created_at_ms = ?1 + 1 - key WHERE key > ?1 - ?2",
+                        [n, dated],
+                    )?;
+                    let s = QuerySpec {
+                        predicates: vec![
+                            Predicate::new("type", Op::Eq, vec![Value::Text("a".into())]),
+                            Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]),
+                            Predicate::new("elementId", Op::Like, vec![Value::Text("e*".into())]),
+                        ],
+                        limit: 5,
+                        ..QuerySpec::default()
+                    };
+                    let (keys, stats) = page(c, &s);
+                    assert_eq!(keys, (n - dated + 1..=n).take(5).collect::<Vec<_>>());
+                    Ok(stats.vm_steps)
+                })
+                .unwrap()
+        };
+        assert_eq!(run(4_000, 5), run(16_000, 5));
+        assert_eq!(run(4_000, 4_000), run(16_000, 16_000));
     }
 
     /// A floor the ordinary plan already seeks is not probed (#5072): a
@@ -1183,6 +1721,65 @@ mod tests {
             .unwrap();
     }
 
+    /// Only a floor probed after a trial of the ordinary plan ran out is
+    /// admitted on the relaxed per-row steps: a count, which trials nothing,
+    /// keeps the conservative admission, so it does not trade a selective
+    /// equality seek for a broad floor driver.
+    #[test]
+    fn only_a_floor_after_a_trial_is_admitted_on_relaxed_steps() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 750, |_| ("a".into(), 4));
+                c.execute("UPDATE jobs SET created_at_ms = 1", [])?;
+                let floor = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
+                // Pays 750 rows at FLOOR_STEPS_PER_ROW, not at BUDGET_STEPS_PER_ROW.
+                let steps = 750 * (FLOOR_STEPS_PER_ROW + BUDGET_STEPS_PER_ROW) / 2;
+                let pick = |floors| -> Result<bool, ReadModelError> {
+                    let mut of = candidates(&JOBS, std::slice::from_ref(&floor), Purpose::Page);
+                    Ok(choose(c, &mut of, floors, steps, u64::MAX)?.0.is_some())
+                };
+                assert!(!pick(Floors::UpTo(SPARSE_ROWS))?);
+                assert!(pick(Floors::AfterTrial(SPARSE_ROWS))?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A round whose steps run out on a wide floor keeps the floors it did not
+    /// finish, so a later, wider round still reaches the narrow one.
+    #[test]
+    fn floors_a_round_cannot_finish_stay_candidates() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 3_003, |_| ("a".into(), 4));
+                c.execute("UPDATE jobs SET last_update_ms = 1", [])?;
+                c.execute("UPDATE jobs SET created_at_ms = 1 WHERE key <= 900", [])?;
+                let wide = Predicate::new("lastUpdateTime", Op::Gt, vec![Value::Int(0)]);
+                let narrow = Predicate::new("creationTime", Op::Gt, vec![Value::Int(0)]);
+                let mut of = candidates(&JOBS, &[wide, narrow], Purpose::Page);
+                assert_eq!(of.len(), 2);
+                // One probe's worth of planning: the wide floor uses it up.
+                let planning = 4 * STEP_GRANULARITY;
+                let (best, _) = choose(
+                    c,
+                    &mut of,
+                    Floors::AfterTrial(SPARSE_ROWS),
+                    64_000,
+                    planning,
+                )?;
+                assert!(best.is_none());
+                assert!(
+                    of.iter().any(|d| d.sql.contains("created_at_ms")),
+                    "the narrow floor was dropped: {:?}",
+                    of.iter().map(|d| &d.sql).collect::<Vec<_>>()
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// Probes too short for the progress handler to see are charged too, so
     /// any number of them stays within the shared budget.
     #[test]
@@ -1197,7 +1794,7 @@ mod tests {
                     .collect();
                 let steps = steps_for_rows(100);
                 let mut of = candidates(&JOBS, &p, Purpose::Page);
-                let (best, probe) = choose(c, &mut of, Floors::All, steps, steps)?;
+                let (best, probe) = choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), steps, steps)?;
                 assert!(best.is_some());
                 assert!(probe <= steps / 4 + STEP_GRANULARITY, "{probe}");
                 Ok(())
@@ -1304,7 +1901,7 @@ mod tests {
                 let (small, probe) = choose(
                     c,
                     &mut candidates(&JOBS, &p, Purpose::Page),
-                    Floors::All,
+                    Floors::UpTo(SPARSE_ROWS),
                     steps_for_rows(100),
                     steps_for_rows(100),
                 )
@@ -1403,7 +2000,7 @@ mod tests {
                     let (filter, params) = exact_where(&JOBS, &p)?;
                     let steps = cost(&format!("SELECT 1 FROM jobs{filter}"), &params);
                     let mut of = candidates(&JOBS, &p, Purpose::Count);
-                    let (chosen, _) = choose(c, &mut of, Floors::All, steps, steps)?;
+                    let (chosen, _) = choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), steps, steps)?;
                     assert_eq!(chosen.is_some(), drives);
                     let (count, capped, _) =
                         count_matching_capped_steps(c, &JOBS, &p, 10_000, steps)?;
@@ -1414,7 +2011,8 @@ mod tests {
                         limit: 1_000,
                         ..QuerySpec::default()
                     };
-                    let q = compile_driven(&JOBS, &s, None, 1_001, chosen.as_ref())?;
+                    let q =
+                        compile_driven(&JOBS, &s, None, 1_001, chosen.as_ref(), FloorPlan::Page)?;
                     let rows = cost(&q.sql, &q.params).div_ceil(STEPS_PER_ROW);
                     let opts = ReadOptions {
                         budget: RowBudget(usize::try_from(rows).unwrap()),
@@ -1457,12 +2055,104 @@ mod tests {
                         Predicate::new("tenantId", Op::In, tenants.collect()),
                     ];
                     let mut of = candidates(&DECISION_INSTANCES, &p, Purpose::Count);
-                    let (best, _) = choose(c, &mut of, Floors::All, u64::MAX, u64::MAX)?;
+                    let (best, _) =
+                        choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), u64::MAX, u64::MAX)?;
                     assert!(best.is_some());
                     assert_eq!(count_matching(c, &DECISION_INSTANCES, &p)?, 0);
                     Ok(())
                 })
                 .unwrap();
         }
+    }
+
+    /// Every driver repeats values the filter already binds, and shares those
+    /// bindings: a filter at SQLite's variable limit stays readable whatever
+    /// drives it, over pages and counts (#5229).
+    #[test]
+    fn no_driver_adds_a_binding() {
+        let max = 32_766;
+        let int = |field: &str, op, v: &[i64]| {
+            Predicate::new(field, op, v.iter().map(|v| Value::Int(*v)).collect())
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed(c, 4_000, |k| ("a".into(), if k > 3_995 { 2 } else { 4 }));
+                c.execute(
+                    "UPDATE jobs SET instance_key = 1, \
+                     created_at_ms = CASE WHEN key > 3995 THEN key ELSE 0 END",
+                    [],
+                )?;
+                for filter in [
+                    vec![
+                        int("processInstanceKey", Op::Eq, &[1]),
+                        int("creationTime", Op::Gt, &[0]),
+                    ],
+                    // Split into arms, which each repeat the group's values.
+                    vec![
+                        int("state", Op::In, &[0, 2, 3]),
+                        int("creationTime", Op::Gt, &[0]),
+                    ],
+                    vec![int("state", Op::Neq, &[4])],
+                    // The guard's other values are sought too.
+                    vec![int("state", Op::NotIn, &[4, 0])],
+                    vec![Predicate::new(
+                        "type",
+                        Op::Neq,
+                        vec![Value::Text("b".into())],
+                    )],
+                ] {
+                    let bound: usize = filter.iter().map(|p| p.values.len()).sum();
+                    let ids = (0..max - 2 - bound).map(|i| Value::Text(format!("e{i}")));
+                    let ids = ids.chain([Value::Text("e".into())]).collect();
+                    let mut p = filter;
+                    p.push(Predicate::new("elementId", Op::In, ids));
+                    let want: Vec<i64> = if p.iter().any(|p| p.field == "type") {
+                        (1..=10).collect()
+                    } else {
+                        (3_996..=4_000).collect()
+                    };
+                    let what = &p[..p.len() - 1];
+                    let drivers = candidates(&JOBS, &p, Purpose::Page);
+                    assert!(!drivers.is_empty(), "{what:?}");
+                    let mut s = QuerySpec {
+                        predicates: p.clone(),
+                        limit: 10,
+                        ..QuerySpec::default()
+                    };
+                    // SQLite parses this many numbered bindings slowly when several
+                    // arms repeat them, so one filter covers the arms of a cursor,
+                    // and the mixed `IN` is not read undriven.
+                    let scoped = p[0].field == "processInstanceKey";
+                    let split = p[0].op == Op::In;
+                    if !split {
+                        assert_eq!(page(c, &s).0, want, "{what:?}");
+                    }
+                    for d in &drivers {
+                        for cursor in [None, Some(0)].into_iter().take(1 + usize::from(scoped)) {
+                            s.cursor = cursor.map(|key| Cursor {
+                                sort_values: Vec::new(),
+                                key,
+                            });
+                            let q = compile_driven(&JOBS, &s, None, 10, Some(d), FloorPlan::Page)?;
+                            assert!(q.params.len() <= max, "{what:?} {}", q.params.len());
+                            let got = c
+                                .prepare(&q.sql)?
+                                .query_map(rusqlite::params_from_iter(&q.params), |r| r.get(0))?
+                                .collect::<rusqlite::Result<Vec<i64>>>()?;
+                            assert_eq!(got, want, "{what:?} {cursor:?}");
+                        }
+                    }
+                    if split {
+                        continue;
+                    }
+                    let n = if want.len() == 5 { 5 } else { 4_000 };
+                    assert_eq!(count_matching(c, &JOBS, &p)?, n, "{what:?}");
+                    let counted = count_matching_capped_steps(c, &JOBS, &p, 10_000, u64::MAX)?;
+                    assert_eq!((counted.0, counted.1), (n, false), "{what:?}");
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

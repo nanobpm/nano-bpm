@@ -74,10 +74,13 @@ async fn heartbeats_to_a_stalled_follower_are_bounded() {
 
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
     let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
-    part.raft.external_request(move |_| {
-        let _ = in_tx.send(());
-        let _ = gate_rx.recv();
-    });
+    part.raft
+        .external_request(move |_| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        })
+        .await
+        .expect("a running core");
     in_rx.await.expect("the core is stalled");
     let (sent, full) = fill(&n0, (&rpc, zip), MAX_OUTSTANDING_INBOUND_RPCS, async || {
         part.admit_inbound(&heartbeat()).is_err()
@@ -110,9 +113,13 @@ async fn heartbeats_to_a_stalled_follower_are_bounded() {
 /// A snapshot chunk from an old leader, large enough to be decoded on the
 /// blocking pool. A core that handles it changes nothing.
 fn large_rpc() -> RaftRpcRequest {
-    RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+    RaftRpcRequest::InstallSnapshot(crate::raft_net::InstallSnapshotRequest {
         vote: openraft::Vote::new_committed(0, 1),
-        meta: Default::default(),
+        meta: crate::raft_net::TransferMeta {
+            last_log_id: None,
+            last_membership: Default::default(),
+            snapshot_id: String::new(),
+        },
         offset: 0,
         data: vec![7; 4096],
         done: false,
@@ -137,10 +144,13 @@ async fn large_rpcs_to_a_stalled_follower_are_bounded() {
 
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
     let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
-    part.raft.external_request(move |_| {
-        let _ = in_tx.send(());
-        let _ = gate_rx.recv();
-    });
+    part.raft
+        .external_request(move |_| {
+            let _ = in_tx.send(());
+            let _ = gate_rx.recv();
+        })
+        .await
+        .expect("a running core");
     in_rx.await.expect("the core is stalled");
     let (sent, full) = fill(&n0, (&rpc, zip), MAX_LARGE_INBOUND_RPCS, async || {
         matches!(

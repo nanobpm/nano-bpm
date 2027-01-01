@@ -5588,12 +5588,14 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
 /// so no integer is a safe "before the first row" value.
 ///
 /// The progress is only meaningful against the archive FILE it was made in,
-/// and only while every projection ran with the capture triggers installed.
-/// `epoch` is the capture epoch it was made in: a row of another epoch counts
-/// as not started, wherever its `stage` stands. Rotating the epoch
-/// ([`sync_capture_epoch`]) therefore invalidates every capture in O(1), and
-/// the holds redo the stale rows within their usual bounds. The progress of a
-/// staged re-capture records [`recapture::progress_epoch`] of it instead.
+/// while that file has every commit the progress counts on
+/// ([`TERMINAL_CAPTURE_COMMIT_KEY`]), and only while every projection ran with
+/// the capture triggers installed. `epoch` is the capture epoch it was made
+/// in: a row of another epoch counts as not started, wherever its `stage`
+/// stands. Rotating the epoch ([`sync_capture_epoch`]) therefore invalidates
+/// every capture in O(1), and the holds redo the stale rows within their usual
+/// bounds. The progress of a staged re-capture records
+/// [`recapture::progress_epoch`] of it instead.
 fn terminal_capture_ddl() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS main.terminal_capture (\
@@ -5634,6 +5636,15 @@ const TERMINAL_CAPTURE_SEEK_INDEXES: [(&str, &str); 2] = [
 /// and the epoch the live store's capture progress was made against (in the
 /// main store).
 const TERMINAL_CAPTURE_EPOCH_KEY: &str = "terminal_capture_epoch";
+
+/// The `meta` key holding the number of the last capture commit (#4507): in the
+/// archive, the last one it has; in the main store, the last one its capture
+/// progress counts on. Every archive transaction of a hold writes a new, higher
+/// number, and the progress commit that follows records it. So the archive is
+/// at or, after a crash between the two, ahead of the main store. Behind it, an
+/// older backup of the archive was restored alone, with the same epoch but
+/// without rows the progress counts on ([`archive_has_captures`]).
+const TERMINAL_CAPTURE_COMMIT_KEY: &str = "terminal_capture_commit";
 
 /// The `meta` key holding the last `exported_position` written with the capture
 /// triggers installed. A `TEMP` trigger maintains it in the transaction that
@@ -6014,9 +6025,9 @@ fn capture_attached_hold(
         columns.insert(table, c.clone());
         Ok(c)
     };
-    let copied = (|| -> rusqlite::Result<i64> {
+    let copied = (|| -> rusqlite::Result<(i64, i64)> {
         // The progress is only valid in the epoch it was made in.
-        let epoch = sync_capture_epoch(conn)?;
+        let (epoch, last_commit) = sync_capture_epoch(conn)?;
         let pending: Vec<(i64, i64, Option<i64>, bool)> = {
             let limit = TERMINAL_CAPTURE_HOLD_INSTANCES;
             let mut out = Vec::new();
@@ -6051,10 +6062,16 @@ fn capture_attached_hold(
             out
         };
         if pending.is_empty() {
-            return Ok(epoch);
+            return Ok((epoch, last_commit));
         }
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = (|| -> rusqlite::Result<i64> {
+        let body = (|| -> rusqlite::Result<(i64, i64)> {
+            let commit = next_capture_commit(Some(last_commit));
+            set_capture_meta(
+                conn,
+                "terminal_archive",
+                &[(TERMINAL_CAPTURE_COMMIT_KEY, commit)],
+            )?;
             conn.execute_batch(&format!(
                 "CREATE TABLE IF NOT EXISTS terminal_archive.{CAPTURE_INCOMPLETE} \
                  (key INTEGER PRIMARY KEY)"
@@ -6337,11 +6354,11 @@ fn capture_attached_hold(
                 let of_staged = staging && stage < TERMINAL_CAPTURE_DONE;
                 progress.push((key, Some(stage), cursor, of_staged));
             }
-            Ok(epoch)
+            Ok((epoch, commit))
         })();
         commit_or_rollback(conn, body)
     })();
-    let epoch = copied?;
+    let (epoch, commit) = copied?;
     if !progress.is_empty() {
         // #4467 review: this small commit runs under the projection locks, so
         // it must not copy back the main WAL inline (auto-checkpointing is off
@@ -6378,9 +6395,14 @@ fn capture_attached_hold(
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, ..)) = progress.last() {
-                progress_conn
-                    .prepare_cached("INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)")?
-                    .execute(params![TERMINAL_CAPTURE_ROTOR_KEY, last])?;
+                set_capture_meta(
+                    progress_conn,
+                    "main",
+                    &[
+                        (TERMINAL_CAPTURE_ROTOR_KEY, last),
+                        (TERMINAL_CAPTURE_COMMIT_KEY, commit),
+                    ],
+                )?;
             }
             Ok(())
         })();
@@ -6749,43 +6771,117 @@ fn count_pending_captures(conn: &Connection, limit: usize) -> rusqlite::Result<u
     Ok(pending)
 }
 
-/// Returns the capture epoch the live store and the attached archive share.
-/// When they do not share one (a new, recreated or replaced archive file, or
-/// [`invalidate_terminal_captures`]), mints a fresh epoch and records it in
-/// both, which makes every saved capture stale without rewriting it (#4467).
-/// The archive is written first: a crash between the two writes leaves them
-/// different, and the next call mints again. A failed read is an error and
-/// changes nothing, so saved progress survives it. Requires
-/// `terminal_archive` attached and no open transaction.
-fn sync_capture_epoch(conn: &Connection) -> rusqlite::Result<i64> {
+/// Returns the capture epoch the live store and the attached archive share and
+/// the archive's last capture commit. When the archive is not the one the saved
+/// captures count on ([`archive_has_captures`]: a new, recreated or replaced
+/// file, or an older backup), or after [`invalidate_terminal_captures`], mints
+/// a fresh epoch and records it in both, which makes every saved capture stale
+/// without rewriting it (#4467). The archive is written first: a crash between
+/// the two writes leaves them different, and the next call mints again. A
+/// failed read is an error and changes nothing, so saved progress survives it.
+///
+/// A live store that has no commit number yet (captured by an older build)
+/// gets one without losing its epoch. Requires `terminal_archive` attached and
+/// no open transaction.
+fn sync_capture_epoch(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
     let live = live_capture_epoch(conn)?;
     let archived = capture_epoch_in(conn, "terminal_archive")?;
-    if let Some(epoch) = live
-        && archived == live
-    {
-        return Ok(epoch);
+    let live_commit = capture_commit_in(conn, "main")?;
+    let archived_commit = capture_commit_in(conn, "terminal_archive")?;
+    let saved =
+        live.filter(|_| archive_has_captures((live, live_commit), (archived, archived_commit)));
+    if let (Some(epoch), Some(_), Some(commit)) = (saved, live_commit, archived_commit) {
+        return Ok((epoch, commit));
     }
-    let mut epoch = mint_capture_epoch();
-    while Some(epoch) == live || Some(epoch) == archived || epoch == 0 {
-        epoch = epoch.wrapping_add(1);
-    }
+    let epoch = saved.unwrap_or_else(|| {
+        let mut epoch = mint_capture_epoch();
+        while Some(epoch) == live || Some(epoch) == archived || epoch == 0 {
+            epoch = epoch.wrapping_add(1);
+        }
+        epoch
+    });
+    let commit = next_capture_commit(live_commit.max(archived_commit));
     for schema in ["terminal_archive", "main"] {
-        conn.execute(
-            &format!("INSERT OR REPLACE INTO {schema}.meta (k, v) VALUES (?1, ?2)"),
-            params![TERMINAL_CAPTURE_EPOCH_KEY, epoch],
+        set_capture_meta(
+            conn,
+            schema,
+            &[
+                (TERMINAL_CAPTURE_EPOCH_KEY, epoch),
+                (TERMINAL_CAPTURE_COMMIT_KEY, commit),
+            ],
         )?;
     }
-    Ok(epoch)
+    Ok((epoch, commit))
+}
+
+/// Numbers the captures an older build saved, so that an archive backup made
+/// before the upgrade is found to be older even if nothing is captured first.
+fn number_saved_captures(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
+    attach_archive(conn, archive)?;
+    let synced = sync_capture_epoch(conn);
+    detach_archive(conn);
+    synced.map(|_| ())
+}
+
+/// Whether the archive has everything the live store's saved captures count
+/// on, given the epoch and last commit of each: the epochs are the same and the
+/// archive is not behind (#4507). It may be ahead
+/// ([`TERMINAL_CAPTURE_COMMIT_KEY`]). If neither has an epoch, no capture is saved.
+fn archive_has_captures(
+    live: (Option<i64>, Option<i64>),
+    archived: (Option<i64>, Option<i64>),
+) -> bool {
+    // `None`, no commit recorded yet, is lower than any number.
+    live.0 == archived.0 && live.1 <= archived.1
+}
+
+/// [`archive_has_captures`] for the live store on `conn` and the archive that
+/// is `schema` on `archive`. An error says nothing about either.
+fn archive_is_current(
+    conn: &Connection,
+    archive: &Connection,
+    schema: &str,
+) -> rusqlite::Result<bool> {
+    Ok(archive_has_captures(
+        (live_capture_epoch(conn)?, capture_commit_in(conn, "main")?),
+        (
+            capture_epoch_in(archive, schema)?,
+            capture_commit_in(archive, schema)?,
+        ),
+    ))
+}
+
+/// Writes `entries` to `schema`'s `meta`, all or none.
+fn set_capture_meta(
+    conn: &Connection,
+    schema: &str,
+    entries: &[(&str, i64)],
+) -> rusqlite::Result<()> {
+    let rows = vec!["(?, ?)"; entries.len()].join(", ");
+    conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO {schema}.meta (k, v) VALUES {rows}"
+    ))?
+    .execute(rusqlite::params_from_iter(entries.iter().flat_map(
+        |&(k, v)| [rusqlite::types::Value::from(k.to_string()), v.into()],
+    )))?;
+    Ok(())
+}
+
+/// The number `k` in `schema`'s `meta`.
+fn capture_meta_in(conn: &Connection, schema: &str, k: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(&format!("SELECT v FROM {schema}.meta WHERE k = ?1"))?
+        .query_row(params![k], |r| r.get(0))
+        .optional()
 }
 
 /// The capture epoch recorded in `schema`'s `meta`.
 fn capture_epoch_in(conn: &Connection, schema: &str) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        &format!("SELECT v FROM {schema}.meta WHERE k = ?1"),
-        params![TERMINAL_CAPTURE_EPOCH_KEY],
-        |r| r.get(0),
-    )
-    .optional()
+    capture_meta_in(conn, schema, TERMINAL_CAPTURE_EPOCH_KEY)
+}
+
+/// The last capture commit recorded in `schema`'s `meta`.
+fn capture_commit_in(conn: &Connection, schema: &str) -> rusqlite::Result<Option<i64>> {
+    capture_meta_in(conn, schema, TERMINAL_CAPTURE_COMMIT_KEY)
 }
 
 /// The archive epoch the live store's capture progress was made against.
@@ -6797,11 +6893,22 @@ fn live_capture_epoch(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 /// practice (wall clock in nanoseconds mixed with the process id). It is an
 /// identity, never ordered or compared except for equality.
 fn mint_capture_epoch() -> i64 {
-    let nanos = std::time::SystemTime::now()
+    unix_nanos() ^ (i64::from(std::process::id()) << 32)
+}
+
+/// The number of the capture commit after `last`: always higher, whatever the
+/// clock does. It follows the clock where it can, so that it is also higher
+/// than one from a history both files were restored to before.
+fn next_capture_commit(last: Option<i64>) -> i64 {
+    unix_nanos().max(last.map_or(1, |last| last.saturating_add(1)))
+}
+
+/// The wall clock in nanoseconds since the Unix epoch.
+fn unix_nanos() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    (nanos as i64) ^ (i64::from(std::process::id()) << 32)
+        .unwrap_or(0) as i64
 }
 
 /// Copies every queued terminal capture into the archive before the caller
@@ -6830,8 +6937,9 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
     }
     attach_archive(conn, archive)?;
     let drained = (|| -> rusqlite::Result<()> {
-        // A replaced archive file holds none of the finished captures either.
-        if capture_epoch_in(conn, "terminal_archive")? != live_capture_epoch(conn)? {
+        // A replaced archive file holds none of the finished captures either,
+        // and an older backup of it may lack some.
+        if !archive_is_current(conn, conn, "terminal_archive")? {
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
@@ -8765,15 +8873,15 @@ fn retain_archived_evictions(
         return Ok(());
     };
     // #4467: a `DONE` capture describes the archive FILE it was made in. When
-    // the archive was recreated (no epoch, or another one), nothing is proven
-    // archived: evict nothing, and invalidate every capture (O(1); the holds
-    // redo them). An unreadable epoch proves nothing either way: evict
-    // nothing, but keep the progress for the next pass.
-    let epoch = capture_epoch_in(&archived, "main");
-    let live = live_capture_epoch(conn)?;
-    if live.is_none() || !matches!(&epoch, Ok(e) if *e == live) {
+    // the archive was recreated (no epoch, or another one), or is an older
+    // backup (#4507), nothing is proven archived: evict nothing, and invalidate
+    // every capture (O(1); the holds redo them). An unreadable epoch proves
+    // nothing either way: evict nothing, but keep the progress for the next
+    // pass.
+    let current = archive_is_current(conn, &archived, "main");
+    if live_capture_epoch(conn)?.is_none() || !matches!(current, Ok(true)) {
         conn.execute("DELETE FROM _evict", [])?;
-        if epoch.is_ok() {
+        if current.is_ok() {
             invalidate_terminal_captures(conn)?;
         }
         return Ok(());
@@ -9662,16 +9770,25 @@ impl ReadStore {
             }
             // #4467 review: an archive recreated or replaced while the store
             // was closed restarts every capture, even when all are finished.
+            // #4507: so does one restored from an older backup.
             if let Some(archive) = store.archive_path.as_deref() {
                 let archived = Connection::open_with_flags(
                     archive,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )
-                .and_then(|a| capture_epoch_in(&a, "main"));
-                if let Ok(epoch) = archived
-                    && epoch != live_capture_epoch(&conn)?
-                {
+                .and_then(|a| archive_is_current(&conn, &a, "main"));
+                if matches!(archived, Ok(false)) {
                     invalidate_terminal_captures(&conn)?;
+                } else if archived.is_ok()
+                    && live_capture_epoch(&conn)?.is_some()
+                    && capture_commit_in(&conn, "main")?.is_none()
+                    && let Err(e) = number_saved_captures(&conn, archive)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to number the saved terminal captures at open (#4507); \
+                         the next capture does"
+                    );
                 }
             }
             let drained = drain_archive_retractions(&conn, store.archive_path.as_deref());
@@ -11058,25 +11175,40 @@ impl ReadStore {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
-        let hold = || {
-            let _write = lock_for_capture(&self.write_lock);
-            // A `file:` URI may name a database only `conn` can see
-            // ([`search_file_for`]): capture on `conn` itself then.
-            let Some(path) = self.path.as_deref().filter(|_| self.search_file.is_some()) else {
+        // A `file:` URI may name a database only `conn` can see
+        // ([`search_file_for`]): capture on `conn` itself then.
+        let own_path = self.path.as_deref().filter(|_| self.search_file.is_some());
+        let slot = || {
+            self.capture_conn
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let hold = || loop {
+            let Some(path) = own_path else {
+                let _write = lock_for_capture(&self.write_lock);
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
             };
-            let mut slot = self
-                .capture_conn
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let current = slot.take().filter(|c| c.is_current(archive));
-            let capture = match current {
-                Some(c) => c,
-                None => CaptureConnection::open(path, archive)?,
+            // Opening the archive's first connection reads its whole WAL to
+            // rebuild the WAL index: never under the write lock (#4532).
+            let reusable = slot().as_ref().is_some_and(|c| c.is_current(archive));
+            let opened = if reusable {
+                None
+            } else {
+                Some(CaptureConnection::open(path, archive)?)
             };
             // Lock order: write lock, capture connection, shared connection.
+            let _write = lock_for_capture(&self.write_lock);
+            let mut slot = slot();
+            let current = slot.take().filter(|c| c.is_current(archive)).or_else(|| {
+                // Not `is_current`: a file whose identity cannot be read would
+                // never pass, and this would loop forever.
+                opened.filter(|c| c.archive == file_identity(archive))
+            });
+            // `None` if, during the wait for the lock, another pass discarded
+            // the connection or the archive was replaced: open it again.
+            let Some(capture) = current else { continue };
             let held =
                 capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
             // Keep the connection only while it is known good: after an error
@@ -11084,7 +11216,7 @@ impl ReadStore {
             if held.is_ok() {
                 *slot = Some(capture);
             }
-            held
+            return held;
         };
         drain_terminal_captures_with(archive, max_holds, || {
             let held = hold()?;
@@ -16474,9 +16606,10 @@ fn deployed_identity(
 /// with the same mapping the snapshot seed projects (`process_definition_id`
 /// is the process id, suspension from `suspended_at`). Serves a by-key read
 /// from a Raft replica's engine while the partition's projecting owner is
-/// unreachable (#4165). Engine state records no completion instant, so a
-/// terminal instance reports no `end_date_ms` rather than a per-request time
-/// that would change on every read and disagree with the owner's projection.
+/// unreachable (#4165). The end date is the one the owner projects: the instant
+/// of the Raft entry that ended the instance (#4791). An instance whose end the
+/// log does not date reports none, rather than a per-request time that would
+/// change on every read and disagree with the owner's projection.
 pub fn process_instance_row_from_state(
     state: &nanobpmn_engine_core::State,
     key: Key,
@@ -16512,7 +16645,7 @@ pub fn process_instance_row_from_instance(
         parent_process_instance_key: inst.parent_process_instance_key,
         parent_element_instance_key: inst.parent_element_instance_key,
         suspended_date_ms: inst.suspended_at,
-        end_date_ms: None,
+        end_date_ms: inst.ended_at,
     })
 }
 
@@ -17107,13 +17240,18 @@ fn reconcile_retained_instances(
              WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
-        // A terminal instance carries its end instant; a running one none.
+        // A terminal instance carries its end instant; a running one none. The
+        // snapshot's instant replaces a stored date, which may be the fallback
+        // an earlier snapshot without the instant left (#5222 review).
         tx.cexecute(
-            "UPDATE process_instances SET end_date_ms = CASE WHEN ?2 \
-             THEN COALESCE(end_date_ms, MAX(?3, start_date_ms)) ELSE NULL END WHERE key = ?1",
+            "UPDATE process_instances SET end_date_ms = CASE \
+             WHEN NOT ?2 THEN NULL \
+             WHEN ?3 IS NOT NULL THEN MAX(?3, start_date_ms) \
+             ELSE COALESCE(end_date_ms, MAX(?4, start_date_ms)) END WHERE key = ?1",
             params![
                 inst.key as i64,
                 is_terminal_instance(inst.state),
+                inst.ended_at.map(|t| t as i64),
                 now_ms as i64
             ],
         )?;
@@ -18255,7 +18393,8 @@ fn project_engine_state_rows(
                 inst.parent_process_instance_key.map(|k| k as i64),
                 inst.parent_element_instance_key.map(|k| k as i64),
                 inst.suspended_at.map(|t| t as i64),
-                is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at) as i64),
+                is_terminal_instance(inst.state)
+                    .then(|| inst.ended_at.unwrap_or(now_ms).max(inst.created_at) as i64),
             ],
         )?;
         // Process-level variables (scope == instance key), then each nested scope.
@@ -24323,6 +24462,7 @@ pub(crate) mod writability_tests {
             state: nanobpmn_engine_core::ProcessInstanceState::Active,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -26317,7 +26457,7 @@ mod definition_xml_tests {
             .build()
             .unwrap();
         let mut engine = Engine::new();
-        engine.set_raft_applied(1, String::new());
+        engine.set_raft_applied(1, String::new(), 0);
         let mut events: Vec<Event> = Vec::new();
         let run = |engine: &mut Engine, events: &mut Vec<Event>, c: Command, at: u64| {
             let new = engine.apply_command_at(c, at).unwrap();
@@ -27670,6 +27810,7 @@ mod definition_xml_tests {
             state: st,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -27727,6 +27868,15 @@ mod definition_xml_tests {
         assert_eq!(first, Some(None));
         assert_eq!(first, again);
 
+        // Dated by the log (#4791), it reports that instant.
+        let mut dated = mk(5, None, ProcessInstanceState::Completed);
+        dated.ended_at = Some(70);
+        state.instances.insert(5, dated);
+        assert_eq!(
+            process_instance_row_from_state(&state, 5).and_then(|r| r.end_date_ms),
+            Some(70)
+        );
+
         // A self-parent cycle terminates.
         state
             .instances
@@ -27747,6 +27897,7 @@ mod definition_xml_tests {
             state: nanobpmn_engine_core::ProcessInstanceState::Active,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -28022,6 +28173,7 @@ mod definition_xml_tests {
             state: nanobpmn_engine_core::ProcessInstanceState::Active,
             terminated_epoch: 0,
             suspended_at: None,
+            ended_at: None,
             created_at: 50,
             tags: Vec::new(),
             business_id: None,
@@ -53532,6 +53684,108 @@ mod terminal_capture_tests {
         assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
     }
 
+    /// Starts one capture hold on another thread while this one holds the write
+    /// lock. Runs `meanwhile` once the hold waits for the lock, and returns
+    /// after the hold finished.
+    fn hold_behind_the_write_lock(store: &ReadStore, meanwhile: impl FnOnce()) {
+        std::thread::scope(|s| {
+            let held = store.write_lock.lock().unwrap();
+            let before = store.write_lock.blocked();
+            let hold = s.spawn(|| store.drain_terminal_captures(1).unwrap());
+            while store.write_lock.blocked() == before {
+                assert!(!hold.is_finished(), "the hold did not take the write lock");
+                std::thread::yield_now();
+            }
+            meanwhile();
+            drop(held);
+            hold.join().unwrap();
+        });
+    }
+
+    /// A store with archived frames in the archive's WAL, a further capture (of
+    /// 30) queued, and the path of the archive's WAL index.
+    fn archived_with_a_wal(path: &Path) -> (ReadStore, PathBuf) {
+        let store = completed_large(path);
+        while store.drain_terminal_captures(8).unwrap() {}
+        store
+            .export(&[
+                &created(30),
+                &Event::ProcessInstanceCompleted { instance_key: 30 },
+            ])
+            .unwrap();
+        let sibling = |suffix: &str| {
+            let mut f = store.archive_path.clone().unwrap().into_os_string();
+            f.push(suffix);
+            PathBuf::from(f)
+        };
+        assert!(std::fs::metadata(sibling("-wal")).unwrap().len() > 0);
+        let index = sibling("-shm");
+        (store, index)
+    }
+
+    /// Discards the capture connection as a failed hold does, and removes the
+    /// WAL index the next connection has to rebuild anyway, so a test sees when
+    /// that happens.
+    fn discard_capture_connection(store: &ReadStore, index: &Path) {
+        assert!(store.capture_conn.0.lock().unwrap().take().is_some());
+        std::fs::remove_file(index).unwrap();
+    }
+
+    /// #4532: after a failed hold the archive has no connection left, so the
+    /// next one reads its whole WAL. It is opened before the write lock is
+    /// taken, so the projection never waits for that.
+    #[test]
+    fn a_replacement_capture_connection_opens_before_the_write_lock() {
+        let d = dir("reopen");
+        let _no_auto = NoAutoHolds::new();
+        let (store, index) = archived_with_a_wal(&d.0.join("read-model.sqlite"));
+        discard_capture_connection(&store, &index);
+        hold_behind_the_write_lock(&store, || {
+            assert!(
+                index.exists(),
+                "the archive's WAL is left to be read under the write lock"
+            );
+        });
+        assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
+        assert!(store.capture_conn.0.lock().unwrap().is_some(), "not kept");
+    }
+
+    /// #4532: nor is it opened under the write lock when the connection was
+    /// still there before the hold waited for the lock, and is gone after.
+    #[test]
+    fn a_capture_connection_lost_while_waiting_reopens_without_the_write_lock() {
+        let d = dir("reopen-raced");
+        let _no_auto = NoAutoHolds::new();
+        let (store, index) = archived_with_a_wal(&d.0.join("read-model.sqlite"));
+        std::thread::scope(|s| {
+            let (store, index) = (&store, &index);
+            hold_behind_the_write_lock(store, || {
+                discard_capture_connection(store, index);
+                // Next in line: gets the lock when the hold gives it up, and
+                // keeps it until the hold waits for it again.
+                let before = store.write_lock.blocked();
+                s.spawn(move || {
+                    let _held = store.write_lock.lock().unwrap();
+                    assert_eq!(
+                        stage(store, 30),
+                        Some(0),
+                        "the hold reopened the connection under the write lock"
+                    );
+                    // `before + 1` is this thread's own wait. Not sampled here:
+                    // the hold may already wait again.
+                    while store.write_lock.blocked() == before + 1 {
+                        std::thread::yield_now();
+                    }
+                    assert!(index.exists(), "reopened only under the write lock");
+                });
+                while store.write_lock.blocked() == before {
+                    std::thread::yield_now();
+                }
+            });
+        });
+        assert_eq!(stage(&store, 30), Some(TERMINAL_CAPTURE_DONE));
+    }
+
     /// A hold (its commits and its `DETACH`) never copies the archive's WAL
     /// back; the drain does, after releasing the locks.
     #[test]
@@ -53972,6 +54226,235 @@ mod terminal_capture_tests {
         let store = ReadStore::open(Some(&path)).unwrap();
         assert_eq!(store.exported_position(), 0, "the store was rebuilt");
         assert_eq!(store.replay_terminal_archive().unwrap(), 0);
+    }
+
+    /// Copies the archive file alone, as a backup of it would hold it.
+    fn back_up_archive(store: &ReadStore, dir: &Dir) -> PathBuf {
+        let copy = dir.0.join("archive-backup.sqlite");
+        rusqlite::Connection::open(store.archive_path.as_ref().unwrap())
+            .unwrap()
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        copy
+    }
+
+    /// Restores only the archive file of the closed store at `path`.
+    fn restore_archive(path: &Path, backup: &Path) {
+        let archive = ReadStore::terminal_archive_path(path);
+        for sidecar in ["-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(sidecar);
+            let _ = std::fs::remove_file(file);
+        }
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::copy(backup, &archive).unwrap();
+    }
+
+    fn archived_of_version(store: &ReadStore, version: i64) -> i64 {
+        archived(
+            store,
+            &format!("SELECT COUNT(*) FROM variables WHERE CAST(value AS INTEGER) = {version}"),
+        )
+    }
+
+    /// Completes the small instance 30, so that 10 is the eviction candidate.
+    fn complete_30(store: &ReadStore) {
+        store
+            .export(&completes(30).iter().collect::<Vec<_>>())
+            .unwrap();
+    }
+
+    /// #4507: an archive restored alone from an older backup has the epoch of
+    /// the live store and the instance's row, but not its newer values.
+    /// Nothing is evicted against it, and the instance is captured again. In
+    /// one hold and staged over several (#4494), found at open and by the
+    /// eviction gate of an open store.
+    #[test]
+    fn an_archive_restored_alone_evicts_nothing_it_lacks() {
+        for (changed, reopen) in [(1, true), (1, false), (VARS, true), (VARS, false)] {
+            let tag = format!("{changed} changed, reopen: {reopen}");
+            let d = dir("archive-restored-alone");
+            let path = d.0.join("read-model.sqlite");
+            let _no_auto = NoAutoHolds::new();
+            let mut store = archived_large(&path);
+            complete_30(&store);
+            finish(&store);
+            let backup = back_up_archive(&store, &d);
+            store.export(&[&vars(changed, 2)]).unwrap();
+            finish(&store);
+            assert_eq!(archived_of_version(&store, 2), changed, "{tag}");
+            if reopen {
+                drop(store);
+                restore_archive(&path, &backup);
+                store = ReadStore::open(Some(&path)).unwrap();
+            } else {
+                restore_archive(&path, &backup);
+            }
+            assert_eq!(archived_parent(&store), 1, "{tag}");
+            assert_eq!(archived_of_version(&store, 2), 0, "{tag}");
+
+            assert!(prune_keeps_10(&store), "{tag}: evicted the only copy");
+            finish(&store);
+            assert_eq!(archived_of_version(&store, 2), changed, "{tag}");
+            assert!(!prune_keeps_10(&store), "{tag}: never evicted again");
+        }
+    }
+
+    /// #4507: a hold for another instance finds the restored archive too. Its
+    /// own commit must not make the archive look current.
+    #[test]
+    fn a_hold_on_a_restored_archive_restarts_the_finished_captures() {
+        let d = dir("archive-restored-hold");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        let backup = back_up_archive(&store, &d);
+        store.export(&[&vars(1, 2)]).unwrap();
+        finish(&store);
+        restore_archive(&path, &backup);
+        complete_30(&store);
+        finish(&store);
+        assert_eq!(archived_of_version(&store, 2), 1);
+        assert!(!prune_keeps_10(&store));
+    }
+
+    /// #4507: a capture does not go on from progress whose rows the restored
+    /// archive lacks, in a first capture or a staged one.
+    #[test]
+    fn a_capture_restarts_when_the_archive_lost_its_first_rows() {
+        for staged in [false, true] {
+            let d = dir("archive-restored-partial");
+            let path = d.0.join("read-model.sqlite");
+            let _no_auto = NoAutoHolds::new();
+            let store = if staged {
+                let store = archived_large(&path);
+                change_to(&store, VARS, 2);
+                store
+            } else {
+                completed_large(&path)
+            };
+            hold(&store);
+            let backup = back_up_archive(&store, &d);
+            for _ in 0..2 {
+                hold(&store);
+            }
+            assert!(stage(&store, 10).unwrap() < TERMINAL_CAPTURE_DONE);
+            restore_archive(&path, &backup);
+            finish(&store);
+            let version = if staged { 2 } else { 1 };
+            assert_eq!(archived_of_version(&store, version), VARS, "{staged}");
+            assert_eq!(archived_vars(&store), VARS, "{staged}");
+        }
+    }
+
+    /// #4507: a reset wipes the live store, so it first captures again what the
+    /// restored archive lacks.
+    #[test]
+    fn a_reset_with_a_restored_archive_keeps_the_newer_values() {
+        let d = dir("archive-restored-reset");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        let backup = back_up_archive(&store, &d);
+        change_to(&store, VARS, 2);
+        finish(&store);
+        restore_archive(&path, &backup);
+        store.reset().unwrap();
+        assert_eq!(rebuilt_values(&store, &d, "reset"), version(2, VARS));
+    }
+
+    /// #4507: captures an older build saved carry no number. Opening the store
+    /// numbers them without redoing them, so a backup from before the upgrade
+    /// is found to be older although nothing was captured since.
+    #[test]
+    fn an_upgrade_numbers_the_saved_captures() {
+        let d = dir("archive-restored-upgrade");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        complete_30(&store);
+        finish(&store);
+        let unnumber = format!(
+            "DELETE FROM meta WHERE k = '{}'",
+            super::TERMINAL_CAPTURE_COMMIT_KEY
+        );
+        alter_closed(store.archive_path.as_ref().unwrap(), &unnumber);
+        let backup = back_up_archive(&store, &d);
+        store.export(&[&vars(1, 2)]).unwrap();
+        finish(&store);
+        alter_closed(store.archive_path.as_ref().unwrap(), &unnumber);
+        drop(store);
+        alter_closed(&path, &unnumber);
+
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(!hold(&store).pending, "the upgrade redoes the captures");
+        drop(store);
+        restore_archive(&path, &backup);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(prune_keeps_10(&store), "evicted the only copy");
+        finish(&store);
+        assert_eq!(archived_of_version(&store, 2), 1);
+        assert!(!prune_keeps_10(&store));
+    }
+
+    /// #4507: the numbers only rise, also when the clock goes back.
+    #[test]
+    fn capture_commit_numbers_always_rise() {
+        let first = super::next_capture_commit(None);
+        let ahead = first + 1_000_000_000_000;
+        assert!(first > 0);
+        assert!(super::next_capture_commit(Some(first)) > first);
+        assert_eq!(super::next_capture_commit(Some(ahead)), ahead + 1);
+    }
+
+    /// #4507: both files were restored to an older state and went on from it.
+    /// An archive of the abandoned history, restored alone, is older too.
+    #[test]
+    fn an_archive_of_an_abandoned_history_is_behind() {
+        let old = super::next_capture_commit(None);
+        let abandoned = super::next_capture_commit(Some(old));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let now = super::next_capture_commit(Some(old));
+        let current = |archived| super::archive_has_captures((Some(1), Some(now)), archived);
+        assert!(!current((Some(1), Some(abandoned))));
+        assert!(!current((Some(1), None)));
+        assert!(!current((Some(2), Some(now))));
+        assert!(current((Some(1), Some(now))));
+    }
+
+    /// #4507: an archive ahead of the live store is no older backup. A crash
+    /// after the archive commit of a hold, or several, leaves that; so does a
+    /// live store restored alone, whose older rows must not replace the
+    /// archived ones. The saved captures stay valid.
+    #[test]
+    fn an_archive_ahead_of_the_live_store_keeps_the_progress() {
+        let d = dir("archive-ahead");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        let live_backup = d.0.join("live-backup.sqlite");
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("VACUUM INTO ?1", [live_backup.to_str().unwrap()])
+            .unwrap();
+        for v in [2, 3] {
+            change_to(&store, VARS, v);
+            finish(&store);
+        }
+        drop(store);
+        for sidecar in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(d.0.join(format!("read-model.sqlite{sidecar}")));
+        }
+        std::fs::copy(&live_backup, &path).unwrap();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert!(!hold(&store).pending, "finished captures were discarded");
+        assert_eq!(archived_of_version(&store, 3), VARS);
+        complete_30(&store);
+        finish(&store);
+        assert_eq!(archived_of_version(&store, 3), VARS);
+        assert!(!prune_keeps_10(&store));
     }
 
     /// An unreadable archive epoch evicts nothing and discards nothing.

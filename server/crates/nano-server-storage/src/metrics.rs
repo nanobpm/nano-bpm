@@ -119,6 +119,7 @@ struct Metrics {
     read_model_export_drops_total: IntCounter,
     /// Read-model history retention (#1781) — see `record_history_eviction`.
     history_evicted_instances_total: prometheus::IntCounterVec,
+    history_age_evicted_instances_total: prometheus::IntCounterVec,
     history_archive_failures_total: IntCounter,
     history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
@@ -694,6 +695,16 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
             "Terminal process instances evicted from the read model by history \
              retention (#1781), by how: `archive` (durably archived first) or \
              `drop` (deleted without an archive — opt-in history loss).",
+        ),
+        &["mode"],
+    )
+    .expect("valid counter");
+    let history_age_evicted_instances_total = prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_age_evicted_instances_total",
+            "Process instances whose history was removed only because it was older than \
+             NANOBPMN_HISTORY_MAX_AGE, by how: `archive` (durably archived first) or `drop` \
+             (deleted without an archive).",
         ),
         &["mode"],
     )
@@ -1339,6 +1350,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         )))
         .and(registry.register(Box::new(read_model_export_drops_total.clone())))
         .and(registry.register(Box::new(history_evicted_instances_total.clone())))
+        .and(registry.register(Box::new(history_age_evicted_instances_total.clone())))
         .and(registry.register(Box::new(history_archive_failures_total.clone())))
         .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
@@ -1447,6 +1459,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         resource_deletion_release_oldest_owed_seconds,
         read_model_export_drops_total,
         history_evicted_instances_total,
+        history_age_evicted_instances_total,
         history_archive_failures_total,
         history_archive_stalled,
         history_archive_last_success_seconds,
@@ -2390,6 +2403,16 @@ pub fn record_history_eviction(archived: bool, count: u64) {
     let mode = if archived { "archive" } else { "drop" };
     METRICS
         .history_evicted_instances_total
+        .with_label_values(&[mode])
+        .inc_by(count);
+}
+
+/// Counts `count` instances whose history went because of the age limit alone,
+/// labelled as [`record_history_eviction`] does.
+pub fn record_history_age_eviction(archived: bool, count: u64) {
+    let mode = if archived { "archive" } else { "drop" };
+    METRICS
+        .history_age_evicted_instances_total
         .with_label_values(&[mode])
         .inc_by(count);
 }

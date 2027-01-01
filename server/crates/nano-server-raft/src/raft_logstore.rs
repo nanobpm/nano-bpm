@@ -51,16 +51,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
-use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
-use openraft::{
-    BasicNode, Entry, EntryPayload, LogId, OptionalSend, StorageError, StorageIOError,
-    StoredMembership, Vote,
-};
+use openraft::OptionalSend;
+use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use serde::{Deserialize, Serialize};
 
-use crate::raft::{NodeId, RaftConfig, sync_dir};
+use crate::log_io_watch::LogIoWatch;
+use crate::oraft::{Entry, EntryPayload, LogId, StorageError, StoredMembership, Vote, err_source};
+use crate::raft::{RaftConfig, sync_dir};
 
 /// Durability mode for the Raft log store, mirroring the engine journal
 /// ([`crate::journal`]) so a node honours one `NANOBPMN_DURABILITY` setting for
@@ -206,8 +206,8 @@ fn async_flush_from_env() -> AsyncFlush {
 /// The durable markers persisted in `state.json`.
 #[derive(Default, Serialize, Deserialize)]
 struct PersistedState {
-    last_purged: Option<LogId<NodeId>>,
-    committed: Option<LogId<NodeId>>,
+    last_purged: Option<LogId>,
+    committed: Option<LogId>,
 }
 
 /// A log entry held in the in-memory index, tagged with its serialized on-disk
@@ -235,7 +235,7 @@ struct PersistedState {
 struct Stored {
     /// The entry's log id (kept even when demoted, so `get_log_state` and the
     /// truncate/purge bookkeeping never have to touch disk).
-    log_id: LogId<NodeId>,
+    log_id: LogId,
     /// Serialized byte length of this entry's on-disk line (the physical record:
     /// the compressed frame when log compression is on, else `JSON + '\n'`). Drives
     /// segment offset/roll bookkeeping and the on-disk `log_bytes` accounting.
@@ -250,7 +250,7 @@ struct Stored {
     /// Byte offset of this entry's line within that segment file.
     offset: usize,
     /// In-RAM copy of the entry, or `None` when demoted to descriptor-only.
-    entry: Option<Entry<RaftConfig>>,
+    entry: Option<Entry>,
 }
 
 /// One on-disk log segment (`seg-<start>.ndjson`). Entries are appended in index
@@ -367,7 +367,7 @@ fn frame_entry(json: &[u8]) -> Option<Vec<u8>> {
 /// a plaintext JSON line (optionally newline-terminated) — back into an [`Entry`].
 /// Used by both the sequential recovery scan and the random-access demoted-entry
 /// read, so the two never disagree on the wire format.
-fn entry_from_record(rec: &[u8]) -> io::Result<Entry<RaftConfig>> {
+fn entry_from_record(rec: &[u8]) -> io::Result<Entry> {
     if rec.first() == Some(&FRAME_MAGIC) {
         if rec.len() < FRAME_HEADER_LEN {
             return Err(io::Error::new(
@@ -400,11 +400,11 @@ fn entry_from_record(rec: &[u8]) -> io::Result<Entry<RaftConfig>> {
 /// One entry recovered from a segment file, with the physical byte span it occupies.
 struct ScannedEntry {
     index: u64,
-    log_id: LogId<NodeId>,
+    log_id: LogId,
     offset: usize,
     len: usize,
     ram_len: usize,
-    entry: Entry<RaftConfig>,
+    entry: Entry,
 }
 
 /// Walks a segment file record-by-record, tolerating a free interleave of plaintext
@@ -414,9 +414,29 @@ struct ScannedEntry {
 /// valid for random-access reads regardless of codec. Also returns the total bytes
 /// walked (the physical segment size, used for append/roll accounting). Errors on a
 /// malformed/torn record, matching the pre-codec line-based scan's strictness.
+///
+/// Test-only collecting wrapper over [`scan_segment_each`]; replay streams
+/// records instead, so it never holds a whole segment's decoded entries.
+#[cfg(test)]
 fn scan_segment(path: &Path) -> io::Result<(Vec<ScannedEntry>, usize)> {
-    let raw = fs::read(path)?;
     let mut out = Vec::new();
+    let total = scan_segment_each(path, |r| {
+        out.push(r);
+        Ok(())
+    })?;
+    Ok((out, total))
+}
+
+/// Streams a segment file's records to `on_record` one at a time, in file
+/// order, and returns the physical segment size. Only one decoded entry exists
+/// at a time here: a compressed segment can decode to far more than its
+/// on-disk size, so the caller (startup replay) enforces the resident-RAM
+/// budget per record, not per segment (#3404).
+fn scan_segment_each(
+    path: &Path,
+    mut on_record: impl FnMut(ScannedEntry) -> io::Result<()>,
+) -> io::Result<usize> {
+    let raw = fs::read(path)?;
     let mut i = 0usize;
     while i < raw.len() {
         let (rec_len, is_frame) = if raw[i] == FRAME_MAGIC {
@@ -465,17 +485,17 @@ fn scan_segment(path: &Path) -> io::Result<(Vec<ScannedEntry>, usize)> {
         } else {
             rec_len
         };
-        out.push(ScannedEntry {
+        on_record(ScannedEntry {
             index: entry.log_id.index,
             log_id: entry.log_id,
             offset: i,
             len: rec_len,
             ram_len,
             entry,
-        });
+        })?;
         i += rec_len;
     }
-    Ok((out, raw.len()))
+    Ok(raw.len())
 }
 
 /// Parses a segment file name (`seg-<start>.ndjson`) back to its start index.
@@ -484,6 +504,47 @@ fn parse_seg_start(name: &str) -> Option<u64> {
         .strip_suffix(".ndjson")?
         .parse()
         .ok()
+}
+
+/// Demotes the coldest (lowest-index) resident entries of `log` to
+/// descriptor-only until `ram_bytes` is at or below `budget`, never demoting the
+/// newest entry. `cursor` is the demotion frontier (nothing below it is
+/// resident) and is advanced past every demoted entry. Returns the bytes freed.
+/// A no-op when `budget == 0` (demotion disabled) or already within budget.
+///
+/// The one demotion routine: the steady-state append path and the restart
+/// replay in [`RaftLogStore::open`] both use it, so a recovered log is held to
+/// the same budget while it is being decoded, not only after (#3404).
+fn demote_to_budget(
+    log: &mut BTreeMap<u64, Stored>,
+    ram_bytes: &mut usize,
+    budget: usize,
+    cursor: &mut u64,
+) -> usize {
+    if budget == 0 || *ram_bytes <= budget {
+        return 0;
+    }
+    let newest = log.keys().next_back().copied();
+    let mut freed = 0usize;
+    while *ram_bytes > budget {
+        // Find the lowest-index still-resident entry at or above the frontier.
+        let next = log
+            .range(*cursor..)
+            .find(|(_, s)| s.entry.is_some())
+            .map(|(idx, _)| *idx);
+        let Some(idx) = next else { break };
+        // Never demote the newest entry (hot replication target).
+        if Some(idx) == newest {
+            break;
+        }
+        if let Some(s) = log.get_mut(&idx) {
+            s.entry = None;
+            *ram_bytes = ram_bytes.saturating_sub(s.ram_len);
+            freed += s.ram_len;
+        }
+        *cursor = idx + 1;
+    }
+    freed
 }
 
 /// A log write or a disk read after the member's log was closed.
@@ -529,12 +590,16 @@ struct Inner {
     /// Invariant: nothing below it is ever resident (purge only drops below it;
     /// truncate only drops a recent suffix; append only adds above it).
     demote_scan_from: u64,
-    last_purged: Option<LogId<NodeId>>,
+    /// Test-only: the largest resident footprint reached while `open` replayed
+    /// the segments (before each per-segment demotion).
+    #[cfg(test)]
+    replay_peak_ram: usize,
+    last_purged: Option<LogId>,
     /// The purge marker `state.json` records (#4497). Equal to `last_purged`
     /// unless the store is gated on a snapshot directory
     /// ([`RaftLogStore::gate_purge_on_snapshot`]); then it never passes the
     /// log id that directory's published snapshot covers.
-    durable_purged: Option<LogId<NodeId>>,
+    durable_purged: Option<LogId>,
     /// The snapshot directory a durable purge marker is gated on (#4497).
     purge_gate: Option<PathBuf>,
     /// `(segment start, byte end)` of the last entry `purge` dropped from the
@@ -542,8 +607,8 @@ struct Inner {
     /// below this end: a purged prefix that is not yet durable is still
     /// replayed after a crash, so its bytes must survive.
     purged_floor: Option<(u64, usize)>,
-    committed: Option<LogId<NodeId>>,
-    vote: Option<Vote<NodeId>>,
+    committed: Option<LogId>,
+    vote: Option<Vote>,
     /// Durability mode (`sync`/`async`), fixed at open from the environment.
     mode: DurabilityMode,
     /// Async flush thresholds (unused in sync mode).
@@ -596,32 +661,12 @@ impl Inner {
     /// The single most-recent entry is always kept resident so a just-appended
     /// entry — the one steady-state replication needs — is never served from disk.
     fn enforce_ram_budget(&mut self) {
-        if self.ram_budget == 0 || self.ram_bytes <= self.ram_budget {
-            return;
-        }
-        let newest = self.log.keys().next_back().copied();
-        let mut freed = 0usize;
-        let mut cursor = self.demote_scan_from;
-        while self.ram_bytes > self.ram_budget {
-            // Find the lowest-index still-resident entry at or above the frontier.
-            let next = self
-                .log
-                .range(cursor..)
-                .find(|(_, s)| s.entry.is_some())
-                .map(|(idx, _)| *idx);
-            let Some(idx) = next else { break };
-            // Never demote the newest entry (hot replication target).
-            if Some(idx) == newest {
-                break;
-            }
-            if let Some(s) = self.log.get_mut(&idx) {
-                s.entry = None;
-                self.ram_bytes -= s.ram_len;
-                freed += s.ram_len;
-            }
-            cursor = idx + 1;
-        }
-        self.demote_scan_from = cursor;
+        let freed = demote_to_budget(
+            &mut self.log,
+            &mut self.ram_bytes,
+            self.ram_budget,
+            &mut self.demote_scan_from,
+        );
         if freed > 0 {
             crate::metrics::raft_log_ram_delta(-(freed as i64));
         }
@@ -645,7 +690,7 @@ impl Inner {
     /// Whether the log still holds, without a gap, every entry above the purge
     /// point up to `published`. It does for a snapshot BUILT from this log; it
     /// does not when a snapshot was INSTALLED past the end of the log.
-    fn holds_log_through(&self, published: LogId<NodeId>) -> bool {
+    fn holds_log_through(&self, published: LogId) -> bool {
         let start = self.last_purged.map_or(0, |p| p.index.saturating_add(1));
         let covered = self.log.range(start..=published.index).count() as u64;
         covered == (published.index - start).saturating_add(1)
@@ -793,6 +838,8 @@ pub struct RaftLogStore {
     /// Lock order: `io_order`, then `inner`. Never wait for `io_order` while
     /// holding `inner`.
     io_order: Arc<tokio::sync::Mutex<()>>,
+    /// The appends and range reads not finished yet (#4711).
+    io_watch: LogIoWatch,
     /// Test-only: offloaded appends and reads whose blocking task has started.
     #[cfg(test)]
     offloaded_started: Arc<AtomicU64>,
@@ -958,7 +1005,7 @@ fn state_path(dir: &Path) -> PathBuf {
 /// caller hosts a fresh receiver and installs a snapshot from the leader instead.
 /// Any read/parse error is treated as "no markers" (returns `(None, None)`), which
 /// yields "no hole" — the conservative choice that preserves the on-disk lineage.
-pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId<NodeId>>, Option<LogId<NodeId>>) {
+pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId>, Option<LogId>) {
     let state: PersistedState = read_json(&state_path(dir))
         .ok()
         .flatten()
@@ -1019,7 +1066,7 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let entry: Entry<RaftConfig> = serde_json::from_str(&line)
+        let entry: Entry = serde_json::from_str(&line)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         first = Some(entry.log_id.index);
         break;
@@ -1036,7 +1083,47 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A read handle on a durable log store's per-entry byte footprint, for the
+/// compaction governor. Holds the store weakly, so it never keeps a dropped
+/// store alive; a probe with no store (the volatile `MemLogStore`, or a dropped
+/// store) reports `0`.
+#[derive(Clone, Default)]
+pub struct LogBytesProbe {
+    inner: Option<std::sync::Weak<Mutex<Inner>>>,
+}
+
+impl LogBytesProbe {
+    /// On-disk bytes of the retained entries a snapshot does NOT cover: every
+    /// entry above `snapshot_index` (every retained entry when there is no
+    /// snapshot). The retained window below the snapshot (`max_in_snapshot_log_to_keep`,
+    /// which the P3 interim makes large) is excluded, so a governor keyed on
+    /// this cannot re-trigger a snapshot just because the retained, already
+    /// snapshotted prefix is large (#3404).
+    pub fn bytes_after(&self, snapshot_index: Option<u64>) -> i64 {
+        let Some(inner) = self.inner.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return 0;
+        };
+        let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let from = match snapshot_index {
+            Some(i) => i.saturating_add(1),
+            None => 0,
+        };
+        let mut total = 0usize;
+        for s in inner.log.range(from..).map(|(_, s)| s) {
+            total = total.saturating_add(s.len);
+        }
+        i64::try_from(total).unwrap_or(i64::MAX)
+    }
+}
+
 impl RaftLogStore {
+    /// A [`LogBytesProbe`] on this store, for the compaction governor.
+    pub fn bytes_probe(&self) -> LogBytesProbe {
+        LogBytesProbe {
+            inner: Some(Arc::downgrade(&self.inner)),
+        }
+    }
+
     /// Exact serialized JSON length of the largest retained (non-purged) entry,
     /// or 0 for an empty log. Startup uses it to refuse a reduced RPC cap the
     /// retained log could not replicate under (#2302 review).
@@ -1065,7 +1152,7 @@ impl RaftLogStore {
     /// Core append path shared by the openraft [`RaftLogStorage::append`] trait
     /// method and the `#[cfg(test)]` [`Self::append_for_test`] adapter: acquire
     /// the (poison-recovering) `inner` lock, then serialize, roll, write, fsync
-    /// per durability mode, index, account and demote each entry. The `LogFlushed`
+    /// per durability mode, index, account and demote each entry. The `IOFlushed`
     /// acknowledgement stays in the trait method (the raft core owns that
     /// callback), so this is deliberately callback-free. Keeping it the single
     /// source of truth means both callers — production replication and the poison
@@ -1073,15 +1160,15 @@ impl RaftLogStore {
     /// metric accounting and lock-recovery logic; there is no second copy to drift.
     fn append_entries<I>(&mut self, entries: I) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>>,
+        I: IntoIterator<Item = Entry>,
     {
         #[cfg(test)]
-        {
-            append_thread_probe::note_append_on_this_thread();
-            append_gate::wait(&self.gate_dir);
-        }
+        append_thread_probe::note_append_on_this_thread();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.active()?;
+        // Under the lock, where a slow disk stalls a real append.
+        #[cfg(test)]
+        append_gate::wait(&self.gate_dir);
         let mut added = 0i64;
         let mut new_bytes = 0usize;
         let mut new_ram = 0usize;
@@ -1187,9 +1274,14 @@ impl RaftLogStore {
     /// awaits each append before the next log I/O. Dropping this future (core
     /// shutdown or restart) does not stop a started blocking write: see
     /// [`Self::offload`].
-    async fn append_offloaded(&self, entries: Vec<Entry<RaftConfig>>) -> io::Result<()> {
+    async fn append_offloaded(&self, entries: Vec<Entry>) -> io::Result<()> {
         self.offload(move |store| store.append_entries(entries))
             .await
+    }
+
+    /// Tells whether this log's I/O hangs.
+    pub(crate) fn io_watch(&self) -> LogIoWatch {
+        self.io_watch.clone()
     }
 
     /// Runs blocking log I/O on the blocking pool, in `io_order`. The task owns the
@@ -1215,12 +1307,12 @@ impl RaftLogStore {
     /// Test-only: populate a store through the exact production durable mutation
     /// path by delegating to [`Self::append_entries`] (the same lock acquisition,
     /// write, fsync, indexing and accounting the openraft `append` trait method
-    /// drives), minus only the `pub(crate)` `LogFlushed` callback the raft core
+    /// drives), minus only the `pub(crate)` `IOFlushed` callback the raft core
     /// supplies. Because it shares `append_entries`, the poison regression that
     /// drives it genuinely covers the production append lock — reverting that lock
     /// to `.unwrap()` makes the regression fail.
     #[cfg(test)]
-    pub(crate) fn append_for_test(&mut self, entries: &[Entry<RaftConfig>]) -> io::Result<()> {
+    pub(crate) fn append_for_test(&mut self, entries: &[Entry]) -> io::Result<()> {
         self.append_entries(entries.iter().cloned())
     }
 
@@ -1318,11 +1410,7 @@ impl RaftLogStore {
 
     /// The boot-time half of the deferred purge (see
     /// [`Self::gate_purge_on_snapshot`]).
-    fn complete_interrupted_purge(
-        &self,
-        inner: &mut Inner,
-        published: LogId<NodeId>,
-    ) -> io::Result<()> {
+    fn complete_interrupted_purge(&self, inner: &mut Inner, published: LogId) -> io::Result<()> {
         if inner
             .last_purged
             .is_some_and(|p| p.index >= published.index)
@@ -1356,11 +1444,7 @@ impl RaftLogStore {
     /// advances the durable purge marker as far as the gate allows and
     /// persists it.
     #[allow(clippy::result_large_err)]
-    fn purge_inner(
-        &self,
-        inner: &mut Inner,
-        log_id: LogId<NodeId>,
-    ) -> Result<(), StorageError<NodeId>> {
+    fn purge_inner(&self, inner: &mut Inner, log_id: LogId) -> Result<(), StorageError> {
         inner.active().map_err(io_err)?;
         let before_entries = inner.log.len() as i64;
         let before_bytes = inner.log_bytes as i64;
@@ -1396,7 +1480,7 @@ impl RaftLogStore {
     }
 
     /// The last log id this store holds: its last entry, else its purge point.
-    pub fn last_log_id(&self) -> Option<LogId<NodeId>> {
+    pub fn last_log_id(&self) -> Option<LogId> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .log
@@ -1408,9 +1492,7 @@ impl RaftLogStore {
 
     /// The newest membership entry this store holds, committed or not. `None`
     /// when no retained entry is one: the snapshot then carries it.
-    pub(crate) fn last_membership(
-        &self,
-    ) -> io::Result<Option<StoredMembership<NodeId, BasicNode>>> {
+    pub(crate) fn last_membership(&self) -> io::Result<Option<StoredMembership>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for s in inner.log.values().rev() {
             let read;
@@ -1434,11 +1516,17 @@ impl RaftLogStore {
     /// and `state.json` to reconstruct the in-memory index, the persisted vote and
     /// the purge/commit markers.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_with_budget(dir, ram_budget_from_env())
+    }
+
+    /// [`open`](Self::open) with an explicit resident-RAM budget (`0` disables
+    /// demotion).
+    fn open_with_budget(dir: impl AsRef<Path>, ram_budget: usize) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         // An acknowledged entry is lost with the directory that holds it.
         nano_server_storage::marker_files::create_member_dir(&dir)?;
 
-        let vote: Option<Vote<NodeId>> = read_json(&vote_path(&dir))?;
+        let vote: Option<Vote> = read_json(&vote_path(&dir))?;
         let state: PersistedState = read_json(&state_path(&dir))?.unwrap_or_default();
         let purged_upto = state.last_purged.map(|l| l.index);
 
@@ -1462,17 +1550,25 @@ impl RaftLogStore {
         // best-effort) but filtered out here so a crash mid-purge never resurrects
         // purged entries. A sealed segment entirely at or below the marker is pure
         // garbage — unlink it now to reclaim the space.
+        //
+        // The resident-RAM budget is enforced while replaying, after each
+        // record: older entries are kept as disk references (`entry == None`),
+        // so peak decoded memory is the budget plus one entry, not a segment
+        // (which, compressed, can decode far past its on-disk size) and not the
+        // whole retained log (#3404).
         let mut log: BTreeMap<u64, Stored> = BTreeMap::new();
         let mut log_bytes: usize = 0;
         let mut ram_total: usize = 0;
+        let mut demote_scan_from: u64 = 0;
+        #[cfg(test)]
+        let mut replay_peak_ram: usize = 0;
         let mut segments: Vec<SegMeta> = Vec::new();
         let mut active_bytes: usize = 0;
         for (pos, &start) in starts.iter().enumerate() {
             let is_last = pos + 1 == starts.len();
             let path = seg_path(&dir, start);
-            let (records, seg_bytes) = scan_segment(&path)?;
             let mut last: Option<u64> = None;
-            for r in records {
+            let seg_bytes = scan_segment_each(&path, |r| {
                 last = Some(r.index);
                 if purged_upto.map(|p| r.index > p).unwrap_or(true) {
                     log_bytes += r.len;
@@ -1488,8 +1584,14 @@ impl RaftLogStore {
                             entry: Some(r.entry),
                         },
                     );
+                    #[cfg(test)]
+                    {
+                        replay_peak_ram = replay_peak_ram.max(ram_total);
+                    }
+                    demote_to_budget(&mut log, &mut ram_total, ram_budget, &mut demote_scan_from);
                 }
-            }
+                Ok(())
+            })?;
             let fully_purged = matches!((last, purged_upto), (Some(l), Some(p)) if l <= p);
             if fully_purged && !is_last {
                 let _ = fs::remove_file(&path);
@@ -1531,8 +1633,10 @@ impl RaftLogStore {
                 log,
                 log_bytes,
                 ram_bytes: ram_total,
-                ram_budget: ram_budget_from_env(),
-                demote_scan_from: 0,
+                ram_budget,
+                demote_scan_from,
+                #[cfg(test)]
+                replay_peak_ram,
                 last_purged: state.last_purged,
                 durable_purged: state.last_purged,
                 purge_gate: None,
@@ -1550,6 +1654,7 @@ impl RaftLogStore {
             bytes: Arc::new(AtomicI64::new(log_bytes as i64)),
             flusher: fence,
             io_order: Arc::new(tokio::sync::Mutex::new(())),
+            io_watch: LogIoWatch::default(),
             #[cfg(test)]
             offloaded_started: Arc::default(),
             #[cfg(test)]
@@ -1632,7 +1737,7 @@ impl RaftLogStore {
     /// truncation point is rewritten and any segments entirely above it are
     /// unlinked, so the cost is bounded by a single segment — not the whole log.
     #[allow(clippy::result_large_err)]
-    fn rewrite_after_truncate(inner: &mut Inner, since: u64) -> Result<(), StorageError<NodeId>> {
+    fn rewrite_after_truncate(inner: &mut Inner, since: u64) -> Result<(), StorageError> {
         // Drop segments that start at or after the truncation point (fully removed).
         let mut kept: Vec<SegMeta> = Vec::new();
         for seg in std::mem::take(&mut inner.segments) {
@@ -1710,7 +1815,7 @@ impl RaftLogStore {
     }
 
     #[allow(clippy::result_large_err)]
-    fn persist_state(inner: &Inner) -> Result<(), StorageError<NodeId>> {
+    fn persist_state(inner: &Inner) -> Result<(), StorageError> {
         inner.active().map_err(io_err)?;
         let bytes = serde_json::to_vec(&inner.persisted_state()).map_err(io_err)?;
         atomic_write(&inner.dir, &state_path(&inner.dir), &bytes).map_err(io_err)
@@ -1723,12 +1828,7 @@ impl RaftLogStore {
 /// frame), and deserializes it. The bytes were written by `append`; on the same
 /// process they are visible via the page cache even before an fsync, so a demoted
 /// entry is always readable while live.
-fn read_entry_at(
-    dir: &Path,
-    seg_start: u64,
-    offset: usize,
-    len: usize,
-) -> io::Result<Entry<RaftConfig>> {
+fn read_entry_at(dir: &Path, seg_start: u64, offset: usize, len: usize) -> io::Result<Entry> {
     let path = seg_path(dir, seg_start);
     let mut f = File::open(&path)?;
     f.seek(SeekFrom::Start(offset as u64))?;
@@ -1752,13 +1852,13 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Option<T>>
 }
 
 /// Maps any `io`/serde error into an openraft read/write storage error.
-fn io_err<E: std::error::Error + 'static>(e: E) -> StorageError<NodeId> {
-    StorageIOError::write(&e).into()
+fn io_err<E: std::error::Error + 'static>(e: E) -> StorageError {
+    StorageError::write(err_source(&e))
 }
 
 /// One entry of a planned range read: a resident clone, or where to read it.
 enum PlannedRead {
-    Ram(Entry<RaftConfig>),
+    Ram(Entry),
     Disk {
         index: u64,
         seg_start: u64,
@@ -1798,7 +1898,7 @@ impl RaftLogStore {
     /// segment first (#4552). Its entries are then absent, as if the range had
     /// been read after the purge. That is not a storage error, which would be
     /// fatal to the Raft core.
-    fn read_planned(&self, planned: Vec<PlannedRead>) -> io::Result<Vec<Entry<RaftConfig>>> {
+    fn read_planned(&self, planned: Vec<PlannedRead>) -> io::Result<Vec<Entry>> {
         let dir = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.dir.clone()
@@ -1832,7 +1932,7 @@ impl RaftLogStore {
         seg_start: u64,
         offset: usize,
         len: usize,
-    ) -> io::Result<Entry<RaftConfig>> {
+    ) -> io::Result<Entry> {
         let _open = self.flusher.reads.read().unwrap_or_else(|e| e.into_inner());
         if self.flusher.is_stopped() {
             return Err(closed_error());
@@ -1846,29 +1946,158 @@ impl RaftLogStore {
     }
 }
 
+/// Polls `io` once, so it takes its place in the `io_order` queue (tokio mutexes
+/// are FIFO), then lets it finish on its own task if it is not done yet. `done`
+/// gets the result either way.
+async fn queue_then_detach<T: Send + 'static>(
+    io: impl Future<Output = T> + Send + 'static,
+    done: impl FnOnce(T) + Send + 'static,
+) {
+    // Unconstrained: a task out of tokio's cooperative budget gets `Pending` from
+    // the first poll WITHOUT a place in the queue.
+    let mut io = Box::pin(tokio::task::unconstrained(io));
+    match std::future::poll_fn(|cx| Poll::Ready(io.as_mut().poll(cx))).await {
+        Poll::Ready(result) => done(result),
+        Poll::Pending => {
+            tokio::spawn(async move { done(io.await) });
+        }
+    }
+}
+
+fn missing_entries(what: std::fmt::Arguments<'_>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("the raft log is missing {what}; refusing to read across the gap"),
+    )
+}
+
+/// Fails when `entries` are not consecutive. A range may lack its ends (purged,
+/// or not appended yet), never its middle.
+fn check_no_hole(entries: &[Entry]) -> io::Result<()> {
+    for pair in entries.windows(2) {
+        if let [a, b] = pair
+            && a.log_id.index.checked_add(1) != Some(b.log_id.index)
+        {
+            return Err(missing_entries(format_args!(
+                "the entries between {} and {}",
+                a.log_id.index, b.log_id.index
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless the (consecutive) `entries` reach both ends `range` names.
+fn check_complete(range: &impl RangeBounds<u64>, entries: &[Entry]) -> io::Result<()> {
+    use std::ops::Bound;
+    let start = match range.start_bound() {
+        Bound::Included(&i) => i,
+        Bound::Excluded(&i) => i.saturating_add(1),
+        Bound::Unbounded => return Ok(()),
+    };
+    let end = match range.end_bound() {
+        Bound::Included(&i) => i.saturating_add(1),
+        Bound::Excluded(&i) => i,
+        Bound::Unbounded => return Ok(()),
+    };
+    let first = entries.first().map(|e| e.log_id.index);
+    let next = entries.last().map(|e| e.log_id.index.saturating_add(1));
+    if start >= end || (first == Some(start) && next == Some(end)) {
+        return Ok(());
+    }
+    Err(missing_entries(format_args!(
+        "entries of {start}..{end} (got {first:?} up to {next:?}, exclusive)"
+    )))
+}
+
+impl RaftLogStore {
+    /// Records the committed marker. The caller holds `io_order`.
+    fn write_committed(&self, committed: Option<LogId>) -> io::Result<()> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.committed = committed;
+        // Defer the committed marker to the background flusher when either the store
+        // is behaving as `async` (base async mode or the recovery fsync-relief
+        // window), or the sync-mode committed-marker deferral is enabled. The marker
+        // is an *optional* openraft optimisation (re-derived from the log +
+        // membership on restart), so deferring it never affects safety; it removes
+        // the per-commit `state.json` fsync + dir-fsync. The log-append fsync (which
+        // gates client acks) and the safety-critical purge marker are unaffected.
+        match inner.async_durability() || inner.defer_committed {
+            // Sync (no deferral): persist the committed marker durably now.
+            false => Ok(Self::persist_state(&inner)?),
+            // Deferred: the background flusher persists it within the flush cadence.
+            true => {
+                inner.state_dirty = true;
+                Ok(())
+            }
+        }
+    }
+}
+
 impl RaftLogReader<RaftConfig> for RaftLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, io::Error> {
         // The store mutex is held through an offloaded append's fsync (#4590),
         // and disk rehydration is blocking I/O: run the whole read (lock
         // acquisition included) on the blocking pool, never on the async worker.
         // It holds `io_order`, so a concurrent vote or committed write awaits it
         // instead of blocking its worker on the store mutex.
+        let _pending = self.io_watch.begin();
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
         #[cfg(test)]
         append_gate::wait_to_read(&self.gate_dir, bounds.0).await;
-        self.offload(move |store| store.read_planned(store.plan_read(&bounds)))
-            .await
-            .map_err(io_err)
+        self.offload(move |store| {
+            let entries = store.read_planned(store.plan_read(&bounds))?;
+            check_no_hole(&entries)?;
+            Ok(entries)
+        })
+        .await
+    }
+
+    /// The replication read. A purge may drop the head of `[start, end)` before
+    /// this read runs, and openraft would then send the rest behind the wrong
+    /// `prev_log_id`. An empty result instead makes it send a heartbeat.
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<Entry>, io::Error> {
+        let entries = self.try_get_log_entries(start..end).await?;
+        if entries.first().is_some_and(|e| e.log_id.index != start) {
+            return Ok(Vec::new());
+        }
+        Ok(entries)
+    }
+
+    /// The apply read. Every committed entry of the range must be there: applying
+    /// across a missing one would silently diverge this replica.
+    async fn entries_stream<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> impl futures_util::Stream<Item = io::Result<Entry>> + OptionalSend {
+        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        let read = match self.try_get_log_entries(range).await {
+            Ok(entries) => check_complete(&bounds, &entries).map(|()| entries),
+            Err(e) => Err(e),
+        };
+        let items: Vec<io::Result<Entry>> = match read {
+            Ok(entries) => entries.into_iter().map(Ok).collect(),
+            Err(e) => vec![Err(e)],
+        };
+        futures_util::stream::iter(items)
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, io::Error> {
+        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote)
     }
 }
 
 impl RaftLogStorage<RaftConfig> for RaftLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, io::Error> {
         let last_log_id = self.last_log_id();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(LogState {
@@ -1881,7 +2110,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
         let order = Arc::clone(&self.io_order);
         let _order = order.lock().await;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1894,40 +2123,50 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         Ok(())
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote)
-    }
-
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<RaftConfig>,
+    ) -> Result<(), io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        // The durable write (lock, serialize, roll, write, fsync, index, account,
-        // demote) is `append_entries` — the single source of truth both this trait
-        // method and the `#[cfg(test)]` adapter drive. The `LogFlushed`
-        // acknowledgement is the raft core's and stays here, so `append_entries`
-        // is callback-free.
-        let entries: Vec<Entry<RaftConfig>> = entries.into_iter().collect();
-        self.append_offloaded(entries).await.map_err(io_err)?;
-        callback.log_io_completed(Ok(()));
+        // Returns once the write is QUEUED, not once it is durable (#4711): the
+        // raft core awaits this call, so waiting for a slow append here would stop
+        // its ticks, and with them the leader's heartbeats. The entries are
+        // readable from now on, because every read queues in `io_order` behind the
+        // write. `callback` acknowledges them once they are durable, or fails the
+        // core when they cannot be.
+        let entries: Vec<Entry> = entries
+            .into_iter()
+            .inspect(crate::raft::ReplicatedBatch::note_log_id)
+            .collect();
+        let store = self.clone();
+        let pending = self.io_watch.begin();
+        queue_then_detach(
+            async move {
+                let _pending = pending;
+                store.append_offloaded(entries).await
+            },
+            move |done| callback.io_completed(done),
+        )
+        .await;
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), io::Error> {
+        // openraft 0.10 names the last KEPT entry (0.9 named the first removed one).
+        let first_removed = last_log_id.map_or(0, |id| id.index.saturating_add(1));
         let order = Arc::clone(&self.io_order);
         let _order = order.lock().await;
-        // Remove everything from `log_id.index` onward (inclusive), then rewrite at
+        // Remove everything from `first_removed` onward (inclusive), then rewrite at
         // most the single straddled segment (log conflicts are rare and bounded).
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.active().map_err(io_err)?;
         let before_entries = inner.log.len() as i64;
         let before_bytes = inner.log_bytes as i64;
-        let removed = inner.log.split_off(&log_id.index);
+        let removed = inner.log.split_off(&first_removed);
         let removed_bytes: usize = removed.values().map(|s| s.len).sum();
         let removed_ram: usize = removed
             .values()
@@ -1936,7 +2175,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
             .sum();
         inner.log_bytes = inner.log_bytes.saturating_sub(removed_bytes);
         inner.ram_bytes = inner.ram_bytes.saturating_sub(removed_ram);
-        Self::rewrite_after_truncate(&mut inner, log_id.index)?;
+        Self::rewrite_after_truncate(&mut inner, first_removed)?;
         crate::metrics::raft_log_delta(
             inner.log.len() as i64 - before_entries,
             inner.log_bytes as i64 - before_bytes,
@@ -1946,7 +2185,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
         let order = Arc::clone(&self.io_order);
         let _order = order.lock().await;
         // Drop everything up to and including `log_id.index`, keep the rest. This is
@@ -1957,56 +2196,53 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         // marker; physical segment deletion is best-effort and reconciled on
         // restart, so a failed unlink or a crash mid-purge never resurrects entries.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.purge_inner(&mut inner, log_id)
+        Ok(self.purge_inner(&mut inner, log_id)?)
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
+        // The raft core awaits this call for every commit, so like `append` it must
+        // not wait for a slow append ahead of it in `io_order` (#4711).
+        let order = Arc::clone(&self.io_order);
+        let store = self.clone();
+        let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel();
+        queue_then_detach(
+            async move {
+                let _order = order.lock_owned().await;
+                store.write_committed(committed)
+            },
+            move |done| {
+                if let Err(Err(e)) = failed_tx.send(done) {
+                    tracing::warn!(error = %e, "raft committed marker write failed");
+                }
+            },
+        )
+        .await;
+        // Written already unless something is ahead of it. The marker is optional
+        // for openraft, so a late failure is logged, not fatal.
+        failed_rx.try_recv().unwrap_or(Ok(()))
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<LogId>, io::Error> {
+        // Behind every `save_committed` still queued.
         let order = Arc::clone(&self.io_order);
         let _order = order.lock().await;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.committed = committed;
-        // Defer the committed marker to the background flusher when either the store
-        // is behaving as `async` (base async mode or the recovery fsync-relief
-        // window), or the sync-mode committed-marker deferral is enabled. The marker
-        // is an *optional* openraft optimisation (re-derived from the log +
-        // membership on restart), so deferring it never affects safety; it removes
-        // the per-commit `state.json` fsync + dir-fsync. The log-append fsync (which
-        // gates client acks) and the safety-critical purge marker are unaffected.
-        match inner.async_durability() || inner.defer_committed {
-            // Sync (no deferral): persist the committed marker durably now.
-            false => Self::persist_state(&inner),
-            // Deferred: the background flusher persists it within the flush cadence.
-            true => {
-                inner.state_dirty = true;
-                Ok(())
-            }
-        }
-    }
-
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .committed)
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(inner.committed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use openraft::storage::{RaftLogReader, RaftLogStorage};
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
 
     use super::*;
+    use crate::oraft::{Entry, EntryPayload, LogId};
 
-    fn log_id(index: u64) -> LogId<NodeId> {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+    fn log_id(index: u64) -> LogId {
+        LogId::new(crate::oraft::leader_id(1, 0), index)
     }
 
-    fn entry(index: u64) -> Entry<RaftConfig> {
+    fn entry(index: u64) -> Entry {
         Entry {
             log_id: log_id(index),
             payload: EntryPayload::Blank,
@@ -2015,7 +2251,7 @@ mod tests {
 
     /// Lays down a segment file `seg-<start>.ndjson` holding `indices`, exactly as
     /// the store would have written it, so `open`/`purge`/`truncate` can be driven
-    /// without the `pub(crate)` `LogFlushed` append callback.
+    /// without the `pub(crate)` `IOFlushed` append callback.
     fn write_segment(dir: &Path, start: u64, indices: &[u64]) {
         let mut bytes = Vec::new();
         for &i in indices {
@@ -2036,7 +2272,7 @@ mod tests {
         let mut store = RaftLogStore::open(&dir).unwrap();
         let before = super::append_thread_probe::appends_on_this_thread();
         // Drive the production `RaftLogStorage::append` trait method (with its
-        // `LogFlushed` callback), so reverting it to an inline write fails here.
+        // `IOFlushed` callback), so reverting it to an inline write fails here.
         openraft::storage::RaftLogStorageExt::blocking_append(
             &mut store,
             vec![entry(0), entry(1), entry(2)],
@@ -2086,7 +2322,7 @@ mod tests {
             "a cancelled append released the log I/O order while its write is in flight"
         );
         drop(held);
-        store.truncate(log_id(1)).await.unwrap();
+        store.truncate_after(Some(log_id(0))).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2224,6 +2460,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The indices the store holds, also when they leave a gap that
+    /// [`RaftLogReader::try_get_log_entries`] refuses to read across.
+    fn held_indices(store: &RaftLogStore) -> Vec<u64> {
+        let inner = store.inner.lock().unwrap();
+        inner.log.keys().copied().collect()
     }
 
     async fn indices_in(store: &mut RaftLogStore) -> Vec<u64> {
@@ -2404,7 +2647,7 @@ mod tests {
         crate::raft::publish_test_snapshot(&snapshots, log_id(5));
 
         let mut store = RaftLogStore::open(&dir).unwrap();
-        assert_eq!(indices_in(&mut store).await, vec![1, 2, 6, 7, 8]);
+        assert_eq!(held_indices(&store), vec![1, 2, 6, 7, 8]);
         store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
         // A second plain open must see the same state: the completion is durable.
         let mut reopened = RaftLogStore::open(&dir).unwrap();
@@ -2507,7 +2750,9 @@ mod tests {
                 s.get_log_state().await.unwrap().last_purged_log_id,
                 Some(log_id(0))
             );
-            assert_eq!(indices_in(s).await, vec![1, 2, 7, 8]);
+            assert_eq!(held_indices(s), vec![1, 2, 7, 8]);
+            let read = s.try_get_log_entries(..).await.unwrap_err();
+            assert!(read.to_string().contains("between 2 and 7"), "{read}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2526,7 +2771,7 @@ mod tests {
         let mut store = RaftLogStore::open(&dir).unwrap();
         store.gate_purge_on_snapshot(snapshots.clone()).unwrap();
         store.purge(log_id(6)).await.unwrap();
-        store.truncate(log_id(7)).await.unwrap();
+        store.truncate_after(Some(log_id(6))).await.unwrap();
         assert_eq!(indices_in(&mut store).await, Vec::<u64>::new());
         // The preserved prefix keeps its last index, so a sealed copy of the
         // segment stays reclaimable by a later durable purge.
@@ -2578,7 +2823,7 @@ mod tests {
         let untouched_before = std::fs::read(seg_path(&dir, 0)).unwrap();
 
         // Conflict at index 4: everything >= 4 goes.
-        store.truncate(log_id(4)).await.unwrap();
+        store.truncate_after(Some(log_id(3))).await.unwrap();
 
         assert_eq!(indices_in(&mut store).await, vec![0, 1, 2, 3]);
         // Segment starting at/after the cut is unlinked; the earlier untouched
@@ -2598,6 +2843,136 @@ mod tests {
         let mut reopened = RaftLogStore::open(&dir).unwrap();
         assert_eq!(indices_in(&mut reopened).await, vec![0, 1, 2, 3]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3404: a restart replays the retained log under the resident-RAM budget.
+    /// Older entries become disk references while the segments are decoded, so
+    /// the peak resident footprint during replay is the budget plus one
+    /// entry, not the whole retained log, and every entry stays readable.
+    #[tokio::test]
+    async fn replay_holds_the_ram_budget_while_decoding_segments() {
+        let dir = tmp_dir("replay-budget");
+        let per_entry = serde_json::to_vec(&entry(0)).unwrap().len() + 1;
+        let segments: Vec<(u64, Vec<u64>)> = (0..8u64)
+            .map(|seg| (seg * 4, (seg * 4..seg * 4 + 4).collect()))
+            .collect();
+        for (start, idx) in &segments {
+            write_segment(&dir, *start, idx);
+        }
+        let total = per_entry * 32;
+        let budget = per_entry * 2;
+        let mut store = RaftLogStore::open_with_budget(&dir, budget).unwrap();
+        {
+            let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Budget + one entry (with a little slack for the variable-width
+            // index in each record).
+            let bound = budget + per_entry + 16;
+            assert!(
+                inner.replay_peak_ram <= bound,
+                "replay peaked at {} bytes, bound {bound} (whole log {total})",
+                inner.replay_peak_ram
+            );
+            assert!(inner.ram_bytes <= budget, "the budget holds after open");
+            let resident = inner.log.values().filter(|s| s.entry.is_some()).count();
+            assert!(resident <= 2, "{resident} entries stayed resident");
+        }
+        assert_eq!(indices_in(&mut store).await, (0..32).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3404 review: a compressed segment decodes to far more than its on-disk
+    /// size, so the budget must hold per decoded record, not after a whole
+    /// segment is decoded. One segment of highly compressible frames, budget of
+    /// two entries: the replay peak stays within the budget plus one entry.
+    #[tokio::test]
+    async fn replay_holds_the_ram_budget_inside_a_compressed_segment() {
+        let dir = tmp_dir("replay-budget-compressed");
+        let mut file = Vec::new();
+        let mut ram_len = 0usize;
+        for i in 0..16u64 {
+            let (frame, json) = framed_record(&big_entry(i, 64 * 1024));
+            ram_len = ram_len.max(json.len() + 1);
+            file.extend_from_slice(&frame);
+        }
+        std::fs::write(seg_path(&dir, 0), &file).unwrap();
+        let decoded_total = ram_len * 16;
+        assert!(
+            file.len() * 4 < decoded_total,
+            "the segment is compressible"
+        );
+        let budget = ram_len * 2;
+        let mut store = RaftLogStore::open_with_budget(&dir, budget).unwrap();
+        {
+            let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let bound = budget + ram_len;
+            assert!(
+                inner.replay_peak_ram <= bound,
+                "replay peaked at {} bytes inside one segment, bound {bound} (decoded {decoded_total})",
+                inner.replay_peak_ram
+            );
+            assert!(inner.ram_bytes <= budget, "the budget holds after open");
+        }
+        assert_eq!(indices_in(&mut store).await, (0..16).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With demotion disabled (`budget == 0`) replay keeps every entry
+    /// resident, the documented opt-out.
+    #[tokio::test]
+    async fn replay_with_demotion_disabled_keeps_every_entry_resident() {
+        let dir = tmp_dir("replay-nobudget");
+        write_segment(&dir, 0, &[0, 1, 2, 3]);
+        write_segment(&dir, 4, &[4, 5, 6, 7]);
+        let store = RaftLogStore::open_with_budget(&dir, 0).unwrap();
+        let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(inner.log.values().filter(|s| s.entry.is_some()).count(), 8);
+        drop(inner);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3404: the governor's byte trigger counts only the bytes above the last
+    /// snapshot. A retained, already-snapshotted prefix larger than the
+    /// threshold must not trigger another snapshot; the same bytes above the
+    /// snapshot must.
+    #[tokio::test]
+    async fn an_already_snapshotted_prefix_above_the_threshold_does_not_retrigger() {
+        use crate::raft::should_compact;
+        let dir = tmp_dir("probe-prefix");
+        write_segment(&dir, 0, &(0..20).collect::<Vec<_>>());
+        let store = RaftLogStore::open(&dir).unwrap();
+        let probe = store.bytes_probe();
+        let per_entry = (serde_json::to_vec(&entry(5)).unwrap().len() + 1) as i64;
+        let whole = store
+            .bytes_handle()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(probe.bytes_after(None), whole);
+        // Snapshot at 18: only entry 19 is above it.
+        let above = probe.bytes_after(Some(18));
+        assert!(above > 0 && above <= per_entry + 2, "above = {above}");
+        let threshold = per_entry * 10;
+        assert!(
+            whole >= threshold,
+            "the retained prefix is over the threshold"
+        );
+        // One new entry after the snapshot, applied this tick (not quiescent).
+        assert!(
+            !should_compact(19, 18, above, threshold, Some(18)),
+            "an already-snapshotted prefix must not retrigger a snapshot"
+        );
+        // The same bytes NOT covered by a snapshot do trigger.
+        assert!(should_compact(
+            19,
+            0,
+            probe.bytes_after(Some(0)),
+            threshold,
+            Some(18)
+        ));
+        // A probe outliving its store reports nothing.
+        drop(store);
+        assert_eq!(probe.bytes_after(None), 0);
+        assert_eq!(LogBytesProbe::default().bytes_after(None), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2690,7 +3065,7 @@ mod tests {
             inner.enforce_ram_budget();
         }
 
-        store.truncate(log_id(3)).await.unwrap();
+        store.truncate_after(Some(log_id(2))).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![0, 1, 2]);
 
         // The surviving prefix is durable and byte-correct across a reopen.
@@ -2765,7 +3140,7 @@ mod tests {
 
     /// Builds a large, compressible `Normal` entry (a `CreateInstance` carrying a
     /// business-like string payload) so the codec's size/shrink gates engage.
-    fn big_entry(index: u64, payload_len: usize) -> Entry<RaftConfig> {
+    fn big_entry(index: u64, payload_len: usize) -> Entry {
         use std::collections::BTreeMap;
 
         use nanobpmn_engine_core::{Command, Value};
@@ -2791,7 +3166,7 @@ mod tests {
         b
     }
 
-    fn framed_record(e: &Entry<RaftConfig>) -> (Vec<u8>, Vec<u8>) {
+    fn framed_record(e: &Entry) -> (Vec<u8>, Vec<u8>) {
         let mut json = Vec::new();
         serde_json::to_writer(&mut json, e).unwrap();
         let frame = frame_entry(&json).expect("large compressible entry should frame");
@@ -3073,7 +3448,7 @@ mod tests {
 
         assert!(store.try_get_log_entries(0..2).await.is_err());
         assert!(store.append_for_test(&[entry(2)]).is_err());
-        assert!(store.truncate(log_id(1)).await.is_err());
+        assert!(store.truncate_after(Some(log_id(0))).await.is_err());
         // Nor does it write its vote or state over a successor's.
         let files = |dir: &Path| {
             let mut all: Vec<_> = fs::read_dir(dir)
@@ -3323,7 +3698,7 @@ mod tests {
         assert_eq!(flushed.committed, Some(log_id(6)));
 
         // Truncate + purge (the compaction mutations) recover the guard as well.
-        store.truncate(log_id(6)).await.unwrap();
+        store.truncate_after(Some(log_id(5))).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![0, 1, 2, 3, 4, 5]);
         store.purge(log_id(2)).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![3, 4, 5]);
@@ -3353,9 +3728,8 @@ mod tests {
 /// reopens its data directory.
 #[cfg(test)]
 mod format_compat_tests {
-    use openraft::{Entry, StoredMembership, Vote};
-
     use super::*;
+    use crate::oraft::{Entry, StoredMembership, Vote};
 
     /// Decodes `golden` as `T`, re-encodes it, and asserts the bytes are
     /// unchanged (the format is stable both ways for what this build writes).
@@ -3381,8 +3755,8 @@ mod format_compat_tests {
 
     #[test]
     fn vote_json_is_stable() {
-        assert_round_trip::<Vote<NodeId>>(VOTE_COMMITTED);
-        assert_round_trip::<Vote<NodeId>>(VOTE_UNCOMMITTED);
+        assert_round_trip::<Vote>(VOTE_COMMITTED);
+        assert_round_trip::<Vote>(VOTE_UNCOMMITTED);
     }
 
     #[test]
@@ -3393,14 +3767,14 @@ mod format_compat_tests {
 
     #[test]
     fn log_entry_json_is_stable() {
-        assert_round_trip::<Entry<RaftConfig>>(ENTRY_BLANK);
-        assert_round_trip::<Entry<RaftConfig>>(ENTRY_NORMAL);
-        assert_round_trip::<Entry<RaftConfig>>(ENTRY_MEMBERSHIP);
+        assert_round_trip::<Entry>(ENTRY_BLANK);
+        assert_round_trip::<Entry>(ENTRY_NORMAL);
+        assert_round_trip::<Entry>(ENTRY_MEMBERSHIP);
     }
 
     #[test]
     fn stored_membership_json_is_stable() {
-        assert_round_trip::<StoredMembership<NodeId, openraft::BasicNode>>(STORED_MEMBERSHIP);
+        assert_round_trip::<StoredMembership>(STORED_MEMBERSHIP);
     }
 }
 

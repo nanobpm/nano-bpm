@@ -2,6 +2,8 @@
 //! that is swapped, stopped or losing power at every stage. The protocol on
 //! its own is tested in `self_promotion`.
 
+use openraft_legacy::network_v1::ChunkedSnapshotReceiver;
+
 use super::log_gap::{boot_member, engine};
 use super::*;
 use crate::lineage_gate::History;
@@ -186,9 +188,9 @@ async fn a_retired_member_with_late_owners_leaves_a_movable_directory() {
     let sent = member.raft.get_snapshot().await.expect("get snapshot");
     let mut sent = sent.expect("a snapshot").snapshot;
     sent.read_u8().await.expect("a live member serves");
-    let chunk = openraft::raft::InstallSnapshotRequest {
+    let chunk = openraft_legacy::network_v1::InstallSnapshotRequest {
         vote: Vote::new_committed(99, 9),
-        meta: SnapshotMeta {
+        meta: openraft_legacy::network_v1::SnapshotMeta {
             last_log_id: None,
             last_membership: StoredMembership::default(),
             snapshot_id: "4828".into(),

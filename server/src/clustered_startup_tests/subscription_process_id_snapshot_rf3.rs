@@ -17,9 +17,13 @@ use super::*;
 
 /// The rebuilt p0 member's installed snapshot index on `node`, if any.
 fn installed_snapshot(node: &ServerImpl) -> Option<u64> {
-    node.raft_registry()
-        .get(0)
-        .and_then(|part| part.raft.metrics().borrow().snapshot.map(|s| s.index))
+    node.raft_registry().get(0).and_then(|part| {
+        part.raft
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map(|s| s.index)
+    })
 }
 
 async fn latched(node: &ServerImpl) -> bool {
@@ -75,7 +79,7 @@ async fn a_member_lacking_subscription_process_id_is_refused_a_latched_snapshot(
     let applied = leader
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .map(|l| l.index)
         .expect("p0 applied");

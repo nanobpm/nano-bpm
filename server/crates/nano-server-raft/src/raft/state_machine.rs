@@ -9,13 +9,13 @@ use super::*;
 /// history of its own.
 pub(super) struct SmMeta {
     partition_id: u64,
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembership,
 }
 
 impl SmMeta {
     /// The membership of the last applied membership entry.
-    pub(super) fn last_membership(&self) -> &StoredMembership<NodeId, BasicNode> {
+    pub(super) fn last_membership(&self) -> &StoredMembership {
         &self.last_membership
     }
 }
@@ -23,17 +23,17 @@ impl SmMeta {
 #[cfg(test)]
 impl SmMeta {
     /// Test hook: the last applied entry.
-    pub(crate) fn last_applied(&self) -> Option<LogId<NodeId>> {
+    pub(crate) fn last_applied(&self) -> Option<LogId> {
         self.last_applied
     }
 
     /// Test hook: seeds the last applied entry.
-    pub(crate) fn set_last_applied(&mut self, last_applied: Option<LogId<NodeId>>) {
+    pub(crate) fn set_last_applied(&mut self, last_applied: Option<LogId>) {
         self.last_applied = last_applied;
     }
 
     /// Test hook: seeds the membership.
-    pub(crate) fn set_last_membership(&mut self, membership: StoredMembership<NodeId, BasicNode>) {
+    pub(crate) fn set_last_membership(&mut self, membership: StoredMembership) {
         self.last_membership = membership;
     }
 }
@@ -387,10 +387,10 @@ impl PartitionStateMachine {
     /// The typed refusal every lifecycle-fenced operation returns once its
     /// member is retired (#1473).
     pub(super) fn retired_error(
-        subject: ErrorSubject<NodeId>,
+        subject: ErrorSubject<RaftConfig>,
         verb: ErrorVerb,
         what: &str,
-    ) -> StorageError<NodeId> {
+    ) -> StorageError {
         StorageError::from_io_error(
             subject,
             verb,
@@ -534,7 +534,7 @@ impl PartitionStateMachine {
     pub(super) async fn adopt_engine_snapshot(
         &self,
         mut captured: nanobpmn_engine_core::EngineSnapshot,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
+        meta: &SnapshotMeta,
     ) -> anyhow::Result<()> {
         // Carry the snapshot's chain digest (#1664) across the re-derivation:
         // the body's last applied record holds the chain at the snapshot's
@@ -618,10 +618,7 @@ impl PartitionStateMachine {
     ///
     /// The divergent journal is left untouched for forensics. A leader never
     /// adopts a follower's state: only followers compare.
-    pub(super) async fn fail_stop_divergence(
-        &self,
-        divergence: Divergence,
-    ) -> StorageError<NodeId> {
+    pub(super) async fn fail_stop_divergence(&self, divergence: Divergence) -> StorageError {
         let partition_id = self.partition_id();
         crate::metrics::inc_raft_divergence(partition_id, self.node_id);
         tracing::error!(
@@ -807,9 +804,9 @@ impl PartitionStateMachine {
     )]
     pub(super) async fn install_snapshot_skip_adoption_for_test(
         &self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
+    ) -> Result<(), StorageError> {
         self.install_snapshot_inner(meta, snapshot, false).await
     }
 
@@ -819,10 +816,10 @@ impl PartitionStateMachine {
     )]
     async fn install_snapshot_inner(
         &self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
         adopt: bool,
-    ) -> Result<(), StorageError<NodeId>> {
+    ) -> Result<(), StorageError> {
         // Engine lifecycle lock (#1473): held SHARED across the WHOLE install —
         // deserialize, publish the pointer, adopt into the engine. A retired
         // member is refused BEFORE deserialization or adoption (so an old
@@ -841,7 +838,7 @@ impl PartitionStateMachine {
         let (std_file, path, in_flight) = snapshot
             .into_parts()
             .await
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // Register the received `incoming-*.tmp` file in flight from here until
         // its promotion rename below (#1488 review): a concurrent build's reap
         // matches every `snap-`/`incoming-` artifact, so an unregistered
@@ -860,7 +857,7 @@ impl PartitionStateMachine {
         // names that same file (a swap between open and promotion would
         // otherwise publish a body that was never deserialized).
         let mut handle_identity = FileIdentity::of(&std_file)
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         // The handle is returned (not dropped) and held through the rename, so
         // its inode cannot be freed and reused by a replacement file while the
         // identity checks below run.
@@ -881,8 +878,8 @@ impl PartitionStateMachine {
                 },
             )
         .await
-        .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?
-        .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?
+        .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         // #4237 review: a snapshot whose partition activated a capability
         // this build cannot run is refused before adoption (fail closed), the
         // snapshot-side twin of the entry decoder's `first_unknown` check: once
@@ -894,14 +891,13 @@ impl PartitionStateMachine {
                 .iter()
                 .map(String::as_str),
         ) {
-            return Err(StorageIOError::read_snapshot(
+            return Err(StorageError::read_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::new(
+                err_source(&std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("snapshot activated unknown capability {unknown:?}"),
-                ),
-            )
-            .into());
+                )),
+            ));
         }
 
         // #4497: the install barrier (test-only; a no-op in production) sits
@@ -931,21 +927,24 @@ impl PartitionStateMachine {
         // delete the promoted-but-unpublished file.
         let _in_flight = InFlightSnapshot::register(&self.in_flight_snapshots, &current_path);
         ensure_path_names_handle(&path, handle_identity)
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         std::fs::rename(&path, &current_path).map_err(|e| {
-            StorageIOError::write_snapshot(
+            StorageError::write_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::new(
+                err_source(&std::io::Error::new(
                     e.kind(),
                     format!("promote {path:?} -> {current_path:?}: {e}"),
-                ),
+                )),
             )
         })?;
         // Re-check after the rename: a replacement that landed between the
         // pre-rename check and the rename must not become the durable pointer.
         if let Err(e) = ensure_path_names_handle(&current_path, handle_identity) {
             let _ = std::fs::remove_file(&current_path);
-            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+            return Err(StorageError::write_snapshot(
+                Some(meta.signature()),
+                err_source(&e),
+            ));
         }
         // fsync the promoted file, then record it as the durable current snapshot
         // BEFORE unlinking the one it replaces — an installed snapshot is just as
@@ -957,7 +956,10 @@ impl PartitionStateMachine {
         // rename durable.
         if let Err(e) = sync_dir(&self.snapshot_dir) {
             let _ = std::fs::remove_file(&current_path);
-            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+            return Err(StorageError::write_snapshot(
+                Some(meta.signature()),
+                err_source(&e),
+            ));
         }
         // Serialize publication with reaping (#1488 review): the durable
         // pointer write, the current-snapshot cache update, and the
@@ -995,13 +997,19 @@ impl PartitionStateMachine {
             })
             .await
             .map_err(|e| {
-                StorageIOError::write_snapshot(Some(meta.signature()), &std::io::Error::other(e))
+                StorageError::write_snapshot(
+                    Some(meta.signature()),
+                    err_source(&std::io::Error::other(e)),
+                )
             })?;
             let rewritten_handle = match rewritten {
                 Ok(f) => f,
                 Err(e) => {
                     let _ = std::fs::remove_file(&current_path);
-                    return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+                    return Err(StorageError::write_snapshot(
+                        Some(meta.signature()),
+                        err_source(&e),
+                    ));
                 }
             };
             // The rewrite atomically replaced the promoted body. Take the
@@ -1013,7 +1021,10 @@ impl PartitionStateMachine {
                 Ok(id) => id,
                 Err(e) => {
                     let _ = std::fs::remove_file(&current_path);
-                    return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+                    return Err(StorageError::write_snapshot(
+                        Some(meta.signature()),
+                        err_source(&e),
+                    ));
                 }
             };
             _rewritten_handle = Some(rewritten_handle);
@@ -1034,11 +1045,10 @@ impl PartitionStateMachine {
         // lock the latch is set under: never publish onto a diverged member.
         if let Some(d) = self.digest.divergence() {
             let _ = std::fs::remove_file(&current_path);
-            return Err(StorageIOError::write_snapshot(
+            return Err(StorageError::write_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::other(d.to_string()),
-            )
-            .into());
+                err_source(&std::io::Error::other(d.to_string())),
+            ));
         }
         // Never regress the published snapshot (#1488 review): if a newer
         // snapshot is already published, this install is stale — discard its
@@ -1052,18 +1062,21 @@ impl PartitionStateMachine {
         // engine adopts, even if it was swapped while waiting for the lock.
         if let Err(e) = ensure_path_names_handle(&current_path, handle_identity) {
             let _ = std::fs::remove_file(&current_path);
-            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+            return Err(StorageError::write_snapshot(
+                Some(meta.signature()),
+                err_source(&e),
+            ));
         }
         let stored = StoredSnapshot::new(meta.clone(), current_path);
         write_snapshot_ptr(&self.snapshot_dir, &stored)
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // #4497: openraft purged the log this install covers before it was
         // published, so the store deferred the durable marker. Record it now;
         // a purge that runs after this point is recorded at once.
         if let Some(deferred) = self.deferred_purge.get() {
-            deferred
-                .complete()
-                .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            deferred.complete().map_err(|e| {
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e))
+            })?;
         }
         // #1488: publish the installed snapshot's per-partition/per-replica size
         // (+ the oversize alert) and promptly reap every OTHER superseded
@@ -1107,9 +1120,9 @@ impl PartitionStateMachine {
             self.adopt_engine_snapshot(captured, meta)
                 .await
                 .map_err(|e| {
-                    StorageIOError::write_snapshot(
+                    StorageError::write_snapshot(
                         Some(meta.signature()),
-                        &std::io::Error::other(e.to_string()),
+                        err_source(&std::io::Error::other(e.to_string())),
                     )
                 })?;
         }
@@ -1127,14 +1140,14 @@ impl PartitionStateMachine {
             // concurrently is never erased.
             let _publish = self.engine.snapshot_publish_lock().await;
             if let Some(d) = self.digest.divergence() {
-                return Err(StorageIOError::write_snapshot(
+                return Err(StorageError::write_snapshot(
                     Some(meta.signature()),
-                    &std::io::Error::other(d.to_string()),
-                )
-                .into());
+                    err_source(&std::io::Error::other(d.to_string())),
+                ));
             }
-            clear_divergence_marker(self.marker())
-                .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            clear_divergence_marker(self.marker()).map_err(|e| {
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e))
+            })?;
             // The authoritative state is adopted, checkpointed and the marker
             // durably cleared: a recovery-only member (#1701) now continues
             // as a normal replica and applies the leader's log from here on.
@@ -1306,8 +1319,8 @@ pub struct PartitionSnapshotBuilder {
         Vec<nanobpmn_engine_core::Key>,
         nano_server_storage::snapstream::SpillStores,
     )>,
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembership,
     /// Test-only barrier waited on just before the build takes the snapshot
     /// publication lock (#1488 review regression): lets a test hold a build at
     /// "file written, publish not yet started" while a concurrent install
@@ -1398,7 +1411,7 @@ pub(crate) async fn await_log_release(
 }
 
 impl PartitionStateMachine {
-    async fn await_voter_projection(&self, applied: Option<LogId<NodeId>>) {
+    async fn await_voter_projection(&self, applied: Option<LogId>) {
         if applied.is_none() {
             return;
         }
@@ -1425,7 +1438,9 @@ impl PartitionStateMachine {
 }
 
 impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<RaftConfig>, StorageError<NodeId>> {
+    type SnapshotData = SnapshotFile;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot, std::io::Error> {
         // Fail closed: refuse to publish a snapshot whose off-heap fold was
         // incomplete. openraft purges the log this snapshot subsumes as soon as a
         // `build_snapshot` succeeds, so sealing an incomplete capture here would
@@ -1452,16 +1467,10 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             )
         })?;
         let snapshot_idx = self.sm.snapshot_idx.fetch_add(1, Ordering::Relaxed) + 1;
-        let snapshot_id = if let Some(last) = self.last_applied {
-            format!("{}-{}-{}", last.leader_id, last.index, snapshot_idx)
-        } else {
-            format!("--{snapshot_idx}")
-        };
 
         let meta = SnapshotMeta {
             last_log_id: self.last_applied,
             last_membership: self.last_membership.clone(),
-            snapshot_id,
         };
 
         // Stream the state capture straight to disk in bounded chunks (#1337)
@@ -1554,7 +1563,10 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         })
         .await
         .map_err(|e| {
-            StorageIOError::write_snapshot(Some(meta.signature()), &std::io::Error::other(e))
+            StorageError::write_snapshot(
+                Some(meta.signature()),
+                err_source(&std::io::Error::other(e)),
+            )
         })?;
         // Fail closed: an unreadable off-heap row aborts the build before the
         // durable pointer is written and before openraft purges the covered log.
@@ -1562,7 +1574,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             // No pointer names this body yet, so a failed directory barrier must
             // not leave it behind (#4610).
             let _ = std::fs::remove_file(&path);
-            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+            return Err(
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e)).into(),
+            );
         }
 
         // Writable: Windows' FlushFileBuffers rejects a read-only handle.
@@ -1570,14 +1584,14 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .read(true)
             .write(true)
             .open(&path)
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         let serialize_dur = serialize_start.elapsed();
         let snapshot_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         // Durable enough to serve to a follower even across a crash: the log is
         // still the authoritative tier, but a torn snapshot must never be shipped.
         let fsync_start = std::time::Instant::now();
         nano_server_storage::durable_fs::sync_file(&file)
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // Attribute the returning-owner recovery notch to snapshot-build IO: a
         // large resident SM makes this serialize + sync_all stall the shared
         // Raft-log fsync path (see nanobpm_raft_snapshot_* metrics).
@@ -1611,9 +1625,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // republish the diverged state as the boot baseline.
         if let Some(d) = self.sm.digest.divergence() {
             let _ = std::fs::remove_file(&path);
-            return Err(StorageIOError::write_snapshot(
+            return Err(StorageError::write_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::other(d.to_string()),
+                err_source(&std::io::Error::other(d.to_string())),
             )
             .into());
         }
@@ -1626,19 +1640,18 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         if let Some(newer) = newer {
             let _ = std::fs::remove_file(&path);
             let (newer_meta, newer_path) = newer.into_parts();
-            let tokio_file = tokio::fs::File::open(&newer_path)
-                .await
-                .map_err(|e| StorageIOError::read_snapshot(Some(newer_meta.signature()), &e))?;
+            let tokio_file = tokio::fs::File::open(&newer_path).await.map_err(|e| {
+                StorageError::read_snapshot(Some(newer_meta.signature()), err_source(&e))
+            })?;
             return Ok(Snapshot {
                 meta: newer_meta,
-                snapshot: Box::new(
-                    SnapshotFile::open(tokio_file, newer_path, &self.sm.halt.snapshot_gate()).await,
-                ),
+                snapshot: SnapshotFile::open(tokio_file, newer_path, &self.sm.halt.snapshot_gate())
+                    .await,
             });
         }
         let stored = StoredSnapshot::new(meta.clone(), path.clone());
         write_snapshot_ptr(&self.sm.snapshot_dir, &stored)
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
 
         // Publish as the current snapshot and unlink the file it replaces.
         self.sm.replace_current_snapshot(stored);
@@ -1664,33 +1677,150 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
 
         let tokio_file = tokio::fs::File::open(&path)
             .await
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(
-                SnapshotFile::open(tokio_file, path, &self.sm.halt.snapshot_gate()).await,
-            ),
+            snapshot: SnapshotFile::open(tokio_file, path, &self.sm.halt.snapshot_gate()).await,
         })
+    }
+}
+
+/// The receive half of the chunked (v1) `InstallSnapshot` transport, kept by
+/// `openraft-legacy` once openraft 0.10 moved it off `RaftStateMachine`
+/// (#3399): the receiver IS the snapshot data, an `incoming-*.tmp` file.
+impl openraft_legacy::network_v1::SnapshotReceiverFactory<RaftConfig>
+    for Arc<PartitionStateMachine>
+{
+    type SnapshotReceiver = SnapshotFile;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotFile, std::io::Error> {
+        Ok(PartitionStateMachine::begin_receiving_snapshot(self).await?)
     }
 }
 
 impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     type SnapshotBuilder = PartitionSnapshotBuilder;
+    type SnapshotData = SnapshotFile;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
-    {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok((inner.last_applied, inner.last_membership.clone()))
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> Result<Vec<ReplicatedResponse>, StorageError<NodeId>>
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + Send,
+        Strm: futures_util::Stream<Item = Result<EntryResponder<RaftConfig>, std::io::Error>>
+            + Unpin
+            + OptionalSend,
+    {
+        use futures_util::StreamExt as _;
+        // Drain the batch, then run the 0.9-shaped batch apply: every response is
+        // sent only after the whole batch's durability barrier has resolved, so a
+        // client never sees an acknowledgement the journal has not committed.
+        let mut batch = Vec::new();
+        let mut responders = Vec::new();
+        while let Some(item) = entries.next().await {
+            let (entry, responder) = item?;
+            batch.push(entry);
+            responders.push(responder);
+        }
+        let responses = self.apply_entries(batch).await?;
+        for (responder, response) in responders.into_iter().zip(responses) {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        // Capture the engine's materialized state and the applied metadata as a
+        // consistent pair. This runs on the state-machine worker, which drives
+        // `apply` and snapshot building sequentially, so no command is applied
+        // between the engine read and the `last_applied`/membership read — the
+        // captured state corresponds exactly to `last_applied`.
+        //
+        // Capture the streaming parts (#1337): the control skeleton + the
+        // resident per-instance payloads + the cold routing keys + the store
+        // handles to resolve off-heap rows. This never folds the whole
+        // cold/spilled set into one in-memory `EngineSnapshot` — that
+        // materialization is the #1337 defect. The capture only reads live state
+        // + the cold index; the cold / spilled rows are read from the store
+        // during `build_snapshot`'s streaming serialize, which fails closed (a
+        // `StorageError`, so the covered log is never purged) if any row will
+        // not read.
+        // Capture under the engine lifecycle lock (#1473). A retired member (a
+        // queued `BuildSnapshot` that runs after retirement) captures NOTHING,
+        // so its `build_snapshot` fails closed before any file I/O.
+        let captured = match self.enter_lifecycle().await {
+            Some(_lifecycle) => {
+                self.engine
+                    .with(|journal| journal.streaming_snapshot_parts())
+                    .await
+            }
+            None => None,
+        };
+        let (last_applied, last_membership) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.last_applied, inner.last_membership.clone())
+        };
+        PartitionSnapshotBuilder {
+            sm: self.clone(),
+            captured,
+            last_applied,
+            last_membership,
+            #[cfg(test)]
+            test_writer_barrier: None,
+            #[cfg(test)]
+            test_publish_barrier: self.halt.take_build_publish_barrier(),
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
+    ) -> Result<(), std::io::Error> {
+        Ok(self.install_snapshot_inner(meta, snapshot, true).await?)
+    }
+
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
+        // Held across the open (#4828), so a retired member opens no file: its
+        // directory may be moved away.
+        let _lifecycle = self.enter_lifecycle().await.ok_or_else(|| {
+            PartitionStateMachine::retired_error(
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Read,
+                "serve a Raft snapshot",
+            )
+        })?;
+        match self.open_current_snapshot() {
+            Some((stored, file)) => {
+                let (meta, path) = stored.into_parts();
+                let file = file.map_err(|e| {
+                    StorageError::read_snapshot(Some(meta.signature()), err_source(&e))
+                })?;
+                let file = tokio::fs::File::from_std(file);
+                Ok(Some(Snapshot {
+                    meta,
+                    snapshot: SnapshotFile::open(file, path, &self.halt.snapshot_gate()).await,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl PartitionStateMachine {
+    /// Applies a batch of committed entries, returning one response per entry
+    /// in order (the openraft 0.9 `apply` contract, kept so the v2 stream
+    /// adapter answers each responder only after the whole batch is durable).
+    pub(crate) async fn apply_entries<I>(
+        self: &Arc<Self>,
+        entries: I,
+    ) -> Result<Vec<ReplicatedResponse>, StorageError>
+    where
+        I: IntoIterator<Item = Entry> + Send,
     {
         // Engine lifecycle lock (#1473): hold it SHARED for the whole batch, so a
         // retirement (exclusive) can neither land mid-batch nor be followed by
@@ -2145,52 +2275,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
         Ok(responses)
     }
 
-    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        // Capture the engine's materialized state and the applied metadata as a
-        // consistent pair. This runs on the state-machine worker, which drives
-        // `apply` and snapshot building sequentially, so no command is applied
-        // between the engine read and the `last_applied`/membership read — the
-        // captured state corresponds exactly to `last_applied`.
-        //
-        // Capture the streaming parts (#1337): the control skeleton + the
-        // resident per-instance payloads + the cold routing keys + the store
-        // handles to resolve off-heap rows. This never folds the whole
-        // cold/spilled set into one in-memory `EngineSnapshot` — that
-        // materialization is the #1337 defect. The capture only reads live state
-        // + the cold index; the cold / spilled rows are read from the store
-        // during `build_snapshot`'s streaming serialize, which fails closed (a
-        // `StorageError`, so the covered log is never purged) if any row will
-        // not read.
-        // Capture under the engine lifecycle lock (#1473). A retired member (a
-        // queued `BuildSnapshot` that runs after retirement) captures NOTHING,
-        // so its `build_snapshot` fails closed before any file I/O.
-        let captured = match self.enter_lifecycle().await {
-            Some(_lifecycle) => {
-                self.engine
-                    .with(|journal| journal.streaming_snapshot_parts())
-                    .await
-            }
-            None => None,
-        };
-        let (last_applied, last_membership) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (inner.last_applied, inner.last_membership.clone())
-        };
-        PartitionSnapshotBuilder {
-            sm: self.clone(),
-            captured,
-            last_applied,
-            last_membership,
-            #[cfg(test)]
-            test_writer_barrier: None,
-            #[cfg(test)]
-            test_publish_barrier: self.halt.take_build_publish_barrier(),
-        }
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
+    /// Opens a fresh on-disk receive file for an incoming chunked snapshot.
+    pub(crate) async fn begin_receiving_snapshot(
+        self: &Arc<Self>,
+    ) -> Result<SnapshotFile, StorageError> {
         // Engine lifecycle lock (#1473): held SHARED across the sweep AND the
         // file open below — not just a one-shot probe. A predecessor receive
         // that passed a bare `is_retired()` check could still be parked in the
@@ -2245,53 +2333,16 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             .truncate(true)
             .open(&path)
             .await
-            .map_err(|e| StorageIOError::write_snapshot(None, &e))?
+            .map_err(|e| StorageError::write_snapshot(None, err_source(&e)))?
             .into_std()
             .await;
         // The chunks are written after this lifecycle guard is gone, so the file
         // belongs to the member's gate, which retirement closes (#4497).
-        Ok(Box::new(SnapshotFile::receiving(
+        Ok(SnapshotFile::receiving(
             file,
             path,
             in_flight,
             &self.halt.snapshot_gate(),
-        )))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
-        self.install_snapshot_inner(meta, snapshot, true).await
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<RaftConfig>>, StorageError<NodeId>> {
-        // Held across the open (#4828), so a retired member opens no file: its
-        // directory may be moved away.
-        let _lifecycle = self.enter_lifecycle().await.ok_or_else(|| {
-            PartitionStateMachine::retired_error(
-                ErrorSubject::Snapshot(None),
-                ErrorVerb::Read,
-                "serve a Raft snapshot",
-            )
-        })?;
-        match self.open_current_snapshot() {
-            Some((stored, file)) => {
-                let (meta, path) = stored.into_parts();
-                let file =
-                    file.map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
-                let file = tokio::fs::File::from_std(file);
-                Ok(Some(Snapshot {
-                    meta,
-                    snapshot: Box::new(
-                        SnapshotFile::open(file, path, &self.halt.snapshot_gate()).await,
-                    ),
-                }))
-            }
-            None => Ok(None),
-        }
+        ))
     }
 }

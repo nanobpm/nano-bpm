@@ -402,18 +402,18 @@ impl Engine {
     {
         self.forget_scope_plans();
         for event in events {
-            // A Raft applied-entry record (#1405) only reseeds `raft_applied`;
-            // it carries no keys and mutates no state.
+            // A Raft applied-entry record (#1405) carries no keys: it only
+            // reseeds `raft_applied` and dates what the entry ended.
             if let Event::RaftEntryApplied {
                 index,
                 raft_state,
                 start_dispatch_rr,
-                ..
+                at_ms,
             } = event
             {
                 let entry = crate::state::RaftEntryId::new(index, &raft_state);
                 self.raft_applied = Some((index, raft_state));
-                self.state.ended_elements.applied(entry);
+                self.state.raft_entry_applied(entry, at_ms);
                 self.start_dispatch_rr = start_dispatch_rr;
                 continue;
             }
@@ -2355,6 +2355,7 @@ mod decompose_scaling {
                 state: ProcessInstanceState::Active,
                 terminated_epoch: 0,
                 suspended_at: None,
+                ended_at: None,
                 created_at: 1_000,
                 tags: Vec::new(),
                 business_id: None,
