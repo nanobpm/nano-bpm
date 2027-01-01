@@ -9,10 +9,7 @@
 //! averaged about 80 events, so they show the limit costs nothing at that rate,
 //! not how it behaves when the projection is far behind or with the split on.
 
-use std::collections::VecDeque;
-
 use nano_server_storage::journal::ExportBatch;
-use nanobpmn_engine_core::Event;
 
 use crate::exporting_gate::events_bytes;
 
@@ -33,39 +30,6 @@ impl Limit {
         events: 4_000,
         bytes: 4 * 1024 * 1024,
     };
-
-    /// Cuts `events`, read back from the journal, into batches: the length of
-    /// each, in order. A Raft entry is never cut, because its last record dates
-    /// its events (#4603); behind the last entry, a cut may fall anywhere.
-    /// Looks at each event once, so call it once per chunk.
-    pub(crate) fn cut(self, events: &[Event]) -> VecDeque<usize> {
-        let ends_entry = |event: &Event| matches!(event, Event::RaftEntryApplied { .. });
-        let in_entries = events.iter().rposition(ends_entry).map_or(0, |i| i + 1);
-        let mut batches = VecDeque::new();
-        let mut fill = Fill::new(self);
-        // What must stay together and is not in a batch yet.
-        let mut unit = Size::default();
-        for (i, event) in events.iter().enumerate() {
-            unit = unit.plus(Size {
-                events: 1,
-                bytes: events_bytes(std::slice::from_ref(event)),
-            });
-            if i < in_entries && !ends_entry(event) {
-                continue;
-            }
-            let whole = std::mem::take(&mut unit);
-            if !fill.take_size(whole) {
-                batches.push_back(fill.size.events);
-                fill = Fill::new(self);
-                // An empty batch takes anything.
-                fill.take_size(whole);
-            }
-        }
-        if fill.size.events > 0 {
-            batches.push_back(fill.size.events);
-        }
-        batches
-    }
 
     fn reached_by(self, size: Size) -> bool {
         size.events >= self.events || size.bytes >= self.bytes
@@ -131,6 +95,16 @@ impl Fill {
         takes
     }
 
+    /// How many events the batch contains.
+    pub(crate) fn events(&self) -> usize {
+        self.size.events
+    }
+
+    /// Their encoded bytes before compression.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.size.bytes
+    }
+
     /// Whether the batch takes no more events.
     pub(crate) fn is_full(&self) -> bool {
         self.limit.reached_by(self.size)
@@ -140,6 +114,8 @@ impl Fill {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    use nanobpmn_engine_core::Event;
 
     use super::*;
 
@@ -230,50 +206,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_long_run_is_cut_at_either_limit() {
-        let wide = Limit {
-            bytes: u64::MAX,
-            ..LIMIT
-        };
-        assert!(LIMIT.cut(&[]).is_empty());
-        assert_eq!(LIMIT.cut(&vec![event(1); 10]), [10]);
-        assert_eq!(wide.cut(&vec![event(1); 100]), [100]);
-        assert_eq!(wide.cut(&vec![event(1); 201]), [100, 100, 1]);
-        let large = event(LIMIT.bytes as usize);
-        assert_eq!(LIMIT.cut(&[event(1), large.clone(), large]), [1, 1, 1]);
-    }
-
-    /// #4603: the last record of a Raft entry dates its events, so a run is only
-    /// cut behind an entry, however large that makes the batch. What no entry
-    /// closes is cut at the limit.
-    #[test]
-    fn a_run_is_never_cut_inside_a_raft_entry() {
-        let end = || Event::RaftEntryApplied {
-            index: 1,
-            raft_state: String::new(),
-            start_dispatch_rr: 0,
-            at_ms: 1_000,
-        };
-        let wide = Limit {
-            bytes: u64::MAX,
-            ..LIMIT
-        };
-        let entry = |events| [vec![event(1); events], vec![end()]].concat();
-        let run = |sizes: &[usize]| sizes.iter().copied().flat_map(entry).collect::<Vec<_>>();
-        assert_eq!(wide.cut(&run(&[60, 60, 60])), [122, 61]);
-        assert_eq!(wide.cut(&run(&[99, 60])), [100, 61]);
-        // An oversized entry is a batch of its own.
-        assert_eq!(wide.cut(&run(&[60, 500, 60])), [61, 501, 61]);
-        let open = [run(&[10]), vec![event(1); 300]].concat();
-        assert_eq!(wide.cut(&open), [100, 100, 100, 11]);
-    }
-
     /// The byte limit is for large payloads: it must not end a batch of
     /// ordinary events before the event limit does.
     #[test]
     fn ordinary_events_reach_the_event_limit() {
-        let run = vec![event(700); Limit::EXPORT.events + 1];
-        assert_eq!(Limit::EXPORT.cut(&run), [Limit::EXPORT.events, 1]);
+        let command = ExportBatch::events(Arc::new(vec![event(700)]), 0);
+        let mut fill = Fill::new(Limit::EXPORT);
+        while fill.take(&command) {}
+        assert_eq!(fill.events(), Limit::EXPORT.events);
     }
 }

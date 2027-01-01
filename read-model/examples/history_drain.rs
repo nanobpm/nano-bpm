@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Value};
@@ -71,18 +71,24 @@ fn open(path: &Path, split: bool) -> ReadStore {
 
 /// Moves what is completed until nothing is left and `done` is set. When the
 /// projection is what is measured (`batch` is given), `done` alone ends it.
-fn mover(store: &ReadStore, done: &AtomicBool) {
+/// Adds what it moves to `total`.
+fn mover(store: &ReadStore, done: &AtomicBool, total: &AtomicUsize) {
     loop {
         let last = done.load(Ordering::Acquire);
         // BEGIN split
         let backlog = std::env::args().nth(3).is_some();
-        while store.move_completed_sharing().unwrap().moved > 0 {
+        loop {
+            let moved = store.move_completed_sharing().unwrap().moved;
+            total.fetch_add(moved, Ordering::Relaxed);
+            if moved == 0 {
+                break;
+            }
             if backlog && done.load(Ordering::Acquire) {
                 return;
             }
         }
         // END split
-        let _ = store;
+        let _ = (store, total);
         if last {
             return;
         }
@@ -142,12 +148,14 @@ fn main() {
     eprintln!("created after {:?}", began.elapsed());
 
     let done = Arc::new(AtomicBool::new(false));
+    let total_moved = Arc::new(AtomicUsize::new(0));
     let thread = split.then(|| {
         let (store, done) = (Arc::clone(&store), Arc::clone(&done));
-        std::thread::spawn(move || mover(&store, &done))
+        let total = Arc::clone(&total_moved);
+        std::thread::spawn(move || mover(&store, &done, &total))
     });
     if let Some((events, batch)) = behind {
-        backlog(&store, n, &events, batch);
+        backlog(&store, &total_moved, &events, batch);
         done.store(true, Ordering::Release);
         if let Some(t) = thread {
             t.join().unwrap();
@@ -224,8 +232,9 @@ fn complete_all(engine: &mut Engine) -> Vec<Event> {
     }
 }
 
-/// Projects the queued `events` of `n` completed instances, `batch` at a time.
-fn backlog(store: &Arc<ReadStore>, n: usize, events: &[Event], batch: usize) {
+/// Projects the queued `events`, `batch` at a time, while the mover counts what
+/// it moves in `total_moved`.
+fn backlog(store: &Arc<ReadStore>, total_moved: &AtomicUsize, events: &[Event], batch: usize) {
     let batch = if batch == 0 { events.len() } else { batch };
     let encoded: usize = events
         .iter()
@@ -255,11 +264,11 @@ fn backlog(store: &Arc<ReadStore>, n: usize, events: &[Event], batch: usize) {
         left -= part.len();
         store.set_projection_behind(left > 0);
     }
+    // Read before the mover can go on with what is left.
+    let moved = total_moved.load(Ordering::Relaxed);
     let (took, cpu) = (start.elapsed(), thread_cpu().saturating_sub(cpu));
     let capture = Duration::from_nanos(captured.load(Ordering::Relaxed));
     drop(worker);
-    // Read before the mover can go on with what is left.
-    let moved = n.saturating_sub(store.instance_count());
     let secs = took.as_secs_f64();
     let per_event = |d: Duration| d.as_secs_f64() * 1e3 / events.len() as f64;
     println!(
