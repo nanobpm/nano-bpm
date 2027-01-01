@@ -387,9 +387,11 @@ where
     /// only voter is an old one, from the part of another leader's log received so far.
     ///
     /// While this node really is the only voter, nobody else can lead and nothing commits without
-    /// it. So the membership is old if this node accepted logs from another leader that is newer
-    /// than the leader that wrote it, or that committed logs this node does not have. A leader
-    /// that hands the group to this node writes the membership itself, and does neither.
+    /// it. So the membership is old if this node accepted logs from another leader and does not have
+    /// that leader's own logs yet, or lacks logs it committed. A leader that hands the group to this
+    /// node does neither: it writes the membership itself, or, elected again before that committed
+    /// (nano-bpm#4673), writes its first log right after it. With that log and no later membership,
+    /// the leader was elected by this node's vote.
     ///
     /// The vote alone does not tell: a node that is the only voter can learn the higher vote of an
     /// unrelated leader. What was accepted is not persisted, so this is `false` after a restart
@@ -406,8 +408,8 @@ where
             return false;
         }
 
-        let written_by_older = effective.log_id().as_ref().map_or(false, |l| l.leader_id < source.to_committed());
-        written_by_older || self.leader_committed.as_ref() > self.last_log_id()
+        let before_leader = self.last_log_id().map_or(false, |l| l.leader_id < source.to_committed());
+        before_leader || self.leader_committed.as_ref() > self.last_log_id()
     }
 
     /// The node is leader
