@@ -31890,6 +31890,19 @@ async fn async_main() {
         configured_internal_port: internal_addr.map(|a| a.port()),
     })
     .unwrap_or_else(|e| refuse_to_start(&falcon::cluster_channel_error_message(e)));
+    // Who may reach this node (#2299, #2533): the address, the gate, strict mode.
+    let listen_ip = listen_ip_or_exit();
+    let gate = build_security_gate_or_exit(&security_config, listen_ip);
+    let enforcement_file = &security_config.file.security.engine_enforcement;
+    let enforcement = engine_enforcement::resolve_setting(
+        enforcement_file.enabled,
+        std::env::var(engine_enforcement::ENV).ok().as_deref(),
+        enforcement_file.strict,
+        std::env::var(engine_enforcement::STRICT_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .unwrap_or_else(|e| refuse_to_start(&e));
     // Here ends what needs only the settings.
     let mut layout_start = None;
     if let Some(journal) = journal_path.as_deref()
@@ -32943,37 +32956,20 @@ async fn async_main() {
     server.spawn_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
-    match engine_enforcement::resolve_setting(
-        security_config.file.security.engine_enforcement.enabled,
-        std::env::var(engine_enforcement::ENV).ok().as_deref(),
-        security_config.file.security.engine_enforcement.strict,
-        std::env::var(engine_enforcement::STRICT_ENV)
-            .ok()
-            .as_deref(),
-    ) {
-        Ok(setting) => {
-            server.engine_enforcement.configure(setting);
-            if let Some(desired) = setting.desired {
-                server.spawn_engine_enforcement(desired);
-            }
-            if setting.strict {
-                tracing::warn!(
-                    "engine authorization enforcement strict mode: client writes are \
-                     refused until the policy is in force on this node"
-                );
-            }
-            // #3519: always watch, strict or not and whichever node set the
-            // policy: the gateway keeps its command checks until this watch
-            // sees enforcement in force on every partition.
-            server.spawn_engine_enforcement_watch();
-        }
-        Err(e) => {
-            // A malformed opt-in is a configuration error: refuse to start
-            // rather than run with a setting other than the one meant.
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
+    server.engine_enforcement.configure(enforcement);
+    if let Some(desired) = enforcement.desired {
+        server.spawn_engine_enforcement(desired);
     }
+    if enforcement.strict {
+        tracing::warn!(
+            "engine authorization enforcement strict mode: client writes are \
+             refused until the policy is in force on this node"
+        );
+    }
+    // #3519: always watch, strict or not and whichever node set the
+    // policy: the gateway keeps its command checks until this watch
+    // sees enforcement in force on every partition.
+    server.spawn_engine_enforcement_watch();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
             Ok(m) => {
@@ -33434,9 +33430,7 @@ async fn async_main() {
     // Inside CORS (added below, so outer) so a browser preflight still gets
     // its CORS answer; outside every route, so no current or future route is
     // reachable from the network unauthenticated.
-    let listen_ip = listen_ip_or_exit();
     let console_login = {
-        let gate = build_security_gate_or_exit(&security_config, listen_ip);
         gate.attach_engine_enforcement(std::sync::Arc::clone(&engine_enforcement_status));
         crate::security_gate::install(gate.clone());
         // Console login (#2706): the sign-in routes (exempt in the gate) and,
