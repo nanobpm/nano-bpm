@@ -354,15 +354,17 @@ fn the_mover_rests_in_proportion_to_what_the_projection_waited() {
     let waited = store.last_export_stages().lock_wait;
     assert!(waited >= hold);
     let rest = store.mover_rest().unwrap();
+    // A slow machine may make the projection wait long enough to reach the cap.
+    let longest = Duration::from_secs(5);
     // The counter keeps whole microseconds.
-    let lost = waited * 3 - rest;
+    let lost = (waited * 3).min(longest) - rest;
     assert!(lost < Duration::from_micros(4), "{waited:?} {rest:?}");
     assert_eq!(store.mover_rest().unwrap(), Duration::ZERO, "owed once");
 
     // However long the wait was, the mover goes on.
     let split = store.split.as_ref().unwrap();
     split.projection_waited(Duration::from_secs(3600));
-    assert_eq!(store.mover_rest().unwrap(), Duration::from_secs(5));
+    assert_eq!(store.mover_rest().unwrap(), longest);
     assert!(store.move_completed_sharing().unwrap().moved > 0);
 }
 

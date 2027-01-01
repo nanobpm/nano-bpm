@@ -243,16 +243,28 @@ struct Turns {
 struct Turn<'a>(&'a Mutex<Turns>);
 
 impl Drop for Turn<'_> {
+    /// Like taking the turn, this waits for a busy `turns` only [`off_worker`]:
+    /// its holder may have been interrupted (#4988).
     fn drop(&mut self) {
-        let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(next) = turns.waiters.pop_front() else {
-            turns.taken = false;
-            return;
-        };
-        drop(turns);
-        next.granted.store(true, Ordering::Release);
-        next.thread.unpark();
+        match self.0.try_lock() {
+            Ok(turns) => pass_on(turns),
+            Err(TryLockError::Poisoned(p)) => pass_on(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                off_worker(|| pass_on(self.0.lock().unwrap_or_else(|e| e.into_inner())));
+            }
+        }
     }
+}
+
+/// Gives the turn to the longest waiter, or frees it if nobody waits.
+fn pass_on(mut turns: MutexGuard<'_, Turns>) {
+    let Some(next) = turns.waiters.pop_front() else {
+        turns.taken = false;
+        return;
+    };
+    drop(turns);
+    next.granted.store(true, Ordering::Release);
+    next.thread.unpark();
 }
 
 /// Runs `wait`, which blocks this thread, without blocking the async tasks
@@ -743,19 +755,27 @@ mod tests {
         assert!(lock.try_lock().is_ok(), "free again");
     }
 
-    /// #4974, #4988: nor may it make an async caller of `lock` wait before the
-    /// runtime's other tasks have moved to another thread.
+    /// #4974, #4988: nor may it make an async caller wait, in `lock` or when
+    /// it releases the lock, before the runtime's other tasks have moved to
+    /// another thread. The release still passes the turn on exactly once.
     #[cfg(feature = "native")]
     #[test]
     fn an_async_caller_waiting_for_the_turns_stops_no_other_task() {
+        use std::sync::mpsc::channel;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .build()
             .unwrap();
+        let other_task_runs = || {
+            let (ran, other) = channel();
+            rt.spawn(async move { ran.send(()) });
+            other.recv_timeout(Duration::from_secs(10)).is_ok()
+        };
         let lock = Arc::new(HeldMutex::new("test lock", ()));
+
         let busy = lock.turns.lock().unwrap();
-        let (started, has_started) = std::sync::mpsc::channel();
-        let waiter = rt.spawn({
+        let (started, has_started) = channel();
+        let locking = rt.spawn({
             let lock = Arc::clone(&lock);
             async move {
                 started.send(()).unwrap();
@@ -763,12 +783,58 @@ mod tests {
             }
         });
         has_started.recv().unwrap();
-        let (ran, other) = std::sync::mpsc::channel();
-        rt.spawn(async move { ran.send(()) });
-        let other = other.recv_timeout(Duration::from_secs(10));
+        let ran = other_task_runs();
         drop(busy);
-        rt.block_on(waiter).unwrap();
-        assert!(other.is_ok(), "stopped the runtime's other tasks");
+        rt.block_on(locking).unwrap();
+        assert!(ran, "taking the lock stopped the runtime's other tasks");
+
+        let (locked, is_locked) = channel();
+        let (release, may_release) = channel();
+        let (started, has_started) = channel();
+        let releasing = rt.spawn({
+            let lock = Arc::clone(&lock);
+            async move {
+                let held = lock.lock().unwrap();
+                locked.send(()).unwrap();
+                may_release.recv().unwrap();
+                started.send(()).unwrap();
+                drop(held);
+            }
+        });
+        is_locked.recv().unwrap();
+        let (got, has_got) = channel();
+        let waiters = [0, 1].map(|i| {
+            let before = lock.blocked();
+            let (go, may_go) = channel::<()>();
+            let waiter = std::thread::spawn({
+                let (lock, got) = (Arc::clone(&lock), got.clone());
+                move || {
+                    let _held = lock.lock().unwrap();
+                    got.send(i).unwrap();
+                    may_go.recv().unwrap();
+                }
+            });
+            while lock.blocked() == before {
+                std::thread::yield_now();
+            }
+            (go, waiter)
+        });
+        let busy = lock.turns.lock().unwrap();
+        release.send(()).unwrap();
+        has_started.recv().unwrap();
+        let ran = other_task_runs();
+        drop(busy);
+        rt.block_on(releasing).unwrap();
+        for (i, (go, waiter)) in waiters.into_iter().enumerate() {
+            assert_eq!(has_got.recv(), Ok(i), "the longest waiter is next");
+            let turns = lock.turns.lock().unwrap();
+            assert_eq!((turns.taken, turns.waiters.len()), (true, 1 - i));
+            drop(turns);
+            go.send(()).unwrap();
+            waiter.join().unwrap();
+        }
+        assert!(lock.try_lock().is_ok(), "free again");
+        assert!(ran, "releasing the lock stopped the runtime's other tasks");
     }
 
     /// The hand-off keeps what callers rely on: a `try_lock` never waits, a
