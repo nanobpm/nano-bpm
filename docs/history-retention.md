@@ -231,8 +231,8 @@ limit, a file takes only instances that ended in the same period of a tenth of
 the limit, but at least one hour. So with `30d` an instance goes at most 3 days
 late, and with `12h` at most 1 hour late. It can take longer in these cases:
 
-- Files from before the limit was set can span any time. They go when their
-  newest instance is past the limit.
+- Files from before the limit was set or changed can span any time. They go when
+  their newest instance is past the limit.
 - Time the node was not running, and changes of its clock, count late (see below).
 - Message correlations of instances on another partition never get too old: this
   partition does not know when the instance ended. They have files of their own,
@@ -240,7 +240,8 @@ late, and with `12h` at most 1 hour late. It can take longer in these cases:
   mode. A file from before the limit was set that holds one stays too.
 - An instance without an end date never gets too old.
 - An instance that moves to the history files late, for example because of an open
-  audit entry, can wait up to one more hour before it moves.
+  audit entry, can wait one more hour before it moves. A restart starts that hour
+  again.
 
 Running instances are never affected. Each instance is measured by its own end:
 a called instance that ended can go while its parent still runs. The node does
@@ -262,8 +263,10 @@ A file also stays until the node has run for one age limit since the last instan
 was added to it. So an end date from a short clock error that nobody saw removes
 nothing early. This also holds for old history that moves to the files only after
 the limit was set, and for an instance that a late change moves again: both go one
-age limit after that move. When you raise the limit, the node again distrusts a
-clock difference that only the shorter limit had accepted.
+age limit after that move. History that moved while the limit was switched off
+waits one age limit from when you set it again. Files from before the limit was
+set for the first time go by their end dates alone. When you raise the limit, the
+node again distrusts a clock difference that only the shorter limit had accepted.
 
 This protects against the node's own clock. End dates written by another node of
 the cluster come from that node's clock, so keep the clocks synchronised.

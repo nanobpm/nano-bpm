@@ -600,7 +600,7 @@ fn install(tx: &Connection, split: &Split, own: Option<&Ownership>) -> Result<()
         hot::put_segment(tx, s)?;
         // When it took its units is lost too: no earlier than now for the age
         // limit, whose running time starts again.
-        super::age_clock::handed_off(tx, s.id, 0)?;
+        super::age_clock::handed_off(tx, s.id, Some(0))?;
     }
     for (k, v) in &own.tombstones {
         tx.execute(

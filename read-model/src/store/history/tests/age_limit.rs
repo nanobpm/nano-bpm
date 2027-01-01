@@ -511,3 +511,125 @@ fn history_goes_once_the_undated_row_beside_it_is_deleted() {
     a.rig.drain();
     assert_eq!(a.retain().incomplete, 1);
 }
+
+/// The same while the limit was off, when nothing watched the clock.
+#[test]
+fn a_limit_that_is_set_again_does_not_trust_what_ended_without_it() {
+    // The instance joins the file from before, or gets one of its own.
+    for segment_instances in [100, 1] {
+        let mut a = Aged::new(SplitConfig {
+            segment_instances,
+            ..config(RetentionMode::Drop)
+        });
+        a.complete(1..=1);
+        a.run_for(3 * LIMIT);
+        a.rig.drain();
+        a.rig.config.max_age_ms = 0;
+        a.restart(0);
+        a.rig.drain();
+        let right = a.wall;
+        a.wall -= 50 * LIMIT;
+        a.export(created(2, None));
+        a.export(completed(2));
+        a.wall = right;
+        a.set_clocks();
+        a.rig.drain();
+        a.rig.config.max_age_ms = LIMIT;
+        a.restart(0);
+        a.retain();
+        assert!(a.keys().contains(&2), "{segment_instances}");
+        a.run_for(LIMIT - 1);
+        a.retain();
+        assert!(a.keys().contains(&2), "{segment_instances}");
+        a.run_for(LIMIT / 16 + 1);
+        a.retain();
+        assert_eq!(a.keys(), [0; 0]);
+    }
+}
+
+/// As after an upgrade, or after the hot store was lost.
+#[test]
+fn a_file_of_an_unknown_window_takes_no_more_units() {
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    a.complete(1..=1);
+    a.export(created(2, None));
+    a.export(completed(2));
+    let conn = a.rig.store().conn.lock().unwrap();
+    conn.execute_batch(
+        "DELETE FROM split_control WHERE k LIKE 'opened_%';
+         UPDATE process_instances SET end_date_ms = NULL WHERE key = 2",
+    )
+    .unwrap();
+    drop(conn);
+    a.rig.drain();
+    assert_eq!(a.rig.files("segment").len(), 2);
+    a.run_for(2 * LIMIT);
+    assert_eq!(a.retain().aged_segments, 1);
+    assert_eq!(a.keys(), [2]);
+}
+
+#[test]
+fn a_file_of_another_span_takes_no_more_units() {
+    for (before, after) in [(LIMIT, 10 * LIMIT), (10 * LIMIT, LIMIT)] {
+        let mut a = Aged::new(SplitConfig {
+            max_age_ms: before,
+            ..config(RetentionMode::Drop)
+        });
+        a.complete(1..=1);
+        a.rig.config.max_age_ms = after;
+        a.restart(0);
+        a.complete(2..=2);
+        assert_eq!(a.rig.files("segment").len(), 2, "{before} {after}");
+    }
+}
+
+/// Neither a file that opens meanwhile nor newer units make the wait longer.
+#[test]
+fn a_late_instance_waits_an_hour_at_most_on_a_busy_node() {
+    let minute = HOUR / 60;
+    let mut a = Aged::new(config(RetentionMode::Drop));
+    a.run_for(SPAN - 30 * minute);
+    let now = a.wall;
+    a.complete(1..=1);
+    a.wall = now - 5 * SPAN;
+    a.export(created(2, None));
+    a.export(completed(2));
+    a.wall = now;
+    a.rig.drain();
+    a.run_for(59 * minute);
+    a.complete(3..=3);
+    assert_eq!(a.rig.files("segment").len(), 2);
+    assert_eq!(a.rig.places()[&2], Place::Hot, "it waits");
+    a.run_for(minute);
+    a.complete(4..=4);
+    assert_eq!(a.rig.places()[&2], Place::History);
+    assert_eq!(a.rig.places()[&4], Place::History);
+    assert_eq!(a.rig.files("segment").len(), 4);
+}
+
+#[test]
+fn a_file_that_stays_is_not_read_again_for_each_later_one() {
+    let mut a = Aged {
+        rig: only_correlations(config(RetentionMode::Archive), 3),
+        wall: START,
+        ran: 0,
+    };
+    a.set_clocks();
+    a.rig.drain();
+    let opened = Arc::new(AtomicUsize::new(0));
+    for (round, views) in [(0, 4), (1, 1)] {
+        let key = compose_key(a.rig.config.partition, 900 + round);
+        a.complete(key..=key);
+        a.run_for(3 * LIMIT);
+        opened.store(0, Ordering::Relaxed);
+        let seen = opened.clone();
+        a.rig.on_step(move |name| {
+            seen.fetch_add(usize::from(name == "archive view opens"), Ordering::Relaxed);
+        });
+        let done = a.rig.store().enforce_retention(Some(&mut |_| Ok(())));
+        assert_eq!(done.unwrap().segments, 1);
+        a.rig.no_hook();
+        assert_eq!(opened.load(Ordering::Relaxed), views, "round {round}");
+    }
+    assert_eq!(correlations(&a.rig), 3);
+}

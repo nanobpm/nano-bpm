@@ -67,8 +67,12 @@ repeat: for example, send the job key as an idempotency key.
 - **Same settings on both nodes:** `NANOBPMN_CLUSTER_SECRET`, `NANOBPMN_PARTITIONS`,
   `NANOBPMN_DURABILITY`, `NANOBPMN_LEAN_SNAPSHOT`, `NANOBPMN_JOURNAL_COMPRESS`, and the history retention
   settings (`NANOBPMN_HISTORY_RETENTION`, `NANOBPMN_HISTORY_MAX_INSTANCES`,
-  `NANOBPMN_HISTORY_RETENTION_MB`, `NANOBPMN_HISTORY_MAX_AGE` and the same kind of archive). A difference is refused before writes
+  `NANOBPMN_HISTORY_RETENTION_MB` and the same kind of archive). A difference is refused before writes
   pause. You can change the retention settings after the switch.
+- **No split history on either node:** go-live cannot compare a read model that is split, so it refuses
+  `NANOBPMN_HISTORY_SPLIT=1`. The age limit needs the split, so leave `NANOBPMN_HISTORY_MAX_AGE` unset on
+  both nodes too. A node whose history is already split cannot be a source: upgrade it by stopping the
+  server.
 - **Layout of the new node:** the journal and `read-model.sqlite` are both in its data directory. Do not
   set `NANOBPMN_JOURNAL`, `NANOBPMN_READ_DB`, `NANOBPMN_NODES` or `NANOBPMN_JOURNAL_SEGMENTED=0`. Every
   later start checks this, and refuses without changing the directory.

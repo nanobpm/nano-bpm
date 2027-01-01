@@ -386,6 +386,11 @@ impl ReadStore {
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
                 hot::control(&conn, "archived_seq")? as u64
             };
+            // A file that stays is asked for again with each later one.
+            if after >= segment.last_seq {
+                return Ok(());
+            }
+            split.step("archive view opens")?;
             // A new view per batch: what was deleted meanwhile is not archived.
             let view = SplitView::open(path, split, Scope::Segment(segment.id))?;
             // Batches are acknowledged whole, so the position is exact.

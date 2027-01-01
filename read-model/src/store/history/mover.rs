@@ -13,12 +13,13 @@ use super::{
 };
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
-/// Where the window of the open segment starts, see [`window`].
+/// The window of the open segment, see [`window`], and the span it is of.
 const OPENED_WITH: &str = "opened_with";
-/// [`OPENED_WITH`] of a segment that took units of any time.
+const OPENED_SPAN: &str = "opened_span";
+/// The window of a segment that may hold units of any time.
 const ANY_TIME: i64 = -1;
-/// How often the mover may leave the open segment for units that are not newer.
-const DETOUR_MS: u64 = 3_600_000;
+/// How long a unit waits that is older than the open segment.
+const LATE_WAIT_MS: u64 = 3_600_000;
 
 /// The start of the window of `span` milliseconds that `end_ms` is in. Under an
 /// age limit a segment takes the units of one window: the newest one keeps all
@@ -32,32 +33,38 @@ fn window(end_ms: i64, span: i64) -> i64 {
     }
 }
 
-/// Whether a unit that ended at `end_ms` belongs in the window from `start`.
-fn fits(start: i64, end_ms: i64, span: i64) -> bool {
-    match start {
-        0 => end_ms <= 0,
-        1.. => (start..start.saturating_add(span)).contains(&end_ms),
-        _ => false,
+/// The window the open segment takes units of. Nothing is known about a segment
+/// that says none, or one of another span: such a segment takes no more units.
+fn open_window(conn: &Connection, span: i64) -> rusqlite::Result<i64> {
+    if hot::control(conn, OPENED_SPAN)? == span {
+        hot::control(conn, OPENED_WITH)
+    } else {
+        Ok(ANY_TIME)
     }
 }
 
-/// The window the next batch is for, of units that ended at `ends`. `open` is
-/// the window of the open segment. Batches are archived in their order, so only
-/// one segment is open, and another window closes it. Time goes on, so a newer
-/// one may do that always. A unit that is late or has no end waits in the hot
-/// store until `detour`, or each of them would make two small files. `None`
-/// when all wait.
-fn next_window(ends: &[i64], open: Option<i64>, span: i64, detour: bool) -> Option<i64> {
-    let of = |end: &i64| window(*end, span);
+/// The window the next batch is for, of units that are in `windows`. `open` is
+/// that of the open segment. Batches are archived in their order, so only one
+/// segment is open, and another window closes it. Time goes on, so a later one
+/// may do that always. A unit of an earlier one waits in the hot store until
+/// `overdue`, or each of them would make two small files; then it goes before
+/// all others, which are later than it and so need not wait. `None` when all
+/// wait; not when the batch is `full`, as nothing else would be seen.
+fn next_window(windows: &[i64], open: Option<i64>, overdue: bool, full: bool) -> Option<i64> {
+    let lowest = windows.iter().min().copied();
     let Some(open) = open else {
-        return ends.first().map(of);
+        return if overdue {
+            lowest
+        } else {
+            windows.first().copied()
+        };
     };
-    if ends.iter().any(|e| fits(open, *e, span)) {
-        return Some(open);
+    let earlier = lowest.filter(|w| *w < open);
+    if overdue && earlier.is_some() {
+        return earlier;
     }
-    let newer = ends.iter().filter(|e| **e > 0 && **e >= open);
-    let other = || ends.first().filter(|_| detour);
-    newer.min().or_else(other).map(of)
+    let others = windows.iter().filter(|w| **w >= open).min().copied();
+    others.or(earlier.filter(|_| full))
 }
 
 /// What one pass did.
@@ -150,7 +157,9 @@ impl ReadStore {
     }
 
     pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
-        let (mut units, mut start): (Vec<Unit>, i64) = {
+        let span = split.limits().age_span();
+        let span = span.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let (mut units, opened): (Vec<Unit>, i64) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if hot::control(&conn, "rebuilding")? != 0 {
                 return Ok(MoveSummary::default());
@@ -159,31 +168,36 @@ impl ReadStore {
                 .into_iter()
                 .filter_map(|id| read_hot(&conn, id).transpose())
                 .collect::<Result<_, _>>()?;
-            (units, hot::control(&conn, OPENED_WITH)?)
+            (units, open_window(&conn, span.unwrap_or(0))?)
         };
         if units.is_empty() {
+            split.set_late_since(None);
             self.apply_pending_removals(split)?;
             return Ok(MoveSummary::default());
         }
         split.step("units read from hot")?;
         let mut open = self.open_segment(split)?;
-        if let Some(span) = split.limits().age_span() {
-            let span = i64::try_from(span).unwrap_or(i64::MAX);
-            let ends: Vec<i64> = units.iter().map(|u| u.end_ms).collect();
-            let now = split.read_clocks().0;
-            let detour = units.len() >= split.config.batch_units
-                || open
-                    .as_ref()
-                    .is_none_or(|s| now.abs_diff(s.opened_ms as u64) >= DETOUR_MS);
-            let Some(next) = next_window(&ends, open.as_ref().map(|_| start), span, detour) else {
+        let mut start = ANY_TIME;
+        let mut late = false;
+        if let Some(span) = span {
+            let windows: Vec<i64> = units.iter().map(|u| window(u.end_ms, span)).collect();
+            let now = split.read_clocks().1;
+            let since = split.late_since();
+            let overdue = since.is_some_and(|s| now.saturating_sub(s) >= LATE_WAIT_MS);
+            let full = units.len() >= split.config.batch_units;
+            let next = next_window(&windows, open.as_ref().map(|_| opened), overdue, full);
+            late = next.is_none_or(|next| windows.iter().any(|w| *w < next));
+            if late {
+                // Another segment that opens meanwhile does not start it again.
+                split.set_late_since(since.or(Some(now)));
+            }
+            let Some(next) = next else {
                 self.apply_pending_removals(split)?;
                 return Ok(MoveSummary::default());
             };
-            open = open.filter(|_| next == start);
+            open = open.filter(|_| next == opened);
             start = next;
-            units.retain(|u| fits(start, u.end_ms, span));
-        } else {
-            start = ANY_TIME;
+            units.retain(|u| window(u.end_ms, span) == start);
         }
         // Everything in the batch had ended by now.
         let ran = split.running_time();
@@ -225,6 +239,7 @@ impl ReadStore {
                 hot::set(tx, "staging_segment", segment.id as i64)?;
                 // Before the units: the segment never holds one it does not say.
                 hot::set(tx, OPENED_WITH, start)?;
+                hot::set(tx, OPENED_SPAN, span.unwrap_or(0))?;
                 Ok((seq as u64, hot::control(tx, "version")? as u64))
             })?
         };
@@ -239,6 +254,9 @@ impl ReadStore {
             split.step("copy synced, hot still owns")?;
             self.release(&batch, ran)
         })?;
+        if !late && handed == HandOff::Released {
+            split.set_late_since(None);
+        }
         split.step("hot released, ledger behind")?;
         self.confirm_split(split)?;
         split.step("ledger confirmed")?;
@@ -314,9 +332,7 @@ impl ReadStore {
             ranges::record(tx, &recorded, batch.seq, &batch.units)?;
             segment.last_seq = batch.seq;
             hot::put_segment(tx, &segment)?;
-            if let Some(ran) = ran {
-                age_clock::handed_off(tx, segment.id, ran)?;
-            }
+            age_clock::handed_off(tx, segment.id, ran)?;
             hot::set(tx, "committed_seq", batch.seq as i64)?;
             Ok(true)
         })
