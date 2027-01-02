@@ -111,11 +111,11 @@ test('a justification is not stale because its mutant had no verdict', () => {
 });
 
 test('the bullet that opens a list is not an operator to mutate (#5296)', () => {
-  const ids = (body) => mutantsOf('T.tla', `---- MODULE T ----\n${body}\n====\n`)
+  const ids = (body) => mutantsOf('T.tla', `---- MODULE T ----\n${body}\nNext == A\n====\n`)
     .filter((m) => /and->or|or->and/.test(m.id)).length;
-  assert.equal(ids('Next ==\n    LET x == 1 IN\n    /\\ B\n'), 0);
-  assert.equal(ids('Next == IF C THEN /\\ B ELSE \\/ D\n'), 0);
-  assert.equal(ids('Next == B /\\ C\n'), 1);
+  assert.equal(ids('A ==\n    LET x == 1 IN\n    /\\ B\n'), 0);
+  assert.equal(ids('A == IF C THEN /\\ B ELSE \\/ D\n'), 0);
+  assert.equal(ids('A == B /\\ C\n'), 1);
 });
 
 test('only the invariants of an expected verdict are left without the properties', () => {
