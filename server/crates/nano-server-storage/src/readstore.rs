@@ -490,8 +490,12 @@ const WAITING_CORRELATIONS: usize = 4096;
 /// snapshot, never from the instance's current definition, which a migration
 /// may have changed since.
 ///
-/// A row whose snapshot or definition is not known here (the owner lags, is
-/// not hosted on this node, or projected the consumption before snapshots
+/// The owning partition can be on another node (#5302), so each instance of
+/// this takes its definitions from one [`ConsumedDefinitions`] and fills only
+/// the rows that one answers for: what a slow source owes delays no other.
+///
+/// A row whose snapshot or definition is not known there (the owner lags, or
+/// projected the consumption before snapshots
 /// existed) stays without one. However many such rows a store holds, they do
 /// not delay new ones: each pass first reads the rows projected since the
 /// last pass, then retries a bounded number of recent rows, and only then
@@ -515,15 +519,92 @@ struct AttributionLane {
     history: Option<nanobpmn_read_model::HistorySweep>,
 }
 
-type AttributionResult<T> = Result<T, nanobpmn_read_model::query::ReadModelError>;
+/// A correlation as its consumption-time snapshot is keyed: `(instance_key,
+/// message_key, subscription_key)`.
+pub type CorrelationId = (Key, Key, Key);
+
+/// The definitions correlations were consumed under, by `(message_key,
+/// subscription_key)`. One that is not known is absent.
+pub type ConsumedUnder = BTreeMap<(Key, Key), CorrelationDefinition>;
+
+/// Where a pass of [`CorrelationAttribution`] looks up what correlations were
+/// consumed under.
+pub trait ConsumedDefinitions {
+    /// Whether this source answers for the instances of `partition`.
+    fn answers_for(&self, partition: u64) -> bool;
+
+    /// The definitions of `correlations`, grouped by the partition of their
+    /// instance. `Err` when the source cannot be asked at all, which ends the
+    /// pass: its next rows would only wait for it again.
+    fn consumed_under(
+        &self,
+        correlations: &BTreeMap<u64, Vec<CorrelationId>>,
+    ) -> Result<ConsumedUnder, String>;
+}
+
+/// The read models of this node.
+impl ConsumedDefinitions for &[&ReadModel] {
+    fn answers_for(&self, partition: u64) -> bool {
+        self.iter()
+            .any(|m| m.shard_for_partition(partition).is_some())
+    }
+
+    fn consumed_under(
+        &self,
+        correlations: &BTreeMap<u64, Vec<CorrelationId>>,
+    ) -> Result<ConsumedUnder, String> {
+        Ok(consumed_under(self, correlations))
+    }
+}
+
+/// What one [`CorrelationAttribution::pass_from`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AttributionPass {
+    /// The rows filled.
+    pub filled: usize,
+    /// Why the source could not be asked, if it ended the pass.
+    pub lost: Option<String>,
+}
+
+enum AttributionError {
+    Store(nanobpmn_read_model::query::ReadModelError),
+    Lost(String),
+}
+
+impl From<nanobpmn_read_model::query::ReadModelError> for AttributionError {
+    fn from(e: nanobpmn_read_model::query::ReadModelError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<rusqlite::Error> for AttributionError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(e.into())
+    }
+}
+
+type AttributionResult<T> = Result<T, AttributionError>;
 
 impl CorrelationAttribution {
-    /// One pass over every store of `models`, each once however many models
-    /// share it. An owning partition is looked up in all of them. New rows and
-    /// the sweeps each read at most `max_pages` pages of `limit` rows per
-    /// store. No lock is held across pages or stores. Returns the rows filled;
-    /// an error is logged and that store is continued on the next pass.
+    /// One pass over every store of `models` with what these models know
+    /// themselves. Returns the rows filled. See [`Self::pass_from`].
     pub fn pass(&mut self, models: &[&ReadModel], limit: usize, max_pages: usize) -> usize {
+        self.pass_from(&models, models, limit, max_pages).filled
+    }
+
+    /// One pass over every store of `models`, each once however many models
+    /// share it, with the definitions `source` knows. New rows and
+    /// the sweeps each read at most `max_pages` pages of `limit` rows per
+    /// store, and `source` is asked about at most `limit` rows at once. No lock
+    /// is held across pages or stores. A store's
+    /// error is logged and that store is continued on the next pass.
+    pub fn pass_from(
+        &mut self,
+        source: &dyn ConsumedDefinitions,
+        models: &[&ReadModel],
+        limit: usize,
+        max_pages: usize,
+    ) -> AttributionPass {
         let mut stores: Vec<Arc<ReadStore>> = Vec::new();
         for (_, store) in models.iter().flat_map(|m| m.shards()) {
             if !stores.iter().any(|s| Arc::ptr_eq(s, &store)) {
@@ -532,7 +613,7 @@ impl CorrelationAttribution {
         }
         self.lanes
             .retain(|l| stores.iter().any(|s| l.store.as_ptr() == Arc::as_ptr(s)));
-        let mut filled = 0;
+        let mut done = AttributionPass::default();
         for store in &stores {
             let known = |l: &AttributionLane| l.store.as_ptr() == Arc::as_ptr(store);
             if !self.lanes.iter().any(known) {
@@ -547,14 +628,19 @@ impl CorrelationAttribution {
             let Some(lane) = self.lanes.iter_mut().find(|l| known(l)) else {
                 continue;
             };
-            if let Err(e) = lane.pass(store, models, (limit, max_pages), &mut filled) {
-                tracing::warn!(
+            match lane.pass(store, source, (limit, max_pages), &mut done.filled) {
+                Ok(()) => {}
+                Err(AttributionError::Store(e)) => tracing::warn!(
                     error = %e,
                     "correlation attribution failed on a store (#4692); retrying next pass"
-                );
+                ),
+                Err(AttributionError::Lost(reason)) => {
+                    done.lost = Some(reason);
+                    break;
+                }
             }
         }
-        filled
+        done
     }
 }
 
@@ -562,7 +648,7 @@ impl AttributionLane {
     fn pass(
         &mut self,
         store: &ReadStore,
-        models: &[&ReadModel],
+        source: &dyn ConsumedDefinitions,
         (limit, max_pages): (usize, usize),
         filled: &mut usize,
     ) -> AttributionResult<()> {
@@ -570,19 +656,13 @@ impl AttributionLane {
         for _ in 0..max_pages {
             let mut next = self.fresh;
             let (page, more) = store.unattributed_correlations_since(&mut next, limit)?;
-            let left = attribute_page(store, models, &page, filled)?;
+            let left = attribute_page(store, source, &page, filled)?;
             self.fresh = next;
             // A row can be read again while it waits.
             let read: std::collections::BTreeSet<_> =
                 page.iter().map(UnattributedCorrelation::id).collect();
             self.waiting.retain(|row| !read.contains(&row.id()));
-            // A partition no model hosts never answers.
-            self.waiting.extend(left.into_iter().filter(|row| {
-                let owner = partition_of(row.instance_key);
-                models
-                    .iter()
-                    .any(|m| m.shard_for_partition(owner).is_some())
-            }));
+            self.waiting.extend(left);
             let excess = self.waiting.len().saturating_sub(WAITING_CORRELATIONS);
             self.waiting.drain(..excess);
             if !more {
@@ -595,7 +675,7 @@ impl AttributionLane {
         // Newest first: the older a row, the less likely its snapshot comes.
         retry.reverse();
         for page in retry.chunks(limit.max(1)) {
-            let left: std::collections::BTreeSet<_> = attribute_page(store, models, page, filled)?
+            let left: std::collections::BTreeSet<_> = attribute_page(store, source, page, filled)?
                 .iter()
                 .map(UnattributedCorrelation::id)
                 .collect();
@@ -608,7 +688,7 @@ impl AttributionLane {
         }
         for _ in 0..max_pages {
             let page = store.unattributed_correlations(self.sweep, limit)?;
-            attribute_page(store, models, &page, filled)?;
+            attribute_page(store, source, &page, filled)?;
             self.sweep = if page.len() < limit {
                 None
             } else {
@@ -619,8 +699,10 @@ impl AttributionLane {
             }
         }
         for _ in 0..max_pages {
-            let page = store.unattributed_correlations_in_history(&mut self.history, limit)?;
-            attribute_page(store, models, &page, filled)?;
+            let mut next = self.history;
+            let page = store.unattributed_correlations_in_history(&mut next, limit)?;
+            attribute_page(store, source, &page, filled)?;
+            self.history = next;
             if self.history.is_none() {
                 break;
             }
@@ -629,31 +711,58 @@ impl AttributionLane {
     }
 }
 
-/// Fills the rows of `page` whose definition is known in one of `models`, adds
-/// them to `filled` and returns the others.
+/// Fills the rows of `page` whose definition `source` knows, adds them to
+/// `filled` and returns the others it answers for.
 fn attribute_page(
     store: &ReadStore,
-    models: &[&ReadModel],
+    source: &dyn ConsumedDefinitions,
     page: &[UnattributedCorrelation],
     filled: &mut usize,
 ) -> AttributionResult<Vec<UnattributedCorrelation>> {
-    use nanobpmn_read_model::query::resources::message_subscriptions::{
-        correlation_definitions, process_definitions_by_keys,
-    };
-    let mut by_owner: BTreeMap<u64, Vec<(Key, Key, Key)>> = BTreeMap::new();
+    let mut by_owner: BTreeMap<u64, Vec<CorrelationId>> = BTreeMap::new();
     for row in page {
         by_owner
             .entry(partition_of(row.instance_key))
             .or_default()
             .push((row.instance_key, row.message_key, row.subscription_key));
     }
+    by_owner.retain(|partition, _| source.answers_for(*partition));
+    if by_owner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let definitions = source
+        .consumed_under(&by_owner)
+        .map_err(AttributionError::Lost)?;
+    let mut attributed = Vec::new();
+    let mut left = Vec::new();
+    for row in page {
+        match definitions.get(&row.id()) {
+            Some(definition) => attributed.push((*row, definition.clone())),
+            None if by_owner.contains_key(&partition_of(row.instance_key)) => left.push(*row),
+            None => {}
+        }
+    }
+    *filled += store.attribute_correlations(&attributed)?;
+    Ok(left)
+}
+
+/// What `correlations`, grouped by the partition of their instance, were
+/// consumed under, as far as `models` know: from the consumption-time snapshots
+/// of those partitions only, never from an instance's current process.
+pub fn consumed_under(
+    models: &[&ReadModel],
+    correlations: &BTreeMap<u64, Vec<CorrelationId>>,
+) -> ConsumedUnder {
+    use nanobpmn_read_model::query::resources::message_subscriptions::{
+        correlation_definitions, process_definitions_by_keys,
+    };
     let mut snapshots: BTreeMap<(Key, Key), Key> = BTreeMap::new();
-    for (partition, ids) in by_owner {
+    for (&partition, ids) in correlations {
         for owner in models
             .iter()
             .filter_map(|m| m.shard_for_partition(partition))
         {
-            let found = match owner.with_read_conn(|c| correlation_definitions(c, &ids)) {
+            let found = match owner.with_read_conn(|c| correlation_definitions(c, ids)) {
                 Ok(found) => found,
                 // Its rows are left for later; the other owners' are filled.
                 Err(e) => {
@@ -702,16 +811,10 @@ fn attribute_page(
             );
         }
     }
-    let mut attributed = Vec::new();
-    let mut left = Vec::new();
-    for row in page {
-        match snapshots.get(&row.id()).and_then(|k| definitions.get(k)) {
-            Some(definition) => attributed.push((*row, definition.clone())),
-            None => left.push(*row),
-        }
-    }
-    *filled += store.attribute_correlations(&attributed)?;
-    Ok(left)
+    snapshots
+        .into_iter()
+        .filter_map(|(id, key)| Some((id, definitions.get(&key)?.clone())))
+        .collect()
 }
 
 /// A sharded read model: one [`ReadStore`] per owned partition, presenting the
@@ -5228,6 +5331,64 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A source that answers for partition 1 from `known` while it is `up`.
+    struct Remote<'a> {
+        known: &'a ReadModel,
+        up: std::cell::Cell<bool>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl ConsumedDefinitions for Remote<'_> {
+        fn answers_for(&self, partition: u64) -> bool {
+            partition == 1
+        }
+
+        fn consumed_under(
+            &self,
+            correlations: &BTreeMap<u64, Vec<CorrelationId>>,
+        ) -> Result<ConsumedUnder, String> {
+            assert!(correlations.keys().all(|p| *p == 1));
+            self.asked.set(self.asked.get() + 1);
+            if !self.up.get() {
+                return Err("down".to_string());
+            }
+            Ok(super::consumed_under(&[self.known], correlations))
+        }
+    }
+
+    /// #5302: a source that cannot be asked is asked once per pass, and no row
+    /// is passed over for it: each is filled by the first passes after it is
+    /// back. Rows it does not answer for are never asked about.
+    #[test]
+    fn a_lost_source_ends_the_pass_and_loses_no_row() {
+        use nanobpmn_engine_core::compose_key;
+        let (first, second, owner) = (shard(), shard(), shard());
+        let model = ReadModel::from_shards(vec![(0, first.clone()), (2, second.clone())]);
+        let known = ReadModel::from_shards(vec![(1, owner.clone())]);
+        for message in 1..=6 {
+            let store = if message % 2 == 0 { &first } else { &second };
+            seed_correlation(store, compose_key(1, message), message);
+            seed_correlation(store, compose_key(7, message), message + 100);
+            seed_snapshot(&owner, compose_key(1, message), message);
+        }
+        let remote = Remote {
+            known: &known,
+            up: false.into(),
+            asked: 0.into(),
+        };
+        let mut attribution = CorrelationAttribution::default();
+        for pass in 1..=5 {
+            let done = attribution.pass_from(&remote, &[&model], 2, 4);
+            assert_eq!(done.lost.as_deref(), Some("down"));
+            assert_eq!((done.filled, remote.asked.get()), (0, pass));
+        }
+        remote.up.set(true);
+        let filled: usize = (0..4)
+            .map(|_| attribution.pass_from(&remote, &[&model], 2, 4).filled)
+            .sum();
+        assert_eq!(filled, 6);
     }
 
     /// #4692 review: rows that arrive faster than the sweep reads, and are

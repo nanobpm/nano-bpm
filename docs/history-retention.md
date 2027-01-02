@@ -548,7 +548,8 @@ an archived row only once its instance is **provably** gone: the instance's
 owning shard holds it neither live nor in its archive, and has already
 projected a newer instance of the same partition (so projection lag, a journal
 replay or a reseed in progress never qualifies). Rows whose owning partition
-is not hosted on this node are kept. Once the owner proves an instance gone
+is not hosted on this node are kept, and searches still show those whose process
+is recorded, because this node cannot tell that the instance is gone. Once the owner proves an instance gone
 (for example after its history was deleted on the owning shard), the GC removes
 **both** copies of its correlation rows on the message shard: the live row
 first, then the archived row (#2645). Otherwise the surviving live row would
