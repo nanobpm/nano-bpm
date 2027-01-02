@@ -261,6 +261,31 @@ fn a_store_that_grew_goes_on_in_the_same_target() {
     assert_eq!(instances(&t), [key(1) as i64, key(2) as i64]);
 }
 
+/// The stream of a store that had history begins behind it, and a cluster's
+/// first entry then starts an epoch. To a new target that is no gap: the
+/// backfill brings it all.
+#[test]
+fn an_epoch_after_history_from_before_the_stream_is_no_gap_to_a_new_target() {
+    let t = target();
+    let writer = Writer { epoch: 2, term: 1 };
+    reserve(&t, 0, writer).unwrap();
+    let through = Cursor::new(2, 0, 1);
+    let continues = Cursor::new(1, 9, u32::MAX);
+    let epoch = |continues| Submission {
+        partition: 0,
+        writer,
+        from: Cursor::START,
+        through,
+        lines: vec![
+            Record::new(0, through, Body::Epoch { continues })
+                .to_line()
+                .unwrap(),
+        ],
+    };
+    let state = submit(&t, &epoch(continues)).unwrap();
+    assert_eq!((state.gaps, state.backfill_complete), (0, false));
+}
+
 #[test]
 fn a_gap_is_counted_and_starts_the_backfill_again() {
     let t = target();

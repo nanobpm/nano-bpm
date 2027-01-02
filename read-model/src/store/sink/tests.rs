@@ -475,7 +475,9 @@ fn a_store_that_rejoins_a_target_keeps_every_unsent_record() {
         );
     }
     let accepted = Cursor::new(7, 90, 1);
-    store.rejoin_history_stream(accepted, 0, "other log").unwrap();
+    store
+        .rejoin_history_stream(accepted, 0, "other log")
+        .unwrap();
     assert_eq!(
         kinds(&store),
         [
@@ -485,7 +487,12 @@ fn a_store_that_rejoins_a_target_keeps_every_unsent_record() {
             at("8.6.1", "instance"),
         ]
     );
-    assert_eq!(records(&store)[0].body, Body::Epoch { continues: accepted });
+    assert_eq!(
+        records(&store)[0].body,
+        Body::Epoch {
+            continues: accepted
+        }
+    );
     assert!(!store.history_backfill_complete().unwrap());
     // A later entry goes on in the epoch.
     export(

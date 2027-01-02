@@ -350,7 +350,8 @@ fn apply(
         Body::Epoch { continues } => {
             // What came after it happened in a log that does not count.
             let dropped = tx.drop_after(partition, *continues)?;
-            if *continues > state.accepted {
+            // A target that never had anything gets it all from the backfill.
+            if *continues > state.accepted && state.accepted > Cursor::START {
                 state.gaps += 1;
             }
             if dropped || *continues > state.accepted {

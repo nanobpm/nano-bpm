@@ -150,9 +150,7 @@ fn app(state: AppState, max_body: usize) -> Router {
             "/archive/files/{name}",
             get(archive_file).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
         )
-        .merge(
-            history::routes().route_layer(middleware::from_fn_with_state(state.clone(), admit)),
-        )
+        .merge(history::routes().route_layer(middleware::from_fn_with_state(state.clone(), admit)))
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)

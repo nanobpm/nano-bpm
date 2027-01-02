@@ -215,12 +215,7 @@ impl HistorySink {
 }
 
 /// A history stream needs every voter to have the whole of it.
-fn check(
-    clustered: bool,
-    voters: bool,
-    local_exporter: bool,
-    split: bool,
-) -> Result<(), String> {
+fn check(clustered: bool, voters: bool, local_exporter: bool, split: bool) -> Result<(), String> {
     if clustered && !voters {
         return Err(format!(
             "{ENDPOINT_ENV} in a cluster needs {}=voters: otherwise a new leader has no history \
@@ -307,7 +302,9 @@ fn start(local: Local, target: &PartitionState, lineage: u64, observer: bool) ->
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     /// It sends, in this Raft term.
-    Leader { term: u64 },
+    Leader {
+        term: u64,
+    },
     Follower,
 }
 
@@ -728,9 +725,6 @@ mod tests {
             Start::Continue
         );
         let taken = target(Cursor::new(generation, 3, 1));
-        assert_eq!(
-            start(local(AT, AT), &taken, 0, false),
-            Start::Superseded
-        );
+        assert_eq!(start(local(AT, AT), &taken, 0, false), Start::Superseded);
     }
 }

@@ -4,9 +4,7 @@
 
 use std::time::Duration;
 
-use nanobpmn_read_model::sink::{
-    BackfillSubmission, PartitionState, Refusal, Submission, Writer,
-};
+use nanobpmn_read_model::sink::{BackfillSubmission, PartitionState, Refusal, Submission, Writer};
 use serde::{Deserialize, Serialize};
 
 use crate::remote_sink::{EXPORTER_SECRET_HEADER, build_exporter_client, redact_endpoint};
