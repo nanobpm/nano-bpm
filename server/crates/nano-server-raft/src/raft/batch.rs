@@ -297,15 +297,9 @@ impl std::error::Error for ProposeError {}
 pub(super) const LEASE_RETRY_LIMIT: u32 = 200;
 pub(super) const LEASE_RETRY_STEP_MS: u64 = 10;
 
-/// openraft 0.10 rejects a write on a node that IS the leader but whose lease
-/// no quorum has acknowledged recently (every freshly elected leader, until
-/// its first heartbeat round lands) with `ForwardToLeader { reason:
-/// LeaseExpired }`. That is not a redirect: openraft's contract is to retry
-/// on the same node after a short delay. 0.9 admitted these writes, so the
-/// batcher retries them (bounded) instead of surfacing a spurious
-/// "leader unavailable" to the client (#3399).
-/// How long a membership change waits for a fresh leader to commit its own
-/// blank log before giving up (see [`retry_while_leader_log_uncommitted`]).
+/// How long a membership change waits for a fresh leader to get its lease and
+/// commit its own blank log before giving up (see
+/// [`retry_while_leader_log_uncommitted`]).
 pub(super) const LEADER_LOG_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `true` when `e` is openraft 0.10's `UncommittedLeaderLog`: the leader has
@@ -323,11 +317,12 @@ pub(super) fn is_uncommitted_leader_log<C: openraft::RaftTypeConfig>(
 }
 
 /// Runs a membership change, retrying while the leader has not yet committed
-/// its own blank log (openraft 0.10 rejects membership changes until then;
-/// 0.9 queued them). Every membership change in this crate goes through here,
-/// so callers that change membership right after an election do not each have
-/// to know about the window. Bounded by [`LEADER_LOG_COMMIT_WAIT`]; after that
-/// the last error is returned.
+/// its own blank log, or has no lease yet ([`is_lease_expired`], #5306): openraft
+/// 0.10 rejects membership changes until then; 0.9 queued them. The rejected
+/// phase appended nothing, so sending the change again is safe. Every membership
+/// change in this crate goes through here, so callers that change membership
+/// right after an election do not each have to know about the window. Bounded by
+/// [`LEADER_LOG_COMMIT_WAIT`]; after that the last error is returned.
 pub(crate) async fn retry_while_leader_log_uncommitted<C, T, F, Fut>(
     mut op: F,
 ) -> Result<T, RaftError<C, ClientWriteError<C>>>
@@ -339,7 +334,10 @@ where
     let deadline = tokio::time::Instant::now() + LEADER_LOG_COMMIT_WAIT;
     loop {
         match op().await {
-            Err(e) if is_uncommitted_leader_log(&e) && tokio::time::Instant::now() < deadline => {
+            Err(e)
+                if (is_uncommitted_leader_log(&e) || is_lease_expired(&e))
+                    && tokio::time::Instant::now() < deadline =>
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             r => return r,
@@ -347,7 +345,16 @@ where
     }
 }
 
-pub(super) fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+/// openraft 0.10 rejects a write on a node that IS the leader but whose lease
+/// no quorum has acknowledged recently (every freshly elected leader, until
+/// its first heartbeat round lands) with `ForwardToLeader { reason:
+/// LeaseExpired }`. That is not a redirect: openraft's contract is to retry
+/// on the same node after a short delay. 0.9 admitted these writes, so the
+/// batcher retries them (bounded) instead of surfacing a spurious
+/// "leader unavailable" to the client (#3399).
+pub(super) fn is_lease_expired<C: openraft::RaftTypeConfig>(
+    e: &RaftError<C, ClientWriteError<C>>,
+) -> bool {
     rejected_before_append(e)
         .is_some_and(|f| f.reason == openraft::errors::ForwardReason::LeaseExpired)
 }
@@ -356,9 +363,9 @@ pub(super) fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftCo
 /// so that sending it again is safe. openraft's own `forward_to_leader()` also
 /// returns the hint of a `LogEntryDiscarded` write, which another leader may
 /// still commit: sending that one again could apply it twice (#4797).
-fn rejected_before_append(
-    e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
-) -> Option<&openraft::errors::ForwardToLeader<RaftConfig>> {
+fn rejected_before_append<C: openraft::RaftTypeConfig>(
+    e: &RaftError<C, ClientWriteError<C>>,
+) -> Option<&openraft::errors::ForwardToLeader<C>> {
     match e {
         RaftError::APIError(ClientWriteError::ForwardToLeader(forward)) => Some(forward),
         _ => None,

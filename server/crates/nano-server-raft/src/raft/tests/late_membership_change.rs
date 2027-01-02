@@ -268,6 +268,13 @@ async fn a_step_waits_for_the_first_entry_of_a_new_leader() {
     };
     assert!(wait_until(10_000, replicated).await, "not replicated");
 
+    // Only member 1 may stand (#5306). The others refuse its vote while their
+    // lease runs, but its higher term still deposes member 0. Whoever stands
+    // next wins, and the winner's first entry, held here, makes its log newer
+    // than that of member 1, which could then never win.
+    for other in [0, 2] {
+        parts[other].raft.runtime_config().elect(false);
+    }
     net.held.store(true, Ordering::SeqCst);
     let elect = parts[1].raft.trigger().elect(false).await;
     elect.expect("the election starts");

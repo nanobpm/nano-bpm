@@ -7,7 +7,7 @@
 //! symmetric network cut (see `rf3_harness`).
 
 use super::rf3_harness::{
-    applied_barrier, await_agreed_leaders, cut, leader_view, node_id, rejoin, shutdown,
+    applied_barrier, await_agreed_leaders, cut, leader_node, node_id, rejoin, shutdown,
 };
 use super::*;
 
@@ -24,15 +24,6 @@ fn held_process() -> ProcessDefinition {
         .connect("w", "e")
         .build()
         .expect("valid process")
-}
-
-fn leader_of<'a>(alive: &[&'a ServerImpl], p: u64) -> &'a ServerImpl {
-    let l = leader_view(alive[0], p).expect("partition has a leader");
-    alive
-        .iter()
-        .copied()
-        .find(|n| node_id(n) as u64 == l)
-        .expect("leader is alive")
 }
 
 /// Partition 0's deferred cleanups on `node`'s replica: (pending, ready,
@@ -102,7 +93,7 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
     }
     applied_barrier(&nodes).await;
 
-    let owner = leader_of(&nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     let def = owner
         .engine_handle_for(0)
         .expect("partition 0 is local")
@@ -181,13 +172,13 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
     cut(nodes, dead).await;
     let alive: Vec<&ServerImpl> = (0..3).filter(|i| *i != dead).map(|i| nodes[i]).collect();
     await_agreed_leaders(&alive).await;
-    assert_ne!(node_id(leader_of(&alive, 0)) as usize, dead);
+    assert_ne!(node_id(leader_node(&alive, 0).await) as usize, dead);
     // The old leader rejoins as a follower: the history listing fans out to
     // every node's read model and fails closed while one is unreachable, so
     // the cleanup only runs once the cluster is whole again. Partition 0
     // stays on its NEW leader; the cleanup runs there, from the replicated
     // deferral alone.
-    let new_leader_id = node_id(leader_of(&alive, 0));
+    let new_leader_id = node_id(leader_node(&alive, 0).await);
     rejoin(nodes, dead).await;
     await_agreed_leaders(&nodes).await;
     rf3_transfer_leadership(nodes, 0, new_leader_id as usize).await;
@@ -195,7 +186,7 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
     // The new leader alone drives the cleanup; nobody resubmits.
     let mut done = false;
     for _ in 0..1000 {
-        let p0 = leader_of(&nodes, 0);
+        let p0 = leader_node(&nodes, 0).await;
         p0.drain_resource_deletion_release_outbox().await;
         p0.resource_deletion_reconcile_tick().await;
         if deferral_view(p0, def).await.0.is_empty() {
@@ -204,7 +195,7 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let p0 = leader_of(&nodes, 0);
+    let p0 = leader_node(&nodes, 0).await;
     assert_eq!(node_id(p0), new_leader_id, "the new leader ran the cleanup");
     assert!(
         done,

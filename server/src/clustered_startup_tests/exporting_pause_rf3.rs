@@ -16,22 +16,15 @@
 //! The node-restart half (a durable journal restarted mid-pause) is
 //! `exporting_held_suffix_tests::hard_pause_survives_a_restart_and_resume_exports_everything`.
 
-use super::rf3_harness::{applied_barrier, await_agreed_leaders, leader_view, node_id, shutdown};
+use super::rf3_harness::{
+    applied_barrier, await_agreed_leaders, leader_node, leader_view, shutdown,
+};
 use super::*;
-
-fn leader_of<'a>(nodes: &[&'a ServerImpl], p: u64) -> &'a ServerImpl {
-    let l = leader_view(nodes[0], p).expect("partition has a leader");
-    nodes
-        .iter()
-        .copied()
-        .find(|n| node_id(n) as u64 == l)
-        .expect("leader is a member")
-}
 
 /// Creates one `intake` instance (it parks on a service task, so it stays
 /// Active) on partition `p` through its current leader.
 async fn create_on(nodes: &[&ServerImpl], p: u64) -> Key {
-    let leader = leader_of(nodes, p);
+    let leader = leader_node(nodes, p).await;
     let def = leader
         .engine_handle_for(p)
         .expect("RF3 hosts every partition")

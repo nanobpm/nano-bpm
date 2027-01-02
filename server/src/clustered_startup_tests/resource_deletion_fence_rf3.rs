@@ -11,7 +11,8 @@
 //! go "down" by a symmetric network cut (see `rf3_harness`).
 
 use super::rf3_harness::{
-    applied_barrier, await_agreed_leaders, cut, leader_view, node_id, rejoin, shutdown,
+    applied_barrier, await_agreed_leaders, cut, leader_node, leader_view, lose_quorum, node_id,
+    rejoin, shutdown,
 };
 use super::*;
 
@@ -45,14 +46,6 @@ async fn definition_key(node: &ServerImpl, id: &'static str) -> Key {
         .expect("RF3 hosts partition 0 everywhere")
         .with(move |j| j.engine().state().processes[id].key)
         .await
-}
-
-fn leader_node(nodes: [&ServerImpl; 3], p: u64) -> &ServerImpl {
-    let l = leader_view(nodes[0], p).expect("partition has a leader");
-    nodes
-        .into_iter()
-        .find(|n| node_id(n) as u64 == l)
-        .expect("leader is one of the nodes")
 }
 
 /// Proposes `command` on partition `p` through `node`'s Raft group at fake
@@ -196,13 +189,6 @@ async fn hold_pipelines(nodes: [&ServerImpl; 3]) -> Vec<tokio::sync::OwnedMutexG
     guards
 }
 
-/// Cuts every node from every other: no partition has a quorum.
-async fn lose_quorum(nodes: [&ServerImpl; 3]) {
-    for x in 0..3 {
-        cut(nodes, x).await;
-    }
-}
-
 async fn restore_quorum(nodes: [&ServerImpl; 3]) {
     for x in 0..3 {
         rejoin(nodes, x).await;
@@ -239,7 +225,7 @@ async fn delete_eventually(
 ) -> nanobpmn_engine_core::DeletedResourceKind {
     let mut last = None;
     for _ in 0..60 {
-        let owner = leader_node(nodes, 0);
+        let owner = leader_node(&nodes, 0).await;
         match owner.delete_resource_local(definition, None, false).await {
             Ok(kind) => return kind,
             Err(e) => last = Some(e),
@@ -266,20 +252,20 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     let pipelines = hold_pipelines(nodes).await;
 
     assert!(
-        propose_at(leader_node(nodes, 0), 0, begin(held), 1)
+        propose_at(leader_node(&nodes, 0).await, 0, begin(held), 1)
             .await
             .is_none()
     );
     let attempt = held_attempt(&n0, 0, held).await.expect("attempt opened");
     assert!(
-        propose_at(leader_node(nodes, 2), 2, fence(held, attempt), 1)
+        propose_at(leader_node(&nodes, 2).await, 2, fence(held, attempt), 1)
             .await
             .is_none()
     );
     applied_barrier(&nodes).await;
 
-    let p1_leader = leader_node(nodes, 1);
-    let owner = leader_node(nodes, 0);
+    let p1_leader = leader_node(&nodes, 1).await;
+    let owner = leader_node(&nodes, 0).await;
     lose_quorum(nodes).await;
     let pending = tokio::time::timeout(
         std::time::Duration::from_millis(500),
@@ -309,7 +295,7 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     assert_replicas_agree(nodes).await;
     // No lapse: whatever time the log has reached, the fence still refuses
     // creation on partition 2 until the attempt is resolved.
-    let refused = propose_at(leader_node(nodes, 2), 2, create(held), FAR_FUTURE).await;
+    let refused = propose_at(leader_node(&nodes, 2).await, 2, create(held), FAR_FUTURE).await;
     assert!(
         matches!(&refused, Some((503, detail)) if detail.contains("delet")),
         "a held fence never lapses: {refused:?}"
@@ -321,10 +307,14 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     drop(pipelines);
     let mut settled = false;
     for _ in 0..200 {
-        leader_node(nodes, 0)
+        leader_node(&nodes, 0)
+            .await
             .reconcile_resource_deletion_attempts()
             .await;
-        if held_attempt(leader_node(nodes, 0), 0, held).await.is_none() {
+        if held_attempt(leader_node(&nodes, 0).await, 0, held)
+            .await
+            .is_none()
+        {
             settled = true;
             break;
         }
@@ -332,7 +322,7 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     }
     assert!(settled, "the orphaned attempt is aborted on recovery");
     await_unfenced(nodes, held).await;
-    let refused = propose_at(leader_node(nodes, 0), 0, decide(held), FAR_FUTURE).await;
+    let refused = propose_at(leader_node(&nodes, 0).await, 0, decide(held), FAR_FUTURE).await;
     assert!(
         matches!(&refused, Some((503, _))),
         "the aborted attempt's deciding entry never deletes: {refused:?}"
@@ -341,11 +331,16 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     // partition, so creation proceeds.
     for p in 1..3u64 {
         assert!(
-            propose_at(leader_node(nodes, p), p, fence(held, attempt), FAR_FUTURE)
-                .await
-                .is_none()
+            propose_at(
+                leader_node(&nodes, p).await,
+                p,
+                fence(held, attempt),
+                FAR_FUTURE
+            )
+            .await
+            .is_none()
         );
-        let created = propose_at(leader_node(nodes, p), p, create(held), FAR_FUTURE).await;
+        let created = propose_at(leader_node(&nodes, p).await, p, create(held), FAR_FUTURE).await;
         assert!(created.is_none(), "p{p}: {created:?}");
     }
     assert_replicas_agree(nodes).await;
@@ -364,7 +359,7 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     names.insert("fence-after".to_string(), "fence-after.bpmn".to_string());
     tokio::time::timeout(
         REPLY_BOUND,
-        leader_node(nodes, 0).deploy_resources_locally(
+        leader_node(&nodes, 0).await.deploy_resources_locally(
             vec![fast_process("fence-after")],
             &names,
             Vec::new(),
@@ -393,7 +388,7 @@ async fn rf3_deletion_under_quorum_loss_holds_then_completes_on_recovery() {
     let (n0, n1, n2, handles) = boot().await;
     let nodes = [&n0, &n1, &n2];
     let fast = definition_key(&n0, "fence-fast").await;
-    let owner = leader_node(nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     lose_quorum(nodes).await;
     let started = std::time::Instant::now();
     let failed = tokio::time::timeout(REPLY_BOUND, owner.delete_resource_local(fast, None, false))
@@ -441,14 +436,14 @@ async fn rf3_fence_held_across_quorum_loss_then_released_by_the_deletion() {
     let fast = definition_key(&n0, "fence-fast").await;
     let pipelines = hold_pipelines(nodes).await;
     assert!(
-        propose_at(leader_node(nodes, 0), 0, begin(fast), 1)
+        propose_at(leader_node(&nodes, 0).await, 0, begin(fast), 1)
             .await
             .is_none()
     );
     let attempt = held_attempt(&n0, 0, fast).await.expect("attempt opened");
     for p in 1..3u64 {
         assert!(
-            propose_at(leader_node(nodes, p), p, fence(fast, attempt), 1)
+            propose_at(leader_node(&nodes, p).await, p, fence(fast, attempt), 1)
                 .await
                 .is_none()
         );
@@ -478,9 +473,14 @@ async fn rf3_fence_held_across_quorum_loss_then_released_by_the_deletion() {
     await_unfenced(nodes, fast).await;
     for p in 1..3u64 {
         assert!(
-            propose_at(leader_node(nodes, p), p, fence(fast, attempt), FAR_FUTURE)
-                .await
-                .is_none()
+            propose_at(
+                leader_node(&nodes, p).await,
+                p,
+                fence(fast, attempt),
+                FAR_FUTURE
+            )
+            .await
+            .is_none()
         );
     }
     assert_replicas_agree(nodes).await;
@@ -501,7 +501,7 @@ async fn rf3_fence_survives_leader_failover_until_its_release() {
     let (n0, n1, n2, handles) = boot().await;
     let nodes = [&n0, &n1, &n2];
     let held = definition_key(&n0, "fence-held").await;
-    let leader = leader_node(nodes, 1);
+    let leader = leader_node(&nodes, 1).await;
     assert!(propose_at(leader, 1, fence(held, 4), 1).await.is_none());
     applied_barrier(&nodes).await;
 
@@ -565,12 +565,7 @@ async fn rf3_fence_survives_leader_failover_until_its_release() {
 /// returns it.
 async fn survivors_leader<'a>(alive: &[&'a ServerImpl], p: u64) -> &'a ServerImpl {
     await_agreed_leaders(alive).await;
-    let l = leader_view(alive[0], p).expect("agreed leader");
-    alive
-        .iter()
-        .copied()
-        .find(|n| node_id(n) as u64 == l)
-        .expect("leader is a survivor")
+    leader_node(alive, p).await
 }
 
 /// #2509: the owner (partition 0's leader) dies AFTER the attempt and every
@@ -586,12 +581,12 @@ async fn rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort()
     let nodes = [&n0, &n1, &n2];
     let held = definition_key(&n0, "fence-held").await;
     let pipelines = hold_pipelines(nodes).await;
-    let owner = leader_node(nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     assert!(propose_at(owner, 0, begin(held), 1).await.is_none());
     let attempt = held_attempt(owner, 0, held).await.expect("attempt opened");
     for p in 1..3u64 {
         assert!(
-            propose_at(leader_node(nodes, p), p, fence(held, attempt), 1)
+            propose_at(leader_node(&nodes, p).await, p, fence(held, attempt), 1)
                 .await
                 .is_none()
         );
@@ -700,7 +695,7 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
     let (n0, n1, n2, handles) = boot().await;
     let nodes = [&n0, &n1, &n2];
     let fast = definition_key(&n0, "fence-fast").await;
-    let owner = leader_node(nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     let dead = node_id(owner) as usize;
     let running = {
         let owner = owner.clone();
@@ -743,7 +738,7 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
     if let Some(original) = original {
         let mut resolved = false;
         for _ in 0..200 {
-            let p0 = leader_node(nodes, 0);
+            let p0 = leader_node(&nodes, 0).await;
             p0.reconcile_resource_deletion_attempts().await;
             if fence_view(p0, 0)
                 .await
@@ -758,7 +753,7 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
         assert!(
             resolved,
             "the interrupted attempt {original} is resolved after the rejoin: {}",
-            fence_view(leader_node(nodes, 0), 0).await
+            fence_view(leader_node(&nodes, 0).await, 0).await
         );
     } else {
         // The deletion finished before partition 0 showed its begin, so it
@@ -767,7 +762,7 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
             answered.is_ok(),
             "a deletion that finished before its begin was observed must have succeeded: {answered:?}"
         );
-        let view = fence_view(leader_node(nodes, 0), 0).await;
+        let view = fence_view(leader_node(&nodes, 0).await, 0).await;
         assert!(
             view.contains(&format!("{fast}: Process")),
             "the decided deletion's tombstone is logged: {view}"
@@ -778,7 +773,7 @@ async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
         // cut may have landed after the decision committed).
         let mut tombstoned = false;
         for _ in 0..60 {
-            let p0 = leader_node(nodes, 0);
+            let p0 = leader_node(&nodes, 0).await;
             if fence_view(p0, 0)
                 .await
                 .contains(&format!("{fast}: Process"))
@@ -840,12 +835,12 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
     let nodes = [&n0, &n1, &n2];
     let held = definition_key(&n0, "fence-held").await;
     let pipelines = hold_pipelines(nodes).await;
-    let owner = leader_node(nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     assert!(propose_at(owner, 0, begin(held), 1).await.is_none());
     let attempt = held_attempt(owner, 0, held).await.expect("attempt opened");
     for p in 1..3u64 {
         assert!(
-            propose_at(leader_node(nodes, p), p, fence(held, attempt), 1)
+            propose_at(leader_node(&nodes, p).await, p, fence(held, attempt), 1)
                 .await
                 .is_none()
         );
@@ -890,7 +885,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         drain: true,
     };
     assert_eq!(
-        propose_at(leader_node(nodes, 0), 0, abort, FAR_FUTURE).await,
+        propose_at(leader_node(&nodes, 0).await, 0, abort, FAR_FUTURE).await,
         None
     );
     applied_barrier(&nodes).await;
@@ -920,7 +915,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         }
     }
     for p in 1..3u64 {
-        let refused = propose_at(leader_node(nodes, p), p, create(held), FAR_FUTURE).await;
+        let refused = propose_at(leader_node(&nodes, p).await, p, create(held), FAR_FUTURE).await;
         assert!(refused.is_some(), "no creation on p{p}: {refused:?}");
     }
 
@@ -930,7 +925,8 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         for n in nodes {
             let mut done = false;
             for _ in 0..1500 {
-                leader_node(nodes, 0)
+                leader_node(&nodes, 0)
+                    .await
                     .reconcile_resource_deletion_attempts()
                     .await;
                 if fence_view(n, p).await.contains(&format!("{held}: Process"))
@@ -945,7 +941,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         }
     }
     for p in 1..3u64 {
-        let refused = propose_at(leader_node(nodes, p), p, create(held), FAR_FUTURE).await;
+        let refused = propose_at(leader_node(&nodes, p).await, p, create(held), FAR_FUTURE).await;
         assert!(
             refused.is_some(),
             "the deleted definition starts nothing on p{p}: {refused:?}"
@@ -1013,12 +1009,12 @@ async fn leader_lost_after_decision_before_delivery(outcome: Outcome) {
     for n in nodes {
         drains.push(n.release_drain.clone().lock_owned().await);
     }
-    let owner = leader_node(nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     assert!(propose_at(owner, 0, begin(held), 1).await.is_none());
     let attempt = held_attempt(owner, 0, held).await.expect("attempt opened");
     for p in 1..3u64 {
         assert!(
-            propose_at(leader_node(nodes, p), p, fence(held, attempt), 1)
+            propose_at(leader_node(&nodes, p).await, p, fence(held, attempt), 1)
                 .await
                 .is_none()
         );
@@ -1163,7 +1159,7 @@ async fn rf3_draining_repeat_requires_a_quorum_read() {
     let (n0, n1, n2, handles) = boot().await;
     let nodes = [&n0, &n1, &n2];
     let held = definition_key(&n0, "fence-held").await;
-    let owner = leader_node(nodes, 0);
+    let owner = leader_node(&nodes, 0).await;
     assert!(propose_at(owner, 0, create(held), 1).await.is_none());
     applied_barrier(&nodes).await;
     owner

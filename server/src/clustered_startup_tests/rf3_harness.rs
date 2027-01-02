@@ -46,55 +46,88 @@ pub(crate) async fn rejoin(nodes: [&ServerImpl; 3], x: usize) {
     }
 }
 
-/// Waits until every partition has a leader among `alive`, which leads in
-/// its own view and on which every node of `alive` agrees.
-pub(crate) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
-    let ids: Vec<u64> = alive.iter().map(|n| node_id(n) as u64).collect();
-    let agreed = |p: u64| {
-        let Some(l) = leader_view(alive[0], p) else {
-            return false;
-        };
-        ids.contains(&l) && alive.iter().all(|n| leader_view(n, p) == Some(l))
-    };
+/// Cuts every node from every other: no partition has a quorum.
+pub(super) async fn lose_quorum(nodes: [&ServerImpl; 3]) {
+    for x in 0..3 {
+        cut(nodes, x).await;
+    }
+}
+
+/// The node of `alive` that leads partition `p`: every view names it, and a
+/// quorum just confirmed it. Views alone prove nothing (#5306): openraft 0.10
+/// keeps naming a leader that lost its quorum, and the next election deposes it.
+/// The confirmation also renews the leases of the followers that gave it.
+async fn confirmed_leader<'a>(alive: &[&'a ServerImpl], p: u64) -> Option<&'a ServerImpl> {
+    let named = leader_view(alive.first()?, p)?;
+    let leader = alive.iter().find(|n| u64::from(node_id(n)) == named)?;
+    let agreed = || alive.iter().all(|n| leader_view(n, p) == Some(named));
+    if !agreed() {
+        return None;
+    }
+    let part = leader.raft_registry().get(p)?;
+    let wait = std::time::Duration::from_secs(1);
+    let confirmed = tokio::time::timeout(wait, part.read_log_id()).await;
+    (matches!(confirmed, Ok(Ok(_))) && agreed()).then_some(*leader)
+}
+
+/// Waits for the leader of partition `p` among `alive` ([`confirmed_leader`]).
+pub(super) async fn leader_node<'a>(alive: &[&'a ServerImpl], p: u64) -> &'a ServerImpl {
     for _ in 0..LEADER_SHIP_POLL_ITERS {
-        if (0..3).all(agreed) {
-            return;
+        if let Some(leader) = confirmed_leader(alive, p).await {
+            return leader;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let views: Vec<Vec<Option<u64>>> = alive
+    let views: Vec<_> = alive
         .iter()
-        .map(|n| (0..3).map(|p| leader_view(n, p)).collect())
+        .map(|n| (node_id(n), leader_view(n, p)))
         .collect();
-    panic!("no agreed leaders among nodes {ids:?}: {views:?}");
+    panic!("no confirmed leader of p{p}, (node, its view): {views:?}");
+}
+
+/// Waits until every partition has a leader among `alive` on which every node
+/// of `alive` agrees, and which a quorum confirmed.
+pub(crate) async fn await_agreed_leaders(alive: &[&ServerImpl]) {
+    for p in 0..3 {
+        leader_node(alive, p).await;
+    }
 }
 
 /// Waits until every node of `alive` applied each partition's log up to its
-/// leader's last index.
+/// leader's last index. An election on the way changes that index: a new leader
+/// may lack the former one's uncommitted entries. The barrier then starts over.
 pub(crate) async fn applied_barrier(alive: &[&ServerImpl]) {
     for p in 0..3u64 {
-        let leader = leader_view(alive[0], p).expect("partition has a leader");
-        let leader_node = alive
-            .iter()
-            .find(|n| node_id(n) as u64 == leader)
-            .expect("leader is alive");
-        let idx = leader_node
-            .raft_registry()
-            .get(p)
-            .expect("leader hosts the partition")
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_log_index;
-        for n in alive {
-            n.raft_registry()
-                .get(p)
-                .expect("replica hosts the partition")
-                .raft
-                .wait(Some(std::time::Duration::from_secs(30)))
-                .applied_index_at_least(idx, "replica applies the leader's log")
-                .await
-                .unwrap_or_else(|e| panic!("node {} p{p} up to {idx:?}: {e}", node_id(n)));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let part = |n: &ServerImpl| n.raft_registry().get(p).expect("hosts the partition");
+        let applied = || -> Vec<_> {
+            let index = |n: &&ServerImpl| {
+                let m = part(n).raft.metrics();
+                let applied = m.borrow_watched().last_applied;
+                applied.map(|l| l.index)
+            };
+            alive.iter().map(index).collect()
+        };
+        'led: loop {
+            let leader = part(leader_node(alive, p).await);
+            let head = || {
+                let m = leader.raft.metrics();
+                let m = m.borrow_watched();
+                (m.current_term, m.last_log_index)
+            };
+            let (term, idx) = head();
+            while head().0 == term {
+                if applied().iter().all(|a| *a >= idx) {
+                    break 'led;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "p{p} up to {idx:?}: nodes {:?} applied {:?}",
+                    alive.iter().map(|n| node_id(n)).collect::<Vec<_>>(),
+                    applied()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
     }
 }
@@ -276,6 +309,65 @@ async fn stand_in_vain(members: &[&ServerImpl], p: u64) {
         let candidate = u64::from((node_id(n) + 1) % 3);
         part(n).depose_for_test(candidate).await.expect("no leader");
     }
+}
+
+/// #5306: a partition has no leader while it elects one, and a loaded machine
+/// can start an election at any time. The barrier waits for the new leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_applied_barrier_waits_out_an_election() {
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    lose_quorum(nodes).await;
+    for p in 0..3 {
+        stand_in_vain(&nodes, p).await;
+        assert_eq!(nodes.map(|n| leader_view(n, p)), [None; 3], "p{p}");
+    }
+    let elect = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // `cut` lets every node campaign again; the last rejoin forms a quorum.
+        for x in 0..3 {
+            cut(nodes, x).await;
+        }
+        for x in 0..3 {
+            rejoin(nodes, x).await;
+        }
+    };
+    tokio::join!(applied_barrier(&nodes), elect);
+    shutdown(nodes, handles).await;
+}
+
+/// #5306: openraft 0.10 keeps naming a leader that lost its quorum, on every
+/// member. Views that agree are therefore no proof of a leader: right after the
+/// network heals, the followers' leases are over and the next election can
+/// depose the one they name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaders_are_agreed_only_once_a_quorum_confirms_them() {
+    let (n0, n1, n2, handles) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    await_agreed_leaders(&nodes).await;
+    // Without an election, so that the views keep naming the former leaders.
+    for n in nodes {
+        for p in 0..3 {
+            let part = n.raft_registry().get(p).expect("hosted");
+            part.raft.runtime_config().elect(false);
+        }
+    }
+    for (n, peer) in nodes.iter().flat_map(|n| (0..3).map(move |p| (n, p))) {
+        if node_id(n) != peer {
+            n.peers.fail_node(peer).await;
+        }
+    }
+    let wait = std::time::Duration::from_secs(3);
+    let agreed = tokio::time::timeout(wait, await_agreed_leaders(&nodes)).await;
+    assert!(agreed.is_err(), "agreed on leaders without a quorum");
+
+    for x in 0..3 {
+        rejoin(nodes, x).await;
+    }
+    await_agreed_leaders(&nodes).await;
+    shutdown(nodes, handles).await;
 }
 
 /// Voters compare whole log ids: the term of the last entry first, its index

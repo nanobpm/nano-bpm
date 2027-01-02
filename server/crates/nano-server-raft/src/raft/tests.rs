@@ -2025,6 +2025,36 @@ fn only_a_lease_expired_forward_is_retried_on_the_same_node() {
     assert!(!is_lease_expired(&redirect));
 }
 
+/// #5306: a new leader has no lease until its first heartbeat round lands. A
+/// membership change that arrives earlier waits for it, as a write does. Only a
+/// real redirect is returned at once.
+#[tokio::test]
+async fn a_membership_change_waits_for_the_lease_of_a_new_leader() {
+    use openraft::errors::{ForwardReason, ForwardToLeader};
+    for (reason, retried) in [
+        (ForwardReason::LeaseExpired, true),
+        (ForwardReason::NotLeader, false),
+        (ForwardReason::LeadershipTransfer, false),
+    ] {
+        let mut calls = 0;
+        let changed = retry_while_leader_log_uncommitted::<RaftConfig, _, _, _>(|| {
+            calls += 1;
+            let first = calls == 1;
+            async move {
+                if first {
+                    let refused = ForwardToLeader::empty().with_reason(reason);
+                    return Err(RaftError::APIError(ClientWriteError::ForwardToLeader(
+                        refused,
+                    )));
+                }
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(changed.is_ok(), retried, "{reason:?}: {changed:?}");
+    }
+}
+
 #[test]
 fn propose_error_classifies_forward_to_leader_as_retryable_leader() {
     // #1306: a non-leader `client_write` surfaces openraft's `ForwardToLeader`,
