@@ -4738,6 +4738,7 @@ pub fn upsert_multi_snapshot_entry(
         dir,
         decompose_multi_entries(entries, true),
         &marks,
+        &mut || Ok(()),
         crate::snapstream::sync_rename_dir,
     )
 }

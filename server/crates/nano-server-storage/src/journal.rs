@@ -8662,6 +8662,7 @@ impl Journal {
             &cold_keys,
             stores,
             false,
+            &mut || Ok(()),
         )
     }
 
@@ -18734,7 +18735,15 @@ mod tests {
         let (capture, cold_keys, stores) = journal.streaming_snapshot_parts().unwrap();
         let out = path.with_file_name("raft-snap.stream");
         let result = crate::snapstream::write_streaming_snapshot_from_stores(
-            &out, "{}", 0, None, capture, &cold_keys, stores, false,
+            &out,
+            "{}",
+            0,
+            None,
+            capture,
+            &cold_keys,
+            stores,
+            false,
+            &mut || Ok(()),
         );
         assert!(result.is_err(), "fails closed");
         assert!(journal.orphan_backlog().is_empty(), "not yet absorbed");
