@@ -158,6 +158,26 @@ https://github.com/nanobpm/nano-bpm/issues/4678.
   After the projection had to wait, the move rests for three times as long, at
   most 5 s at a time. So the move goes on while the projection is behind, but
   slowly.
+- The mover reads what it copies on a connection of its own, so the projection
+  does not wait for that. It needs the lock only to take the instances out of the
+  read model. Measured with the `history_drain` example of the `read-model` crate
+  for 60 s, twice at each rate, with 19 events per instance, on a 10-core laptop
+  (https://github.com/nanobpm/nano-bpm/issues/4975):
+
+  | Created and completed | Moved | Waiting at the end | Locked per moved instance | Projection waited |
+  |---|---|---|---|---|
+  | 150/s | 150/s | 0 to 9 | 0.42 ms | 0.6% |
+  | 300/s | 298 to 299/s | 0 to 103 | 0.34 ms | 1.2% |
+
+  **The measured sustained rate is about 300 instances/s per partition there.**
+  An earlier run on a slower machine that other jobs used too needed about 1 ms
+  per instance: it sustained 150/s, and at 300/s only 175 to 221/s moved, so
+  completed instances piled up. Count on 150 to 200/s on such a machine. A whole
+  node has not been measured with this yet.
+- `nanobpm_history_waiting_instances` says how many instances wait to be moved. If
+  it keeps growing, instances complete faster than they move, and the read
+  model's file grows with it. The rows read per moved instance do not grow with
+  the number that waits.
 - The batch limit applies with the split off as well: there the capture worker
   competes for the write lock. In sustained runs at 300 instances/s with the
   split off, the projection kept up with flat latency both with the limit and
@@ -592,6 +612,7 @@ deletes nothing if no floor was recorded.
 | `nanobpm_projection_stage_seconds{partition,stage}` | Histogram: time one exported batch spent in each projection stage: `queue` (queued until the exporter took it), `trace_ingest`, `lock_wait` (the shard's write lock and connection), `apply`, `commit` (including any WAL auto-checkpoint), `after` (archive retractions and correlation write-through), `capture` (one archive step of the shard's capture worker, which runs beside the exporter, #4495) and `prune`. When `nanobpm_projection_latency_seconds` grows on one partition, the stage whose sum grows names the cause (#4571). |
 | `nanobpm_projection_batch_events{partition}` | Histogram: events per projected batch |
 | `nanobpm_read_model_wal_bytes{partition,file}` | Size of the partition's read-model (`file="read_model"`) and terminal-archive (`file="archive"`) WAL after the last batch. A WAL that only grows means readers keep it from being reset. |
+| `nanobpm_history_waiting_instances{partition}` | Completed instances that are still in the read model and have not moved to its [separate history files](#separate-history-files-switched-off). Only reported with `NANOBPMN_HISTORY_SPLIT=1`. Alert when it keeps growing. |
 | `nanobpm_history_archive_retries_total` | Object-storage PUTs retried after a transient failure |
 | `nanobpm_history_archive_uploaded_bytes_total` | Compressed bytes acknowledged by object storage |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
