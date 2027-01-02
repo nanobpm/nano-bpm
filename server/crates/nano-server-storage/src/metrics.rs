@@ -128,6 +128,7 @@ struct Metrics {
     projection_stage_seconds: prometheus::HistogramVec,
     projection_batch_events: prometheus::HistogramVec,
     read_model_wal_bytes: prometheus::IntGaugeVec,
+    history_waiting_instances: prometheus::IntGaugeVec,
     history_archive_retries_total: IntCounter,
     history_archive_uploaded_bytes_total: IntCounter,
     history_storage_bytes: prometheus::IntGaugeVec,
@@ -788,6 +789,15 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         &["partition", "file"],
     )
     .expect("valid gauge vec");
+    let history_waiting_instances = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_waiting_instances",
+            "Completed instances of the partition that are still in the read model and \
+             have not moved to its separate history files (#4975).",
+        ),
+        &["partition"],
+    )
+    .expect("valid gauge vec");
     let history_archive_retries_total = IntCounter::new(
         "nanobpm_history_archive_retries_total",
         "History archive uploads retried after a transient failure (object-storage \
@@ -1359,6 +1369,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(projection_stage_seconds.clone())))
         .and(registry.register(Box::new(projection_batch_events.clone())))
         .and(registry.register(Box::new(read_model_wal_bytes.clone())))
+        .and(registry.register(Box::new(history_waiting_instances.clone())))
         .and(registry.register(Box::new(history_archive_retries_total.clone())))
         .and(registry.register(Box::new(history_archive_uploaded_bytes_total.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
@@ -1468,6 +1479,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         projection_stage_seconds,
         projection_batch_events,
         read_model_wal_bytes,
+        history_waiting_instances,
         history_archive_retries_total,
         history_archive_uploaded_bytes_total,
         history_storage_bytes,
@@ -2531,6 +2543,15 @@ pub fn record_projection_batch_events(partition: u64, events: usize) {
         .projection_batch_events
         .with_label_values(&[&partition.to_string()])
         .observe(events as f64);
+}
+
+/// Publishes how many completed instances of `partition` have not moved to its
+/// separate history files yet (#4975).
+pub fn set_history_waiting_instances(partition: u64, waiting: u64) {
+    METRICS
+        .history_waiting_instances
+        .with_label_values(&[&partition.to_string()])
+        .set(waiting.min(i64::MAX as u64) as i64);
 }
 
 /// Publishes `partition`'s read-model and archive WAL sizes (#4571).
