@@ -553,6 +553,8 @@ after the work is gone. Nano BPM addresses both:
 | --- | --- |
 | `NANOBPMN_IDLE_PURGE_MS=<n>` | Quiescence (ms) the server must be idle before it compacts hot state and returns freed memory to the OS. Default `5000`; `0` disables the idle-purge tick. |
 | `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` | Caps how many *completed/terminated* instances the read model retains (with their variables, jobs and incidents); the oldest beyond the cap are evicted continuously on the exporter thread. Active instances are never evicted. Default `0` = unbounded history. Set it to bound read-model memory to the working set. |
+| `NANOBPMN_HISTORY_STORE=sqlite` | The store searches read. `sqlite` (default, on every node) is the only one so far; any other value stops startup. See [where the history is stored](docs/history-retention.md#where-the-history-is-stored). |
+| `NANOBPMN_HISTORY_SINK_ENDPOINT=<url>` | Base URL of a nano-exporter that gets the history of every ended instance. Set it on every node; a cluster also needs `NANOBPMN_READ_MODEL_REPLICAS=voters`. See [Send the history to nano-exporter](docs/history-retention.md#send-the-history-to-nano-exporter). |
 | `NANOBPMN_HISTORY_MAX_AGE=<age>` | Removes the history of an instance this long after it ended, for example `30d`. Not set by default. Needs `NANOBPMN_HISTORY_SPLIT=1`, and follows the retention mode: see [the age limit](docs/history-retention.md#age-limit). |
 
 ### Tiered hot state: variable spill and cold spill

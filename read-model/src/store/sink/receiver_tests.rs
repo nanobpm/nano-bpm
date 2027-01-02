@@ -263,6 +263,29 @@ fn a_store_that_grew_goes_on_in_the_same_target() {
     assert_eq!(instances(&t), [key(1) as i64, key(2) as i64]);
 }
 
+/// A replica without the last records takes over the target. It confirmed none of
+/// them, so this node still has them all.
+#[test]
+fn after_a_target_failover_everything_unconfirmed_is_sent_again() {
+    let (store, primary, replica) = (stream(), target(), target());
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    let acked = batch(&store, Cursor::START, 1).unwrap();
+    submit(&replica, &acked).unwrap();
+    submit(&primary, &acked).unwrap();
+    store.acknowledge_history(acked.through).unwrap();
+
+    export(&store, &[created(key(2), None), completed(key(2))]);
+    export(&store, &[updated(key(1), 9)]);
+    export(&store, &[deleted(key(2))]);
+    let rest = batch(&store, acked.through, usize::MAX).unwrap();
+    let accepted = submit(&primary, &rest).unwrap().accepted;
+
+    let state = send(&store, &replica);
+    assert_eq!((state.accepted, state.gaps), (accepted, 0));
+    assert_eq!(instances(&replica), instances(&primary));
+    assert_eq!(value_of_a(&replica), value_of_a(&primary));
+}
+
 /// The stream of a store that had history begins behind it, and a cluster's
 /// first entry then starts an epoch. To a new target that is no gap: the
 /// backfill brings it all.

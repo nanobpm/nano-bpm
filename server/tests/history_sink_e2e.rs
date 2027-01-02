@@ -371,6 +371,58 @@ fn killed_leaders_and_an_absent_target_leave_no_gap() {
     assert_eq!(now, epochs, "an election starts no epoch");
 }
 
+/// S6: the log no longer has what the node missed, so it gets a snapshot. It may
+/// send only once it copied another voter's store.
+#[test]
+fn a_voter_that_came_back_through_a_snapshot_sends_without_a_gap() {
+    let t = Target::new();
+    let mut c = Cluster::new::<3>(1, &t.env());
+    for (k, v) in [
+        ("NANOBPMN_READ_MODEL_REPLICAS", "voters"),
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "20"),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "50"),
+        ("NANOBPMN_RAFT_LAGGING_RETAIN", "0"),
+    ] {
+        c.set_env(k, v);
+    }
+    for id in 0..3 {
+        c.start(id);
+    }
+    c.wait_converged("start");
+    c.deploy(0, "demo", &service_task_bpmn("demo"));
+    let mut made = BTreeSet::new();
+    work(&c, 12, &mut made);
+    c.wait_caught_up("all nodes before one stops");
+    let at = |c: &Cluster, id: usize, field: &str| c.raft_field(id, field).map(|v| v[0]);
+    let away = 2;
+    let stopped_at = at(&c, away, "applied").expect("the node answers");
+    c.stop(away);
+    c.wait_converged("the others to go on");
+    let until = Instant::now() + LIMIT;
+    while !(0..away).all(|id| at(&c, id, "purged").is_some_and(|gone| gone > stopped_at)) {
+        assert!(Instant::now() < until, "the log still has {stopped_at}");
+        work(&c, 20, &mut made);
+    }
+    c.start(away);
+    c.wait_caught_up("the node to return");
+
+    // Node 0 misses the entries of this work, so it cannot lead without node 1.
+    c.stop(0);
+    c.wait_converged("the others to go on without node 0");
+    work(&c, 12, &mut made);
+    c.stop(1);
+    c.start(0);
+    let leader = c.wait_converged("the node that was away to lead")[0];
+    assert_eq!(usize::try_from(leader), Ok(away));
+    work(&c, 12, &mut made);
+    wait_same(&t, &c, away, &made, "led by the node that was away");
+    let log = std::fs::read_to_string(c.members[away].log_path()).unwrap();
+    assert!(
+        log.contains("voter read model filled from node"),
+        "node {away} copied nothing"
+    );
+}
+
 #[test]
 fn settings_without_a_whole_history_stop_the_start() {
     let refusal = |env: &[(&str, &str)], data: &Path| {

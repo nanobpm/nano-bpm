@@ -2,10 +2,11 @@
 
 nano-exporter is a separate service that sends engine history to
 **export-only targets**: targets the server does not query itself. Today
-that is Elasticsearch. Parquet and custom targets come later.
+that is Elasticsearch, and a SQLite database of the whole history. Parquet and custom
+targets come later.
 
-You do **not** need nano-exporter for SQLite or Postgres history. The server
-writes and reads those itself (see [history-retention.md](history-retention.md)).
+You do **not** need nano-exporter for the history that Nano searches. The server
+writes and reads that itself (see [history-retention.md](history-retention.md)).
 Run nano-exporter only when you want history in an export-only target.
 
 ## Where to get it
@@ -55,6 +56,7 @@ nano-exporter is configured with environment variables:
 | `NANO_EXPORTER_ES_INDEX` | `nano-events` | Index for read-model events. |
 | `NANO_EXPORTER_ES_ARCHIVE_INDEX` | `<NANO_EXPORTER_ES_INDEX>-history` | Index for archived history. |
 | `NANO_EXPORTER_ARCHIVE_DIR` | none | Also keep a readable directory archive that nodes can serve cold reads from. |
+| `NANO_EXPORTER_HISTORY_DIR` | none | Take the [history stream](history-retention.md#send-the-history-to-nano-exporter) into `history.sqlite` in this directory. Without it, `/history/*` answers `501`. |
 | `NANO_EXPORTER_MAX_CONCURRENCY` | `64` | Concurrent requests; more get `503` and the node retries. |
 | `NANO_EXPORTER_MAX_BODY_BYTES` | 64 MiB | Largest accepted request body. |
 
@@ -68,4 +70,6 @@ Then point the nodes at it: `NANOBPMN_READ_EXPORTER=remote` with
 `NANOBPMN_EXPORTER_ENDPOINT=http://localhost:9700/ingest` for read-model
 events, and `NANOBPMN_HISTORY_ARCHIVE_ENDPOINT=http://localhost:9700/archive`
 to make it the history archive target, with `NANOBPMN_EXPORTER_SECRET` set to
-the same secret. [history-retention.md](history-retention.md) describes both.
+the same secret. `NANOBPMN_HISTORY_SINK_ENDPOINT=http://localhost:9700` (no path)
+sends the history stream. [history-retention.md](history-retention.md) describes
+all three.

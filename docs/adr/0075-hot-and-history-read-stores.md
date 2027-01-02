@@ -19,10 +19,10 @@ P). How a guarantee is implemented belongs to the slice that owns it, where code
 | 1. Hand-off point | On terminal state, in paced batches, with no grace timer. A sequence number committed in the hot store decides which store owns an instance. |
 | 2. Local store | One history interface with two implementations: embedded SQLite (the default, per node) and Postgres (shared, later). SQLite files per partition, rotated into buckets. Retention drops whole files. One history format replaces the terminal archive. NDJSON is only the export record. |
 | 3. Queries | Always local by default. Both stores run the same compiled query, and the pages are merged. |
-| 4. External sink | nano-exporter. Versioned records, sent by the leader in log order from a durable outbox, with cumulative acknowledgement. |
+| 4. External history | Stores Nano searches are built into the server and chosen by config: embedded SQLite (default) or Postgres. Export-only targets (Elasticsearch, Parquet, custom) go through nano-exporter. Both take the same versioned records, sent by the leader in log order from a durable outbox, with cumulative acknowledgement. |
 | 5. Database replication | Rejected for our SQLite files. Supported for the sink's target: the acknowledgement can wait for N replicas. |
-| 6. Defaults | One binary, local history, no external dependency. Migration is a one-off background move. |
-| 7. Raft | Leader-only by default. With a sink and quorum replication, every voter projects. |
+| 6. Defaults | One binary, local history, no external dependency. Only the configured store starts, and an unknown one stops startup. Migration is a one-off background move. |
+| 7. Raft | Every voter projects. With SQLite history each keeps the full history, with shared history only what is not acknowledged yet. Only the leader sends. |
 
 ## Context
 
@@ -99,8 +99,12 @@ retention, deletion and queries use only that interface, so Postgres can replace
 
 The interface states the guarantee of a hand-off, not its mechanism: a reader sees every instance exactly once, whatever
 crashes (H1, H2). For SQLite this is the committed sequence number of section 1. Another implementation may reach it
-differently. Postgres as a history store is separate from Postgres as an export target (section 5): the store owns the
-only copy, the target receives a second one.
+differently. A shared Postgres store can hold the **only** full copy of the history: a node may delete an instance locally
+once it is `acked` (section 4).
+
+Every store declares its placement, per node or shared, and a per-node store is never treated as shared. A cluster with
+per-node history says at startup what that means, and names the partitions whose history is incomplete on a node in its
+log and in `GET /health`.
 
 The rest of this section describes the embedded implementation. Each partition has its own history files, `<read model>.history.<bucket>.sqlite`, with the read model's schema, row mappers and
 index declarations. Instances are written to the newest bucket in hand-off order. A bucket is sealed by size or age. A
@@ -175,9 +179,9 @@ returns each unchanged instance exactly once. *Camunda:* searches over active, c
 
 | | Decision |
 |---|---|
-| Record | Append-only, versioned NDJSON, one `instance` record per process instance. Three smaller kinds follow it up: `patch` for the rows a late change wrote or removed, `correlation` for a remote correlation, and `delete` for a user deletion or an instance that a rebuild retracted. The sink holds one current state per instance. Retention never sends a `delete`. |
-| Position | Records are ordered by the replicated log position of the event that caused them, preceded by a lineage epoch that rises when a promotion starts a new log or the authoritative log has lost events. A node-local number is not usable, because another replica would number differently. |
-| Sending | Only the partition leader sends, fenced by an epoch (today's `/archive/epoch` mechanism). The transaction that projects an event also writes its entry to a durable outbox. Entries are sent in order and removed only once acknowledged. The mover has no part in this. |
+| Record | Append-only, versioned NDJSON, one `instance` record per process instance, when it ends. Smaller kinds follow it up: `patch` for the rows a late change wrote or removed, `correlation` for a remote correlation, `delete` for a user deletion, and `delete_decision` for the deletion of one decision evaluation. Two kinds are about the stream: `epoch` starts a lineage and names the cursor it continues, and `gap` names a range that cannot be sent. The sink holds one current state per instance. Retention never sends a deletion. |
+| Position | Records are ordered by the replicated log position of the event that caused them, preceded by a lineage epoch and followed by the record's number within that position. The epoch rises when a promotion starts a new log, when a single node grows to a cluster (which starts a Raft log) and when the authoritative log has lost events. An election does not raise it. A node-local number is not usable, because another replica would number differently. |
+| Sending | Only the partition leader sends, fenced by the epoch and its Raft term, which it reserves at the sink first. The transaction that projects an event also writes its entry to a durable outbox. Entries are sent in order and removed only once acknowledged. The mover has no part in this. |
 | Acknowledgement | The sink answers with two cumulative cursors: `accepted` (need not be resent) and `acked` (durable to the configured level, section 5). Only `acked` allows a node to delete. It stores its cursor atomically with the data. After a leader change, the new leader reads the cursor and continues after it. |
 
 | | Invariant |
@@ -189,15 +193,51 @@ returns each unchanged instance exactly once. *Camunda:* searches over active, c
 | S5 | A record the sink rejects permanently stops the cursor and raises an alert. Only an explicit, logged operator action skips it. |
 | S6 | A node exports only if its stores have no gap for what it exports. |
 
-**Targets.** nano-exporter owns every adapter, so the server gains no database client: Postgres first, then Parquet on
-S3 (readable with DuckDB), then Elasticsearch/OpenSearch and ClickHouse. `/ingest` is unchanged, and `/archive` stays
-for older nodes during the transition.
+**Where the stores live** (maintainer decision of 27 December 2026, https://github.com/nanobpm/nano-bpm/issues/4595. It
+replaces "nano-exporter owns every adapter, so the server gains no database client").
 
-**Queries when history is external.** Active instances are always served locally. Serving them from the target, as
+| | Stores Nano searches | Export-only targets |
+|---|---|---|
+| Which | Embedded SQLite (default), Postgres (slice 4) | Elasticsearch, Parquet on S3, custom targets |
+| Where | Built into the server | nano-exporter |
+| Chosen by | `NANOBPMN_HISTORY_STORE`. Only that one starts. An unknown value stops startup | `NANOBPMN_HISTORY_SINK_ENDPOINT`, and nano-exporter's own settings |
+
+There are no shared-library or WebAssembly plugins for now. Both paths use one implementation of record, cursor, fencing
+and acknowledgement (`read-model/src/store/sink/`). A target only stores rows, in a transaction that also holds its
+cursor, so two targets cannot differ in the rules. nano-exporter's first target is a SQLite database
+(`NANO_EXPORTER_HISTORY_DIR`).
+
+What the earlier parts became: `ProjectionSink` and `NANOBPMN_READ_EXPORTER` still choose where events are projected, and
+`RemoteSink` with `/ingest` still carries raw events. `RemoteSink` sends several batches at once, which this contract
+cannot allow, so the sender is a separate, ordered one on the same HTTP client and secret. `/archive` stays for older nodes
+during the transition.
+
+**How slice 3 meets the invariants:**
+
+- *Outbox.* It is in the store the event is projected into, and written in the same transaction. Records are rendered from
+  the rows an entry changed, so a change that no event handler knows about cannot be missed. Columns that belong to one
+  node are left out.
+- *Other voters* write the same outbox and read the sink's cursors themselves, so they drop what is `acked` and can
+  continue as leader. No message between nodes is needed for that.
+- *A new leader* sends only after it proved that its store holds every committed entry (S6). Then it reserves the
+  partition and continues after the sink's cursor.
+- *A stream that does not fit the sink's* is never joined silently, for example after either side was restored from a
+  backup. It starts a new epoch with a `gap`, the sink counts the gap, and all history the node has is sent again.
+- *History from before the sink* is sent as a backfill, in pages by instance key, next to the stream. The sink stores its
+  progress, so it resumes after a restart. It moves neither cursor, and retention keeps what it has not sent.
+- *A rejected record* stops the partition's stream and raises an alert (S5). There is no command to skip one. An empty
+  target gets the history again, with the gap counted.
+- *An instance only the orphan sweep ended* has no event. On a single node it gets the position of the next entry, never
+  one below a cursor already sent. In a cluster each voter sweeps for itself, so the record could differ. It is not sent,
+  and retention keeps it.
+
+**Queries when history is external.** With a shared store, that store is the history that searches read. The rest of this
+paragraph is about an export of history that the nodes keep as well. Active instances are always served locally. Serving them from the target, as
 Camunda does, would make its availability and lag part of every read and bring back a required external database.
 Completed instances are served locally while their bucket is retained. Older ones are not served by default, as in
 Camunda after its retention has deleted them. Proxying them is opt-in, for targets that can run the search contract.
-Only Postgres is planned. The target then becomes one more merge source.
+Only Postgres is planned, as a built-in store: export-only targets are never searched. The store then becomes one more
+merge source.
 
 | | Invariant |
 |---|---|
@@ -218,14 +258,16 @@ Only Postgres is planned. The target then becomes one more merge source.
 **Supported: replication of the sink's target.** Durability across regions, disaster recovery and read scaling belong
 there. Camunda's RDBMS exporter acknowledges a position only when enough replicas have the write
 ([operator input](https://github.com/nanobpm/nano-bpm/issues/4557#issuecomment-8108931028)).
-nano-exporter adopts that contract and its setting names:
+The same contract and setting names apply here. The process that writes to the database applies them: the server for a
+built-in store such as Postgres, nano-exporter for an export-only target. The rule that turns them into `acked` is shared
+(`sink/replicas.rs`). SQLite has no replicas, so a durable commit there is `acked` and these settings do not apply.
 
 | Setting | Meaning | Default |
 |---|---|---|
 | `minSyncReplicas` | Replicas that must have a record before it is `acked` | `0` (primary commit is enough) |
 | `maxLag` | Replica lag that counts as unhealthy. It alerts, and never causes an early `acked` | unset |
 | `pauseOnMaxLagExceeded` | Stop accepting batches while lag exceeds `maxLag` | `false` |
-| `pollingInterval` | How often replica progress is read | set in slice 3 |
+| `pollingInterval` | How often replica progress is read | 1 second |
 
 Progress is measured by log position (LSN) where the target exposes it. While acknowledgements wait, history accumulates
 locally, and disk-pressure degradation rejects new instances before the disk fills. With `minSyncReplicas: 0`, losing
@@ -235,6 +277,8 @@ designated replica, not to the primary.
 ### 6. Defaults and migration
 
 A fresh install is one binary with a local history store and no external dependency. Retention defaults do not change.
+`NANOBPMN_HISTORY_STORE` is `sqlite` when unset. Only the chosen store starts. Any other value, and `postgres` until slice 4
+ships it, stops startup with an error that names the setting. Nothing is exported unless an endpoint is set.
 
 Migration is a one-off background move by the normal mover while the node serves, with progress logged and exposed as a
 metric. Replay is not the primary path: the journal is compacted and cannot rebuild old history. Records that only the
@@ -255,8 +299,9 @@ failover.
 | Configuration | Who projects and keeps history | After a leader change |
 |---|---|---|
 | No sink (default) | **Every voter** (amended, see below) | Searches go to a voter that is complete and caught up |
-| Sink, quorum replication | **Every voter**. Only the leader sends | The new leader reads the sink's cursor and continues |
-| Sink, `leader-durable` | The owner only | No guarantee for unacknowledged history, matching that tier |
+| SQLite history and a sink, quorum replication | **Every voter, the full history**. Only the leader sends | The new leader proves its store is complete, reads the sink's cursor and continues |
+| Shared history (Postgres, slice 4), quorum replication | **Every voter**: its hot store and the history that is not `acked` | The same |
+| Sink, `leader-durable` or owner-only | Not supported: the node refuses to start | None |
 
 **Amendment, 2026-12-27 (https://github.com/nanobpm/nano-bpm/issues/4603).** Without a sink the table said "the owner
 only". The maintainer decided that every voter keeps the searchable data of its partitions, with today's combined read
@@ -287,9 +332,13 @@ turns it on. How it works:
   "It" means a store synced to disk: SQLite commits without a sync, and a power loss must not take back entries whose
   log is gone. The projector syncs only when log cleanup asks.
 
-The leader replicates `acked`, and a follower deletes only up to it. A voter that rejoins through a snapshot copies a
+**Amendment, 2027-01-02 (https://github.com/nanobpm/nano-bpm/issues/4595).** With SQLite history every voter keeps the
+full history, with or without a sink, so each node needs disk space for all of it. A sink in a cluster needs
+`NANOBPMN_READ_MODEL_REPLICAS=voters`: without it a new leader has no history to send.
+
+A follower reads `acked` from the sink and deletes only up to it. A voter that rejoins through a snapshot copies a
 peer's stores (L3) before it may export (S6). Observers keep no history and never export. The cost is roughly RF times
-the read-model CPU and disk writes, paid only with a sink.
+the read-model CPU and disk writes.
 S2 requires deterministic projection. Since #4603 each Raft entry carries its instant, and every projected date comes from
 it. All voters give the same answers at the same index, which `server/tests/voter_read_model_e2e.rs` checks.
 
@@ -299,7 +348,7 @@ it. All voters give the same answers at the same index, which `server/tests/vote
 
 - The hot store's size follows active work, and retention drops files instead of deleting rows under the write lock.
 - Completed history has one local format, and a wipe no longer loses jobs and element instances.
-- One contract covers every external target, and its durability can match a multi-region database.
+- One contract covers every external store and target, and its durability can match a multi-region database.
 
 **Worse**
 
@@ -311,7 +360,7 @@ it. All voters give the same answers at the same index, which `server/tests/vote
 - SQLite files can no longer be backed up independently, and the log is kept longer to make recovery provable.
 - Message correlation and history deletion across partitions need extra routed messages.
 - Migration needs a second copy's disk space, and a downgrade past the refusal release needs a backup.
-- With a sink and quorum replication, followers do much more work.
+- When every voter projects, followers do much more work.
 
 ## Alternatives considered
 
@@ -332,9 +381,9 @@ https://github.com/nanobpm/nano-bpm/pull/4558#issuecomment-8110194356 and is cop
 |---|---|---|---|
 | **1. Local split** (lands switched off), https://github.com/nanobpm/nano-bpm/issues/4593 | Mover and crash recovery; proof of ownership after loss of the hot file; amendments, deletion and retraction; remote-correlation exchange; bucket sizes and retention; live-copy procedure; migration | H1–H7, L1–L5 | A crash at every step; a change between copy and commit; hot file lost mid-move; deletion of a tree whose middle instance has expired; a copy taken while everything runs; too little disk space |
 | **2. Query routing and merge**, https://github.com/nanobpm/nano-bpm/issues/4594 | Resource ranges, identities, connection and budget limits | Q1–Q5 | The three parity suites; overlapping buckets; equal local numbers in two stores; more buckets than connections |
-| **3. Sink contract in nano-exporter**, https://github.com/nanobpm/nano-bpm/issues/4595 | Record format and cursor; outbox; fencing; replication gate; deterministic projection; projection on voters | S1–S6, L2 for the new contract | Leader change during export; several records per event and events per log entry; deletions before and after local expiry; records of two replicas compared byte for byte |
-| **4. Postgres target**, https://github.com/nanobpm/nano-bpm/issues/4596 | Replica progress by LSN; opt-in query proxy | P1–P3 | Paging both ways through rows only Postgres holds; text and null order; a lagging replica |
-| **5. Parquet target**, https://github.com/nanobpm/nano-bpm/issues/4597 | Atomic cursor on S3-compatible storage; applying patches and deletes | S1–S5 for this target | A crash between data and cursor; a deletion after export |
+| **3. Sink contract**, shared by the server and nano-exporter, https://github.com/nanobpm/nano-bpm/issues/4595 | Record format and cursor; outbox; fencing; replication gate; backfill; lineage epoch for a grown cluster; placement of a store, per node or shared | S1–S6, L2 for the new contract | Leader change during export; several records per event and events per log entry; deletions before and after local expiry; records of two replicas compared byte for byte |
+| **4. Postgres history store**, built into the server, https://github.com/nanobpm/nano-bpm/issues/4596 | Replica progress by LSN; searches on shared history | P1–P3 | Paging both ways through rows only Postgres holds; text and null order; a lagging replica |
+| **5. Parquet target**, in nano-exporter, https://github.com/nanobpm/nano-bpm/issues/4597 | Atomic cursor on S3-compatible storage; applying patches and deletes | S1–S5 for this target | A crash between data and cursor; a deletion after export |
 
 Two gates apply:
 
@@ -347,7 +396,15 @@ Two gates apply:
 
 ## Open questions
 
-- Whether an instance that completes on an interim leader reaches the returning owner's read model today (slice 3).
-- How a retirement settled by the orphan sweep gets a position, since no event produced it (slice 3).
-- How history from before a sink was configured is sent, without advancing `acked` past it (slice 3).
 - How standalone decision evaluations and audit entries without an instance should be retained.
+
+**Answered by slice 3:**
+
+- *Does an instance that completes on an interim leader reach the returning owner's read model?* Yes when every voter
+  projects: the returning node projects the entries it missed, or copies a complete store. With owner-only projection it
+  may not, for example when the owner gets a snapshot instead. The owner then reports its history as incomplete, and such a
+  cluster cannot have a sink.
+- *How does a retirement by the orphan sweep get a position?* On a single node it takes that of the next entry. In a
+  cluster it is not sent, and retention keeps it (section 4).
+- *How is history from before a sink sent?* As a resumable backfill beside the stream, which moves neither cursor
+  (section 4).

@@ -406,7 +406,8 @@ answers nothing from that store and copies a complete one. If no node has a
 complete store, for example because this happened on an owner before you turned
 the setting on, reads stay at 503 and do not recover by themselves. This is so when
 `nanobpm_read_model_voter_complete` stays `0` for the same partition on **every**
-node; while a copy is only in progress, at least one node reports `1`. The owner
+node; while a copy is only in progress, at least one node reports `1`. `GET /health`
+lists such partitions as `incompleteHistoryPartitions`. The owner
 keeps the rows it had, but what happened while it was behind is missing from
 them. To accept the loss, restart that owner once
 with `NANOBPMN_READ_MODEL_LOSSY_REBUILD=1`. Its store then counts as complete,

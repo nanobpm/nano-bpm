@@ -538,6 +538,65 @@ does. Each append therefore runs on its own thread and is bounded by
 - When the blocked append returns, eviction resumes. Its batch was rolled back
   already and is archived again, so the archive may hold a duplicate.
 
+## Send the history to nano-exporter
+
+`NANOBPMN_HISTORY_SINK_ENDPOINT` sends the history of every instance that ended
+to nano-exporter, in the order of each partition's log, soon after it ended. This
+is not the archive above: an archive gets an instance when retention evicts it,
+and this target also gets later changes and deletions. The contract is in
+[ADR 0075, section 4](adr/0075-hot-and-history-read-stores.md#4-external-sink-contract).
+
+1. Start nano-exporter with `NANO_EXPORTER_HISTORY_DIR` set to a directory on
+   disk. It keeps one SQLite database there, `history.sqlite`, for all partitions.
+2. Set this on **every** node, and restart them one at a time:
+
+   ```bash
+   NANOBPMN_HISTORY_SINK_ENDPOINT=http://localhost:9700
+   NANOBPMN_EXPORTER_SECRET=change-me
+   ```
+
+The endpoint is the base URL, without a path such as `/ingest`.
+
+- A cluster also needs `NANOBPMN_READ_MODEL_REPLICAS=voters`, because every node
+  must be able to go on sending. The node refuses to start without it, with
+  `NANOBPMN_READ_EXPORTER=remote` or with `NANOBPMN_HISTORY_SPLIT=1`.
+- History from before you set it is sent too, in the background. This goes on
+  where it stopped after a restart.
+- The engine never waits for the target. While the target is away, unsent records
+  stay in the read model. On a single node, retention keeps every instance the
+  target has not confirmed, in all modes, so the read model can exceed its budget.
+- A single node that [grows to three](runbook-cluster.md#grow-a-single-node-to-three)
+  goes on in the same target.
+- A record the target refuses stops that partition. Nothing is skipped. The log
+  has the reason: usually nano-exporter is older than the nodes, so upgrade it. To
+  start over, give nano-exporter an empty directory: it gets all history that the
+  nodes still have, and counts a gap.
+- In a cluster, an instance that only the orphan sweep ended (one the engine no
+  longer knows) is not sent.
+- The target is as durable as its disk. If it is lost, what the nodes deleted after
+  it confirmed it is lost too. Back it up.
+
+| Metric, per partition | Meaning |
+|---|---|
+| `nanobpm_history_sink_leading` | `1` on the node that sends |
+| `nanobpm_history_sink_entries_behind` | Log entries the target does not have yet. Alert when it keeps growing. |
+| `nanobpm_history_sink_backfill_complete` | `1` once the target has the history from before |
+| `nanobpm_history_sink_gaps` | Ranges the target never got in order. **Alert above 0**: its history may be incomplete. |
+| `nanobpm_history_sink_orphan_patches` | Changes of instances the target does not have. Alert above 0. |
+| `nanobpm_history_sink_stalled` | `1` while the last attempt failed. The log has the reason. |
+
+## Where the history is stored
+
+`NANOBPMN_HISTORY_STORE` chooses the store that searches read. Only `sqlite`, the
+default, is available. Any other value stops startup with an error.
+
+SQLite history is stored **per node**. A cluster's node says at startup what that
+means: with `NANOBPMN_READ_MODEL_REPLICAS=voters` every node has all of it and
+needs disk space for all of it, otherwise only a partition's owner has the
+history of that partition. If a node misses history, its log names the partitions
+and `GET /health` lists them as `incompleteHistoryPartitions`. The field is absent
+when nothing is missing, and it does not change the health status.
+
 ## Archived correlation history GC
 
 Correlation history (`correlated_message_subscriptions`) is written through to
