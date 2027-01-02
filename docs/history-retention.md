@@ -585,7 +585,8 @@ The engine drops a completed instance once the read model has it, so a journal
 snapshot does not contain it. Each periodic snapshot (and each checkpoint of a
 standby) therefore waits until the terminal archive has every completed instance
 that the read model still holds, also when the archive file was replaced by an
-older one. Then the history survives the loss of the read model's file, even when
+older one. It also waits for deletions and message correlation history that an
+earlier export could not write to the archive. Then the history survives the loss of the read model's file, even when
 the journal was compacted. An archive can be replaced at any time, so each round
 checks it several times:
 
