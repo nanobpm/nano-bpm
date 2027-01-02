@@ -39,8 +39,14 @@ list of `Sort`s, a cursor, a direction and a page size) into:
 
 - `WHERE` — `=`, `IS NOT`, `<`/`<=`/`>`/`>=`, `IN`, null-safe `NOT IN`, `IS NULL`/`IS NOT NULL`.
   Values are type-checked against the field; NULL is only expressible as `IsNull`. Camunda `$like`
-  is never pushed down: SQLite `GLOB` stops at an embedded NUL and `LIKE` is case-insensitive, so
-  both disagree with the in-memory matcher; `$like` is always a residual predicate. Fields of type
+  never uses SQLite's `GLOB` (stops at an embedded NUL) or `LIKE` (case-insensitive), which disagree
+  with the in-memory matcher. It compiles to a range over the pattern's literal prefix
+  (`name >= 'ab' AND name < 'ac'`), which an index seeks. That is exact for a pattern with no wildcard
+  or only trailing `*`; any other pattern also stays a residual predicate, and one that starts with a
+  wildcard has no prefix to seek, so it reads every row, within the row budget. A prefix may match
+  most rows or almost none, so a page first reads in its own order for a bounded trial and seeks the
+  prefix only when that runs out and a bounded probe finds few enough matches (`query::negation`). A
+  residual pattern is read in chunks, which at most `SPARSE_ROWS` matches drive. Fields of type
   `ColumnType::Key` (engine keys, `u64` stored as `i64`) compare and sort in unsigned order in SQL,
   in cursors and in the in-memory order (`value_cmp`), like the implicit key tie-breaker.
 - `ORDER BY sort1 dir1, …, tie-breaker` — the declared `identity` fields break ties when the resource
@@ -238,7 +244,7 @@ Read these before planning a migration onto the layer.
   `merge_key_pages_sourced` and fetch each row by `(page, key)`.
 - **`select_page` does not compute `totalItems`; counting is a separate read.**
   `query::count_matching` is exact and `query::count_matching_capped` stops at a cap and reports a
-  lower bound. Both reject a predicate with no exact SQL form (for example `$like`), so a route with
+  lower bound. Both reject a predicate with no exact SQL form (for example `$like: a*b`), so a route with
   residual predicates must count through a budgeted key read instead. An exact count can read every
   matching index entry, so it is not bounded by the page size.
 - **Offset pages are bounded.** The layer has no offset in `QuerySpec`: a handler serves `page.from`

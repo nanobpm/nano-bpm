@@ -902,7 +902,74 @@ fn the_open_guard_is_emitted_only_when_implied() {
             "{mixed}"
         );
     }
-    assert!(!sql("state", Op::Neq, vec![failed]).contains(CLOSED_WHERE));
+    assert!(!sql("state", Op::Neq, vec![failed.clone()]).contains(CLOSED_WHERE));
+    // #4208: one open state also seeks the not-closed index, a closed one never.
+    let one_open = vec![code(JobState::Created)];
+    assert!(sql("state", Op::Eq, one_open.clone()).contains(NOT_CLOSED_WHERE));
+    assert!(sql("state", Op::In, one_open).contains(NOT_CLOSED_WHERE));
+    assert!(!sql("state", Op::Eq, vec![failed]).contains(NOT_CLOSED_WHERE));
+}
+
+/// #4208: one open state reads its own jobs on every page and in both walk
+/// directions, however many jobs are in the other open state.
+#[test]
+fn one_open_state_does_not_scale_with_the_other() {
+    let steps = |activated: i64, resource: &ResourceDecl, direction, cursor: Option<i64>| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                // One CREATED job on each side of the ACTIVATED ones, and some after.
+                for (from, to, state) in [
+                    (1, 20, JobState::Created),
+                    (21, 20 + activated, JobState::Activated),
+                    (100_000, 100_020, JobState::Created),
+                ] {
+                    c.execute(
+                        &format!(
+                            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n \
+                             WHERE i < ?2) INSERT INTO {} (key, instance_key, \
+                             element_instance_key, element_id, job_type, state, retries, \
+                             process_definition_id, process_definition_key, created_at_ms) \
+                             SELECT i, i, i, 'e', 't', ?3, 1, 'p', '1', i FROM n",
+                            resource.table
+                        ),
+                        rusqlite::params![from, to, state_code(state)],
+                    )?;
+                }
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new(
+                        "state",
+                        Op::Eq,
+                        vec![Value::Int(state_code(JobState::Created))],
+                    )],
+                    cursor: cursor.map(|key| crate::query::Cursor {
+                        sort_values: Vec::new(),
+                        key,
+                    }),
+                    direction,
+                    limit: 30,
+                    ..QuerySpec::default()
+                };
+                Ok(vm_steps_of(c, resource, &spec))
+            })
+            .unwrap()
+    };
+    for resource in [&JOBS, &JOBS_COLD] {
+        for (direction, cursor) in [
+            (PageDirection::After, None),
+            (PageDirection::Before, None),
+            (PageDirection::After, Some(10)),
+            (PageDirection::Before, Some(100_010)),
+        ] {
+            let small = steps(1_000, resource, direction, cursor);
+            let large = steps(4_000, resource, direction, cursor);
+            assert!(
+                large <= small + small / 10,
+                "{} {direction:?} {cursor:?}: {small} -> {large}",
+                resource.name
+            );
+        }
+    }
 }
 
 /// #3880: the batched residual (one `jobs_on` read per batch) pages exactly
