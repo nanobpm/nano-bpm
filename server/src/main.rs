@@ -32342,20 +32342,12 @@ async fn async_main() {
                             continue;
                         };
                         let write_dir = shared.dir.clone();
-                        let write_store = store.clone();
-                        let write_result = tokio::task::spawn_blocking(move || {
-                            journal_compaction::write_snapshot(&write_store, || {
-                                seglog::write_snapshot_streaming(
-                                    &write_dir, capture, &cold_keys, stores, covered,
-                                )
-                            })
+                        let write_result = journal_compaction::write_snapshot(&store, move || {
+                            seglog::write_snapshot_streaming(
+                                &write_dir, capture, &cold_keys, stores, covered,
+                            )
                         })
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(std::io::Error::other(format!(
-                                "snapshot writer task panicked: {e}"
-                            )))
-                        });
+                        .await;
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
@@ -32379,22 +32371,18 @@ async fn async_main() {
                         // So does the sync that makes the read model's position
                         // durable first (#4694).
                         let compact_shared = Arc::clone(&shared);
-                        let compact_store = store.clone();
-                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed =
-                                journal_compaction::compact(&compact_shared, &compact_store, bound);
-                            // Prune the cold archive one generation back now that
-                            // a fresh in-format snapshot is durable. Bounded disk:
-                            // net cold size ≈ one generation.
-                            let pruned =
-                                seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
-                            (removed, pruned)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::error!("journal compaction task panicked: {e}");
-                            (0, 0)
-                        });
+                        let (removed, pruned) =
+                            journal_compaction::compact_archived(&store, move |store| {
+                                let removed =
+                                    journal_compaction::compact(&compact_shared, store, bound);
+                                // Prune the cold archive one generation back now that
+                                // a fresh in-format snapshot is durable. Bounded disk:
+                                // net cold size ≈ one generation.
+                                let pruned =
+                                    seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
+                                (removed, pruned)
+                            })
+                            .await;
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (covered {covered})"
@@ -32610,26 +32598,15 @@ async fn async_main() {
                         // RAM. Both off the async runtime: they wait for the
                         // terminal archive first (#4520).
                         let write_dir = shared.dir.clone();
-                        let write_store = store.clone();
                         let write_vars = varstore.clone();
-                        let write_result = tokio::task::spawn_blocking(move || {
-                            journal_compaction::write_snapshot(&write_store, || {
-                                if let Some(vs) = &write_vars {
-                                    seglog::write_multi_snapshot_lean(&write_dir, entries, vs)
-                                } else {
-                                    seglog::write_multi_snapshot_streaming(
-                                        &write_dir,
-                                        stream_entries,
-                                    )
-                                }
-                            })
+                        let write_result = journal_compaction::write_snapshot(&store, move || {
+                            if let Some(vs) = &write_vars {
+                                seglog::write_multi_snapshot_lean(&write_dir, entries, vs)
+                            } else {
+                                seglog::write_multi_snapshot_streaming(&write_dir, stream_entries)
+                            }
                         })
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(std::io::Error::other(format!(
-                                "multi snapshot writer task panicked: {e}"
-                            )))
-                        });
+                        .await;
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
@@ -32654,25 +32631,19 @@ async fn async_main() {
                         // Both are blocking file I/O (archiving deflates whole
                         // segments), so they run on the blocking pool (#3270).
                         let compact_shared = Arc::clone(&shared);
-                        let compact_store = store.clone();
-                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed = journal_compaction::compact_multi(
-                                &compact_shared,
-                                &compact_store,
-                                &covered,
-                                &var_position,
-                            );
-                            let pruned =
-                                seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
-                            (removed, pruned)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::error!(
-                                "multi-partition journal compaction task panicked: {e}"
-                            );
-                            (0, 0)
-                        });
+                        let (removed, pruned) =
+                            journal_compaction::compact_archived(&store, move |store| {
+                                let removed = journal_compaction::compact_multi(
+                                    &compact_shared,
+                                    store,
+                                    &covered,
+                                    &var_position,
+                                );
+                                let pruned =
+                                    seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
+                                (removed, pruned)
+                            })
+                            .await;
                         if removed > 0 {
                             tracing::debug!(
                                 "multi-partition journal compaction removed {removed} sealed segment(s)"

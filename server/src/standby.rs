@@ -2015,14 +2015,15 @@ fn follow_blocking(
                 // Durable first: compaction drops the events that would
                 // rebuild it after a power loss.
                 let projected = store.sync_exported_position().map_err(|e| other(&e))? as u64;
-                // The snapshot lacks the completed instances that the engine
-                // dropped, so the archive must have them first (#4520). Without
-                // a time limit: no one waits for a permit here, and this thread
-                // is the one that projects, so the queue does not grow.
-                store
-                    .archive_pending_captures(None)
-                    .map_err(|e| other(&e))?;
-                standby_tail::checkpoint(&mut seg, &engine, projected).map_err(|e| other(&e))?;
+                // Without a time limit: no one waits for a permit here, and
+                // this thread is the one that projects, so the queue does not
+                // grow.
+                standby_tail::checkpoint(&mut seg, &engine, projected, || {
+                    store
+                        .archive_pending_captures(None)
+                        .map_err(io::Error::other)
+                })
+                .map_err(|e| other(&e))?;
                 continue;
             }
             Next::Follow => {}

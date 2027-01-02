@@ -3205,9 +3205,9 @@ impl ReadModel {
     }
 
     /// [`ReadStore::archive_pending_captures`] of every owned partition
-    /// (#4520), all together `within` that time if there is one. On an error
-    /// the caller must not write a journal snapshot. Blocking file I/O: call it
-    /// on the blocking pool.
+    /// (#4520), all together `within` that time if there is one: a shard is not
+    /// even started once it is up. On an error the caller must not write a
+    /// journal snapshot. Blocking file I/O: call it on the blocking pool.
     pub fn archive_pending_captures(
         &self,
         within: Option<std::time::Duration>,

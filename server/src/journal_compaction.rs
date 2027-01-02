@@ -10,7 +10,8 @@
 //! The read model commits without a sync, so a power loss can rewind it.
 //! [`compact`] and [`compact_multi`] are the loops' only way to compact: they
 //! make its position durable first, and when that fails they keep the whole
-//! journal. These three do blocking file I/O: call them on the blocking pool.
+//! journal. Both do blocking file I/O, and delete what may be the last copy of
+//! an instance: run them in [`compact_archived`].
 
 use std::io;
 use std::sync::Arc;
@@ -29,9 +30,21 @@ const BEFORE_CAPTURE: Duration = Duration::from_secs(300);
 const UNDER_PERMIT: Duration = Duration::from_secs(10);
 
 /// Waits until the terminal archives have every completed instance the read
-/// model has now, at most `within`.
-fn archive_completed(store: &ReadModel, within: Duration) -> io::Result<()> {
-    store.archive_pending_captures(Some(within)).map_err(|e| {
+/// model has now, at most `within`. The wait is over by then even if the work
+/// is stuck behind a busy store: it goes on alone on the blocking pool until its
+/// next step, which finds that the time is up.
+async fn archive_completed(store: &Arc<ReadModel>, within: Duration) -> io::Result<()> {
+    let store = Arc::clone(store);
+    let archiving =
+        tokio::task::spawn_blocking(move || store.archive_pending_captures(Some(within)));
+    match tokio::time::timeout(within, archiving).await {
+        Ok(done) => done.unwrap_or_else(|e| Err(io::Error::other(e))),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the terminal archive is still behind when the time is up",
+        )),
+    }
+    .map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("archiving the completed instances it leaves out failed: {e}"),
@@ -40,33 +53,56 @@ fn archive_completed(store: &ReadModel, within: Duration) -> io::Result<()> {
 }
 
 /// Does most of [`write_snapshot`]'s wait before the snapshot is captured: what
-/// is left to archive under the checkpoint permit is then small. Runs on the
-/// blocking pool. An error is the reason to skip this snapshot.
+/// is left to archive under the checkpoint permit is then small. An error is the
+/// reason to skip this snapshot.
 pub(crate) async fn archive_before_capture(store: &Arc<ReadModel>) -> Result<(), String> {
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || archive_completed(&store, BEFORE_CAPTURE))
+    archive_completed(store, BEFORE_CAPTURE)
         .await
-        .unwrap_or_else(|e| Err(io::Error::other(e)))
         .map_err(|e| format!("journal snapshot skipped: {e}"))
 }
 
-/// Runs `write`, which publishes a snapshot captured before this call, once the
-/// archives have the instances it may lack. If they do not within
-/// [`UNDER_PERMIT`], it is an error and nothing is written.
-pub(crate) fn write_snapshot(
-    store: &ReadModel,
-    write: impl FnOnce() -> io::Result<()>,
+/// Runs `write`, which publishes a snapshot captured before this call, on the
+/// blocking pool once the archives have the instances it may lack. If they do
+/// not within [`UNDER_PERMIT`], it is an error and nothing is written.
+pub(crate) async fn write_snapshot(
+    store: &Arc<ReadModel>,
+    write: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
-    write_snapshot_within(store, UNDER_PERMIT, write)
+    write_snapshot_within(store, UNDER_PERMIT, write).await
 }
 
-fn write_snapshot_within(
-    store: &ReadModel,
+async fn write_snapshot_within(
+    store: &Arc<ReadModel>,
     within: Duration,
-    write: impl FnOnce() -> io::Result<()>,
+    write: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
-    archive_completed(store, within)?;
-    write()
+    archive_completed(store, within).await?;
+    tokio::task::spawn_blocking(write)
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(format!("snapshot writer panicked: {e}"))))
+}
+
+/// Runs `compact`, which deletes the journal a published snapshot covers, on the
+/// blocking pool. An archive can be replaced while the snapshot is written, and
+/// until the journal is deleted it can still make up for that: so the archives
+/// are compared once more first (#4520). If they are behind for longer than
+/// [`UNDER_PERMIT`], nothing is deleted until a later round. `compact` returns
+/// how many segments and cold files it removed.
+pub(crate) async fn compact_archived(
+    store: &Arc<ReadModel>,
+    compact: impl FnOnce(&ReadModel) -> (usize, usize) + Send + 'static,
+) -> (usize, usize) {
+    if let Err(e) = archive_completed(store, UNDER_PERMIT).await {
+        tracing::warn!("journal compaction skipped: {e}");
+        return (0, 0);
+    }
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || compact(&store))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("journal compaction task panicked: {e}");
+            (0, 0)
+        })
 }
 
 /// Truncates the variable store's WAL `every` so often, for ever. SQLite's
@@ -178,8 +214,10 @@ mod tests {
         let aside = dir.path().join("aside");
         std::fs::rename(&archive, &aside).unwrap();
         std::fs::create_dir(&archive).unwrap();
-        let refused = write_snapshot(&store, || panic!("written without the archive"));
+        let refused = write_snapshot(&store, || panic!("written without the archive")).await;
         assert!(refused.is_err());
+        let kept = compact_archived(&store, |_| panic!("compacted without the archive"));
+        assert_eq!(kept.await, (0, 0));
         let skipped = archive_before_capture(&store).await.unwrap_err();
         assert!(
             skipped.starts_with("journal snapshot skipped: "),
@@ -190,10 +228,12 @@ mod tests {
 
         // Nor when the archive takes too long: the permit is given back.
         let late = write_snapshot_within(&store, Duration::ZERO, || panic!("written too early"));
+        let late = late.await;
         assert!(late.unwrap_err().to_string().contains("time is up"));
 
         archive_before_capture(&store).await.unwrap();
-        write_snapshot(&store, || Ok(())).unwrap();
+        write_snapshot(&store, || Ok(())).await.unwrap();
+        assert_eq!(compact_archived(&store, |_| (1, 2)).await, (1, 2));
 
         // The engine dropped the instance, and the journal is compacted.
         assert!(engine.evict_instance(key));
@@ -208,6 +248,30 @@ mod tests {
         let route = seglog::TailRoute::Local;
         seglog::catch_up_shard(&rebuilt, end, &[], Some(engine.state()), route).unwrap();
         assert!(rebuilt.process_instance(key).is_some(), "history lost");
+    }
+
+    /// #4520: a store that stays busy does not keep the checkpoint permit past
+    /// the limit, and the snapshot is not written once the store is free.
+    #[tokio::test]
+    async fn a_busy_store_does_not_prolong_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = Arc::new(ReadStore::open(Some(&dir.path().join("p0.sqlite"))).unwrap());
+        let store = Arc::new(ReadModel::from_shards(vec![(0, Arc::clone(&shard))]));
+        let (held, is_held) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _busy = shard.hold_write_lock();
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_held.await.unwrap();
+        let within = Duration::from_millis(50);
+        let waiting = write_snapshot_within(&store, within, || panic!("written too late"));
+        let late = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        let error = late.expect("still waiting").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     /// #4520: the variable store's WAL is truncated with no snapshot loop

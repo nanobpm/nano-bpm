@@ -301,12 +301,28 @@ fn a_checkpoint_leaves_only_the_later_records_to_replay() {
     };
     follow(&mut engine, &mut seg, &before);
     let position = before.len() as u64;
+    // #4520: no snapshot while the terminal archive is behind, and no
+    // compaction if it is found to be behind once the snapshot is written.
+    for fails_at in [1, 2] {
+        let mut checks = 0;
+        let refused = checkpoint(&mut seg, &engine, position, || {
+            checks += 1;
+            if checks == fails_at {
+                return Err(io::Error::other("behind"));
+            }
+            Ok(())
+        });
+        assert!(refused.is_err());
+        let snapshot = crate::basecopy::latest_snapshot_covered(&dir).unwrap();
+        assert_eq!(snapshot == position, fails_at == 2);
+        assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0, "kept");
+    }
     // Events the read model has not projected stay in the hot journal.
-    checkpoint(&mut seg, &engine, 0).unwrap();
+    checkpoint(&mut seg, &engine, 0, || Ok(())).unwrap();
     assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0);
-    checkpoint(&mut seg, &engine, position).unwrap();
+    checkpoint(&mut seg, &engine, position, || Ok(())).unwrap();
     // Nothing new: nothing to do.
-    checkpoint(&mut seg, &engine, position).unwrap();
+    checkpoint(&mut seg, &engine, position, || Ok(())).unwrap();
     follow(&mut engine, &mut seg, &after);
 
     let (recovered, recovery) = seglog::recover(&dir).unwrap();
@@ -357,7 +373,7 @@ fn a_checkpoint_repairs_a_head_left_behind_by_a_crash() {
     let (engine, recovery) = seglog::recover(&dir).unwrap();
     assert_eq!(recovery.total_events, position);
     let mut seg = open_durable(Arc::clone(&recovery.shared)).unwrap();
-    checkpoint(&mut seg, &engine, position).unwrap();
+    checkpoint(&mut seg, &engine, position, || Ok(())).unwrap();
 
     let recovery = seglog::recover(&dir).unwrap().1;
     assert_eq!(recovery.first_index, position, "compacted");
@@ -411,13 +427,13 @@ fn a_checkpoint_fails_when_a_covered_segment_cannot_be_archived() {
     let blocker = dir.join(format!("journal.cold.{:020}.{position:020}.jsonl.z.tmp", 0));
     std::fs::create_dir(&blocker).unwrap();
 
-    let err = checkpoint(&mut seg, &engine, position).unwrap_err();
+    let err = checkpoint(&mut seg, &engine, position, || Ok(())).unwrap_err();
     assert!(err.to_string().contains("not compacted"), "{err}");
     assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0);
 
     // With the cause gone, the next checkpoint completes.
     std::fs::remove_dir(&blocker).unwrap();
-    checkpoint(&mut seg, &engine, position).unwrap();
+    checkpoint(&mut seg, &engine, position, || Ok(())).unwrap();
     assert_eq!(seglog::recover(&dir).unwrap().1.first_index, position);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -433,13 +449,13 @@ fn a_checkpoint_does_not_compact_without_a_durable_head() {
     std::fs::create_dir(&blocker).unwrap();
 
     for _ in 0..2 {
-        let err = checkpoint(&mut seg, &engine, position).unwrap_err();
+        let err = checkpoint(&mut seg, &engine, position, || Ok(())).unwrap_err();
         assert!(err.to_string().contains("not compacted"), "{err}");
         assert_eq!(seglog::list_sealed(&dir).unwrap().len(), 1);
     }
 
     std::fs::remove_dir(&blocker).unwrap();
-    checkpoint(&mut seg, &engine, position).unwrap();
+    checkpoint(&mut seg, &engine, position, || Ok(())).unwrap();
     let recovery = seglog::recover(&dir).unwrap().1;
     assert_eq!(recovery.first_index, position, "compacted");
     assert_eq!(recovery.total_events, position);
