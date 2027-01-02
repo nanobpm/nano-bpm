@@ -533,17 +533,27 @@ fn zero_floor_field(resource: &ResourceDecl, field: &str) -> bool {
 
 /// Whether `field op 0` is planned as a presence floor, and so also measured
 /// over a growing matching set ([`dense_floor`]). `>= 0` is one on every
-/// integer field, not only where the gateway writes it for `$exists: true`.
+/// integer field, not only where the gateway writes it for `$exists: true`. A
+/// `$like` prefix is planned the same way (#4208).
 fn has_dense_floor(resource: &ResourceDecl, field: &str, op: Op) -> bool {
+    if op == Op::Like {
+        return resource
+            .field(field)
+            .is_some_and(|f| f.ops.contains(&Op::Like));
+    }
     zero_floor_field(resource, field)
         && resource
             .field(field)
             .is_some_and(|f| f.ops.contains(&op) && is_presence_floor(f, &floor(f.name, op)))
 }
 
-/// The predicate `field op 0`.
+/// The predicate `field op 0`, or the `$like` of every high [`band`] value.
 fn floor(field: &str, op: Op) -> Predicate {
-    Predicate::new(field, op, vec![Value::Int(0)])
+    let value = match op {
+        Op::Like => Value::Text("m*".into()),
+        _ => Value::Int(0),
+    };
+    Predicate::new(field, op, vec![value])
 }
 
 /// The fixture of a [`CostShape::Pair`].
@@ -1495,7 +1505,7 @@ pub fn measure_variant(
             op: Op::Neq | Op::NotIn | Op::Gt,
             ..
         } => n.max(TRIAL_HISTORY),
-        // Every variant of a floor (`> 0` or `>= 0`).
+        // Every variant of a floor (`> 0` or `>= 0`) or a `$like`.
         CostShape::Filter { field, op } if has_dense_floor(resource, field, op) => {
             n.max(TRIAL_HISTORY)
         }
@@ -1729,6 +1739,7 @@ mod tests {
             (&JOBS, "creationTime", Op::Gte, 2),
             (&JOBS, "endTime", Op::Gte, 3),
             (&DECISION_DEFINITIONS, "version", Op::Gt, 3),
+            (&DECISION_DEFINITIONS, "name", Op::Like, 2),
         ] {
             let shape = CostShape::Filter { field, op };
             assert_eq!(variant_count(r, &shape), variants, "{field} {op:?}");

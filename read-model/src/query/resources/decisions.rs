@@ -834,7 +834,9 @@ mod tests {
     use crate::ReadStore;
     use crate::query::testing::{differential_walk, spec_matches};
     use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
-    use crate::query::{Predicate, QuerySpec, ReadOptions, RowBudget, Sort, Value, select_page};
+    use crate::query::{
+        PageDirection, Predicate, QuerySpec, ReadOptions, RowBudget, Sort, Value, select_page,
+    };
 
     fn sample(ty: ColumnType) -> Value {
         match ty {
@@ -1142,6 +1144,98 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stats.rows_scanned, in_prefix);
+    }
+
+    /// #4208: a `$like` page costs the same however many definitions share the
+    /// prefix, and however many do not, in key order and in the order of another
+    /// field or of its own, also beside another filter and with an inner wildcard.
+    #[test]
+    fn a_like_page_scales_with_neither_matches_nor_history() {
+        // `n` definitions, of which those after `others` are named `m…`.
+        // Names fall as keys rise: name order is not key order.
+        let costs = |n: i64, others: i64| {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .with_read_conn(|c| {
+                    c.execute(
+                        "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k \
+                         WHERE i < ?1) INSERT INTO decision_definitions (decision_id, \
+                         decision_key, name, version, decision_requirements_key, \
+                         decision_requirements_id, decision_requirements_name, \
+                         decision_requirements_version) SELECT printf('d%08d', i), i, \
+                         printf('%s%08d', iif(i > ?2, 'm', 'a'), ?1 - i), 1, i, 'r', 'r', 1 \
+                         FROM k",
+                        [n, others],
+                    )?;
+                    let like =
+                        |p: &str| Predicate::new("name", Op::Like, vec![Value::Text(p.into())]);
+                    let by = |field: &str, descending| {
+                        vec![Sort {
+                            field: field.into(),
+                            descending,
+                        }]
+                    };
+                    let version = Predicate::new("version", Op::Eq, vec![Value::Int(1)]);
+                    let mut out = Vec::new();
+                    for (predicates, sort) in [
+                        (vec![like("m*")], Vec::new()),
+                        (vec![like("m*")], by("decisionDefinitionId", false)),
+                        (vec![like("m*")], by("name", false)),
+                        (vec![like("m*")], by("name", true)),
+                        (vec![like("m*"), version], Vec::new()),
+                        (vec![like("m*0?")], Vec::new()),
+                    ] {
+                        // A page with a residual is read in chunks, which only
+                        // few matches drive.
+                        if n - others == 2_000 && format!("{predicates:?}").contains('?') {
+                            continue;
+                        }
+                        for direction in [PageDirection::After, PageDirection::Before] {
+                            let spec = QuerySpec {
+                                predicates: predicates.clone(),
+                                sort: sort.clone(),
+                                direction,
+                                limit: 20,
+                                ..QuerySpec::default()
+                            };
+                            let (page, stats) = select_page(
+                                c,
+                                &DECISION_DEFINITIONS,
+                                &spec,
+                                ReadOptions {
+                                    budget: RowBudget(10_000),
+                                    explain: false,
+                                    split: None,
+                                },
+                                |_, _, _| Ok(true),
+                                |_, keys| Ok(keys.to_vec()),
+                            )
+                            .unwrap_or_else(|e| panic!("{spec:?} {n} {others}: {e}"));
+                            assert!(page.items.iter().all(|k| *k > others));
+                            assert_eq!(page.items.len() as i64, (n - others).min(20));
+                            out.push((
+                                format!("{predicates:?} {sort:?} {direction:?}"),
+                                stats.vm_steps,
+                            ));
+                        }
+                    }
+                    Ok(out)
+                })
+                .unwrap()
+        };
+        for (what, small, large) in [
+            ("matches", costs(5_000, 0), costs(20_000, 0)),
+            ("history", costs(5_010, 5_000), costs(20_010, 20_000)),
+            // More matches than the first probe takes, so a wider one drives.
+            ("walk", costs(22_000, 20_000), costs(82_000, 80_000)),
+        ] {
+            for ((shape, small), (_, large)) in small.iter().zip(&large) {
+                assert!(
+                    *large <= small + small / 10,
+                    "{what}: {shape}: {small} -> {large}"
+                );
+            }
+        }
     }
 
     /// Differential (ADR 0073): for every declared field, every declared

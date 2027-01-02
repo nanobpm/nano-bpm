@@ -43,7 +43,10 @@ list of `Sort`s, a cursor, a direction and a page size) into:
   with the in-memory matcher. It compiles to a range over the pattern's literal prefix
   (`name >= 'ab' AND name < 'ac'`), which an index seeks. That is exact for a pattern with no wildcard
   or only trailing `*`; any other pattern also stays a residual predicate, and one that starts with a
-  wildcard has no prefix to seek, so it reads every row, within the row budget. Fields of type
+  wildcard has no prefix to seek, so it reads every row, within the row budget. A prefix may match
+  most rows or almost none, so a page first reads in its own order for a bounded trial and seeks the
+  prefix only when that runs out and a bounded probe finds few enough matches (`query::negation`). A
+  residual pattern is read in chunks, which at most `SPARSE_ROWS` matches drive. Fields of type
   `ColumnType::Key` (engine keys, `u64` stored as `i64`) compare and sort in unsigned order in SQL,
   in cursors and in the in-memory order (`value_cmp`), like the implicit key tie-breaker.
 - `ORDER BY sort1 dir1, …, tie-breaker` — the declared `identity` fields break ties when the resource

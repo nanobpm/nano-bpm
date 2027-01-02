@@ -320,7 +320,16 @@ fn ordered_clauses(
                 if !seek.exact {
                     residual.push(p.clone());
                 }
-                let (terms, values) = seek.terms(c, range);
+                // It may match nearly every row or almost none, so a page keeps
+                // its order like beside a presence floor, and `negation` seeks
+                // the prefix when its rows are few. A count seeks at once.
+                let (terms, values) = if floors == FloorPlan::Seek {
+                    seek.terms(c, range)
+                } else if !seek.whole && seek.prefix.is_empty() && lead != Some(f.column) {
+                    (vec![format!("+{present}")], Vec::new())
+                } else {
+                    seek.terms(c, |op| format!("likely({c} {op} ?)"))
+                };
                 clauses.extend(terms);
                 params.extend(values);
                 continue;
@@ -1392,6 +1401,25 @@ impl LikeSeek {
         }
         (terms, values)
     }
+}
+
+/// The range of the literal prefix of the `$like` `p` on column `c`, as one term
+/// and the values it binds, which [`compile`] binds too. `None` for another
+/// operator, and for a pattern without a wildcard, which is an equality.
+pub(crate) fn like_range(c: &str, p: &Predicate) -> Option<(String, Vec<Value>)> {
+    let (Op::Like, [Value::Text(pattern)]) = (p.op, p.values.as_slice()) else {
+        return None;
+    };
+    let seek = LikeSeek::of(pattern);
+    if seek.whole {
+        return None;
+    }
+    if seek.prefix.is_empty() {
+        // Every text. Unlike `IS NOT NULL` SQLite can seek it.
+        return Some((format!("{c} >= ''"), Vec::new()));
+    }
+    let (terms, values) = seek.terms(c, |op| format!("{c} {op} ?"));
+    Some((terms.join(" AND "), values))
 }
 
 /// Camunda wildcard match (`*` any run, `?` one character, `\` escapes).
