@@ -2391,6 +2391,7 @@ where
     if hold_elections {
         Arc::make_mut(&mut config).enable_elect = false;
     }
+    let voters = network.voter_probe();
     let raft = Box::pin(openraft::Raft::new(
         node_id,
         config,
@@ -2404,6 +2405,7 @@ where
             .resume(&raft, copy, hold_elections)
             .await?;
     }
+    super::resume_leadership::spawn(&raft, vote, voters);
     Ok(raft)
 }
 
