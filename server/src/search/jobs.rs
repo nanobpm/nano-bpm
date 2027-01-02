@@ -35,8 +35,8 @@ use nanobpmn_read_model::query::resources::jobs::{
 };
 use nanobpmn_read_model::query::{
     Allowance, Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError,
-    ReadOptions, RowBudget, Sort, Value, count_matching_capped_within, merge_key_pages,
-    select_page_batched, validate,
+    ReadOptions, RowBudget, Sort, Value, count_matching_capped_within, like_prefix,
+    merge_key_pages, prefix_upper_bound, select_page_batched, validate,
 };
 
 #[allow(
@@ -504,42 +504,6 @@ fn push_priority(out: &mut JobPushdown, prop: Option<&models::IntegerFilterPrope
         ));
     }
     true
-}
-
-/// The literal prefix of a `$like` pattern (`*` any run, `?` one
-/// character, `\` escapes the next one, as `nano-search` matches it): every
-/// matching value starts with it. A trailing lone `\` ends the prefix (the
-/// prefix only has to be implied, never complete).
-fn like_prefix(pattern: &str) -> String {
-    let mut out = String::new();
-    let mut it = pattern.chars().peekable();
-    while let Some(c) = it.next() {
-        match c {
-            '*' | '?' => break,
-            '\\' => match it.next() {
-                Some(e) => out.push(e),
-                None => break,
-            },
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// The least string greater than every string starting with `prefix` (in
-/// SQLite's BINARY order, which for UTF-8 is code-point order): the prefix
-/// with its last character incremented, carrying past `char::MAX`. `None`
-/// when no such bound exists (an empty or all-`char::MAX` prefix).
-fn prefix_upper_bound(prefix: &str) -> Option<String> {
-    let mut chars: Vec<char> = prefix.chars().collect();
-    while let Some(last) = chars.pop() {
-        let next = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32);
-        if let Some(n) = next {
-            chars.push(n);
-            return Some(chars.into_iter().collect());
-        }
-    }
-    None
 }
 
 /// Narrows a `$like` filter on `field` to its literal prefix's range (#3983):

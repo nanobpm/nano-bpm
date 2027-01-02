@@ -34,7 +34,8 @@ pub const MAX_RESULT_WINDOW: usize = 10_000;
 
 pub use compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
-    eval_predicate, like_matches, order_criteria, predicate_clauses, validate, value_cmp,
+    eval_predicate, like_matches, like_prefix, order_criteria, predicate_clauses,
+    prefix_upper_bound, validate, value_cmp,
 };
 pub use error::ReadModelError;
 pub use field::{

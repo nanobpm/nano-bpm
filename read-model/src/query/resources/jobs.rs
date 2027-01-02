@@ -401,7 +401,9 @@ pub const INDEXES: &[IndexDecl] = &[
     },
     // Its other side (#4180): `state != <closed>` seeks the jobs not closed.
     // Spelled as the complement, so no `state IN (0, 1)` reader can pick it
-    // and lose the key order of `qx_jobs_open_key_order`.
+    // and lose the key order of `qx_jobs_open_key_order`. A sole `$eq` on
+    // one open state is given the complement too (#4208), so it never walks
+    // the other open state's jobs.
     IndexDecl {
         name: "qx_jobs_not_closed_state",
         table: "jobs",
@@ -998,28 +1000,17 @@ pub const ADMITTED_SHAPES: &[crate::query::testing::QueryShape] = &[
 ///
 /// #4663 raised it to 198: `priority` $eq under each of the other sorts, a
 /// full residual scan before.
+///
+/// #4208 lowered it to 195: one open `state` seeks its own jobs.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[(
     "jobs",
-    198,
+    195,
     "https://github.com/nanobpm/nano-bpm/issues/3994",
 )];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter state Eq",
-        reason: "the other open state's rows sit inside the open-jobs partial index: the walk grows with them",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "jobs",
-        shape: "filter state In",
-        reason: "the other open state's rows sit inside the open-jobs partial index: the walk grows with them",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).

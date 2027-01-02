@@ -319,6 +319,28 @@ pub const INDEXES: &[IndexDecl] = &[
             "element_instance_key DESC",
         ],
     ),
+    // The same key sorts ascending (#4208). The plain column indexes cannot
+    // serve the unsigned order, so a page sorted its whole tie group.
+    index(
+        "qx_correlated_message_subscriptions_message_key_order",
+        HIST,
+        &["(message_key < 0)", "message_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_subscription_order",
+        HIST,
+        &["(subscription_key < 0)", "subscription_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_instance_order",
+        HIST,
+        &["(instance_key < 0)", "instance_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_instance_order",
+        HIST,
+        &["(element_instance_key < 0)", "element_instance_key"],
+    ),
     index(
         "qx_correlated_message_subscriptions_element_id_desc",
         HIST,
@@ -2412,7 +2434,8 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
 ///
 /// #3995 lowered `messageSubscriptions` from 78 to 46 with
 /// [`OPEN_ADMITTED_SHAPES`]; the rest are instance-key and `correlationKey`
-/// filters (few rows each) and text sorts under a filter.
+/// filters (few rows each) and text sorts under a filter. #4208 lowered
+/// `correlatedMessageSubscriptions` from 89 to 85 with its ascending key sorts.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
@@ -2421,39 +2444,14 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "correlatedMessageSubscriptions",
-        89,
+        85,
         "https://github.com/nanobpm/nano-bpm/issues/3996",
     ),
 ];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort messageKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort subscriptionKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort processInstanceKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort elementInstanceKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
