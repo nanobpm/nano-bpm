@@ -34,7 +34,7 @@ fn a_definition_is_attributed_whole() {
             recorded.cloned(),
             snapshot.as_ref(),
             &definitions,
-            &instance,
+            Some(&instance),
             false,
         )
         .expect("an unrestricted caller sees every row")
@@ -88,7 +88,7 @@ fn a_restricted_caller_gets_no_unverified_definition() {
     let none = std::collections::HashMap::new();
     let attr = |snapshot: Option<&str>| {
         let snapshot = snapshot.map(str::to_string);
-        attr(None, snapshot.as_ref(), &none, &current, true)
+        attr(None, snapshot.as_ref(), &none, Some(&current), true)
     };
     assert_eq!(attr(None), None);
     assert_eq!(attr(Some("9")), None, "its definition is deleted");

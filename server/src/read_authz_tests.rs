@@ -3635,3 +3635,6 @@ async fn cross_partition_message_waits_follow_their_instance() {
         .expect("readable");
     assert!(all.contains(&count("work", 1)), "{all:?}");
 }
+
+#[path = "correlation_peers_tests.rs"]
+mod correlation_peers;

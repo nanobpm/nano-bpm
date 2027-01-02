@@ -11,7 +11,7 @@ use crate::await_completion::{Wanted, root_scope_variables};
 
 /// Runs `f` while another thread holds the only connection of `store`, as a
 /// projection does.
-async fn while_held<T>(store: &Arc<ReadStore>, f: impl Future<Output = T>) -> T {
+pub(crate) async fn while_held<T>(store: &Arc<ReadStore>, f: impl Future<Output = T>) -> T {
     let (held, is_held) = tokio::sync::oneshot::channel();
     let (release, released) = mpsc::channel::<()>();
     let holder = std::thread::spawn({

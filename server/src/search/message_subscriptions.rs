@@ -47,12 +47,13 @@ const SCAN_WORK: usize = 10 * CANDIDATE_BUDGET;
 /// process. For a `restricted` one the `current` definition counts only if the
 /// snapshot names it, as in [`layer::CORRELATION_VISIBLE_SQL`]; `None` is a row
 /// it must not see (#4692 review). The process id, key and version always come
-/// from one of them together.
+/// from one of them together. Without a `current` instance only the others count
+/// ([`instance_is_gone`]).
 pub(crate) fn correlation_definition_attribution(
     recorded: Option<readstore::CorrelationDefinition>,
     snapshot: Option<&String>,
     definitions: &std::collections::HashMap<u64, readstore::ProcessDefinitionRow>,
-    current: &readstore::ProcessInstanceRow,
+    current: Option<&readstore::ProcessInstanceRow>,
     restricted: bool,
 ) -> Option<(String, String, i32)> {
     if let Some(d) = recorded {
@@ -61,6 +62,7 @@ pub(crate) fn correlation_definition_attribution(
     if let Some(d) = snapshot.and_then(|key| definitions.get(&key.parse().ok()?)) {
         return Some((d.process_id.clone(), d.key.to_string(), d.version));
     }
+    let current = current?;
     if restricted && snapshot != Some(&current.process_definition_key) {
         return None;
     }
@@ -305,6 +307,19 @@ fn instances_by_key(
         out.extend(rows.into_iter().map(|r| (r.key, r)));
     }
     Ok(out)
+}
+
+/// Whether no search answers the correlation `row`, because its instance is not
+/// among the projected `instances` read for it. If another node owns the
+/// instance's partition, this one cannot tell, and a row that records its
+/// definition needs nothing else from the instance (#5302).
+fn instance_is_gone(
+    store: &readstore::ReadModel,
+    instances: &std::collections::HashMap<u64, readstore::ProcessInstanceRow>,
+    row: &readstore::CorrelatedMessageSubscriptionRow,
+) -> bool {
+    !instances.contains_key(&row.instance_key)
+        && (row.definition.is_none() || store.shard_for(row.instance_key).is_some())
 }
 
 /// The consumption-time definition snapshots (#2045) of `correlations`
@@ -890,7 +905,7 @@ impl ServerImpl {
 
     /// The settled entries of `rows`, each the latest correlation of a
     /// subscription that is no longer open, in `rows` order: joined to the
-    /// owning instance (a row whose instance is not projected is skipped) and
+    /// owning instance (a row whose [`instance_is_gone`] is skipped) and
     /// to the definition it ran when it consumed the message (#2045). A
     /// `restricted` caller sees none whose definition then is not known.
     fn settled_entries(
@@ -908,9 +923,10 @@ impl ServerImpl {
             correlation_definitions(&self.store, snapshots.values(), instances.values())?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let Some(inst) = instances.get(&row.instance_key) else {
+            if instance_is_gone(&self.store, &instances, &row) {
                 continue;
-            };
+            }
+            let inst = instances.get(&row.instance_key);
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
             let Some((process_definition_id, process_definition_key, process_definition_version)) =
                 correlation_definition_attribution(
@@ -1587,10 +1603,11 @@ fn page_window<K: query::CursorKey>(
 impl ServerImpl {
     /// The correlation `rows` joined to their owning instances and
     /// consumption-time definitions (#2045), in `rows` order. A correlation
-    /// whose owning instance is not projected is skipped (eventual
-    /// consistency / shard ordering, or retention eviction):
+    /// whose [`instance_is_gone`] is skipped (eventual consistency / shard
+    /// ordering, or retention eviction):
     /// `processDefinitionId` and `processDefinitionKey` are required result
-    /// fields, so the row surfaces only once its instance join resolves.
+    /// fields, so the row surfaces only once its instance join resolves, or
+    /// with the definition it records.
     fn correlated_entries(
         &self,
         rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
@@ -1605,9 +1622,10 @@ impl ServerImpl {
             correlation_definitions(&self.store, snapshots.values(), instances.values())?;
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
-            let Some(inst) = instances.get(&row.instance_key) else {
+            if instance_is_gone(&self.store, &instances, &row) {
                 continue;
-            };
+            }
+            let inst = instances.get(&row.instance_key);
             // The definition the instance ran when it CONSUMED the message
             // (#2045); the current-instance join is only the fallback for
             // rows projected before the snapshot existed. A restricted
@@ -1643,8 +1661,8 @@ impl ServerImpl {
         Ok(entries)
     }
 
-    /// The correlation `rows` whose owning instance is projected, joined
-    /// only to that instance's presence (#4151): the count-only rows of a
+    /// The correlation `rows` that [`Self::correlated_entries`] keeps, joined
+    /// only to the presence of their instance (#4151): the count-only rows of a
     /// walk whose filter names no joined definition field. The definition
     /// fields are left empty, so the result must only be matched by a
     /// filter for which [`filter_needs_definition`] is false, and never
@@ -1656,7 +1674,7 @@ impl ServerImpl {
         let instances = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key))?;
         Ok(rows
             .into_iter()
-            .filter(|row| instances.contains_key(&row.instance_key))
+            .filter(|row| !instance_is_gone(&self.store, &instances, row))
             .map(|row| CorrEntry {
                 message_key: row.message_key,
                 subscription_key: row.subscription_key,
