@@ -42,6 +42,16 @@ const UNDER_PERMIT: Duration = Duration::from_secs(10);
 /// model start no work of their own: a store that stays busy keeps one thread
 /// waiting, not one more per round.
 async fn archive_completed(store: &Arc<ReadModel>, within: Duration) -> io::Result<()> {
+    archive_completed_after(store, within, |_| ()).await
+}
+
+/// [`archive_completed`], with the result of `first`, which runs in the same work
+/// before anything is archived.
+async fn archive_completed_after<T: Send + 'static>(
+    store: &Arc<ReadModel>,
+    within: Duration,
+    first: impl FnOnce(&ReadModel) -> T + Send + 'static,
+) -> io::Result<T> {
     let store = Arc::clone(store);
     let started = Instant::now();
     let late = || {
@@ -55,7 +65,9 @@ async fn archive_completed(store: &Arc<ReadModel>, within: Duration) -> io::Resu
             let mut archiving = tokio::task::spawn_blocking(move || {
                 // Kept until the work ends, not only until no one waits for it.
                 let _turn = turn;
-                store.archive_pending_captures(Some(within.saturating_sub(started.elapsed())))
+                let first = first(&store);
+                let left = within.saturating_sub(started.elapsed());
+                store.archive_pending_captures(Some(left)).map(|()| first)
             });
             let left = within.saturating_sub(started.elapsed());
             match tokio::time::timeout(left, &mut archiving).await {
@@ -119,17 +131,23 @@ async fn write_snapshot_within(
 /// blocking pool. An archive can be replaced after the snapshot was admitted, and
 /// until the journal is deleted it can still make up for that: so the archives
 /// are compared once more first (#4520). If they are behind for longer than
-/// [`UNDER_PERMIT`], nothing is deleted until a later round. `compact` returns
-/// how many segments and cold files it removed. An error is the reason why the
-/// journal was not compacted: it grows, so the caller must report it.
+/// [`UNDER_PERMIT`], nothing is deleted until a later round.
+///
+/// `compact` gets how far each of the `partitions` was projected before that
+/// comparison, and must pass it on to [`compact`] or [`compact_multi`]: what is
+/// projected later may not have reached the archive. It returns how many
+/// segments and cold files it removed. An error is the reason why the journal
+/// was not compacted: it grows, so the caller must report it.
 pub(crate) async fn compact_archived(
     store: &Arc<ReadModel>,
-    compact: impl FnOnce(&ReadModel) -> io::Result<(usize, usize)> + Send + 'static,
+    partitions: usize,
+    compact: impl FnOnce(&ReadModel, &[u64]) -> io::Result<(usize, usize)> + Send + 'static,
 ) -> Result<(usize, usize), String> {
-    let compacted = match archive_completed(store, UNDER_PERMIT).await {
-        Ok(()) => {
+    let positions = move |store: &ReadModel| store.projected_positions(partitions);
+    let compacted = match archive_completed_after(store, UNDER_PERMIT, positions).await {
+        Ok(archived) => {
             let store = Arc::clone(store);
-            tokio::task::spawn_blocking(move || compact(&store))
+            tokio::task::spawn_blocking(move || compact(&store, &archived))
                 .await
                 .unwrap_or_else(|e| Err(io::Error::other(format!("it panicked: {e}"))))
         }
@@ -161,10 +179,16 @@ pub(crate) async fn truncate_variable_wal(vars: Arc<VarStore>, every: Duration) 
 }
 
 /// Compacts a single-partition journal up to `bound`, but never past what the
-/// read model has durably projected. Returns the number of segments removed, or
-/// why it kept the whole journal.
-pub(crate) fn compact(shared: &SegShared, store: &ReadModel, bound: u64) -> io::Result<usize> {
-    when_synced(store, 1, |exported| {
+/// read model has durably projected, nor past `archived`, which
+/// [`compact_archived`] supplies. Returns the number of segments removed, or why
+/// it kept the whole journal.
+pub(crate) fn compact(
+    shared: &SegShared,
+    store: &ReadModel,
+    archived: &[u64],
+    bound: u64,
+) -> io::Result<usize> {
+    when_synced(store, archived, |exported| {
         let exported = exported.first().copied().unwrap_or(0);
         seglog::compact(shared, bound.min(exported))
     })
@@ -173,16 +197,18 @@ pub(crate) fn compact(shared: &SegShared, store: &ReadModel, bound: u64) -> io::
 /// Compacts a multi-partition journal. A sealed segment may go only once every
 /// partition's snapshot covers it (`covered`), every partition has durably
 /// projected it AND, in lean mode, its variables are durable in the var store
-/// (`var_position`). Hence the per-partition min of the last two. All slices
+/// (`var_position`), and never past `archived`, which [`compact_archived`]
+/// supplies. Hence the per-partition min of the last three. All slices
 /// are indexed by global partition id. Returns the number of segments removed,
 /// or why it kept the whole journal.
 pub(crate) fn compact_multi(
     shared: &SegShared,
     store: &ReadModel,
+    archived: &[u64],
     covered: &[u64],
     var_position: &[u64],
 ) -> io::Result<usize> {
-    when_synced(store, var_position.len(), |exported| {
+    when_synced(store, archived, |exported| {
         let gate: Vec<u64> = exported
             .iter()
             .zip(var_position)
@@ -193,14 +219,20 @@ pub(crate) fn compact_multi(
 }
 
 /// Runs `compact` with the per-partition positions that the read model keeps
-/// through a power loss, or not at all when they could not be made durable.
+/// through a power loss, each at most the one in `archived`, or not at all when
+/// they could not be made durable.
 fn when_synced(
     store: &ReadModel,
-    partitions: usize,
+    archived: &[u64],
     compact: impl FnOnce(&[u64]) -> usize,
 ) -> io::Result<usize> {
-    match store.sync_compaction_watermarks(partitions) {
-        Ok(exported) => Ok(compact(&exported)),
+    match store.sync_compaction_watermarks(archived.len()) {
+        Ok(mut exported) => {
+            for (position, archived) in exported.iter_mut().zip(archived) {
+                *position = (*position).min(*archived);
+            }
+            Ok(compact(&exported))
+        }
         Err(e) => Err(io::Error::new(
             e.kind(),
             format!("syncing the read model's exported position failed: {e}"),
@@ -210,6 +242,10 @@ fn when_synced(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nanobpmn_engine_core::{Command, ProcessBuilder};
+
     use super::*;
     use crate::readstore::ReadStore;
 
@@ -250,7 +286,9 @@ mod tests {
         // Both would succeed if they ran.
         let refused = write_snapshot(&store, |_| Ok(())).await.unwrap_err();
         assert!(refused.to_string().contains("archiving"), "{refused}");
-        let kept = compact_archived(&store, |_| Ok((1, 2))).await.unwrap_err();
+        let kept = compact_archived(&store, 1, |_, _| Ok((1, 2)))
+            .await
+            .unwrap_err();
         assert!(
             kept.starts_with("journal compaction failed: archiving"),
             "{kept}"
@@ -270,9 +308,9 @@ mod tests {
 
         archive_before_capture(&store).await.unwrap();
         write_snapshot(&store, |admit| admit()).await.unwrap();
-        let compacted = compact_archived(&store, |_| Ok((1, 2))).await;
+        let compacted = compact_archived(&store, 1, |_, _| Ok((1, 2))).await;
         assert_eq!(compacted, Ok((1, 2)));
-        let failed = compact_archived(&store, |_| Err(io::Error::other("no sync"))).await;
+        let failed = compact_archived(&store, 1, |_, _| Err(io::Error::other("no sync"))).await;
         assert_eq!(failed.unwrap_err(), "journal compaction failed: no sync");
 
         // The engine dropped the instance, and the journal is compacted.
@@ -288,6 +326,66 @@ mod tests {
         let route = seglog::TailRoute::Local;
         seglog::catch_up_shard(&rebuilt, end, &[], Some(engine.state()), route).unwrap();
         assert!(rebuilt.process_instance(key).is_some(), "history lost");
+    }
+
+    /// #4520 review: what the read model projects after the archive was compared
+    /// may not be in the archive, so the journal keeps it. Otherwise the loss of
+    /// the read model's file would undo such a deletion.
+    #[test]
+    fn compaction_keeps_what_was_projected_after_the_archive_check() {
+        use crate::journal::{Journal, SharedWriter};
+
+        // The journal blocks its thread, so it stays outside the runtime.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (exporter, _exported) = std::sync::mpsc::channel();
+        for multi in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("journal");
+            let mut writer = None;
+            let (mut journal, shared) = if multi {
+                let (shared_writer, recovery) =
+                    SharedWriter::open_segmented(&journal, &[0], 1, None).unwrap();
+                let (_, engine) = recovery.engines.into_iter().next().unwrap();
+                let mut journal = Journal::from_engine_shared(0, engine, true, &shared_writer);
+                // The shared writer needs an exporter; the test exports itself.
+                journal.set_exporter(exporter.clone(), Arc::default());
+                writer = Some(shared_writer);
+                (journal, recovery.shared)
+            } else {
+                let (journal, recovery) = Journal::open_segmented(&journal).unwrap();
+                (journal, recovery.shared)
+            };
+            let path = dir.path().join("p0.sqlite");
+            let shard = Arc::new(ReadStore::open(Some(&path)).unwrap());
+            let store = Arc::new(ReadModel::from_shards(vec![(0, Arc::clone(&shard))]));
+            // A sealed segment for each of two deployments.
+            let mut deploy = |id: &str| {
+                let process = ProcessBuilder::new(id)
+                    .start_event("s")
+                    .end_event("e")
+                    .connect("s", "e")
+                    .build()
+                    .unwrap();
+                let events = journal
+                    .apply_synced(Command::DeployProcess(process))
+                    .unwrap();
+                (events, journal.snapshot_and_rotate().unwrap().1)
+            };
+            let (first, _) = deploy("first");
+            let (second, end) = deploy("second");
+            shard.export(&first.iter().collect::<Vec<_>>()).unwrap();
+            let compacted = compact_archived(&store, 1, move |store, archived| {
+                shard.export(&second.iter().collect::<Vec<_>>()).unwrap();
+                let removed = match multi {
+                    true => compact_multi(&shared, store, archived, &[end], &[u64::MAX]),
+                    false => compact(&shared, store, archived, end),
+                }?;
+                Ok((removed, 0))
+            });
+            let compacted = runtime.block_on(compacted);
+            assert_eq!(compacted, Ok((1, 0)), "multi={multi}");
+            drop((journal, writer));
+        }
     }
 
     /// #4520: a store that stays busy does not keep the checkpoint permit past
@@ -306,6 +404,17 @@ mod tests {
         });
         is_held.await.unwrap();
         let within = Duration::from_millis(50);
+        // Until the blocking pool has started the work, which then waits for the
+        // store: a round whose work was still queued leaves no thread behind.
+        let started = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the work never started");
+            let started = Arc::clone(&started);
+            let first = move |_: &ReadModel| started.store(true, Ordering::SeqCst);
+            let late = archive_completed_after(&store, within, first).await;
+            assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
         let waiting = write_snapshot_within(&store, within, |_| Ok(()));
         let late = tokio::time::timeout(Duration::from_secs(30), waiting).await;
         // Later rounds do not each add a thread that waits for the store. Each
@@ -313,7 +422,12 @@ mod tests {
         for _ in 0..3 {
             assert!(archive_completed(&store, within).await.is_err());
         }
-        let stuck = Arc::strong_count(&store) - 1;
+        let stuck = || Arc::strong_count(&store) - 1;
+        // Work that was cancelled in the queue lets go of it a moment later.
+        while stuck() > 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stuck = stuck();
         release.send(()).unwrap();
         holder.join().unwrap();
         let error = late.expect("still waiting").unwrap_err();
@@ -400,7 +514,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(compact(&shared, &store, end).unwrap() > 0);
+        assert!(compact(&shared, &store, &[end], end).unwrap() > 0);
 
         // Nothing else uses the archive now, so its files can be copied.
         let backup = dir.path().join("backup");
@@ -489,8 +603,8 @@ mod tests {
             (p, Arc::new(shard))
         });
         let store = ReadModel::from_shards(shards.collect());
-        let removed = when_synced(&store, 2, |exported| {
-            assert_eq!(exported, [5, 6]);
+        let removed = when_synced(&store, &[9, 5], |exported| {
+            assert_eq!(exported, [5, 5]);
             3
         });
         assert_eq!(removed.unwrap(), 3);
@@ -498,6 +612,6 @@ mod tests {
         let mut wal = path(1).into_os_string();
         wal.push("-wal");
         std::fs::remove_file(wal).unwrap();
-        assert!(when_synced(&store, 2, |_| 3).is_err());
+        assert!(when_synced(&store, &[9, 9], |_| 3).is_err());
     }
 }

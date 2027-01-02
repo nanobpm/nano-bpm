@@ -11487,8 +11487,14 @@ impl ReadStore {
             require_archive(archive)?;
             self.run_capture_holds(1, Some(&[]))?;
             let epoch = live_capture_epoch(&lock_for_capture(&self.conn))?;
-            // `None`: forgotten again since the hold. Start over.
-            let Some(epoch) = epoch else { continue };
+            let Some(epoch) = epoch else {
+                // A reset dropped the queue and an idle store exports nothing
+                // that would bring it back, or the epoch was forgotten again
+                // since the hold. Start over, with the queue in place.
+                let _write = lock_for_capture(&self.write_lock);
+                ensure_terminal_capture(&lock_for_capture(&self.conn))?;
+                continue;
+            };
             if !self.queue_untracked_captures(epoch, &in_time)? {
                 continue;
             }
@@ -55035,6 +55041,25 @@ mod terminal_capture_tests {
 
             store.archive_pending_captures(None).unwrap();
             assert_eq!(archived_of_version(&store, 2), 1, "{older_build}");
+        }
+    }
+
+    /// #4520 review: a reset drops the capture queue, and with no events left to
+    /// replay no export brings it back. A wait then still ends.
+    #[test]
+    fn waiting_for_captures_ends_after_a_reset_with_nothing_to_replay() {
+        for reseed in [false, true] {
+            let d = dir("await-reset");
+            let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+            store
+                .export(&completes(1).iter().collect::<Vec<_>>())
+                .unwrap();
+            match reseed {
+                true => store.reset_for_reseed().unwrap(),
+                false => store.reset().unwrap(),
+            }
+            let limit = Some(std::time::Duration::from_secs(10));
+            store.archive_pending_captures(limit).unwrap();
         }
     }
 

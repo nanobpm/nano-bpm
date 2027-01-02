@@ -599,6 +599,8 @@ checks it several times:
   journal is not compacted.
 - **Before the journal is compacted.** If this check fails, only the compaction
   is skipped: the new snapshot stays and is used, and the journal is kept.
+  What the read model projects after this check has begun stays in the journal
+  until a later round, because it may not have reached the archive.
 
 A check fails when the archive is missing or cannot be written. In a periodic
 round it also fails when the archive does not catch up in time: 5 minutes before

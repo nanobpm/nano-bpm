@@ -32,7 +32,7 @@ fn failing_ticks_degrade_health_to_503_and_success_recovers() {
         apply_snapshot_health_tick(
             &h,
             base + Duration::from_secs(i * 60),
-            1,
+            Some(1),
             (4, 500),
             Some((50, 100)),
             Err((SNAPSHOT_CAPTURE_ABORTED.to_string(), vec![7])),
@@ -53,7 +53,7 @@ fn failing_ticks_degrade_health_to_503_and_success_recovers() {
     apply_snapshot_health_tick(
         &h,
         base + Duration::from_secs(240),
-        1,
+        Some(1),
         (1, 100),
         Some((50, 100)),
         Ok(()),
@@ -534,6 +534,43 @@ async fn a_tick_gives_the_permit_back_before_it_asks_a_busy_engine() {
     };
     let ((), adopted) = tokio::join!(tick, adoption);
     assert!(adopted, "the tick kept the permit");
+    blocked.await.unwrap();
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// #4520 review: an engine that stays busy does not keep the tick's outcome from
+// snapshot health, nor the loop from its next tick.
+#[tokio::test]
+async fn a_tick_is_recorded_while_the_engine_stays_busy() {
+    let dir = scratch("busy-engine");
+    let (journal, recovery) = journal::Journal::open_segmented(&dir).expect("open segmented");
+    let shared = Arc::clone(&recovery.shared);
+    let handle = DeepthiHandle::spawn(journal, 0, None);
+    let (busy, is_busy) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let engine = handle.clone();
+    let blocked = tokio::spawn(async move {
+        engine
+            .with(move |_| {
+                let _ = busy.send(());
+                let _ = released.recv();
+            })
+            .await;
+    });
+    is_busy.await.unwrap();
+
+    let h = snapshot_health::SnapshotHealth::new();
+    h.set_quarantined_orphans(3);
+    tokio::time::pause();
+    let engines = std::slice::from_ref(&handle);
+    let tick = record_snapshot_health_tick(&h, engines, &shared, None, Err("behind".into()));
+    let recorded = tokio::time::timeout(Duration::from_secs(60), tick).await;
+    release.send(()).unwrap();
+    assert!(recorded.is_ok(), "the tick waits for the engine");
+    let report = h.report(Instant::now(), &thresholds());
+    assert_eq!(report.consecutive_failures, 1);
+    assert_eq!(report.quarantined_orphans, 3);
     blocked.await.unwrap();
     drop(handle);
     let _ = std::fs::remove_dir_all(&dir);

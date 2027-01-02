@@ -30445,6 +30445,9 @@ async fn journal_quarantine_state(
     (quarantined, blockers)
 }
 
+/// How long [`record_snapshot_health_tick`] waits for the engine actors.
+const HEALTH_QUERY_WAIT: Duration = Duration::from_secs(10);
+
 /// Feeds one snapshot-maintenance tick's outcome into the snapshot-health
 /// tracker (#1385) and does the tick's logging: a failure is logged only when
 /// [`SnapshotHealth::record_failure`](snapshot_health::SnapshotHealth::record_failure)
@@ -30455,7 +30458,9 @@ async fn journal_quarantine_state(
 ///
 /// It gives back the tick's checkpoint `permit` first, if it has one: the query
 /// below waits for the engine actor, which may wait for a busy store, and a Raft
-/// snapshot adoption needs the permit (#4520 review).
+/// snapshot adoption needs the permit. For the same reason the query gets
+/// [`HEALTH_QUERY_WAIT`] only: after that the outcome is recorded without the
+/// blocking keys, and with the last known orphan count (#4520 review).
 async fn record_snapshot_health_tick(
     health: &snapshot_health::SnapshotHealth,
     handles: &[DeepthiHandle],
@@ -30465,7 +30470,11 @@ async fn record_snapshot_health_tick(
 ) {
     drop(permit);
     let now = std::time::Instant::now();
-    let (quarantined, blockers) = journal_quarantine_state(handles).await;
+    let queried = tokio::time::timeout(HEALTH_QUERY_WAIT, journal_quarantine_state(handles)).await;
+    let (quarantined, blockers) = match queried {
+        Ok((quarantined, blockers)) => (Some(quarantined), blockers),
+        Err(_) => (None, Vec::new()),
+    };
     let (segments, bytes) = shared.uncompacted_usage();
     let disk = disk_space_bytes(&shared.dir);
     apply_snapshot_health_tick(
@@ -30485,13 +30494,15 @@ async fn record_snapshot_health_tick(
 fn apply_snapshot_health_tick(
     health: &snapshot_health::SnapshotHealth,
     now: std::time::Instant,
-    quarantined: u64,
+    quarantined: Option<u64>,
     (segments, bytes): (u64, u64),
     disk: Option<(u64, u64)>,
     outcome: Result<(), (String, Vec<nanobpmn_engine_core::Key>)>,
     thresholds: &snapshot_health::HealthThresholds,
 ) {
-    health.set_quarantined_orphans(quarantined);
+    if let Some(quarantined) = quarantined {
+        health.set_quarantined_orphans(quarantined);
+    }
     health.set_journal_usage(segments, bytes);
     health.set_disk(disk);
     match outcome {
@@ -32426,18 +32437,25 @@ async fn async_main() {
                         // So does the sync that makes the read model's position
                         // durable first (#4694).
                         let compact_shared = Arc::clone(&shared);
-                        let compacted =
-                            journal_compaction::compact_archived(&store, move |store| {
-                                let removed =
-                                    journal_compaction::compact(&compact_shared, store, bound)?;
+                        let compacted = journal_compaction::compact_archived(
+                            &store,
+                            1,
+                            move |store, archived| {
+                                let removed = journal_compaction::compact(
+                                    &compact_shared,
+                                    store,
+                                    archived,
+                                    bound,
+                                )?;
                                 // Prune the cold archive one generation back now that
                                 // a fresh in-format snapshot is durable. Bounded disk:
                                 // net cold size ≈ one generation.
                                 let pruned =
                                     seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
                                 Ok((removed, pruned))
-                            })
-                            .await;
+                            },
+                        )
+                        .await;
                         // An error is this tick's outcome: the journal grows.
                         let (removed, pruned) = *compacted.as_ref().unwrap_or(&(0, 0));
                         if removed > 0 {
@@ -32709,19 +32727,23 @@ async fn async_main() {
                         // Both are blocking file I/O (archiving deflates whole
                         // segments), so they run on the blocking pool (#3270).
                         let compact_shared = Arc::clone(&shared);
-                        let compacted =
-                            journal_compaction::compact_archived(&store, move |store| {
+                        let compacted = journal_compaction::compact_archived(
+                            &store,
+                            covered.len(),
+                            move |store, archived| {
                                 let removed = journal_compaction::compact_multi(
                                     &compact_shared,
                                     store,
+                                    archived,
                                     &covered,
                                     &var_position,
                                 )?;
                                 let pruned =
                                     seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
                                 Ok((removed, pruned))
-                            })
-                            .await;
+                            },
+                        )
+                        .await;
                         // An error is this tick's outcome: the journal grows.
                         let (removed, pruned) = *compacted.as_ref().unwrap_or(&(0, 0));
                         if removed > 0 {

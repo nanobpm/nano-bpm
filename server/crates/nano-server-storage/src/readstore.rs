@@ -3214,6 +3214,20 @@ impl ReadModel {
         Ok(v)
     }
 
+    /// How far each owned partition is projected now, indexed like
+    /// [`Self::sync_compaction_watermarks`], which a later call never undercuts.
+    /// Waits for a busy shard, so call it on the blocking pool.
+    pub fn projected_positions(&self, num_partitions: usize) -> Vec<u64> {
+        let topo = self.topo();
+        let mut v = vec![0u64; num_partitions];
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let (Some(slot), Some(shard)) = (v.get_mut(pid as usize), topo.shards.get(idx)) {
+                *slot = shard.exported_position() as u64;
+            }
+        }
+        v
+    }
+
     /// The turn to run [`Self::archive_pending_captures`] on the blocking pool.
     /// Whoever runs it there keeps the turn until it returns, also when its
     /// caller no longer waits: a busy shard then keeps one thread waiting, not
