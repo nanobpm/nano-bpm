@@ -1678,8 +1678,13 @@ impl RaftPartition {
     /// The effective membership entry of this member: its log id, the voter sets
     /// (two while it is joint) and the learners. The log id is what a layout
     /// change names in [`change_membership_once`](Self::change_membership_once).
-    pub fn membership_entry(&self) -> MembershipEntry {
-        MembershipEntry::of(&self.raft.metrics().borrow_watched().membership_config)
+    /// It comes from the Raft core: the metrics can lack the entry of a change
+    /// that has already answered. `None` once the core has stopped.
+    pub async fn membership_entry(&self) -> Option<MembershipEntry> {
+        self.raft
+            .with_raft_state(|state| MembershipEntry::of(state.membership_state.effective()))
+            .await
+            .ok()
     }
 
     /// [`membership_entry`](Self::membership_entry), or `None` while that entry is
