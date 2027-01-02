@@ -4,6 +4,11 @@
 # interrupt), so `make fmt` / `make fmt-check` work in a fresh clone and leave
 # the tree clean. Real generated files are never touched (#2222).
 #
+# While a generated crate is a stub, cargo resolves without that crate's real
+# dependencies and may drop them from server/Cargo.lock. So the lock file is put
+# back exactly as it was before the command, uncommitted edits included (#5289).
+# With real generated crates a lock change is legitimate and is kept.
+#
 # Nested calls (NANO_FMT_STUBS_OWNER inherited from an outer wrapper) run the
 # command directly. Independent concurrent callers are serialized on a kernel
 # file lock, so one caller's cleanup can never remove stubs another still
@@ -32,15 +37,51 @@ else
 fi
 
 owned=0
+lock="$repo_root/server/Cargo.lock"
+lock_backup=$(git_dir fmt-stubs.Cargo.lock.backup)
+lock_state=unguarded # unguarded | present | absent (before the command)
+
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
+restore_lock() {
+	case "$lock_state" in
+	present)
+		if ! cmp -s "$lock_backup" "$lock" && ! cp "$lock_backup" "$lock"; then
+			echo "with-fmt-stubs: could not restore server/Cargo.lock; its original content is in $lock_backup" >&2
+			return 1
+		fi
+		rm -f "$lock_backup"
+		;;
+	absent) rm -f "$lock" ;;
+	esac
+}
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
+	local status=$?
+	trap '' INT TERM HUP # a second signal must not cut the cleanup short
+	restore_lock || status=1
 	if [ "$owned" = 1 ]; then "$repo_root/scripts/fmt-stub-codegen.sh" --cleanup || true; fi
+	exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP
 
 if [ ! -f "$state_file" ]; then
 	owned=1
 	"$repo_root/scripts/fmt-stub-codegen.sh"
 fi
+
+# A stub crate has an empty src/lib.rs; a real one never does. Looking at the
+# crate itself also covers stubs that this wrapper did not create.
+is_stub_crate() { [ -f "$repo_root/$1/src/lib.rs" ] && [ ! -s "$repo_root/$1/src/lib.rs" ]; }
+if is_stub_crate generated || is_stub_crate generated-console; then
+	if [ -f "$lock" ]; then
+		cp "$lock" "$lock_backup"
+		lock_state=present
+	else
+		lock_state=absent
+	fi
+fi
+
 export NANO_FMT_STUBS_OWNER=$$
 "$@" 9>&-
