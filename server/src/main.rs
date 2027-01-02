@@ -30343,8 +30343,9 @@ async fn storage_usage_sampler_tick(
     thresholds: &snapshot_health::HealthThresholds,
 ) {
     sample_storage_usage(health, shared, None, thresholds);
-    let (quarantined, _) = journal_quarantine_state(handles).await;
-    health.set_quarantined_orphans(quarantined);
+    if let Some((quarantined, _)) = journal_quarantine_state(handles).await {
+        health.set_quarantined_orphans(quarantined);
+    }
 }
 
 /// The sampler loop over an arbitrary tick source. One
@@ -30422,30 +30423,35 @@ fn spawn_storage_usage_sampler(shared: Arc<seglog::SegShared>, handles: Vec<Deep
 
 /// Sums quarantined off-heap orphans and collects (sorted, deduped) snapshot
 /// blockers across `handles`. The single source for both the storage sampler
-/// and the snapshot tick (#1385).
+/// and the snapshot tick (#1385). `None` unless every engine answers within
+/// [`HEALTH_QUERY_WAIT`]: a part of the sum would look like a recovery. They are
+/// asked all at once, in the diagnostic lane, which withdraws a question that was
+/// not answered in time: a stalled engine does not collect one per tick (#4520
+/// review).
 async fn journal_quarantine_state(
     handles: &[DeepthiHandle],
-) -> (u64, Vec<nanobpmn_engine_core::Key>) {
+) -> Option<(u64, Vec<nanobpmn_engine_core::Key>)> {
+    let asked = handles.iter().map(|handle| {
+        handle.try_diagnostic_within(HEALTH_QUERY_WAIT, |journal| {
+            (
+                journal.quarantined_orphans().len() as u64,
+                journal.snapshot_blockers(),
+            )
+        })
+    });
     let mut quarantined = 0u64;
     let mut blockers = Vec::new();
-    for handle in handles {
-        let (q, b) = handle
-            .with(|journal| {
-                (
-                    journal.quarantined_orphans().len() as u64,
-                    journal.snapshot_blockers(),
-                )
-            })
-            .await;
+    for answer in futures_util::future::join_all(asked).await {
+        let (q, b) = answer?;
         quarantined += q;
         blockers.extend(b);
     }
     blockers.sort_unstable();
     blockers.dedup();
-    (quarantined, blockers)
+    Some((quarantined, blockers))
 }
 
-/// How long [`record_snapshot_health_tick`] waits for the engine actors.
+/// How long [`journal_quarantine_state`] waits for the engine actors.
 const HEALTH_QUERY_WAIT: Duration = Duration::from_secs(10);
 
 /// Feeds one snapshot-maintenance tick's outcome into the snapshot-health
@@ -30470,11 +30476,8 @@ async fn record_snapshot_health_tick(
 ) {
     drop(permit);
     let now = std::time::Instant::now();
-    let queried = tokio::time::timeout(HEALTH_QUERY_WAIT, journal_quarantine_state(handles)).await;
-    let (quarantined, blockers) = match queried {
-        Ok((quarantined, blockers)) => (Some(quarantined), blockers),
-        Err(_) => (None, Vec::new()),
-    };
+    let (quarantined, blockers) = journal_quarantine_state(handles).await.unzip();
+    let blockers = blockers.unwrap_or_default();
     let (segments, bytes) = shared.uncompacted_usage();
     let disk = disk_space_bytes(&shared.dir);
     apply_snapshot_health_tick(
@@ -32494,6 +32497,13 @@ async fn async_main() {
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
+            // Apart from the snapshot loop below, which may wait, fail or be
+            // switched off (#4520).
+            journal_compaction::spawn_variable_wal_truncation(
+                varstore.as_ref(),
+                varstore::wal_checkpoint_interval(),
+            );
+
             // Bounded-disk maintenance for the single-node multi-partition
             // segmented path: each tick snapshots EVERY owned partition (sealing
             // the shared active segment at each snapshot boundary), writes one
@@ -32506,14 +32516,6 @@ async fn async_main() {
                 let store = server.store.clone();
                 let lean = varstore.is_some();
                 let varstore = varstore.clone();
-                // Not part of the loop below, which may wait or fail (#4520).
-                if let (Some(vars), Some(every)) = (&varstore, varstore::wal_checkpoint_interval())
-                {
-                    tokio::spawn(journal_compaction::truncate_variable_wal(
-                        Arc::clone(vars),
-                        every,
-                    ));
-                }
                 let health = snapshot_health::global();
                 health.start(std::time::Instant::now());
                 tokio::spawn(async move {

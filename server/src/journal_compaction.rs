@@ -161,7 +161,7 @@ pub(crate) async fn compact_archived(
 /// so this is a task of its own: a snapshot that fails or waits must not stop
 /// it (#4520). An error, such as `SQLITE_BUSY` from a concurrent reader, is
 /// harmless: the next round tries again.
-pub(crate) async fn truncate_variable_wal(vars: Arc<VarStore>, every: Duration) {
+async fn truncate_variable_wal(vars: Arc<VarStore>, every: Duration) {
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate first tick.
@@ -176,6 +176,16 @@ pub(crate) async fn truncate_variable_wal(vars: Arc<VarStore>, every: Duration) 
             Err(e) => tracing::error!("var-store WAL checkpoint task panicked: {e}"),
         }
     }
+}
+
+/// Starts [`truncate_variable_wal`] if there is a variable store and the interval
+/// is not switched off. It does not depend on the snapshot loop.
+pub(crate) fn spawn_variable_wal_truncation(
+    vars: Option<&Arc<VarStore>>,
+    every: Option<Duration>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let (vars, every) = vars.zip(every)?;
+    Some(tokio::spawn(truncate_variable_wal(Arc::clone(vars), every)))
 }
 
 /// Compacts a single-partition journal up to `bound`, but never past what the
@@ -397,21 +407,27 @@ mod tests {
         let store = Arc::new(ReadModel::from_shards(vec![(0, Arc::clone(&shard))]));
         let (held, is_held) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
+        let busy = Arc::clone(&shard);
         let holder = std::thread::spawn(move || {
-            let _busy = shard.hold_write_lock();
+            let _busy = busy.hold_write_lock();
             held.send(()).unwrap();
             released.recv().unwrap();
         });
         is_held.await.unwrap();
         let within = Duration::from_millis(50);
-        // Until the blocking pool has started the work, which then waits for the
-        // store: a round whose work was still queued leaves no thread behind.
+        // Until the blocking pool has started the work: a round whose work was
+        // still queued leaves no thread behind. The work itself waits for the
+        // store's lock, so it cannot find that the time is up and end first.
         let started = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !started.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "the work never started");
             let started = Arc::clone(&started);
-            let first = move |_: &ReadModel| started.store(true, Ordering::SeqCst);
+            let shard = Arc::clone(&shard);
+            let first = move |_: &ReadModel| {
+                started.store(true, Ordering::SeqCst);
+                drop(shard.hold_write_lock());
+            };
             let late = archive_completed_after(&store, within, first).await;
             assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
         }
@@ -580,10 +596,9 @@ mod tests {
         let values = std::collections::BTreeMap::new();
         vars.put_current(0, 1, &values).unwrap();
         assert!(wal() > 0);
-        let task = tokio::spawn(truncate_variable_wal(
-            Arc::clone(&vars),
-            Duration::from_millis(5),
-        ));
+        assert!(spawn_variable_wal_truncation(Some(&vars), None).is_none());
+        let every = Some(Duration::from_millis(5));
+        let task = spawn_variable_wal_truncation(Some(&vars), every).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while wal() > 0 {
             assert!(std::time::Instant::now() < deadline, "never truncated");

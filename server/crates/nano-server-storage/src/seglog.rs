@@ -6509,8 +6509,13 @@ pub fn restore_pending_reseeds_before_tail(
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
             let (skipped, _) = surviving.split_at(span(floor, to)?);
-            restore_terminal_archive_below_floor(shard, at_end, skipped)
-                .map_err(io::Error::other)?;
+            restore_terminal_archive_below_floor(
+                shard,
+                at_end,
+                Some((&marker.state, floor)),
+                skipped,
+            )
+            .map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
@@ -6628,9 +6633,14 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// and are dropped instead (#4554). A failure to drop them is returned, before
 /// the caller moves the cursor: a later capture only upserts, so rows of lost
 /// events left behind would return on the next rebuild.
+///
+/// `after_skipped` is the engine state after the last event in `skipped`, and the
+/// position before the first. The message correlations of those events may have
+/// reached neither the archive nor, ever, an engine state (#4520).
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
     end: Option<(&nanobpmn_engine_core::State, u64)>,
+    after_skipped: Option<(&nanobpmn_engine_core::State, u64)>,
     skipped: &[&Event],
 ) -> rusqlite::Result<()> {
     if let Some((state, position)) = end {
@@ -6651,6 +6661,9 @@ fn restore_terminal_archive_below_floor(
             "could not replay the durable terminal-audit archive during below-floor \
              recovery (issue #831); live instances are still recovered"
         ),
+    }
+    if let Some((state, floor)) = after_skipped {
+        shard.restore_surviving_correlations(state, floor, skipped)?;
     }
     shard.retract_deleted_history(skipped.iter().copied())
 }
@@ -6789,7 +6802,12 @@ fn reseed_from_engine_state(
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
     // #4554: `state` alone says what the instances it runs look like.
-    restore_terminal_archive_below_floor(shard, Some((state, total)), surviving)?;
+    restore_terminal_archive_below_floor(
+        shard,
+        Some((state, total)),
+        Some((state, floor)),
+        surviving,
+    )?;
     // #3430: the reset wiped the recorded exporting phase and hold. Restore
     // the phase from the authoritative engine state, so the exporter's gate
     // starts in it (a paused engine stays paused), holding compaction at the
@@ -6950,7 +6968,7 @@ fn rebuild_from_surviving_tail(
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
         // own deletions to them.
-        restore_terminal_archive_below_floor(shard, None, &[])?;
+        restore_terminal_archive_below_floor(shard, None, None, &[])?;
         shard.advance_exported(floor as usize)?;
     }
     if !surviving.is_empty() {
@@ -13585,6 +13603,85 @@ pub(crate) mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    /// #4520 review: when only the read model is lost, the message correlations of
+    /// the surviving tail come back, wherever the compaction floor is relative to
+    /// the instance and its wait. The archive does not have them.
+    #[test]
+    fn a_lost_read_model_gets_the_correlations_of_the_surviving_tail_back() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        use crate::readstore::ReadStore;
+
+        let mut engine = Engine::new();
+        let process = ProcessBuilder::new("p")
+            .start_event("s")
+            .message_intermediate_catch_event("catch", "paid", "=order")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "catch")
+            .connect("catch", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let variables = [(
+            "order".to_string(),
+            nanobpmn_engine_core::Value::Str("o-1".into()),
+        )];
+        let mut events = Vec::new();
+        for command in [
+            Command::DeployProcess(process),
+            Command::create_instance_full(
+                "p",
+                variables.into_iter().collect(),
+                Vec::new(),
+                Some("b-1".into()),
+            ),
+            Command::correlate_message("paid", "o-1"),
+        ] {
+            events.extend(engine.apply_command(command).unwrap());
+        }
+        let correlated = events
+            .iter()
+            .position(|event| matches!(event, Event::MessageCorrelated { .. }))
+            .expect("the message correlates");
+        let history = |store: &ReadStore| {
+            let rows = store.correlated_message_subscriptions().into_iter();
+            // The commands carry no instant to date the rows with.
+            let rows = rows.map(|mut row| {
+                row.correlation_time_ms = 0;
+                format!(
+                    "{} {} {} {} {} {} {} {} {:?} {:?}",
+                    row.message_key,
+                    row.subscription_key,
+                    row.instance_key,
+                    row.element_instance_key,
+                    row.element_id,
+                    row.message_name,
+                    row.correlation_key,
+                    row.partition_id,
+                    row.business_id,
+                    row.subscription_business_id,
+                )
+            });
+            (
+                rows.collect::<Vec<_>>(),
+                store.message_correlation_definitions(),
+            )
+        };
+        let all: Vec<&Event> = events.iter().collect();
+        let exported = ReadStore::open(None).unwrap();
+        exported.export(&all).unwrap();
+        let expected = history(&exported);
+        assert_eq!(expected.0.len(), 1);
+
+        for floor in 1..=correlated {
+            let lost = ReadStore::open(None).unwrap();
+            let state = Some(engine.state());
+            catch_up_shard(&lost, floor as u64, &all[floor..], state, TailRoute::Local).unwrap();
+            assert_eq!(history(&lost), expected, "floor {floor}");
+        }
     }
 
     /// #1948 review: a history deletion committed to the journal but never

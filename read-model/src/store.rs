@@ -56,6 +56,7 @@ mod projection_work_tests;
 mod recapture;
 #[cfg(test)]
 mod statement_cache_tests;
+mod surviving_correlations;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(feature = "native")]
 pub use capture_worker::{CAPTURE_IDLE, CaptureObserver, CaptureWorker};
@@ -9797,14 +9798,28 @@ impl ReadStore {
     }
 
     /// The terminal archive file of the read model at `base`.
+    ///
+    /// The suffix goes into the file name of a `file:` URI, never into its query
+    /// or fragment: SQLite would then open the live database itself (#4520
+    /// review).
     fn archive_beside(base: &Path) -> PathBuf {
+        let text = base.to_string_lossy();
+        let (file, options) = match text.find(['?', '#']) {
+            Some(at) if text.starts_with("file:") => text.split_at(at),
+            _ => ("", ""),
+        };
+        let base = if options.is_empty() {
+            base
+        } else {
+            Path::new(file)
+        };
         let stem = base
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "read-model".into());
         let name = match base.extension() {
-            Some(ext) => format!("{stem}.terminal-archive.{}", ext.to_string_lossy()),
-            None => format!("{stem}.terminal-archive"),
+            Some(ext) => format!("{stem}.terminal-archive.{}{options}", ext.to_string_lossy()),
+            None => format!("{stem}.terminal-archive{options}"),
         };
         base.with_file_name(name)
     }
@@ -12278,6 +12293,31 @@ impl ReadStore {
             Ok(())
         })();
         commit_or_rollback(&conn, body)
+    }
+
+    /// Restores the correlation history of `events`, a surviving journal tail
+    /// that the cursor is planted past without exporting it (#4520 review).
+    /// `floor` is the journal position before the first of them, and `state` the
+    /// engine state after the last. The state has no correlation history, and the
+    /// archive may lack what was not yet exported when the read model was lost.
+    /// An archived row wins, so call this after
+    /// [`Self::replay_terminal_archive`] and before
+    /// [`Self::retract_deleted_history`]. Idempotent.
+    pub fn restore_surviving_correlations(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        floor: u64,
+        events: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let Some(replayed) = surviving_correlations::replay(self, state, floor, events)? else {
+            return Ok(());
+        };
+        let source = replayed.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        surviving_correlations::copy(&source, &tx)?;
+        tx.commit()
     }
 
     /// Backfills the taken-flow tables of a store migrated from before
@@ -55146,6 +55186,8 @@ mod terminal_capture_tests {
             ("file:", "read-model", "?mode=rwc"),
             ("file://", "read%20model", ""),
             ("file://localhost", "read-model", "?mode=rwc#x"),
+            ("file:", "read-model", "?mode=rwc#rev.1"),
+            ("file:", "read-model", "?mode=rwc&note=a/b.c"),
         ] {
             let d = dir("await-uri");
             let uri = format!("{scheme}{}/{name}.sqlite{query}", d.0.display());

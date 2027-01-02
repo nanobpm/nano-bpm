@@ -519,21 +519,19 @@ async fn a_tick_gives_the_permit_back_before_it_asks_a_busy_engine() {
 
     let h = snapshot_health::SnapshotHealth::new();
     let permit = shared.checkpoint_permit().await;
-    let tick = record_snapshot_health_tick(
+    let mut tick = Box::pin(record_snapshot_health_tick(
         &h,
         std::slice::from_ref(&handle),
         &shared,
         Some(permit),
         Err(SNAPSHOT_CAPTURE_ABORTED.to_string()),
-    );
-    let adoption = async {
-        let permit =
-            tokio::time::timeout(Duration::from_secs(30), shared.checkpoint_permit()).await;
-        release.send(()).unwrap();
-        permit.is_ok()
-    };
-    let ((), adopted) = tokio::join!(tick, adoption);
-    assert!(adopted, "the tick kept the permit");
+    ));
+    // One poll takes the tick to its question, which the engine cannot answer.
+    assert!(futures_util::poll!(tick.as_mut()).is_pending());
+    let free = shared.try_checkpoint_permit().is_some();
+    release.send(()).unwrap();
+    assert!(free, "the tick kept the permit");
+    tick.await;
     blocked.await.unwrap();
     drop(handle);
     let _ = std::fs::remove_dir_all(&dir);
@@ -564,12 +562,28 @@ async fn a_tick_is_recorded_while_the_engine_stays_busy() {
     h.set_quarantined_orphans(3);
     tokio::time::pause();
     let engines = std::slice::from_ref(&handle);
-    let tick = record_snapshot_health_tick(&h, engines, &shared, None, Err("behind".into()));
-    let recorded = tokio::time::timeout(Duration::from_secs(60), tick).await;
+    let mut recorded = true;
+    for _ in 0..3 {
+        let tick = record_snapshot_health_tick(&h, engines, &shared, None, Err("behind".into()));
+        recorded &= tokio::time::timeout(Duration::from_secs(60), tick)
+            .await
+            .is_ok();
+    }
+    // The storage sampler asks the same question, and must not wait either.
+    let limits = thresholds();
+    let sample = storage_usage_sampler_tick(&h, &shared, engines, &limits);
+    recorded &= tokio::time::timeout(Duration::from_secs(60), sample)
+        .await
+        .is_ok();
+    let queued = handle
+        .stats()
+        .hi_depth
+        .load(std::sync::atomic::Ordering::Relaxed);
     release.send(()).unwrap();
-    assert!(recorded.is_ok(), "the tick waits for the engine");
+    assert!(recorded, "a tick waits for the engine");
+    assert_eq!(queued, 0, "questions left behind for the engine");
     let report = h.report(Instant::now(), &thresholds());
-    assert_eq!(report.consecutive_failures, 1);
+    assert_eq!(report.consecutive_failures, 3);
     assert_eq!(report.quarantined_orphans, 3);
     blocked.await.unwrap();
     drop(handle);
