@@ -172,6 +172,49 @@ fn interrupted_receive_task_withdraws_each_subscription_once() {
     assert_eq!(withdrawn.into_iter().collect::<BTreeSet<_>>(), open);
 }
 
+/// A receive task that got its message but failed its output mapping rests on an
+/// incident. Interrupting it then leaves its settled subscription `Correlated`.
+#[test]
+fn interrupting_a_correlated_receive_task_keeps_its_subscription_correlated() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS}>{}
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:receiveTask id="wait" messageRef="M">
+            <bpmn:extensionElements><zeebe:ioMapping>
+              <zeebe:output source="=assert(missing, missing != null)" target="out" />
+            </zeebe:ioMapping></bpmn:extensionElements>
+          </bpmn:receiveTask>
+          <bpmn:boundaryEvent id="t" attachedToRef="wait">
+            <bpmn:timerEventDefinition><bpmn:timeDuration>PT5S</bpmn:timeDuration></bpmn:timerEventDefinition>
+          </bpmn:boundaryEvent>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="wait" />
+          <bpmn:sequenceFlow id="f1" sourceRef="wait" targetRef="e" />
+          <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#,
+        message("M", "go", "=k")
+    );
+    let mut engine = deploy(&xml);
+    let instance_key = start(&mut engine, &[("k", Value::Str("A".into()))]);
+    let fired = engine.correlate_message("go", "A", BTreeMap::new(), 2_000);
+    assert!(
+        fired
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. })),
+        "{fired:?}"
+    );
+    let fired = engine.trigger_timers(7_000);
+    assert!(engine.is_completed(instance_key), "{fired:?}");
+    assert!(!fired
+        .iter()
+        .any(|e| matches!(e, Event::MessageSubscriptionCanceled { .. })));
+    assert_eq!(
+        engine.message_subscriptions()[0].state,
+        state::MessageSubscriptionState::Correlated
+    );
+}
+
 #[test]
 fn timer_boundary_on_receive_task_fires_and_correlation_disarms_it() {
     let xml = format!(

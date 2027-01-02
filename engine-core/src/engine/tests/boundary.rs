@@ -142,6 +142,67 @@ fn should_recover_an_armed_boundary_timer_via_replay() {
     assert_eq!(job.state, state::JobState::Canceled);
 }
 
+/// Firing an interrupting boundary settles its subscription as `Correlated`.
+/// The cleanup of the interrupted activity withdraws only the sibling that is
+/// still open, never the one that fired (#5296).
+#[test]
+fn interrupting_boundary_keeps_its_fired_subscription_correlated() {
+    use state::MessageSubscriptionState::{Canceled, Correlated};
+    for fire_signal in [true, false] {
+        let def = ProcessBuilder::new("approval")
+            .start_event("start")
+            .service_task("work", "do-work")
+            .signal_boundary_event("abort", "work", "kill-switch")
+            .conditional_boundary_event("halt", "work", "=halt = true")
+            .end_event("done")
+            .connect("start", "work")
+            .connect("work", "done")
+            .connect("abort", "done")
+            .connect("halt", "done")
+            .build()
+            .unwrap();
+        let (mut engine, inst) = deploy_and_start(def);
+        let signal = engine.signal_subscriptions()[0].key;
+        let condition = engine.conditional_subscriptions()[0].key;
+        let fired = if fire_signal {
+            engine.broadcast_signal("kill-switch", BTreeMap::new(), 0)
+        } else {
+            engine
+                .apply_command(Command::SetVariables {
+                    scope_key: inst,
+                    variables: BTreeMap::from([("halt".to_string(), Value::Bool(true))]),
+                    local: false,
+                })
+                .unwrap()
+        };
+        let canceled: Vec<Key> = fired
+            .iter()
+            .filter_map(|e| match e {
+                Event::SignalSubscriptionCanceled {
+                    subscription_key, ..
+                }
+                | Event::ConditionalSubscriptionCanceled {
+                    subscription_key, ..
+                } => Some(*subscription_key),
+                _ => None,
+            })
+            .collect();
+        let sibling = if fire_signal { condition } else { signal };
+        assert_eq!(canceled, [sibling], "{fired:?}");
+        let states = (
+            engine.signal_subscriptions()[0].state.clone(),
+            engine.conditional_subscriptions()[0].state.clone(),
+        );
+        let expected = if fire_signal {
+            (Correlated, Canceled)
+        } else {
+            (Canceled, Correlated)
+        };
+        assert_eq!(states, expected);
+        assert!(engine.is_completed(inst));
+    }
+}
+
 // zeebe-cells: event:boundary:signal
 #[test]
 fn should_interrupt_an_activity_via_a_signal_boundary() {

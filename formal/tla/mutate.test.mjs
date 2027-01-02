@@ -148,6 +148,25 @@ test('an inconclusive model never makes a survivor, and a later model can still 
   await assert.rejects(checkMutant({ id: 'x' }, [model('M1'), model('M2')], scripted({ ...runs, 'M2/full': PASS })), MutantError);
 });
 
+test('a temporal formula TLC cannot handle is a known limit (#5296)', async () => {
+  // TLC 2.19 on TokenFlow.tla:Target:eq->neq#1.
+  const log = `Error: TLC cannot handle the temporal formula line 323, col 8 to line 323, col 39 of module TokenFlow:
+TLC cannot handle the temporal formula line 323, col 28 to line 323, col 39 of module TokenFlow`;
+  const r = await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': { code: 1, log }, 'M1/safety': KILL }));
+  assert.match(r.by, /M1\[invariants only\]/);
+});
+
+test('an unknown TLC error stays fatal even when another check would kill the mutant (#5296)', async () => {
+  const UNKNOWN = { code: 1, log: 'Error: something TLC never said before\n' };
+  const check = (runs) => checkMutant({ id: 'x' }, [model('M1'), model('M2')], scripted(runs));
+  const fatal = (e) => e instanceof MutantError && /M1 for mutant x[^]*never said before/.test(e.message);
+  // The invariants-only run, then a later model, would kill it.
+  await assert.rejects(check({ 'M1/full': UNKNOWN, 'M1/safety': KILL }), fatal);
+  await assert.rejects(check({ 'M1/full': UNKNOWN, 'M1/safety': PASS, 'M2/full': KILL }), fatal);
+  // The invariants-only run is itself the unknown one.
+  await assert.rejects(check({ 'M1/full': OOM, 'M1/safety': UNKNOWN, 'M2/full': KILL }), fatal);
+});
+
 test('a mutant every model finishes without noticing survives', async () => {
   const seen = [];
   assert.deepEqual(await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': PASS }, seen)), { killed: false });

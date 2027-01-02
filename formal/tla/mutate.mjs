@@ -250,8 +250,13 @@ export function classifyError(log) {
   return null;
 }
 
+// The limits TLC is known to hit on a mutated fairness formula: too large for the
+// tableau, or of a form it cannot check. They say nothing about the mutant, so
+// another check may still decide it. Any other unclassified error is unknown.
+const TLC_LIMIT = /ran out of memory|OutOfMemoryError|^Error: TLC cannot handle the temporal formula /m;
+
 /**
- * TLC gave no verdict on ONE mutant (an unclassified error, out of memory). The
+ * TLC gave no verdict on ONE mutant (an unknown error, or a known limit). The
  * run still fails, but only after the remaining mutants have been tried. Any
  * other exception is a harness defect and stops the run.
  */
@@ -262,17 +267,17 @@ const INVALID = /\*\*\* Parse Error \*\*\*|Semantic errors:|Unknown operator|Par
 /**
  * What one TLC run says about a mutant: { killed: true, by, got } when it tells
  * the mutant from the spec, { killed: false } when the verdict is the expected
- * one, or null when TLC gave no verdict (out of memory, a warning, an
- * unclassified error). No verdict is never a kill.
+ * one, { limit: true } when TLC hit a known limit, or { unknown: true } for
+ * anything else without a verdict. No verdict is never a kill.
  */
 export function judgeRun({ code, log }, m, want = m.want) {
-  if (/ran out of memory|OutOfMemoryError/.test(log)) return null;
+  if (TLC_LIMIT.test(log)) return { limit: true };
   // A `pass` model runs without -continue, so TLC stops at the first
   // violation (the queue is not drained): any violation is a kill.
   const got = verdict(log, m.properties, code, m.stopsAtFirst);
   if (got === 'error') {
     const cls = classifyError(log);
-    return cls && { killed: true, by: cls === 'invalid' ? 'invalid' : `${m.model}(${cls})`, got };
+    return cls ? { killed: true, by: cls === 'invalid' ? 'invalid' : `${m.model}(${cls})`, got } : { unknown: true };
   }
   return got === want ? { killed: false } : { killed: true, by: m.model, got };
 }
@@ -291,18 +296,25 @@ export function safetyWant(want, properties) {
  * only. When that does not kill the mutant either, the model is inconclusive and
  * the next one is tried. A mutant that no model kills while some model was
  * inconclusive has no verdict: it must not pass for a survivor.
+ * An unknown error is never retried: a kill by another check would hide it.
  */
 export async function checkMutant(mutant, order, tlc) {
   let inconclusive = null;
+  const noVerdict = (m, run, why) => `${why} on ${m.model} for mutant ${mutant.id}:\n${run.log.slice(-2000)}`;
+  const check = async (m, cfg, want) => {
+    const run = await tlc(m, cfg);
+    const r = judgeRun(run, m, want);
+    if (r.unknown) throw new MutantError(noVerdict(m, run, 'unknown TLC error'));
+    if (r.limit) inconclusive ??= noVerdict(m, run, 'no TLC verdict');
+    return r;
+  };
   for (const m of order) {
-    const run = await tlc(m, m.cfg);
-    let r = judgeRun(run, m);
-    if (r === null) {
-      inconclusive ??= `no TLC verdict on ${m.model} for mutant ${mutant.id}:\n${run.log.slice(-2000)}`;
-      r = judgeRun(await tlc(m, m.safetyCfg), m, safetyWant(m.want, m.properties));
-      if (r?.killed && r.by !== 'invalid') r = { ...r, by: `${r.by}[invariants only]` };
+    let r = await check(m, m.cfg, m.want);
+    if (r.limit) {
+      r = await check(m, m.safetyCfg, safetyWant(m.want, m.properties));
+      if (r.killed && r.by !== 'invalid') r = { ...r, by: `${r.by}[invariants only]` };
     }
-    if (r?.killed) return r;
+    if (r.killed) return r;
   }
   if (inconclusive) throw new MutantError(inconclusive);
   return { killed: false };
