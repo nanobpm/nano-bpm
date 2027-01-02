@@ -71,6 +71,7 @@ experimental = ["wrapper-scripts"]
 # wipes and restarts its members (#4684).
 # `binary(live_topology_e2e)` boots real 3-process RF=3 clusters and stops and
 # restarts their members (#4888).
+# `binary(tier1_overload_e2e)` keeps the disk of a real server busy (#5282).
 #
 # The filter must name the ACTUAL heavy binaries: `binary(cluster_e2e)` covers
 # every multi-node cluster test (they all boot a 2-node cluster), not a stale
@@ -88,7 +89,7 @@ serial-heavy = { max-threads = 1 }
 real-binary-security = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(voter_read_model_e2e) or binary(falcon_failover_jobs_e2e) or binary(job_priority_e2e) or binary(emptied_voter_e2e) or binary(layout_group_e2e) or binary(grow_e2e) or binary(orphan_sweep_cluster_e2e) or test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers) or binary(handoff_receiver_crash_e2e) or binary(lineage_gate_e2e) or binary(live_topology_e2e) or binary(promoted_observer_crash_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
+filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or binary(rf3_create_failover_e2e) or binary(voter_read_model_e2e) or binary(falcon_failover_jobs_e2e) or binary(job_priority_e2e) or binary(emptied_voter_e2e) or binary(layout_group_e2e) or binary(grow_e2e) or binary(orphan_sweep_cluster_e2e) or test(=a_cold_spilled_member_holds_the_same_engine_states_as_its_peers) or binary(handoff_receiver_crash_e2e) or binary(lineage_gate_e2e) or binary(live_topology_e2e) or binary(promoted_observer_crash_e2e) or binary(tier1_overload_e2e) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 # Run these first (#4882). Each one waits for an idle pool, so mixing them with
