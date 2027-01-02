@@ -11,7 +11,9 @@ use super::outbox::id_columns;
 use super::receiver::{PartitionState, Refusal, Target, TargetTx};
 use super::record::{RecordError, Removed, Rows, from_json};
 use crate::store::history::{TableRows, codec};
-use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, table_exists};
+use crate::store::{
+    PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, retract_decision_evaluation, table_exists,
+};
 
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS target_partitions (partition INTEGER PRIMARY KEY, state TEXT NOT NULL);
@@ -385,6 +387,32 @@ impl TargetTx for Tx<'_> {
             todo.extend(children);
             self.clear(key, true).map_err(unavailable)?;
             self.stamp("target_deleted", partition, at, key as u64)?;
+        }
+        Ok(())
+    }
+
+    fn delete_decision(
+        &mut self,
+        partition: u64,
+        at: Cursor,
+        instance: u64,
+        evaluation: u64,
+    ) -> Result<(), Refusal> {
+        self.0
+            .prepare_cached(
+                "DELETE FROM target_loose WHERE tbl = 'decision_instances' AND id IN \
+                 (SELECT json_array(eval_instance_key) FROM decision_instances \
+                  WHERE instance_key = ?1 AND decision_evaluation_key = ?2 \
+                  UNION SELECT json_array(eval_instance_key) FROM decision_instances \
+                  WHERE instance_key = ?1 AND root_decision_key = ?2)",
+            )
+            .and_then(|mut s| s.execute([instance as i64, evaluation as i64]))
+            .map_err(unavailable)?;
+        retract_decision_evaluation(&self.0, "main", instance, evaluation, u64::MAX)
+            .map_err(unavailable)?;
+        // Changed at `at`, so it is sent again when that did not happen.
+        if instance != 0 && self.has_instance(instance)? {
+            self.stamp("target_instances", partition, at, instance)?;
         }
         Ok(())
     }

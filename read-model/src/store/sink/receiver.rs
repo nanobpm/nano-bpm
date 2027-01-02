@@ -148,6 +148,14 @@ pub trait TargetTx {
     /// Deletes every row of `keys` and of all their descendants, whichever
     /// partition sent it, and remembers that.
     fn delete_tree(&mut self, partition: u64, at: Cursor, keys: &[u64]) -> Result<(), Self::Error>;
+    /// Deletes the rows of one decision evaluation of `instance`.
+    fn delete_decision(
+        &mut self,
+        partition: u64,
+        at: Cursor,
+        instance: u64,
+        evaluation: u64,
+    ) -> Result<(), Self::Error>;
     /// Takes back everything `partition` sent after `cursor`. Returns whether
     /// there was anything.
     fn drop_after(&mut self, partition: u64, cursor: Cursor) -> Result<bool, Self::Error>;
@@ -347,6 +355,10 @@ fn apply(
             keys.extend(descendants);
             tx.delete_tree(partition, at, &keys)
         }
+        Body::DeleteDecision {
+            instance,
+            evaluation,
+        } => tx.delete_decision(partition, at, *instance, *evaluation),
         Body::Epoch { continues } => {
             // What came after it happened in a log that does not count.
             let dropped = tx.drop_after(partition, *continues)?;

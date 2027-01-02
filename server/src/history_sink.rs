@@ -25,7 +25,6 @@ use openraft::async_runtime::WatchReceiver as _;
 
 use crate::{ReadExporterCfg, ServerImpl, refuse_to_start, voter_read};
 
-pub(crate) const STORE_ENV: &str = "NANOBPMN_HISTORY_STORE";
 pub(crate) const ENDPOINT_ENV: &str = "NANOBPMN_HISTORY_SINK_ENDPOINT";
 
 /// How often a partition with nothing to send looks again.
@@ -38,19 +37,6 @@ const PROOF: Duration = Duration::from_secs(5);
 const BATCH_BYTES: usize = 1 << 20;
 /// Promotions of observers are this far apart (`fence::recovery_epoch`).
 const GENERATION_SHIFT: u32 = 32;
-
-/// Checks the store Nano searches. Only the embedded one is built in so far.
-pub(crate) fn parse_store(value: Option<&str>) -> Result<(), String> {
-    match value.map(str::trim).filter(|v| !v.is_empty()) {
-        None | Some("sqlite") => Ok(()),
-        Some("postgres") => Err(format!(
-            "{STORE_ENV}=postgres: this release has no PostgreSQL history store; use sqlite"
-        )),
-        Some(other) => Err(format!(
-            "{STORE_ENV}={other} is not a history store; use sqlite"
-        )),
-    }
-}
 
 /// The endpoint to send to, if any.
 fn endpoint(value: Option<&str>) -> Result<Option<String>, String> {
@@ -99,7 +85,6 @@ impl HistorySink {
     }
 
     fn configure(owned: &ReadModel, topology: &Topology) -> Result<Option<Arc<Self>>, String> {
-        parse_store(std::env::var(STORE_ENV).ok().as_deref())?;
         let Some(endpoint) = endpoint(std::env::var(ENDPOINT_ENV).ok().as_deref())? else {
             return Ok(None);
         };
@@ -628,16 +613,6 @@ mod tests {
 
     fn rejoins(s: Start) -> bool {
         matches!(s, Start::Rejoin { .. })
-    }
-
-    #[test]
-    fn only_a_known_store_starts() {
-        for ok in [None, Some(""), Some(" sqlite ")] {
-            assert_eq!(parse_store(ok), Ok(()));
-        }
-        for bad in ["postgres", "mysql", "SQLite"] {
-            assert!(parse_store(Some(bad)).is_err(), "{bad}");
-        }
     }
 
     #[test]

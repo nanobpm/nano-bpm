@@ -45,7 +45,7 @@ fn failing_ticks_degrade_health_to_503_and_success_recovers() {
     assert_eq!(r.quarantined_orphans, 1);
     assert_eq!(r.last_success_age_seconds, Some(180));
     assert_eq!(
-        health_response(&r).status(),
+        health_response(&r, &[]).status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(h.failure_logs_suppressed(), 2, "one log line per streak");
@@ -61,7 +61,27 @@ fn failing_ticks_degrade_health_to_503_and_success_recovers() {
     );
     let r = h.report(base + Duration::from_secs(240), &t);
     assert_eq!(r.status, "healthy");
-    assert_eq!(health_response(&r).status(), StatusCode::OK);
+    assert_eq!(health_response(&r, &[]).status(), StatusCode::OK);
+}
+
+// #4595: incomplete history is told, and is no reason to take the node out.
+#[tokio::test]
+async fn health_names_the_partitions_with_incomplete_history() {
+    let h = snapshot_health::SnapshotHealth::new();
+    let r = h.report(Instant::now(), &thresholds());
+    for (incomplete, told) in [
+        (vec![], None),
+        (vec![0, 2], Some(serde_json::json!([0, 2]))),
+    ] {
+        let answer = health_response(&r, &incomplete);
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["status"], "healthy");
+        assert_eq!(body.get("incompleteHistoryPartitions").cloned(), told);
+    }
 }
 
 // #1385 disk guard across a crash/restart: the uncompacted footprint is

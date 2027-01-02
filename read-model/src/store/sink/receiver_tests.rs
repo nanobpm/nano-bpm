@@ -1,5 +1,6 @@
 //! What a target holds after it was sent a store's stream.
 
+use nanobpmn_engine_core::{Event, Key, Value};
 use rusqlite::types::Value as Sql;
 
 use super::tests::{completed, correlated, created, deleted, entry, export, key, stream, updated};
@@ -10,6 +11,7 @@ use super::{
 use crate::store::ReadStore;
 
 const W: Writer = Writer { epoch: 1, term: 1 };
+const W2: Writer = Writer { epoch: 2, term: 1 };
 
 fn target() -> SqliteTarget {
     let t = SqliteTarget::open(None).unwrap();
@@ -328,4 +330,189 @@ fn the_state_survives_a_restart() {
     assert_eq!(instances(&t).len(), 1);
     drop(t);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A decision evaluated in `instance`.
+fn evaluated(instance: Key, evaluation: u64) -> Event {
+    Event::DecisionEvaluated {
+        instance_key: instance,
+        element_instance_key: if instance == 0 { 0 } else { instance + 1 },
+        element_id: "d".into(),
+        decision_key: 7,
+        decision_id: "d0".to_string(),
+        decision_output: Value::Int(0),
+        evaluated_decisions: vec![nanobpmn_engine_core::dmn::EvaluatedDecision {
+            decision_id: "d0".to_string(),
+            decision_name: "D".to_string(),
+            decision_type: nanobpmn_engine_core::dmn::DecisionType::DecisionTable,
+            decision_output: Value::Int(0),
+            evaluated_inputs: Vec::new(),
+            matched_rules: Vec::new(),
+            decision_key: 7,
+            decision_version: 1,
+        }],
+        evaluated_at: 1,
+        decision_evaluation_key: evaluation,
+        failure: None,
+        decision_requirements_key: 9,
+        decision_requirements_id: "g".to_string(),
+    }
+}
+
+/// S3: the instance expired here, so only the changed rows are known.
+#[test]
+fn a_late_change_reaches_the_target_after_local_expiry() {
+    let (store, t) = (stream(), target());
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    export(&store, &[created(key(2), None), completed(key(2))]);
+    let before = send(&store, &t);
+    store.acknowledge_backfill(i64::MAX, true).unwrap();
+    assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+    assert!(store.process_instance(key(1)).is_none());
+
+    export(&store, &[updated(key(1), 9)]);
+    let after = send(&store, &t);
+    assert!(after.accepted > before.accepted);
+    assert_eq!(after.orphan_patches, 0);
+    let of_1 = format!(
+        "SELECT value FROM variables WHERE instance_key = {}",
+        key(1) as i64
+    );
+    assert_eq!(rows(&t, &of_1), [[Sql::Text("9".to_string())]]);
+    assert_eq!(instances(&t), [key(1) as i64, key(2) as i64]);
+}
+
+/// `drop` mode, or a target that never had the instance: a change of it is no
+/// instance, and it is counted.
+#[test]
+fn a_change_without_its_instance_is_counted_and_creates_nothing() {
+    let (store, t) = (stream(), target());
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    export(&store, &[updated(key(1), 9)]);
+    let patch = batch(&store, Cursor::new(1, 2, 1), usize::MAX).unwrap();
+    reserve(&t, 1, W).unwrap();
+    backfill(
+        &t,
+        &BackfillSubmission {
+            partition: 1,
+            writer: W,
+            after: super::BACKFILL_START,
+            as_of: Cursor::new(1, 2, 1),
+            next: super::BACKFILL_START,
+            complete: true,
+            lines: Vec::new(),
+        },
+    )
+    .unwrap();
+    let state = submit(
+        &t,
+        &Submission {
+            from: Cursor::START,
+            ..patch
+        },
+    )
+    .unwrap();
+    assert_eq!(state.orphan_patches, 1);
+    assert_eq!(state.accepted, Cursor::new(1, 3, 1));
+    assert!(instances(&t).is_empty());
+    assert!(rows(&t, "SELECT 1 FROM variables").is_empty());
+}
+
+#[test]
+fn a_deleted_decision_takes_its_own_rows_and_nothing_else() {
+    let mut sent = Vec::new();
+    for expired in [false, true] {
+        let (store, t) = (stream(), target());
+        export(
+            &store,
+            &[
+                created(key(1), None),
+                evaluated(key(1), 300),
+                evaluated(key(1), 301),
+                completed(key(1)),
+                created(key(2), None),
+                evaluated(key(2), 302),
+                completed(key(2)),
+                evaluated(0, 303),
+            ],
+        );
+        send(&store, &t);
+        let all = "SELECT decision_evaluation_key FROM decision_instances ORDER BY 1";
+        assert_eq!(rows(&t, all).len(), 4);
+        let others = "SELECT * FROM variables";
+        let untouched = rows(&t, others);
+        if expired {
+            store.acknowledge_backfill(i64::MAX, true).unwrap();
+            assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        }
+        for (instance, evaluation) in [(key(1), 300), (0, 303)] {
+            export(
+                &store,
+                &[Event::DecisionInstanceDeleted {
+                    instance_key: instance,
+                    decision_evaluation_key: evaluation,
+                }],
+            );
+        }
+        let from = store.history_stream_acked().unwrap();
+        sent.push(batch(&store, from, usize::MAX).unwrap());
+        send(&store, &t);
+        assert_eq!(
+            rows(&t, all),
+            [[Sql::Integer(301)], [Sql::Integer(302)]],
+            "expired: {expired}"
+        );
+        assert_eq!(rows(&t, others), untouched);
+        assert_eq!(instances(&t), [key(1) as i64, key(2) as i64]);
+    }
+    assert_eq!(sent[0], sent[1], "voters that expire at other times agree");
+}
+
+/// S4: the target never got the instance between the two.
+#[test]
+fn a_deletion_reaches_past_a_parent_the_target_never_had() {
+    let (store, t) = (stream(), target());
+    export(
+        &store,
+        &[
+            created(key(1), None),
+            created(key(2), Some(key(1))),
+            created(key(3), Some(key(2))),
+            completed(key(3)),
+            entry(1),
+            completed(key(2)),
+            completed(key(1)),
+            deleted(key(1)),
+            entry(2),
+        ],
+    );
+    send(&store, &t);
+    assert!(instances(&t).is_empty());
+    assert!(rows(&t, "SELECT 1 FROM process_instances").is_empty());
+}
+
+/// The same instance, recreated in a log that replaced the one that deleted it.
+#[test]
+fn a_later_epoch_brings_an_instance_back_and_a_resend_does_not() {
+    let (store, t) = (stream(), target());
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    let first = batch(&store, Cursor::START, usize::MAX).unwrap();
+    export(&store, &[deleted(key(1))]);
+    send(&store, &t);
+    submit(&t, &first).unwrap();
+    assert!(instances(&t).is_empty(), "a resend restores nothing");
+
+    // The deletion was lost with the end of the log.
+    assert!(store.history_log_ends_at(2).unwrap());
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    send(&store, &t);
+    let mut state = reserve(&t, 1, W2).unwrap();
+    while !state.backfill_complete {
+        let page = BackfillSubmission {
+            writer: W2,
+            ..page(&store, &state, usize::MAX)
+        };
+        state = backfill(&t, &page).unwrap();
+    }
+    assert_eq!(instances(&t), [key(1) as i64]);
 }

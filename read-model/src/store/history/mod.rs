@@ -369,8 +369,21 @@ impl SegmentSize {
     }
 }
 
+/// Where a history store keeps the history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// On each node, for that node alone. What one node has says nothing about
+    /// what another has.
+    PerNode,
+    /// In one database for the whole cluster.
+    Shared,
+}
+
 /// The history side of the split. Every method is idempotent.
 pub trait HistoryStore: Send + Sync {
+    /// Whether the nodes of a cluster share this history.
+    fn placement(&self) -> Placement;
+
     /// Names the pair this history belongs to. Before that, and for a segment
     /// of another pair, everything that opens a segment fails.
     fn bind(&self, store_id: i64);

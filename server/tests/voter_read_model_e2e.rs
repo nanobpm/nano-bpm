@@ -540,6 +540,22 @@ fn a_partition_without_a_complete_store_refuses_reads_until_the_loss_is_accepted
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+    // Which partition it is, without a search that fails (#4595).
+    let incomplete = |c: &Cluster, id: usize| {
+        let (_, body) = request(c.port(id), "GET", "/health", None).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        body["incompleteHistoryPartitions"].clone()
+    };
+    for id in 0..NODES {
+        assert_eq!(incomplete(&c, id), json!([owner]), "node {id}");
+    }
+    let log = std::fs::read_to_string(c.members[owner].log_path()).unwrap();
+    for said in [
+        "only a partition's owner has the history",
+        "Each node needs disk space for all of it",
+    ] {
+        assert!(log.contains(said), "node {owner} does not say: {said}");
+    }
     // The way out in the runbook: the owner's own rows were kept.
     c.set_env("NANOBPMN_READ_MODEL_LOSSY_REBUILD", "1");
     c.stop(owner);
@@ -557,6 +573,10 @@ fn a_partition_without_a_complete_store_refuses_reads_until_the_loss_is_accepted
         assert_finds(&c, id, &json!({}), &kept, Instant::now() + RECOVERY);
     }
     assert_identical(&c, "after the loss was accepted");
+    // Accepted: no longer reported on any node.
+    for id in 0..NODES {
+        assert_eq!(incomplete(&c, id), Value::Null, "node {id}");
+    }
 }
 
 #[test]

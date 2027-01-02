@@ -20,8 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{
     Batch, CorrelationAnswer, Expired, HandOff, HeldUnit, HistoryError, HistoryStore, HistoryView,
-    Narrow, Ownership, Purge, PurgeReason, Scope, Segment, SegmentSize, TableRows, Unit, UnitId,
-    UnsentAnswer, codec,
+    Narrow, Ownership, Placement, Purge, PurgeReason, Scope, Segment, SegmentSize, TableRows, Unit,
+    UnitId, UnsentAnswer, codec,
 };
 use crate::query::step_budget::settle;
 use crate::store::{PROCESS_INSTANCE_HISTORY_TABLES, create_fresh_schema, reconcile_to_schema};
@@ -493,7 +493,16 @@ fn create_segment_schema(conn: &Connection) -> Result<(), HistoryError> {
     Ok(())
 }
 
+impl SqliteHistory {
+    /// The files are next to one node's hot store.
+    pub const PLACEMENT: Placement = Placement::PerNode;
+}
+
 impl HistoryStore for SqliteHistory {
+    fn placement(&self) -> Placement {
+        Self::PLACEMENT
+    }
+
     fn bind(&self, store_id: i64) {
         self.owner.store(store_id, Ordering::Release);
     }

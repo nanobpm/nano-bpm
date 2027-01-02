@@ -98,6 +98,7 @@ mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
 mod history_sink;
+mod history_store;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 use handoff_requester::discard_member_dir;
 mod error_parity;
@@ -3218,6 +3219,7 @@ impl ServerImpl {
         // command latency — a representative single sample of engine load that
         // sizes the create-admission watermark applied across all partitions.
         let voter_reads = voter_read::VoterReads::from_env(&store, &topology);
+        history_store::placement_from_env();
         let history_sink = history_sink::HistorySink::from_env(&store, &topology);
         let owned_count = journals.len();
         let handles: Vec<DeepthiHandle> = journals
@@ -29509,27 +29511,39 @@ const SNAPSHOT_CAPTURE_ABORTED: &str = "snapshot capture aborted (fail-closed)";
 /// `status` (`healthy`/`degraded`), the `reasons` and `causes`, and the
 /// `blockingKeys` whose off-heap payload aborts snapshots. Answers **503** when
 /// degraded so an alerting probe (or a readiness check) notices without
-/// parsing the body; wire it to alerting/readiness, not liveness — a restart
+/// parsing the body. `incompleteHistoryPartitions` lists the partitions whose
+/// history on this node misses something. Wire it to alerting/readiness, not liveness — a restart
 /// does not repair an unreadable store or a full disk.
-async fn health_handler() -> Response {
+async fn health_handler(server: ServerImpl) -> Response {
     let report = snapshot_health::global().report(
         std::time::Instant::now(),
         &snapshot_health::HealthThresholds::from_env(),
     );
-    health_response(&report)
+    health_response(&report, &server.incomplete_history().await)
 }
 
 #[allow(
     clippy::expect_used,
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
-fn health_response(report: &snapshot_health::HealthReport) -> Response {
+fn health_response(report: &snapshot_health::HealthReport, incomplete_history: &[u64]) -> Response {
     let status = if report.is_degraded() {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };
-    let body = serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());
+    let mut body = serde_json::to_value(report).unwrap_or_else(|_| serde_json::json!({}));
+    // Told, but no reason for a 503: the node works, and fills the gap itself
+    // where a peer has the history (#4595).
+    if let Some(o) = body.as_object_mut()
+        && !incomplete_history.is_empty()
+    {
+        o.insert(
+            "incompleteHistoryPartitions".to_string(),
+            serde_json::json!(incomplete_history),
+        );
+    }
+    let body = body.to_string();
     Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "application/json")
@@ -33231,6 +33245,7 @@ async fn async_main() {
     let peer_reads = peer_reads.merge(gen_console_router.clone());
     voter_route::start(peer_reads, &voter_server);
     voter_server.start_history_sink();
+    voter_server.log_history_placement().await;
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Offset paging past the maximum result window is a 400 on every search
@@ -33252,7 +33267,13 @@ async fn async_main() {
     // on scrape, so it costs nothing at steady state.
     // Snapshot-health status (#1385): always mounted (an operator must be able
     // to see a degraded node even with Prometheus scraping disabled).
-    app = app.route("/health", axum::routing::get(health_handler));
+    app = app.route(
+        "/health",
+        axum::routing::get({
+            let server = voter_server.clone();
+            move || health_handler(server.clone())
+        }),
+    );
 
     if obs_config.metrics {
         app = app.route(

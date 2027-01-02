@@ -55,6 +55,14 @@ pub enum Body {
         #[serde(default, with = "keys_text")]
         descendants: Vec<u64>,
     },
+    /// One decision evaluation of `instance` was deleted (`0`: one evaluated on
+    /// its own). Its rows are not named: the sender may have none any more.
+    DeleteDecision {
+        #[serde(with = "key_text")]
+        instance: u64,
+        #[serde(with = "key_text")]
+        evaluation: u64,
+    },
     /// The first record of an epoch: what came before it is in `continues`.
     Epoch { continues: Cursor },
     /// The stream cannot bring what happened after `from` up to this record.
@@ -284,6 +292,10 @@ mod tests {
             Body::Delete {
                 key: 1,
                 descendants: vec![2, u64::MAX],
+            },
+            Body::DeleteDecision {
+                instance: 0,
+                evaluation: u64::MAX,
             },
             Body::Epoch {
                 continues: Cursor::new(1, 9, 1),

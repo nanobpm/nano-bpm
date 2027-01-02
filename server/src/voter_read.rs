@@ -799,6 +799,12 @@ impl VoterReads {
         self.shards().insert(p, shard);
     }
 
+    /// Whether `p`'s store here misses committed entries.
+    pub(crate) fn misses_entries(&self, p: u64) -> bool {
+        self.shard(p)
+            .is_some_and(|s| s.current_progress().missing.is_some())
+    }
+
     /// The newest hard exporting pause `p`'s voter projection on this node
     /// stopped at; `None` when it has none.
     pub(crate) fn pause_acknowledged(&self, p: u64) -> Option<u64> {

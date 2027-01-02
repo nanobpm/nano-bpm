@@ -228,6 +228,13 @@ impl SinkBatch {
         if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
             note_deletion(conn, *instance_key)?;
         }
+        if let Event::DecisionInstanceDeleted {
+            instance_key,
+            decision_evaluation_key,
+        } = event
+        {
+            note_decision_deletion(conn, *instance_key, *decision_evaluation_key)?;
+        }
         match event {
             Event::RaftEntryApplied { index, .. } => {
                 if !self.raft {
@@ -394,12 +401,37 @@ fn note_deletion(conn: &Connection, key: Key) -> rusqlite::Result<()> {
         key,
         descendants: descendants.into_iter().map(|k| k as u64).collect(),
     };
+    put_deleted(conn, key, &body)
+}
+
+fn put_deleted(conn: &Connection, instance: Key, body: &Body) -> rusqlite::Result<()> {
     conn.prepare_cached("INSERT INTO sink_deleted (instance, body) VALUES (?1, ?2)")?
         .execute(params![
-            key as i64,
-            serde_json::to_string(&body).map_err(invalid)?
+            instance as i64,
+            serde_json::to_string(body).map_err(invalid)?
         ])?;
     Ok(())
+}
+
+/// A record whether the rows were here or not: retention may have removed them,
+/// and it does so at another time on each voter. The rows that were here are not
+/// named in a second record.
+fn note_decision_deletion(
+    conn: &Connection,
+    instance: Key,
+    evaluation: Key,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM sink_touched WHERE instance = ?1 AND tbl = 'decision_instances' \
+         AND NOT EXISTS (SELECT 1 FROM main.decision_instances d \
+             WHERE d.eval_instance_key = json_extract(sink_touched.id, '$[0]'))",
+    )?
+    .execute([instance as i64])?;
+    let body = Body::DeleteDecision {
+        instance,
+        evaluation,
+    };
+    put_deleted(conn, instance, &body)
 }
 
 /// The records of the open entry: deletions first, then by instance.

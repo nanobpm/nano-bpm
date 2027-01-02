@@ -78,6 +78,7 @@ fn kinds(store: &ReadStore) -> Vec<(String, &'static str)> {
                 Body::Patch { .. } => "patch",
                 Body::Correlation { .. } => "correlation",
                 Body::Delete { .. } => "delete",
+                Body::DeleteDecision { .. } => "delete_decision",
                 Body::Epoch { .. } => "epoch",
                 Body::Gap { .. } => "gap",
             };
@@ -527,4 +528,76 @@ fn a_follower_takes_over_the_epoch_and_drops_only_what_the_target_has() {
     );
     assert_eq!(store.history_stream_end().unwrap(), Cursor::new(2, 7, 1));
     assert!(!store.follow_history_epoch(Cursor::new(2, 6, 1)).unwrap());
+}
+
+/// S4 as a rule for every event there is and will be: a row of an ended
+/// instance cannot go while an event is projected without the stream saying so,
+/// whichever table it is in.
+#[test]
+fn no_event_can_remove_a_row_of_the_history_unseen() {
+    use crate::store::PROCESS_INSTANCE_HISTORY_TABLES as TABLES;
+    use crate::store::history::codec;
+    let store = stream();
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    let conn = store.conn.lock().unwrap();
+    let armed = |op: &str, table: &str| {
+        conn.prepare(
+            "SELECT 1 FROM temp.sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 \
+             AND sql LIKE '%AFTER ' || ?2 || ' ON main.' || ?1 || '%'",
+        )
+        .unwrap()
+        .exists([table, op])
+        .unwrap()
+    };
+    for (table, _) in TABLES.iter().filter(|(t, _)| *t != codec::NOT_MOVED) {
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            assert!(armed(op, table), "{op} on {table} is not watched");
+        }
+    }
+    // Every table with an instance column is history, or named here.
+    let others: Vec<String> = conn
+        .prepare(
+            "SELECT m.name FROM main.sqlite_master m JOIN pragma_table_info(m.name) c \
+             WHERE m.type = 'table' \
+             AND c.name IN ('instance_key', 'process_instance_key') ORDER BY m.name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let unknown: Vec<_> = others
+        .iter()
+        .filter(|t| !TABLES.iter().any(|(k, _)| k == *t))
+        .collect();
+    assert_eq!(unknown, KNOWN_OTHERS, "history, or only tracking?");
+}
+
+/// Tables that name an instance and are no history of it.
+const KNOWN_OTHERS: &[&str] = &["join_last_take"];
+
+/// S1: no event ended these, so nothing in the log has their position.
+#[test]
+fn what_the_orphan_sweep_ended_comes_after_what_was_sent() {
+    let store = stream();
+    store.acknowledge_backfill(i64::MAX, true).unwrap();
+    export(&store, &[created(key(1), None), created(key(2), None)]);
+    export(&store, &[completed(key(2))]);
+    let sent = store.history_stream_end().unwrap();
+    store.acknowledge_history(sent).unwrap();
+    {
+        let conn = store.conn.lock().unwrap();
+        for mark in [1, -1] {
+            conn.execute(
+                "UPDATE process_instances SET state = 1, sweep_retired = ?1 \
+                 WHERE key = ?2",
+                [mark, key(1) as i64],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(kinds(&store), []);
+    export(&store, &[created(key(3), None)]);
+    assert_eq!(kinds(&store), [at("1.4.1", "instance")]);
+    assert!(records(&store)[0].cursor > sent);
 }
