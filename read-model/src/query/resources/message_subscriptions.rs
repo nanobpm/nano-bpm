@@ -18,6 +18,7 @@
 //! admits more rows fails closed with [`ReadModelError::RowBudgetExceeded`],
 //! never a silent full scan. Wide rows are fetched only for selected keys.
 
+use nanobpmn_engine_core::ProcessInstanceState;
 use rusqlite::Connection;
 
 use crate::query::testing::QueryShape;
@@ -27,10 +28,10 @@ use crate::query::{
 };
 use crate::store::history::sources;
 use crate::store::{
-    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, MESSAGE_START_SUBSCRIPTION_COLS,
-    MESSAGE_SUBSCRIPTION_COLS, PROCESS_DEFINITION_SELECT_SQL, PROCESS_INSTANCES_SQL,
-    map_correlated_message_subscription, map_instance, map_message_start_subscription,
-    map_message_subscription, map_process_definition,
+    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, CORRELATION_LEGACY_ROWS_KEY,
+    MESSAGE_START_SUBSCRIPTION_COLS, MESSAGE_SUBSCRIPTION_COLS, PROCESS_DEFINITION_SELECT_SQL,
+    PROCESS_INSTANCES_SQL, instance_state_code, map_correlated_message_subscription, map_instance,
+    map_message_start_subscription, map_message_subscription, map_process_definition,
 };
 use crate::{
     CorrelatedMessageSubscriptionRow, MessageStartSubscriptionRow, MessageSubscriptionRow,
@@ -2304,6 +2305,60 @@ pub fn correlation_definitions(
         for row in rows {
             let (k, v) = row?;
             out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+/// The definition key of each instance among `keys` that provably ran one
+/// definition only, for correlations from before the consumption-time snapshots
+/// (#4692). Only an ended instance counts, as a running one can still migrate
+/// before it consumes, and only on a store upgraded in place whose history is
+/// whole ([`CORRELATION_LEGACY_ROWS_KEY`]).
+///
+/// The rows must be complete from the start event and name one definition. A
+/// migration re-points only active elements, so one that finished under another
+/// definition still shows it. Consuming a message finishes an element in the same
+/// step, unless a listener or an incident holds that one: a migration back could
+/// then hide the detour. So jobs and incidents may be only on the tasks that
+/// consume no message themselves.
+pub fn unmigrated_definitions(
+    conn: &Connection,
+    keys: &[u64],
+) -> Result<std::collections::HashMap<u64, String>, ReadModelError> {
+    let held = |table: &str| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM {table} h WHERE h.instance_key = p.key \
+             AND COALESCE((SELECT e.element_type FROM element_instances e \
+                           WHERE e.element_instance_key = h.element_instance_key), '') \
+             NOT IN ('SERVICE_TASK', 'BUSINESS_RULE_TASK', 'SCRIPT_TASK', 'USER_TASK', \
+                     'CALL_ACTIVITY'))"
+        )
+    };
+    let keys: Vec<i64> = distinct(keys).iter().map(|&k| k as i64).collect();
+    let mut out = std::collections::HashMap::new();
+    for chunk in keys.chunks(FETCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT p.key, p.process_definition_key FROM process_instances p \
+             WHERE p.key IN ({marks}) AND p.state IN ({}, {}) \
+             AND EXISTS (SELECT 1 FROM meta WHERE k = '{CORRELATION_LEGACY_ROWS_KEY}') \
+             AND {} AND {} AND {} \
+             AND (SELECT e.element_type FROM element_instances e WHERE e.instance_key = p.key \
+                  ORDER BY e.element_instance_key LIMIT 1) = 'START_EVENT' \
+             AND NOT EXISTS (SELECT 1 FROM element_instances e WHERE e.instance_key = p.key \
+                             AND e.process_definition_key <> p.process_definition_key)",
+            instance_state_code(ProcessInstanceState::Completed),
+            instance_state_code(ProcessInstanceState::Terminated),
+            held("incidents"),
+            held("jobs"),
+            held("jobs_cold"),
+        ))?;
+        for row in stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })? {
+            let (key, definition) = row?;
+            out.insert(key, definition);
         }
     }
     Ok(out)

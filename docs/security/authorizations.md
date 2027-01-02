@@ -335,7 +335,14 @@ process-instance search still loads every instance before filtering
   models recorded it, or not known after a recovery) or whose process definition
   was deleted before the row was filled, unless the instance still runs it, or if the instance's
   partition lost the end of its journal and nothing shows that the recorded
-  process is from before the loss. A filled row keeps
+  process is from before the loss. A correlation consumed before read models
+  recorded its process is filled after the upgrade, once its instance has
+  ended, if the rows of the instance's partition prove that it ran one process
+  definition only. They do not if a listener or an incident held an element that
+  can consume a message, if the instance used an ad-hoc sub-process, if it was
+  started or activated other than at a start event, if its rows were deleted or
+  moved to split history files first, or if that read model was rebuilt or lost
+  history. A filled row keeps
   its process when the definition is deleted later, also in the archive.
 - **Message wait states across partitions (accepted limit).** The wait-state
   search and statistics take the process and element of a message wait from the
