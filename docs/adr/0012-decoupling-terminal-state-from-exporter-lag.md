@@ -140,13 +140,23 @@ Every replica now keeps the shell until the instance is projected:
 - Adopting a snapshot, or rebuilding the engine, evicts ended shells only on a member that
   projects the partition.
 
+The gauge `nanobpm_instances_awaiting_projection{partition}` counts them on each replica.
+
 While the projecting member is down, the survivors hold one control-only shell (no variables) per
 instance that ends, and reap them once it is back and has projected them. During a rolling
 upgrade, a mark from an older member carries no index; its per-key digest still reaps.
 
-Two members can know different epochs for the same log: a leadership hand-off, for example,
-advances the epoch only on the two members taking part. Until they agree, a replica ignores the
-marks and reaps by the per-key digest alone, so it may keep some shells longer than needed.
+A leadership hand-off advances the epoch of a log, but tells only the two members taking part. The
+new leader's mark therefore also names the lineage its log continues. A replica that holds exactly
+that lineage, and follows the same leader in the same term, moves its register to the new epoch and
+accepts the marks from then on (<https://github.com/nanobpm/nano-bpm/issues/4734>). The mark itself
+is still checked for equality. The new epoch and leader alone are no proof: a fresh log that the same
+leader promotes looks the same.
+
+The new leader keeps the continued lineage in memory. If it restarts before a replica saw such a
+mark, or the replica missed an earlier hand-off as well, that replica ignores the marks until it
+adopts an announced promotion. Until then it reaps by the per-key digest alone, so it may keep some
+shells longer than needed. The same holds while a member of the hand-off runs an older version.
 
 ### Admission backpressure triggers (unchanged intent, clarified)
 

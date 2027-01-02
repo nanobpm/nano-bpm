@@ -17,14 +17,15 @@ use std::ops::ControlFlow;
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
-use crate::query::compiler::drive;
+use crate::query::compiler::{drive, within_variable_limit};
 use crate::query::negation::{self, Floors, Purpose, SPARSE_ROWS};
 use crate::query::read::where_sql;
 use crate::query::step_budget::settle;
 use crate::query::testing::QueryShape;
 use crate::query::{
     Allowance, ColumnType, FieldDecl, IndexDecl, Op, QuerySpec, QueryStats, ReadModelError,
-    ResourceDecl, Value, candidate_keys, compile, count_matching_capped_within, predicate_clauses,
+    ResourceDecl, Value, candidate_keys, count_matching, count_matching_capped_within,
+    predicate_clauses,
 };
 use crate::store::history::sources;
 use crate::store::{ELEMENT_INSTANCE_COLS, map_element_instance};
@@ -473,33 +474,11 @@ pub fn load(conn: &Connection, key: i64) -> Result<Option<ElementInstanceRow>, R
     Ok(fetch(conn, &[key])?.into_iter().next())
 }
 
-/// The number of rows `spec`'s pushed-down predicates select (cursor, sort
-/// and limit ignored). Exact only when every predicate is pushed down; a
-/// caller with a residual predicate must not use it as `totalItems`.
+/// The number of rows `spec`'s predicates select (cursor, sort and limit
+/// ignored). Fails on a predicate SQL cannot decide, which would make the count
+/// too high.
 pub fn count(conn: &Connection, spec: &QuerySpec) -> Result<u64, ReadModelError> {
-    let spec = QuerySpec {
-        cursor: None,
-        sort: Vec::new(),
-        ..spec.clone()
-    };
-    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
-    // The compiled statement binds the LIMIT last; the count has none.
-    let params = q
-        .params
-        .get(..q.params.len().saturating_sub(1))
-        .unwrap_or(&[]);
-    let n: i64 = conn.query_row(&count_sql(&q.sql), params_from_iter(params.iter()), |r| {
-        r.get(0)
-    })?;
-    Ok(u64::try_from(n).unwrap_or(0))
-}
-
-/// Rewrites a compiled phase-1 `SELECT key, sort FROM t WHERE … ORDER BY …
-/// LIMIT ?` into `SELECT COUNT(*) FROM t WHERE …`.
-pub fn count_sql(select: &str) -> String {
-    let from = select.find(" FROM ").unwrap_or(0);
-    let end = select.rfind(" ORDER BY ").unwrap_or(select.len());
-    format!("SELECT COUNT(*){}", select.get(from..end).unwrap_or(""))
+    count_matching(conn, &ELEMENT_INSTANCES, &spec.predicates)
 }
 
 /// Candidates a search may examine per shard to compute `totalItems`; the
@@ -573,13 +552,15 @@ pub fn count_matched_capped(
                 let mut w = predicate_clauses(named, &spec.predicates)?;
                 let from = drive(named, driver.as_ref(), &mut w.clauses, &mut w.params);
                 // One candidate more shows that the count is not complete.
-                let mut stmt = c.prepare(&format!(
+                let sql = format!(
                     "SELECT {ELEMENT_INSTANCE_COLS} FROM {from}{} LIMIT {}",
                     where_sql(&w.clauses),
                     i64::try_from(room).unwrap_or(i64::MAX).saturating_add(1),
-                ))?;
+                );
+                let (sql, params) = within_variable_limit(sql, w.params);
+                let mut stmt = c.prepare(&sql)?;
                 let (mut seen, mut more) = (0_usize, false);
-                let mut rows = stmt.query(params_from_iter(w.params.iter()))?;
+                let mut rows = stmt.query(params_from_iter(params.iter()))?;
                 while let Some(r) = rows.next()? {
                     if seen == room {
                         more = true;
@@ -814,10 +795,11 @@ pub const EQ_RANGE_COST_RATCHET: &[(&str, usize, &str)] = &[(
 mod tests {
     use super::*;
     use crate::ReadStore;
+    use crate::query::read::count_sql;
     use crate::query::testing::{
         differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
     };
-    use crate::query::{Predicate, Sort, explain};
+    use crate::query::{Predicate, Sort, compile, explain};
 
     fn row(i: i64) -> ElementInstanceRow {
         // Spread keys over both halves of the unsigned range (the high
@@ -1138,13 +1120,36 @@ mod tests {
                         .filter(|r| spec_matches(&ELEMENT_INSTANCES, *r, &preds, field_value))
                         .count() as u64;
                     assert_eq!(count(c, &spec).unwrap(), want, "{preds:?}");
-                    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0).unwrap();
-                    let params = &q.params[..q.params.len() - 1];
-                    let plan = explain(c, &count_sql(&q.sql), params).unwrap();
+                    let (sql, params, _) = count_sql(c, &ELEMENT_INSTANCES, &preds).unwrap();
+                    let plan = explain(c, &sql, &params).unwrap();
                     assert!(!plan_scans(&plan, "element_instances"), "{plan:?}");
                 }
             }
             assert_eq!(count(c, &QuerySpec::default()).unwrap(), rows.len() as u64);
+        });
+    }
+
+    /// A filter whose repeated values reach SQLite's variable limit, some equal
+    /// to a `LIMIT` a statement could bind, is counted exactly (#5173).
+    #[test]
+    fn count_takes_repeated_values_at_the_variable_limit() {
+        with_rows(|c, rows| {
+            for v in [0, 1] {
+                let preds =
+                    |copies| vec![Predicate::new("state", Op::In, vec![Value::Int(v); copies])];
+                let want = rows
+                    .iter()
+                    .filter(|r| spec_matches(&ELEMENT_INSTANCES, *r, &preds(1), field_value))
+                    .count() as u64;
+                assert!(want > 0, "state {v}");
+                for copies in [32_765, 32_766, 40_000] {
+                    let spec = QuerySpec {
+                        predicates: preds(copies),
+                        ..QuerySpec::default()
+                    };
+                    assert_eq!(count(c, &spec).unwrap(), want, "{copies} of {v}");
+                }
+            }
         });
     }
 
