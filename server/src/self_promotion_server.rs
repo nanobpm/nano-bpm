@@ -68,10 +68,10 @@ pub(crate) struct LineageState {
     stamped: Mutex<HashMap<u64, u64>>,
     /// Partitions whose disk was read before their first member was hosted.
     read: Mutex<HashSet<u64>>,
-    /// Partitions whose copy on disk must outlive the lineage this node was
-    /// last asked to follow, whatever the epochs
-    /// ([`ServerImpl::learn_what_was_given_up`]).
-    not_carried: Mutex<HashSet<u64>>,
+    /// Per partition, what the leader asked last said
+    /// ([`ServerImpl::learn_what_was_given_up`]). Without an answer about the
+    /// lineage to follow, the copy is kept whatever the epochs are (#5109).
+    answered: Mutex<HashMap<u64, Answer>>,
     /// Connected peers that do not say how much they hold, and since when.
     unanswered: Mutex<HashMap<u32, tokio::time::Instant>>,
     disk_read: AtomicBool,
@@ -124,6 +124,42 @@ struct FollowedLoss {
     /// When the receiver was installed: what a leader reported before that is
     /// about whatever this node followed then.
     since: tokio::time::Instant,
+}
+
+/// A lineage as the promotion register names it: the epoch, and who leads it.
+/// The epoch alone does not tell: of two leaders that claim the same one, the
+/// lower id replaces the other ([`crate::fence::wins`]).
+pub(crate) type LedLineage = (u64, u64);
+
+/// The [`LedLineage`] nobody can speak for.
+const NO_LINEAGE: LedLineage = (u64::MAX, crate::fence::NO_LEADER);
+
+/// What the leader of `lineage` said that it gave up. Not whether the copy here
+/// may go: entries can still arrive in it after the answer.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    lineage: LedLineage,
+    gave_up: GaveUp,
+}
+
+/// The one lineage that a recovery installs an empty receiver of. Each of
+/// `named` says whom this node follows, and at which epoch if it knows it; the
+/// first known epoch counts. [`NO_LINEAGE`] when none names another node or an
+/// epoch, or when they name different leaders: then nobody can say that the
+/// copy here may go (#5109).
+fn followed_lineage(named: &[(Option<u64>, Option<u64>)], me: u64) -> LedLineage {
+    let mut leader = None;
+    let mut epoch = None;
+    for &(names, at) in named {
+        let Some(names) = names.filter(|&n| n != me && n != crate::fence::NO_LEADER) else {
+            continue;
+        };
+        if *leader.get_or_insert(names) != names {
+            return NO_LINEAGE;
+        }
+        epoch = epoch.or(at);
+    }
+    epoch.zip(leader).unwrap_or(NO_LINEAGE)
 }
 
 /// Whether `copy` holds, or may hold, entries that a lineage which `gave_up`
@@ -343,7 +379,7 @@ impl ServerImpl {
         locked(&l.followed_gave_up).clear();
         locked(&l.promotions).clear();
         locked(&l.stamped).clear();
-        locked(&l.not_carried).clear();
+        locked(&l.answered).clear();
         locked(&l.read).clear();
         l.disk_read.store(false, Ordering::SeqCst);
     }
@@ -1005,16 +1041,16 @@ impl ServerImpl {
         Ok(())
     }
 
-    /// Before a receiver of the lineage at `epoch` replaces the retired member
-    /// of `p`: a copy on disk that lineage does not supersede is kept for the
-    /// operator.
+    /// Before a receiver of the lineage `led` replaces the retired
+    /// member of `p`: a copy on disk that it does not supersede
+    /// ([`Self::copy_to_keep`]) is kept for the operator.
     /// `false`: it could not be read or kept, so nothing may replace it. The
     /// caller holds the rebuild lock.
-    pub(crate) async fn keep_newer_copy(&self, p: u64, epoch: u64) -> bool {
+    pub(crate) async fn keep_newer_copy(&self, p: u64, led: LedLineage, epoch: u64) -> bool {
         if !self.lineage_readable(p).await {
             return false;
         }
-        match self.copy_to_keep(p, epoch) {
+        match self.copy_to_keep(p, led, epoch) {
             Ok(Some(l)) => self.set_copy_aside(p, l).await,
             Ok(None) => true,
             Err(e) => Self::copy_unknown(p, &e),
@@ -1153,17 +1189,27 @@ impl ServerImpl {
         false
     }
 
-    /// This node's copy of `p`, when the lineage at `epoch` does not supersede
-    /// it: the copy is of a newer one, or that lineage began without it.
+    /// This node's copy of `p`, when the lineage `led` does not supersede it:
+    /// the copy is newer than `epoch`, or the leader did not say that the
+    /// lineage carries what the copy holds now. `epoch` is the one of `led`, or
+    /// the one a hand-off offers.
     /// With no trusted, current record, a nonempty directory is a copy to
     /// keep: missing information never leads to a deletion, at the cost of
     /// keeping some copies longer than needed (#5100).
-    fn copy_to_keep(&self, p: u64, epoch: u64) -> std::io::Result<Option<LocalLineage>> {
+    fn copy_to_keep(
+        &self,
+        p: u64,
+        led: LedLineage,
+        epoch: u64,
+    ) -> std::io::Result<Option<LocalLineage>> {
         let current = self.refresh_disk_record(p)?;
-        let not_carried = locked(&self.lineage.not_carried).contains(&p);
+        let gave_up = locked(&self.lineage.answered)
+            .get(&p)
+            .filter(|answer| answer.lineage == led)
+            .map_or(GaveUp::Unknown, |answer| answer.gave_up);
         let record = locked(&self.lineage.disk).get(&p).copied();
-        let keep =
-            record.filter(|l| l.history.entries > 0 && (not_carried || l.history.epoch > epoch));
+        let keep = record
+            .filter(|l| left_out(l, gave_up) || (l.history.entries > 0 && l.history.epoch > epoch));
         if current || keep.is_some() {
             return Ok(keep);
         }
@@ -1309,13 +1355,8 @@ impl ServerImpl {
             Self::copy_unknown(p, &e);
             return None;
         }
-        let copy = locked(&self.lineage.disk).get(&p).copied();
-        let mut marks = locked(&self.lineage.not_carried);
-        if copy.is_some_and(|copy| left_out(&copy, gave_up)) {
-            marks.insert(p);
-        } else {
-            marks.remove(&p);
-        }
+        let lineage = (epoch, leader);
+        locked(&self.lineage.answered).insert(p, Answer { lineage, gave_up });
         Some(gave_up)
     }
 
@@ -1336,19 +1377,63 @@ impl ServerImpl {
         self.learn_what_was_given_up(p, incumbent, epoch)
             .await
             .is_some()
-            && self.mark_newer_copy_kept(p, epoch.saturating_add(1))
+            && self.mark_newer_copy_kept(p, (epoch, incumbent), epoch.saturating_add(1))
     }
 
-    /// Before an adoption of the lineage at `epoch` is recorded, which makes
+    /// The lineage that the recovery of a stopped member of `p`, which last
+    /// followed `leader`, installs a receiver of ([`followed_lineage`]).
+    fn lineage_to_recover(&self, p: u64, leader: Option<u64>) -> LedLineage {
+        let (incumbent, offered) = self.durable_handoff_receiver_binding(p);
+        let named = |lineage: Option<LedLineage>| (lineage.map(|l| l.1), lineage.map(|l| l.0));
+        followed_lineage(
+            &[
+                named(self.promotion_register(p)),
+                (incumbent, offered.map(|offered| offered.saturating_sub(1))),
+                named(self.receiver_adopted_for(p)),
+                (leader, None),
+            ],
+            u64::from(self.engine.topology().node_id),
+        )
+    }
+
+    /// Before the recovery of a stopped member of `p`, which last followed
+    /// `leader`, builds an empty receiver in the member directory: asks the
+    /// leader of the lineage that receiver is for whether it carries the copy
+    /// there, and keeps the copy unless it does (#5109). Another leader's word
+    /// does not count, e.g. that of the one it followed before an announcement
+    /// whose installation failed. `false`: it could not be read or kept, so
+    /// nothing may replace it. The caller holds the rebuild lock and retired
+    /// the member.
+    pub(crate) async fn keep_copy_before_recovery(&self, p: u64, leader: Option<u64>) -> bool {
+        let asked = self.lineage_to_recover(p, leader);
+        let Some(gave_up) = self.learn_what_was_given_up(p, asked.1, asked.0).await else {
+            return false;
+        };
+        // An announcement can arrive while the leader is asked: the answer
+        // does not count for the lineage that it names.
+        let led = self.lineage_to_recover(p, leader);
+        if !self.keep_newer_copy(p, led, led.0).await {
+            return false;
+        }
+        let gave_up = if led == asked {
+            gave_up
+        } else {
+            GaveUp::Unknown
+        };
+        self.follow_loss(p, gave_up);
+        true
+    }
+
+    /// Before an adoption of the lineage `led` is recorded, which makes
     /// boot discard the directory: marks a copy in it that must be kept
     /// ([`Self::copy_to_keep`]) to be set aside instead, so a crash at any
     /// later point keeps it. `false`: not durable, so the adoption must not be
     /// recorded.
-    pub(crate) fn mark_newer_copy_kept(&self, p: u64, epoch: u64) -> bool {
+    pub(crate) fn mark_newer_copy_kept(&self, p: u64, led: LedLineage, epoch: u64) -> bool {
         if !self.losses_tracked() {
             return true;
         }
-        match self.copy_to_keep(p, epoch) {
+        match self.copy_to_keep(p, led, epoch) {
             Ok(Some(copy)) => self.mark_copy_kept(p, copy),
             Ok(None) => true,
             Err(e) => Self::copy_unknown(p, &e),
@@ -1400,7 +1485,7 @@ impl ServerImpl {
                 };
                 locked(&self.lineage.disk).insert(p, empty);
                 locked(&self.lineage.stamped).remove(&p);
-                locked(&self.lineage.not_carried).remove(&p);
+                locked(&self.lineage.answered).remove(&p);
                 true
             }
             Err(e) => {
@@ -1991,11 +2076,18 @@ impl ServerImpl {
     }
 
     /// The epoch of the lineage that `member` of `p` receives from `leader`: the
-    /// one it was installed for, else the first one reported for it. `None`
-    /// while neither is known.
+    /// one it was installed for, by an announcement or by a hand-off, else the
+    /// first one reported for it. `None` while none is known.
     fn received_epoch(&self, p: u64, leader: u64, member: &Arc<RaftPartition>) -> Option<u64> {
         if let Some((epoch, _)) = self.promotion_register(p).filter(|r| r.1 == leader) {
             return Some(epoch);
+        }
+        // A hand-off offers the epoch after the one its incumbent leads at.
+        if let (Some(from), Some(offered)) = self.durable_handoff_receiver_binding(p)
+            && from == leader
+            && self.is_durable_handoff_receiver(p, member)
+        {
+            return Some(offered.saturating_sub(1));
         }
         locked(&self.lineage.received_from)
             .get(&p)
@@ -2736,6 +2828,31 @@ mod tests {
 
     fn view(node: u32, report: serde_json::Value) -> LineageView {
         LineageView::default().with_report(node, report)
+    }
+
+    /// A recovery asks one leader about one lineage. When what this node
+    /// recorded names two leaders, or no epoch, nobody can vouch for the copy.
+    #[test]
+    fn a_recovery_follows_one_lineage_or_none() {
+        let of = |named: &[(Option<u64>, Option<u64>)]| followed_lineage(named, 1);
+        let none = (None, None);
+        assert_eq!(of(&[(Some(0), Some(3)), none, (Some(0), None)]), (3, 0));
+        assert_eq!(of(&[none, (Some(0), Some(2)), (Some(0), None)]), (2, 0));
+        assert_eq!(of(&[(Some(0), None), (Some(0), Some(4))]), (4, 0));
+        // This node itself, or no leader, names nobody.
+        let nobody = (Some(crate::fence::NO_LEADER), Some(8));
+        assert_eq!(
+            of(&[(Some(1), Some(9)), nobody, (Some(2), Some(5))]),
+            (5, 2)
+        );
+        for unknown in [
+            &[(Some(2), Some(9)), (Some(0), Some(1))][..],
+            &[(Some(2), Some(9)), none, (Some(0), None)],
+            &[(Some(0), None)],
+            &[none],
+        ] {
+            assert_eq!(of(unknown), NO_LINEAGE, "{unknown:?}");
+        }
     }
 
     /// What a peer says is about the lineage it leads at the moment. Anything
