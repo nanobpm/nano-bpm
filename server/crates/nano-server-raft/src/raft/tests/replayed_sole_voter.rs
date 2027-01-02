@@ -236,3 +236,218 @@ async fn a_higher_vote_alone_does_not_make_a_sole_voter_a_copy() {
     );
     part.raft.shutdown().await.ok();
 }
+
+/// #5131: this member with its log and its engine on disk.
+async fn durable_member(dir: &Path) -> (RaftPartition, DeepthiHandle) {
+    std::fs::create_dir_all(dir).expect("a directory");
+    let engine = durable_engine(&dir.join("journal"));
+    let transport = Arc::new(NullTransport);
+    let log = Some(dir.join("raft"));
+    let part = RaftPartition::bootstrap_member(ME, 0, engine.clone(), transport, log)
+        .await
+        .expect("boot member");
+    (part, engine)
+}
+
+async fn stop((part, engine): (RaftPartition, DeepthiHandle)) {
+    part.crash().await.expect("crash");
+    drop(part);
+    shutdown_engine(engine).await;
+}
+
+async fn leads_within(part: &RaftPartition, budget: Duration) -> bool {
+    part.wait_for_self_leadership(budget)
+        .await
+        .expect("the core runs")
+}
+
+/// #5131: the member restarts after a first batch that ends before the
+/// hand-off. What it knew about its leader must survive that.
+async fn restarts_in_the_middle_of_the_copy(tag: &str, old: LogId, vote: Vote, commit: LogId) {
+    let dir = unique_log_dir(tag);
+    let member = durable_member(&dir).await;
+    let first = vec![membership(old, &[ME])];
+    append(&member.0, vote, None, first, Some(commit))
+        .await
+        .expect("the first batch");
+    assert!(replays(&member.0).await);
+    stop(member).await;
+    let proves_hand_off = durable_sole_voter(&dir.join("raft"), ME).expect("readable");
+
+    // Twice: a restart must not use the evidence up.
+    stop(durable_member(&dir).await).await;
+    let member = durable_member(&dir).await;
+    let part = &member.0;
+    assert!(
+        !leads_within(part, QUIET).await,
+        "it does not campaign beside its leader after a restart"
+    );
+    assert!(
+        !proves_hand_off,
+        "an unfinished copy does not prove a hand-off"
+    );
+    part.request_election_for_test();
+    assert!(
+        !leads_within(part, QUIET).await,
+        "it does not lead when told to elect after a restart"
+    );
+    assert!(replays(part).await);
+
+    let term = vote.leader_id.term;
+    let last = log_id(term, LEADER, commit.index);
+    let rest = (old.index + 1..last.index)
+        .map(|index| membership(log_id(term, LEADER, index), &[ME, LEADER]))
+        .chain([membership(last, &[LEADER])])
+        .collect();
+    append(part, vote, Some(old), rest, Some(last))
+        .await
+        .expect("the leader is not refused");
+    assert_eq!(
+        part.effective_voter_ids().await.expect("the core answers"),
+        [LEADER]
+    );
+    assert!(!replays(part).await);
+    assert!(
+        part.raft.runtime_config().is_elect_enabled(),
+        "the finished copy has its elections back"
+    );
+    stop(member).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_membership_from_before_the_leader_old() {
+    restarts_in_the_middle_of_the_copy(
+        "5131-newer-leader",
+        log_id(1, ME, 0),
+        Vote::new_committed(3, LEADER),
+        log_id(3, LEADER, 2),
+    )
+    .await;
+}
+
+/// The leader wrote the old membership itself, so only its commit position
+/// tells that the copy is not finished.
+#[tokio::test]
+async fn a_restart_keeps_the_commit_position_the_copy_has_to_reach() {
+    restarts_in_the_middle_of_the_copy(
+        "5131-same-leader",
+        log_id(1, LEADER, 0),
+        Vote::new_committed(1, LEADER),
+        log_id(1, LEADER, 2),
+    )
+    .await;
+}
+
+/// #5131, the other side: the hand-off came through, in two batches so that the
+/// member was a copy in between, and the restart is after it.
+#[tokio::test]
+async fn the_target_of_a_completed_hand_off_still_elects_itself_after_a_restart() {
+    let dir = unique_log_dir("5131-handed-over");
+    // No elections, so the restarted member is not simply a former leader.
+    TEST_DISABLE_ELECTIONS.with(|off| off.set(true));
+    let member = durable_member(&dir).await;
+    TEST_DISABLE_ELECTIONS.with(|off| off.set(false));
+    let (vote, id) = (Vote::new_committed(3, LEADER), |index| {
+        log_id(3, LEADER, index)
+    });
+    let old = log_id(1, ME, 0);
+    let first = vec![membership(old, &[ME])];
+    append(&member.0, vote, None, first, Some(id(3)))
+        .await
+        .expect("the first batch");
+    assert!(replays(&member.0).await);
+    let rest = vec![
+        membership(id(1), &[LEADER]),
+        membership(id(2), &[LEADER, ME]),
+        membership(id(3), &[ME]),
+    ];
+    append(&member.0, vote, Some(old), rest, Some(id(3)))
+        .await
+        .expect("the hand-off");
+    assert!(!replays(&member.0).await);
+    stop(member).await;
+    assert!(durable_sole_voter(&dir.join("raft"), ME).expect("readable"));
+
+    let member = durable_member(&dir).await;
+    assert!(
+        leads_within(&member.0, BUDGET).await,
+        "the new sole voter leads"
+    );
+    stop(member).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5131 with #4105: the saved vote of an unrelated leader is no evidence, so a
+/// real sole voter that restarts with it leads its group again.
+#[tokio::test]
+async fn a_sole_voter_that_learned_a_higher_vote_leads_after_a_restart() {
+    let dir = unique_log_dir("5131-higher-vote");
+    let member = durable_member(&dir).await;
+    member
+        .0
+        .initialize(BTreeMap::from([(ME, BasicNode::new("local"))]))
+        .await
+        .expect("form group");
+    assert!(leads_within(&member.0, BUDGET).await);
+    member.0.raft.runtime_config().elect(false);
+    member
+        .0
+        .depose_for_test(LEADER)
+        .await
+        .expect("the higher vote is taken");
+    stop(member).await;
+
+    let member = durable_member(&dir).await;
+    assert!(
+        leads_within(&member.0, BUDGET).await,
+        "it leads its own group again"
+    );
+    stop(member).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5131: a crash can keep only the first entries of a batch, so the evidence
+/// has to hold for them, although the whole batch finishes the copy.
+#[tokio::test]
+async fn the_saved_evidence_covers_a_batch_that_is_cut_short() {
+    let dir = unique_log_dir("5131-cut-batch");
+    let member = durable_member(&dir).await;
+    let (old, last) = (log_id(1, LEADER, 0), log_id(1, LEADER, 1));
+    let batch = vec![membership(old, &[ME]), membership(last, &[LEADER])];
+    let vote = Vote::new_committed(1, LEADER);
+    append(&member.0, vote, None, batch, Some(last))
+        .await
+        .expect("the batch");
+    stop(member).await;
+    let saved = crate::raft_logstore::peek_copy_evidence(&dir.join("raft"))
+        .expect("readable")
+        .expect("saved");
+    assert!(saved.is_unfinished_at(Some(old)));
+    assert!(!saved.is_unfinished_at(Some(last)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #5131: nothing was taken from a leader whose entries do not fit the log.
+#[tokio::test]
+async fn a_refused_append_leaves_no_evidence() {
+    let dir = unique_log_dir("5131-refused");
+    let member = durable_member(&dir).await;
+    let entry = membership(log_id(1, LEADER, 6), &[ME]);
+    let (vote, prev) = (Vote::new_committed(1, LEADER), log_id(1, LEADER, 5));
+    append(
+        &member.0,
+        vote,
+        Some(prev),
+        vec![entry],
+        Some(log_id(1, LEADER, 9)),
+    )
+    .await
+    .expect_err("the log does not hold the entry before it");
+    stop(member).await;
+    assert_eq!(
+        crate::raft_logstore::peek_copy_evidence(&dir.join("raft")).expect("readable"),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

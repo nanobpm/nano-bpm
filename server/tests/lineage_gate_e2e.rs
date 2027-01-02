@@ -371,6 +371,12 @@ fn entries(c: &Cluster, id: usize) -> Option<u64> {
     u64::try_from(last + 1).ok()
 }
 
+/// The owner's entries of [`P`]: a part of the log that holds every instance
+/// acknowledged so far.
+fn acknowledged_entries(c: &Cluster) -> u64 {
+    u64::try_from(acknowledged_log_end(c, P as u64, OWNER) + 1).unwrap()
+}
+
 /// The entries member `id` has applied: all of them are committed.
 fn applied_entries(c: &Cluster, id: usize) -> Option<u64> {
     u64::try_from(raft_view(c.port(id))?.applied + 1).ok()
@@ -395,9 +401,9 @@ fn leader_lost_during_the_first_copy() -> CutOff {
     for p in [SHORTER, LONGER] {
         wait_leads_of(&c, p as u64, p, "every owner to lead");
     }
-    let shorter = entries(&c, OWNER).expect("the leader's log");
+    let shorter = acknowledged_entries(&c);
     ack_creates_on_p(&c, OWNER, "in the longer part", &mut keys);
-    let longer = entries(&c, OWNER).expect("the leader's log");
+    let longer = acknowledged_entries(&c);
     let kept = keys.len();
     ack_creates_on_p(&c, OWNER, "in no part", &mut keys);
     wait_caught_up(&c, OWNER, "before the restarts");
@@ -468,6 +474,23 @@ fn holds(held: &HeldWork, keys: &[u64], lost: &[u64]) -> bool {
         })
     };
     keys.iter().all(|k| is(k, Some(&["Active", "Created"]))) && lost.iter().all(|k| is(k, None))
+}
+
+/// A leader that publishes the end of its log one write late, as openraft may
+/// (#5187), does not make a cutoff miss an acknowledged write.
+#[test]
+fn a_cutoff_covers_a_write_the_leader_has_not_published_yet() {
+    use std::cell::Cell;
+    let (end, published) = (Cell::new(6), Cell::new(6));
+    let write = || {
+        published.set(end.get());
+        end.set(end.get() + 1);
+    };
+    let read = || Some(published.get());
+    write();
+    let acknowledged = end.get();
+    assert!(read() < Some(acknowledged), "a single read misses it");
+    assert!(log_end_after_a_write(read, write) >= acknowledged);
 }
 
 /// Only the named instances count: a create whose answer was lost is made, but
