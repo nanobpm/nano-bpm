@@ -6,13 +6,13 @@
 //! at that moment. Records up to there that the sink gets later write the same
 //! rows again, and the last of them wins.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 
 use super::cursor::Cursor;
 use super::outbox::{clean, control, cursor, invalid, set};
 use super::record::{Body, Record};
 use crate::store::history::{UnitId, codec};
-use crate::store::{ReadStore, partition_of, table_exists, terminal_state_predicate};
+use crate::store::{ReadStore, partition_of, terminal_state_predicate};
 
 /// One page of the backfill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,8 +122,9 @@ fn next_instance(conn: &Connection, after: i64) -> rusqlite::Result<Option<i64>>
 
 /// Takes out of `_evict` every instance the sink does not have in full. A
 /// store without a stream keeps its own rules.
+#[cfg(feature = "native")]
 pub(in crate::store) fn retain_unsent(conn: &Connection) -> rusqlite::Result<()> {
-    if !table_exists(conn, "sink_control")? || control(conn, "partition")?.is_none() {
+    if !crate::store::table_exists(conn, "sink_control")? || control(conn, "partition")?.is_none() {
         return Ok(());
     }
     conn.execute(
@@ -133,7 +134,7 @@ pub(in crate::store) fn retain_unsent(conn: &Connection) -> rusqlite::Result<()>
     if control(conn, "backfill_complete")?.unwrap_or(0) != 1 {
         conn.execute(
             "DELETE FROM _evict WHERE key > ?1",
-            params![control(conn, "backfilled")?.unwrap_or(BACKFILL_START)],
+            [control(conn, "backfilled")?.unwrap_or(BACKFILL_START)],
         )?;
     }
     if control(conn, "sweeps")?.unwrap_or(0) != 1 {
