@@ -767,8 +767,8 @@ jobs:
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
         run: node --test scripts/deploy-guards.test.mjs
-      - name: Pages deploy-failure alert opens, updates and closes one issue (#2592)
-        run: node --test scripts/pages-deploy-alert.test.mjs
+      - name: Workflow failure alerts open, update and close one issue (#2592, #5296)
+        run: node --test scripts/failure-alert.test.mjs
       - name: Gateway darwin dry run is gated and supersedable (#2974)
         # scripts/darwin-dry-run-gate.mjs decides when a PR runs the macOS
         # build; run-unless-superseded.sh stops a superseded one without a

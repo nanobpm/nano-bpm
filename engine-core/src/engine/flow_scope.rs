@@ -321,8 +321,7 @@ impl Engine {
         let mut ancestors = Vec::new();
         let mut current = element_instance_key;
         while let Some(&parent) = instance.scopes.get(&current) {
-            if parent == 0 || ancestors.len() > instance.scopes.len() || ancestors.contains(&parent)
-            {
+            if parent == 0 || ancestors.contains(&parent) {
                 break;
             }
             ancestors.push(parent);
@@ -638,6 +637,32 @@ mod tests {
         assert!(engine.ancestor_element_instances(inst, outer).is_empty());
         assert!(engine.ancestor_element_instances(999, t).is_empty());
         assert_eq!(engine.scope_descendants(inst, outer).len(), 2);
+    }
+
+    #[test]
+    fn ancestors_stop_at_the_root_and_on_a_cyclic_chain() {
+        let (mut engine, inst) = started();
+        let (outer, inner, t) = (
+            eik(&engine, inst, "outer"),
+            eik(&engine, inst, "inner"),
+            eik(&engine, inst, "t"),
+        );
+        let set_scope = |engine: &mut Engine, key, scope| {
+            let instance = engine.state.instances.get_mut(&inst).expect("instance");
+            instance.scopes.insert(key, scope);
+        };
+        // An explicit root entry means the same as none.
+        set_scope(&mut engine, outer, 0);
+        assert_eq!(
+            engine.ancestor_element_instances(inst, t),
+            vec![inner, outer]
+        );
+        // A corrupt record must not hang the walk.
+        set_scope(&mut engine, outer, inner);
+        assert_eq!(
+            engine.ancestor_element_instances(inst, t),
+            vec![inner, outer]
+        );
     }
 
     #[test]

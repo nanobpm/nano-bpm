@@ -51,6 +51,9 @@ exclude_re = [
     'Engine::is_parked_join',      # read-only accessor
     'Engine::join_kind',           # read-only classifier
     'Engine::plan_command_inner',
+    'Engine::count_resource_scan',   # test-only probe: empty in a production build
+    'Engine::count_entries_examined', # test-only probe
+    'Engine::injected_backlog_scan', # test-only fault injection
 ]
 
 # The parity corpus: spec-trace replay (TokenFlow + ZeebeTokenFlow milestones)
@@ -59,6 +62,9 @@ exclude_re = [
 # (`cargo nextest run --features serde`): several inline engine tests build only
 # under it, and cargo-mutants builds the whole lib test harness.
 features = ["serde"]
+# nextest stops at the first failing test, so a killed mutant costs seconds
+# instead of a full run of the slow inline tests (#5296).
+test_tool = "nextest"
 # `--lib` adds the inline engine tests (src/engine/tests/: join_scopes,
 # execution_order, …) — the replay corpus only has parallel-diamond traces, so
 # without them nothing exercises the inclusive-join path of

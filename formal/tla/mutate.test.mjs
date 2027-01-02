@@ -1,7 +1,8 @@
 // Tests for the spec guard-mutation generator (#1248).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyError, isAssignmentLhs, mutantsOf, selectMutants, verdict } from './mutate.mjs';
+import { MutantError, checkMutant, classifyError, isAssignmentLhs, judge, mutantsOf, runAll, safetyWant, selectMutants, tier2Graphs, verdict, EXTRA_SKELETONS } from './mutate.mjs';
+import { wellFormed } from '../corpus/enumerate.mjs';
 
 const lhs = (t) => isAssignmentLhs(t, t.indexOf('= '));
 
@@ -71,4 +72,90 @@ test('an unmatched --only filter is a defect, not an empty success', () => {
   // having run zero mutants.
   assert.throws(() => selectMutants(mutants, 'InclusiveRedy'), /--only "InclusiveRedy" matched no mutant/);
   assert.throws(() => selectMutants(mutants, 'InclusiveRedy'), /Closest: TokenFlow\.tla:InclusiveReady:eq->neq#1/);
+});
+
+test('an incompletely specified next state is a kill (#5296)', () => {
+  // TLC 2.19 on `Done == completed \\/ UNCHANGED vars` (TokenFlow.tla:Done:and->or#1).
+  const log = `Error: Successor state is not completely specified by action Done of the next-state relation. The following variables are not assigned: completed, fireCount, joinOpen, joinTokens, pending, premature, waiting.
+
+Error: The behavior up to this point is:
+State 12: <Done line 308, col 8 to line 308, col 11 of module TokenFlow>
+/\\ completed = null
+32 states generated, 15 distinct states found, 0 states left on queue.`;
+  assert.equal(verdict(log, ['Spec'], 12, true), 'error');
+  assert.equal(classifyError(log), 'unspecified');
+  // Only TLC's own message counts, not any trace with a null in it.
+  assert.equal(classifyError('State 12: <Done>\n/\\ completed = null'), null);
+});
+
+test('a mutant without a verdict is reported after the remaining mutants have run (#5296)', async () => {
+  const tried = [];
+  const mutants = ['a', 'b', 'c', 'd'].map((id) => ({ id }));
+  const r = await runAll(mutants, 1, async ({ id }) => {
+    tried.push(id);
+    if (id === 'b') throw new MutantError('unclassified TLC error');
+    return id === 'd' ? { killed: false } : { killed: true, by: id === 'c' ? 'invalid' : 'M', got: 'x' };
+  }, () => {});
+  assert.deepEqual(tried, ['a', 'b', 'c', 'd']);
+  assert.deepEqual(r.errors, [{ id: 'b', message: 'unclassified TLC error' }]);
+  assert.deepEqual(r.survivors.map((m) => m.id), ['d']);
+  assert.equal(r.invalid, 1);
+});
+
+test('a harness defect still stops the run', async () => {
+  await assert.rejects(
+    runAll([{ id: 'a' }], 1, async () => { throw new TypeError('boom'); }, () => {}), /boom/);
+});
+
+test('a justification is not stale because its mutant had no verdict', () => {
+  const entry = [{ id: 'a', reason: 'equivalent' }];
+  assert.deepEqual(judge([], new Set(['a']), entry, new Set(['a'])), []);
+  assert.match(judge([], new Set(['a']), entry)[0], /stale/);
+});
+
+test('the bullet that opens a list is not an operator to mutate (#5296)', () => {
+  const ids = (body) => mutantsOf('T.tla', `---- MODULE T ----\n${body}\nNext == A\n====\n`)
+    .filter((m) => /and->or|or->and/.test(m.id)).length;
+  assert.equal(ids('A ==\n    LET x == 1 IN\n    /\\ B\n'), 0);
+  assert.equal(ids('A == IF C THEN /\\ B ELSE \\/ D\n'), 0);
+  assert.equal(ids('A == B /\\ C\n'), 1);
+});
+
+test('only the invariants of an expected verdict are left without the properties', () => {
+  assert.equal(safetyWant('pass', ['Termination']), 'pass');
+  assert.equal(safetyWant('violates:Termination', ['Termination']), 'pass');
+  assert.equal(safetyWant('violates:NoStuck,Termination', ['Termination']), 'violates:NoStuck');
+});
+
+const PASS = { code: 0, log: 'Model checking completed. No error has been found.\n0 states left on queue.\n' };
+const KILL = { code: 12, log: 'Error: Invariant Safe is violated.\n0 states left on queue.\n' };
+const OOM = { code: 1, log: 'Error: Java ran out of memory.\n' };
+const model = (name) => ({ model: name, want: 'pass', properties: ['Termination'], cfg: 'full', safetyCfg: 'safety', stopsAtFirst: true });
+const scripted = (runs, seen = []) => async (m, cfg) => {
+  seen.push(`${m.model}/${cfg}`);
+  return runs[`${m.model}/${cfg}`];
+};
+
+test('a model TLC cannot finish is checked again with the invariants only (#5296)', async () => {
+  const r = await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': OOM, 'M1/safety': KILL }));
+  assert.equal(r.killed, true);
+  assert.match(r.by, /M1\[invariants only\]/);
+});
+
+test('an inconclusive model never makes a survivor, and a later model can still kill (#5296)', async () => {
+  const runs = { 'M1/full': OOM, 'M1/safety': PASS, 'M2/full': KILL };
+  assert.equal((await checkMutant({ id: 'x' }, [model('M1'), model('M2')], scripted(runs))).by, 'M2');
+  await assert.rejects(checkMutant({ id: 'x' }, [model('M1'), model('M2')], scripted({ ...runs, 'M2/full': PASS })), MutantError);
+});
+
+test('a mutant every model finishes without noticing survives', async () => {
+  const seen = [];
+  assert.deepEqual(await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': PASS }, seen)), { killed: false });
+  assert.deepEqual(seen, ['M1/full']);
+});
+
+test('the extra graphs are well-formed and not already within the CI bound (#5296)', () => {
+  for (const s of EXTRA_SKELETONS) assert.ok(wellFormed(s.kinds, s.edges));
+  const ids = tier2Graphs().map((g) => g.id);
+  assert.equal(new Set(ids).size, ids.length);
 });

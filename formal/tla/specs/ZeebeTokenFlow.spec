@@ -27,12 +27,13 @@ SPEC_CONSTANTS=(
   "Start <- MCStart"
 )
 
-SPEC_INVARIANTS=(TypeOK TakenBookkeepingCoherent ParallelJoinWaitsForEveryFlow NoStuckInstance JoinFiresAtMostOnce)
+SPEC_INVARIANTS=(TypeOK TakenBookkeepingCoherent CommandsWaitForSettledInstance ParallelJoinWaitsForEveryFlow NoStuckInstance JoinFiresAtMostOnce)
 SPEC_PROPERTIES=(Termination)
 
 SPEC_EXPECTED=(
   "ZMCParallelDiamond          pass"
   "ZMCInclusiveDiamond         pass"
+  "ZMCInclusiveInParallel      pass"
   # Sound in Zeebe's reading but not live: A arrives while B is live, X routes
   # away from J, and J is never re-evaluated — it waits forever, exactly as
   # Zeebe's arrival-time inclusive-join guard dictates (#1241).

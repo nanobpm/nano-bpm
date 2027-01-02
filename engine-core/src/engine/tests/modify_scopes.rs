@@ -1357,6 +1357,112 @@ fn terminating_a_waiting_join_discards_its_arrivals() {
     );
 }
 
+/// Terminating a user task cancels its record, not that of a sibling, and
+/// touches no join.
+#[test]
+fn terminating_a_user_task_cancels_only_its_own_record() {
+    let def = ProcessBuilder::new("ut-mod")
+        .start_event("start")
+        .parallel_gateway("split")
+        .user_task("a")
+        .user_task("b")
+        .end_event("done")
+        .connect("start", "split")
+        .connect("split", "a")
+        .connect("split", "b")
+        .connect("a", "done")
+        .connect("b", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    let inst = start(&mut engine, def, BTreeMap::new());
+    let a = eiks(&engine, inst, "a")[0];
+    let events = engine
+        .apply_command(Command::ModifyInstance {
+            instance_key: inst,
+            activate_instructions: vec![],
+            terminate_instructions: vec![],
+            terminate_element_ids: vec!["a".into()],
+            move_instructions: vec![],
+        })
+        .unwrap();
+    let canceled: Vec<Key> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::UserTaskCanceled { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(canceled.len(), 1);
+    let task = engine.state.user_tasks.get(&canceled[0]).unwrap();
+    assert_eq!(task.element_instance_key, a);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ParallelJoinReset { .. })));
+}
+
+/// A dropped activation resets a join only when the join holds tokens that no
+/// open join instance owns.
+#[test]
+fn a_dropped_activation_leaves_an_open_join_and_other_elements_alone() {
+    let mut engine = Engine::new();
+    let inst = start(&mut engine, parallel_join(), BTreeMap::new());
+    let drop_into = |engine: &Engine, element_id: &str| {
+        let (_, step) = engine
+            .take_all_flows(inst, "fork", 0)
+            .into_iter()
+            .next()
+            .unwrap();
+        let Step::Activate { via, .. } = step else {
+            panic!("a flow activates its target");
+        };
+        engine.revoke_dropped_join_arrival(&Step::Activate {
+            instance_key: inst,
+            element_id: element_id.to_string(),
+            scope: 0,
+            via,
+        })
+    };
+    assert!(drop_into(&engine, "join").is_empty(), "no token to revoke");
+    assert!(drop_into(&engine, "a").is_empty(), "not a join");
+    complete_all(&mut engine, "ja");
+    assert_eq!(eiks(&engine, inst, "join").len(), 1, "join is waiting");
+    assert!(
+        drop_into(&engine, "join").is_empty(),
+        "the open join owns its token"
+    );
+}
+
+/// A sub-process projects its output mappings before its `end` listeners run.
+#[test]
+fn sub_process_outputs_are_visible_while_its_end_listener_runs() {
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:subProcess id="sub">
+          <bpmn:extensionElements>
+            <zeebe:ioMapping><zeebe:output source="=1 + 1" target="result" /></zeebe:ioMapping>
+            <zeebe:executionListeners><zeebe:executionListener eventType="end" type="audit" /></zeebe:executionListeners>
+          </bpmn:extensionElements>
+          <bpmn:startEvent id="is" /><bpmn:endEvent id="ie" />
+          <bpmn:sequenceFlow id="if" sourceRef="is" targetRef="ie" />
+        </bpmn:subProcess>
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="sub" />
+        <bpmn:sequenceFlow id="f2" sourceRef="sub" targetRef="e" />
+      </bpmn:process></bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    let inst = start(&mut engine, def, BTreeMap::new());
+    assert_eq!(engine.pending_jobs().len(), 1, "the listener is running");
+    assert_eq!(
+        engine.variables_for_element(inst, 0).get("result"),
+        Some(&Value::Int(2))
+    );
+    complete_all(&mut engine, "audit");
+    assert!(engine.is_completed(inst));
+}
+
 /// A multi-instance body parked on an input-collection incident (active, but
 /// not yet registered in `multi_instances`) is still a body: it is neither an
 /// implicit flow scope nor a selectable ancestor for its inner elements.

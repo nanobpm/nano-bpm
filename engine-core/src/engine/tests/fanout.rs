@@ -2928,3 +2928,32 @@ fn scope_teardown_announcement_index_tracks_pending_continuations() {
     assert!(!state.scope_teardown_has_announced(1, 12));
     assert!(state.scope_teardown_has_announced(1, 10));
 }
+
+/// The teardown capability accessors report the current setting and the
+/// recorded latch: the server decides from them whether a peer may join and
+/// what the envelope of the next command carries (#5296).
+#[test]
+fn teardown_capability_accessors_report_the_setting_and_the_latch() {
+    let mut engine = Engine::new();
+    for on in [true, false] {
+        engine.set_scope_teardown_stages(on);
+        assert_eq!(engine.scope_teardown_stages(), on);
+        engine.set_fanout_teardown_continuations(on);
+        assert_eq!(engine.fanout_teardown_continuations(), on);
+    }
+
+    assert!(!engine.fanout_teardown_continuations_required());
+    crate::state::apply(
+        &mut engine.state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 77,
+            continuation: crate::state::FanoutContinuation::CancelInstance {
+                instance_key: 5,
+                operation_reference: None,
+                forced: true,
+            },
+        },
+    );
+    assert!(engine.fanout_teardown_continuations_required());
+}

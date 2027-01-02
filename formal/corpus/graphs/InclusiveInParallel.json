@@ -77,6 +77,14 @@
         "An inclusive diamond on one branch of a parallel diamond:",
         "S -> P1 -> {X, B};  X -> I1 -> {A1, A2} -> I2 -> P2;  B -> P2 -> E"
       ]
+    },
+    "ZeebeTokenFlow": {
+      "module": "ZMCInclusiveInParallel",
+      "comment": [
+        "Zeebe reference of an inclusive diamond on one branch of a parallel diamond.",
+        "P2 needs the token of that branch, so an inclusive split that took no flow",
+        "(Zeebe raises an incident instead) would leave P2 waiting forever."
+      ]
     }
   }
 }

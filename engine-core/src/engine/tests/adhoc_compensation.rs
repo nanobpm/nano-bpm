@@ -434,6 +434,26 @@ fn a_throw_tool_with_nothing_to_compensate_completes() {
     assert!(run.done());
 }
 
+/// A container with a compensable tool that never ran has nothing to
+/// compensate, so its completion records no scope subscription.
+#[test]
+fn a_container_whose_completed_tools_are_not_compensable_records_no_subscription() {
+    let mut run = Run::start(model(
+        "p",
+        &activating(r#"["plain"]"#),
+        &(compensable_task("A") + &task("plain", "")),
+        "",
+    ));
+    run.complete("plain");
+    assert_eq!(run.compensable(), 0);
+    run.complete("next");
+    assert!(run.done());
+    assert!(!run
+        .log
+        .iter()
+        .any(|e| matches!(e, Event::CompensationTriggered { .. })));
+}
+
 /// Activities inside an embedded sub-process tool are reached through it.
 #[test]
 fn a_throw_after_the_container_reaches_into_a_subprocess_tool() {

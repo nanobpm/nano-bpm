@@ -750,9 +750,9 @@ impl Engine {
 
     /// The escalation boundary attached to `activity_id` that catches
     /// `escalation_code` in the **exact** pass (`exact`: its code equals
-    /// `escalation_code`) or the **catch-all** pass (its code is empty, only
-    /// for a non-empty thrown code — an empty thrown code already matched the
-    /// catch-alls exactly). Among equal matches the lexicographically smallest
+    /// `escalation_code`) or the **catch-all** pass (its code is empty). For an
+    /// empty thrown code both passes select the same boundaries, so the
+    /// catch-all pass never finds more than the exact one did. Among equal matches the lexicographically smallest
     /// boundary id wins for determinism. Returns the boundary id and whether it
     /// is interrupting.
     pub(crate) fn find_escalation_boundary(
@@ -762,9 +762,6 @@ impl Engine {
         escalation_code: &str,
         exact: bool,
     ) -> Option<(ElementId, bool)> {
-        if !exact && escalation_code.is_empty() {
-            return None;
-        }
         let process = self.process_of_instance(instance_key)?;
         process
             .elements
@@ -1621,10 +1618,11 @@ impl Engine {
         let own = all.remove(&instance_key).unwrap_or_default();
         let mut incident_list: Vec<&state::Incident> = Vec::new();
         if let Some(instance) = st.instances.get(&instance_key) {
+            // `instance.incidents` only ever holds the instance's own incidents.
             for key in &instance.incidents {
                 examined = examined.saturating_add(1);
                 if let Some(i) = st.incidents.get(key) {
-                    if i.instance_key == instance_key && i.state == state::IncidentState::Active {
+                    if i.state == state::IncidentState::Active {
                         incident_list.push(i);
                     }
                 }
@@ -1886,9 +1884,10 @@ impl Engine {
                     element_instance_key,
                     element_id: host_element_id.to_string(),
                     due_at: resolved.due_at,
-                    // Only a non-interrupting cycle re-arms, so only it carries
-                    // a bounded fire count (#1596).
-                    repetitions: if !*interrupting && *repeating {
+                    // Only a cycle that re-arms carries a bounded fire count
+                    // (#1596). An interrupting boundary fires once, so it is
+                    // never built as `repeating`.
+                    repetitions: if *repeating {
                         resolved.repetitions
                     } else {
                         None
@@ -2229,17 +2228,15 @@ impl Engine {
         let adopted: Vec<(Key, state::PendingUserTaskTransition)> = self
             .state
             .canceling_user_tasks_of(instance_key)
-            .filter_map(|t| {
-                let p = t.pending.as_ref()?;
-                (p.event_type == crate::model::TaskListenerEventType::Canceling
-                    && (t.element_instance_key == element_instance_key
-                        || self.is_ancestor_element_instance(
-                            instance_key,
-                            element_instance_key,
-                            t.element_instance_key,
-                        )))
-                .then(|| (t.key, p.clone()))
+            .filter(|t| {
+                t.element_instance_key == element_instance_key
+                    || self.is_ancestor_element_instance(
+                        instance_key,
+                        element_instance_key,
+                        t.element_instance_key,
+                    )
             })
+            .filter_map(|t| Some((t.key, t.pending.clone()?)))
             .collect();
         let record_latch = match boundary_canceling_gate::boundary_gate_decision(
             self.state.boundary_canceling_listeners_latched,
@@ -2411,7 +2408,7 @@ impl Engine {
     /// `false` until the `boundary-canceling-listeners-v1` latch is recorded,
     /// so the check costs nothing on a cluster that never deferred.
     pub(crate) fn in_deferred_boundary_scope(&self, instance_key: Key, scope: Key) -> bool {
-        if !self.state.boundary_canceling_listeners_latched || scope == 0 {
+        if !self.state.boundary_canceling_listeners_latched {
             return false;
         }
         // A deferral always runs its task's `canceling` chain, so walk only
@@ -2626,12 +2623,12 @@ impl Engine {
             .state
             .timers_on(element_instance_key)
             .filter(|t| {
-                t.state == state::TimerState::Created
-                    && matches!(
-                        t.kind,
-                        state::TimerKind::InterruptingBoundary { .. }
-                            | state::TimerKind::NonInterruptingBoundary { .. }
-                    )
+                // Only armed timers rest on an element.
+                matches!(
+                    t.kind,
+                    state::TimerKind::InterruptingBoundary { .. }
+                        | state::TimerKind::NonInterruptingBoundary { .. }
+                )
             })
             .collect();
         timers
@@ -2685,13 +2682,8 @@ impl Engine {
         let subs: Vec<&state::MessageSubscription> = self
             .state
             .message_subscriptions_on(element_instance_key)
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    state::MessageSubscriptionState::Open
-                        | state::MessageSubscriptionState::Opening
-                ) && s.kind == state::MessageSubscriptionKind::IntermediateCatch
-            })
+            // Only open (or opening) subscriptions rest on an element.
+            .filter(|s| s.kind == state::MessageSubscriptionKind::IntermediateCatch)
             .collect();
         subs.into_iter()
             .map(Self::disarm_subscription_event)
@@ -2709,12 +2701,12 @@ impl Engine {
             .state
             .signal_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.state == state::MessageSubscriptionState::Open
-                    && matches!(
-                        s.kind,
-                        state::MessageSubscriptionKind::InterruptingBoundary { .. }
-                            | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
-                    )
+                // Only open subscriptions rest on an element.
+                matches!(
+                    s.kind,
+                    state::MessageSubscriptionKind::InterruptingBoundary { .. }
+                        | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
+                )
             })
             .collect();
         subs.into_iter()
@@ -2738,12 +2730,12 @@ impl Engine {
             .state
             .conditional_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.state == state::MessageSubscriptionState::Open
-                    && matches!(
-                        s.kind,
-                        state::MessageSubscriptionKind::InterruptingBoundary { .. }
-                            | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
-                    )
+                // Only open subscriptions rest on an element.
+                matches!(
+                    s.kind,
+                    state::MessageSubscriptionKind::InterruptingBoundary { .. }
+                        | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
+                )
             })
             .collect();
         subs.into_iter()
@@ -2884,27 +2876,8 @@ impl Engine {
             self.emit(log, event);
         }
 
-        let mut user_task_keys: Vec<Key> = self
-            .state
-            .user_tasks
-            .values()
-            .filter(|t| {
-                t.instance_key == instance_key
-                    && t.element_instance_key == element_instance_key
-                    && t.state == state::UserTaskState::Created
-            })
-            .map(|t| t.key)
-            .collect();
-        user_task_keys.sort_unstable();
-        for user_task_key in user_task_keys {
-            self.emit(
-                log,
-                Event::UserTaskCanceled {
-                    user_task_key,
-                    instance_key,
-                    canceled_at: self.now,
-                },
-            );
+        for event in self.cancel_created_user_tasks_on(element_instance_key, None) {
+            self.emit(log, event);
         }
 
         for event in self.cancel_all_timers_on(element_instance_key) {

@@ -348,6 +348,15 @@ TakenBookkeepingCoherent ==
     /\ \A n \in Nodes : \A g \in Flows \ In(n) : taken[n][g] = 0
     /\ \A n \in Nodes \ Joins : ~open[n]
     /\ \A j \in ParJoins : (\A g \in In(j) : taken[j][g] > 0) => InTransitTo(j)
+    /\ \A n \in Nodes : fired[n] > 0 => Cardinality(In(n)) > 1
+
+\* Commands run one at a time: none can apply while the previous one still has
+\* queued activations, and none can apply to a completed instance.
+CommandsWaitForSettledInstance ==
+    (~Quiescent \/ done) =>
+        /\ \A t \in Tasks : ~ENABLED CompleteTask(t)
+        /\ \A n \in EvtGateways : \A g \in Out(n) : ~ENABLED CorrelateEvent(n, g)
+        /\ ~ENABLED CompleteInstance
 
 \* `canActivateParallelGateway`: never fire a parallel join early.
 ParallelJoinWaitsForEveryFlow == earlyPar = {}
