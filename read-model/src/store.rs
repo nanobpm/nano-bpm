@@ -9130,6 +9130,7 @@ fn evict_locked(
         }
     }
     retain_archived_evictions(&tx, terminal_archive, recaptured)?;
+    sink::backfill::retain_unsent(&tx)?;
     let summary = evict_marked_instances(&tx)?;
     commit_reconciling_counter(tx, summary.count, counter.as_deref())?;
     Ok(summary)

@@ -289,8 +289,10 @@ fn retention_is_no_change_of_the_history() {
     for n in 1..=2 {
         export(&store, &[created(key(n), None), completed(key(n))]);
     }
+    store.acknowledge_backfill(0, true).unwrap();
+    assert!(store.acknowledge_history(Cursor::new(1, 2, 1)).unwrap());
     let before = kinds(&store);
-    assert_eq!(before.len(), 2);
+    assert_eq!(before, [at("1.4.1", "instance")]);
     assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
     export(&store, &[created(key(3), None)]);
     assert_eq!(kinds(&store), before);
@@ -376,4 +378,72 @@ fn an_epoch_only_rises() {
             at("5.4.1", "instance")
         ]
     );
+}
+
+/// S3: retention waits for the sink, however long it is away.
+#[test]
+fn retention_keeps_what_the_sink_does_not_have() {
+    let store = stream();
+    store.acknowledge_backfill(0, true).unwrap();
+    for n in 1..=3 {
+        export(&store, &[created(key(n), None), completed(key(n))]);
+    }
+    let prune = || store.prune_terminal_instances(1, 0).unwrap().count;
+    assert_eq!(prune(), 0);
+    store.acknowledge_history(Cursor::new(1, 2, 1)).unwrap();
+    assert_eq!(prune(), 1);
+    assert!(store.process_instance(key(1)).is_none());
+    // A change after the end is unsent too.
+    store.acknowledge_history(Cursor::new(1, 6, 1)).unwrap();
+    export(&store, &[updated(key(2), 4)]);
+    assert_eq!(prune(), 0);
+    store.acknowledge_history(Cursor::new(1, 7, 1)).unwrap();
+    assert_eq!(prune(), 1);
+}
+
+#[test]
+fn history_from_before_the_stream_is_sent_page_by_page_and_kept_until_then() {
+    let store = ReadStore::open(None).unwrap();
+    for n in 1..=3 {
+        export(&store, &[created(key(n), None), completed(key(n))]);
+    }
+    export(&store, &[created(key(4), None)]);
+    store.open_history_stream(1, true).unwrap();
+    let prune = || store.prune_terminal_instances(1, 0).unwrap().count;
+    assert_eq!(prune(), 0);
+
+    let (mut after, mut sent) = (super::BACKFILL_START, Vec::new());
+    loop {
+        let page = store.history_backfill(after, 1).unwrap();
+        after = page.next;
+        sent.extend(page.lines);
+        if page.complete {
+            break;
+        }
+        store.acknowledge_backfill(after, false).unwrap();
+        if sent.len() == 1 {
+            assert_eq!(prune(), 1, "only the first instance is sent");
+        }
+    }
+    let keys: Vec<Key> = sent
+        .iter()
+        .map(|l| match Record::parse(l).unwrap().body {
+            Body::Instance { key, .. } => key,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(keys, [key(1), key(2), key(3)]);
+    store.acknowledge_backfill(after, true).unwrap();
+    assert!(store.history_backfill_complete().unwrap());
+    assert_eq!(prune(), 1);
+}
+
+#[test]
+fn a_log_that_lost_events_goes_on_in_a_higher_epoch() {
+    let store = stream();
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    assert!(!store.history_log_ends_at(2).unwrap());
+    assert!(store.history_log_ends_at(1).unwrap());
+    assert_eq!(store.history_stream_end().unwrap(), Cursor::new(2, 0, 1));
+    assert!(!store.history_log_ends_at(1).unwrap());
 }

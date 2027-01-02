@@ -63,13 +63,13 @@ fn logical(table: &str) -> &str {
     if table == "jobs_cold" { "jobs" } else { table }
 }
 
-fn control(conn: &Connection, k: &str) -> rusqlite::Result<Option<i64>> {
+pub(super) fn control(conn: &Connection, k: &str) -> rusqlite::Result<Option<i64>> {
     conn.prepare_cached("SELECT v FROM sink_control WHERE k = ?1")?
         .query_row([k], |r| r.get(0))
         .optional()
 }
 
-fn set(conn: &Connection, k: &str, v: i64) -> rusqlite::Result<()> {
+pub(super) fn set(conn: &Connection, k: &str, v: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT INTO sink_control (k, v) VALUES (?1, ?2) \
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -78,7 +78,7 @@ fn set(conn: &Connection, k: &str, v: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn cursor(conn: &Connection, name: &str) -> rusqlite::Result<Cursor> {
+pub(super) fn cursor(conn: &Connection, name: &str) -> rusqlite::Result<Cursor> {
     let part = |p: &str| -> rusqlite::Result<i64> {
         Ok(control(conn, &format!("{name}_{p}"))?.unwrap_or(0))
     };
@@ -102,7 +102,7 @@ fn id_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
         .collect()
 }
 
-fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+pub(super) fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(e))
 }
 
@@ -458,7 +458,7 @@ fn holds(t: &Rows, id: &BTreeMap<String, Value>) -> bool {
 /// `tables` as every voter has them: without what belongs to one node, and with
 /// columns in the order of their names, since an upgraded store adds columns at
 /// the end.
-fn clean(tables: Vec<TableRows>) -> Vec<Rows> {
+pub(super) fn clean(tables: Vec<TableRows>) -> Vec<Rows> {
     let mut out: Vec<Rows> = Vec::new();
     for t in &tables {
         let rows = Rows::from(t);
@@ -562,6 +562,20 @@ impl ReadStore {
         })
     }
 
+    /// The log of this store ends at journal position `end`. When the stream is
+    /// past it, a crash lost events it had, and other events will get their
+    /// positions, so a higher epoch starts. Returns whether it did.
+    pub fn history_log_ends_at(&self, end: u64) -> rusqlite::Result<bool> {
+        let last = self.with_sink(|conn| {
+            let journal = control(conn, "raft")?.unwrap_or(0) == 0;
+            Ok(journal.then_some(cursor(conn, "last")?))
+        })?;
+        match last {
+            Some(last) if last.position > end => self.begin_history_epoch(last.epoch + 1),
+            _ => Ok(false),
+        }
+    }
+
     /// The records after `after`: about `max_bytes`, but never a part of an
     /// entry. `None` when there are none.
     pub fn history_outbox(
@@ -624,7 +638,7 @@ impl ReadStore {
     }
 
     /// Runs `body` in a transaction, under the locks of a projection.
-    fn with_sink<T>(
+    pub(super) fn with_sink<T>(
         &self,
         body: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
