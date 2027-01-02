@@ -12833,7 +12833,7 @@ impl ReadStore {
     /// `floor` is the journal position before the first of them, and `state` the
     /// engine state after the last. The state has no correlation history, and the
     /// archive may lack what was not yet exported when the read model was lost.
-    /// An archived row of the same instance wins, so call this after
+    /// An archived row of the same correlation wins, so call this after
     /// [`Self::replay_terminal_archive`] and before
     /// [`Self::retract_deleted_history`]. What the instances ran is for
     /// [`Self::restore_surviving_definitions`]. Idempotent.
@@ -20768,12 +20768,15 @@ fn project_state(
 /// correlation key, the opening-time business ID and whether it was captured.
 type PacedCapture = (i64, i64, String, String, String, Option<String>, bool);
 
-/// One instance-scoped `correlated_message_subscriptions` history row.
+/// One `correlated_message_subscriptions` history row.
 struct CorrelationHistory<'a> {
     /// The journal position of the event that made the correlation.
     position: u64,
     subscription_key: Key,
     message_key: Key,
+    /// A key of the partition that made the correlation.
+    partition_key: Key,
+    /// The wait's [`wait_host_key`]; 0 for a start event.
     host_key: Key,
     instance_key: Key,
     element_id: &'a str,
@@ -20908,7 +20911,7 @@ const REPLACE_CORRELATION: &str = "ON CONFLICT(message_key, subscription_key) DO
      process_definition_id = NULL, process_definition_key = NULL, \
      process_definition_version = NULL";
 
-/// The single canonical insert of an instance-scoped correlation history row.
+/// The single canonical insert of a correlation history row.
 fn insert_correlation_history(
     tx: &rusqlite::Transaction,
     now_ms: u64,
@@ -20936,7 +20939,7 @@ fn insert_correlation_history(
             now_ms as i64,
             // 1-based partition id (Camunda/Zeebe convention), to
             // match the topology mapping in main.rs.
-            (partition_of(h.subscription_key) + 1) as i64,
+            (partition_of(h.partition_key) + 1) as i64,
             h.subscription_business_id.flatten(),
             h.subscription_business_id.is_some() as i64,
         ],
@@ -21012,6 +21015,7 @@ fn project_message_correlation(
                     position,
                     subscription_key,
                     message_key,
+                    partition_key: subscription_key,
                     host_key,
                     instance_key,
                     element_id,
@@ -22338,6 +22342,7 @@ fn project_event(
                             position,
                             subscription_key: *subscription_key,
                             message_key: *message_key,
+                            partition_key: *subscription_key,
                             host_key: *host_key as Key,
                             instance_key: *instance_key as Key,
                             // The ack's resolved (post-migration) element
@@ -22391,34 +22396,27 @@ fn project_event(
             correlation_key,
             ..
         } => {
-            drop_reused_correlation(
+            insert_correlation_history(
                 tx,
-                *message_key,
-                message_start_subscription_key(*process_definition_key, message_name),
-                position,
-            )?;
-            tx.cexecute(
-                &format!(
-                    "INSERT INTO correlated_message_subscriptions (message_key, \
-                     subscription_key, instance_key, element_instance_key, element_id, \
-                     message_name, correlation_key, correlation_time_ms, partition_id, \
-                     business_id) \
-                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, \
-                     (SELECT business_id FROM process_instances WHERE key = ?3)) \
-                     {REPLACE_CORRELATION}"
-                ),
-                params![
-                    *message_key as i64,
-                    message_start_subscription_key(*process_definition_key, message_name) as i64,
-                    *instance_key as i64,
+                now_ms,
+                CorrelationHistory {
+                    position,
+                    subscription_key: message_start_subscription_key(
+                        *process_definition_key,
+                        message_name,
+                    ),
+                    message_key: *message_key,
+                    // The partition that minted the instance, and correlated
+                    // into it.
+                    partition_key: *instance_key,
+                    host_key: 0,
+                    instance_key: *instance_key,
                     element_id,
                     message_name,
                     correlation_key,
-                    now_ms as i64,
-                    // The partition that minted (and correlated into) the
-                    // instance, 1-based like the instance-scoped rows.
-                    (partition_of(*instance_key) + 1) as i64,
-                ],
+                    // A start subscription captures none.
+                    subscription_business_id: None,
+                },
             )?;
             // The instance was just created from this definition (#2045).
             tx.cexecute(

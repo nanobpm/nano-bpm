@@ -54,20 +54,12 @@ async fn archive_completed_after<T: Send + 'static>(
 ) -> io::Result<T> {
     let store = Arc::clone(store);
     let started = Instant::now();
-    let late = || {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the terminal archive is still behind when the time is up",
-        )
-    };
     let archived = match tokio::time::timeout(within, store.archive_turn()).await {
         Ok(turn) => {
             let mut archiving = tokio::task::spawn_blocking(move || {
                 // Kept until the work ends, not only until no one waits for it.
                 let _turn = turn;
-                let first = first(&store);
-                let left = within.saturating_sub(started.elapsed());
-                store.archive_pending_captures(Some(left)).map(|()| first)
+                archive_until(&store, started + within, first)
             });
             let left = within.saturating_sub(started.elapsed());
             match tokio::time::timeout(left, &mut archiving).await {
@@ -87,6 +79,28 @@ async fn archive_completed_after<T: Send + 'static>(
             format!("archiving the completed instances it leaves out failed: {e}"),
         )
     })
+}
+
+fn late() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the terminal archive is still behind when the time is up",
+    )
+}
+
+/// The work of [`archive_completed_after`]. `first` can wait for a busy store, so
+/// it does not run once the time is up.
+fn archive_until<T>(
+    store: &ReadModel,
+    deadline: Instant,
+    first: impl FnOnce(&ReadModel) -> T,
+) -> io::Result<T> {
+    if Instant::now() >= deadline {
+        return Err(late());
+    }
+    let first = first(store);
+    let left = deadline.saturating_duration_since(Instant::now());
+    store.archive_pending_captures(Some(left)).map(|()| first)
 }
 
 /// Does most of [`write_snapshot`]'s wait before the snapshot is captured: what
@@ -451,6 +465,17 @@ mod tests {
         assert_eq!(stuck, 1, "threads that wait for the store");
         let free = archive_completed(&store, Duration::from_secs(30)).await;
         free.unwrap();
+    }
+
+    /// #4520 review: work that starts when the time is up does not wait for a busy
+    /// store, as its caller may not have cancelled it yet.
+    #[test]
+    fn work_that_starts_late_does_nothing() {
+        let store = ReadModel::from_shards(vec![(0, Arc::new(ReadStore::open(None).unwrap()))]);
+        let mut ran = false;
+        let late = archive_until(&store, Instant::now(), |_| ran = true);
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!ran);
     }
 
     /// #4520: a wait behind a full blocking pool ends when the time is up.

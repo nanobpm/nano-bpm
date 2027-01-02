@@ -118,6 +118,15 @@ pub(super) fn replay(
         for key in tail.instances.difference(&created) {
             seed_instance(&tx, store, state, *key)?;
         }
+        // One that gets its business id in the tail had none at the floor.
+        for event in events {
+            if let Event::ProcessInstanceBusinessIdAssigned { instance_key, .. } = event {
+                tx.execute(
+                    "UPDATE process_instances SET business_id = NULL WHERE key = ?1",
+                    params![*instance_key as i64],
+                )?;
+            }
+        }
         for (sub, message_key) in older {
             seed_wait(&tx, sub, message_key)?;
         }
@@ -216,8 +225,8 @@ fn seed_wait(
 }
 
 /// Copies the correlation history of the scratch store `from` to `to`, and queues
-/// it for the archive. A row `to` has stays if it is of the same instance. If not,
-/// it is of an event the journal lost, whose keys were given out again.
+/// it for the archive. A row `to` has stays if it says the same as the event. If
+/// not, it is of an event the journal lost, whose keys were given out again.
 pub(super) fn copy(from: &Connection, to: &Transaction) -> rusqlite::Result<()> {
     copy_rows(
         from,
@@ -225,7 +234,16 @@ pub(super) fn copy(from: &Connection, to: &Transaction) -> rusqlite::Result<()> 
         "correlated_message_subscriptions",
         &format!(
             "{REPLACE_CORRELATION} \
-             WHERE correlated_message_subscriptions.instance_key <> excluded.instance_key"
+             WHERE {}",
+            [
+                "instance_key",
+                "element_instance_key",
+                "element_id",
+                "message_name",
+                "correlation_key",
+            ]
+            .map(|c| format!("correlated_message_subscriptions.{c} IS NOT excluded.{c}"))
+            .join(" OR ")
         ),
     )?;
     from.execute_batch(CORRELATION_PENDING_DDL)?;

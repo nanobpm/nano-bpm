@@ -14495,6 +14495,38 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&empty_dir);
     }
 
+    /// The correlations of `store`, and what their instances ran (#4520 review).
+    fn correlation_history(
+        store: &crate::readstore::ReadStore,
+    ) -> (Vec<String>, impl PartialEq + std::fmt::Debug + use<>) {
+        let rows = store.correlated_message_subscriptions().into_iter();
+        // The commands carry no instant to date the rows with.
+        let rows = rows.map(|mut row| {
+            row.correlation_time_ms = 0;
+            format!(
+                "{} {} {} {} {} {} {} {} {:?} {:?}",
+                row.message_key,
+                row.subscription_key,
+                row.instance_key,
+                row.element_instance_key,
+                row.element_id,
+                row.message_name,
+                row.correlation_key,
+                row.partition_id,
+                row.business_id,
+                row.subscription_business_id,
+            )
+        });
+        (rows.collect(), store.message_correlation_definitions())
+    }
+
+    /// Deletes the read model at `path`, but not its archive.
+    fn lose_read_model(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     /// #4520 review: when only the read model is lost, the message correlations of
     /// the surviving tail come back, wherever the compaction floor is relative to
     /// the instance and its wait. The archive does not have them.
@@ -14536,64 +14568,156 @@ pub(crate) mod tests {
             .iter()
             .position(|event| matches!(event, Event::MessageCorrelated { .. }))
             .expect("the message correlates");
-        let history = |store: &ReadStore| {
-            let rows = store.correlated_message_subscriptions().into_iter();
-            // The commands carry no instant to date the rows with.
-            let rows = rows.map(|mut row| {
-                row.correlation_time_ms = 0;
-                format!(
-                    "{} {} {} {} {} {} {} {} {:?} {:?}",
-                    row.message_key,
-                    row.subscription_key,
-                    row.instance_key,
-                    row.element_instance_key,
-                    row.element_id,
-                    row.message_name,
-                    row.correlation_key,
-                    row.partition_id,
-                    row.business_id,
-                    row.subscription_business_id,
-                )
-            });
-            (
-                rows.collect::<Vec<_>>(),
-                store.message_correlation_definitions(),
-            )
-        };
         let all: Vec<&Event> = events.iter().collect();
         let exported = ReadStore::open(None).unwrap();
         exported.export(&all).unwrap();
-        let expected = history(&exported);
+        let expected = correlation_history(&exported);
         assert_eq!(expected.0.len(), 1);
 
         for floor in 1..=correlated {
             let lost = ReadStore::open(None).unwrap();
             let state = Some(engine.state());
             catch_up_shard(&lost, floor as u64, &all[floor..], state, TailRoute::Local).unwrap();
-            assert_eq!(history(&lost), expected, "floor {floor}");
+            assert_eq!(correlation_history(&lost), expected, "floor {floor}");
         }
 
         // The archive has a correlation the journal lost, whose keys this one got.
-        let dir = temp_dir("4520-reused-correlation");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("o.sqlite");
-        let store = ReadStore::open(Some(&path)).unwrap();
-        store.export(&all).unwrap();
-        drop(store);
-        let archive = rusqlite::Connection::open(dir.join("o.terminal-archive.sqlite")).unwrap();
-        let stale =
-            "UPDATE correlated_message_subscriptions SET instance_key = 99, business_id = 'x'";
-        assert_eq!(archive.execute(stale, []).unwrap(), 1);
-        drop(archive);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(dir.join(format!("o.sqlite{suffix}")));
+        for stale in [
+            "instance_key = 99, business_id = 'x'",
+            // Its instance and its wait got the lost ones' keys too.
+            "element_id = 'x'",
+            "element_instance_key = 99",
+            "message_name = 'x'",
+            "correlation_key = 'x'",
+        ] {
+            let dir = temp_dir("4520-reused-correlation");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("o.sqlite");
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store.export(&all).unwrap();
+            drop(store);
+            let archive =
+                rusqlite::Connection::open(dir.join("o.terminal-archive.sqlite")).unwrap();
+            let update = format!("UPDATE correlated_message_subscriptions SET {stale}");
+            assert_eq!(archive.execute(&update, []).unwrap(), 1);
+            drop(archive);
+            lose_read_model(&path);
+            let lost = ReadStore::open(Some(&path)).unwrap();
+            let state = Some(engine.state());
+            catch_up_shard(&lost, 1, &all[1..], state, TailRoute::Local).unwrap();
+            assert_eq!(correlation_history(&lost), expected, "reused keys: {stale}");
+            drop(lost);
+            let _ = fs::remove_dir_all(&dir);
         }
-        let lost = ReadStore::open(Some(&path)).unwrap();
-        let state = Some(engine.state());
-        catch_up_shard(&lost, 1, &all[1..], state, TailRoute::Local).unwrap();
-        assert_eq!(history(&lost), expected, "reused keys");
-        drop(lost);
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #4520 review: a correlation from before its instance got a business id has
+    /// none, also when it is restored from the surviving tail.
+    #[test]
+    fn a_restored_correlation_does_not_get_a_later_business_id() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        use crate::readstore::ReadStore;
+
+        let mut engine = Engine::new();
+        let process = ProcessBuilder::new("p")
+            .start_event("s")
+            .message_intermediate_catch_event("catch", "paid", "=order")
+            .service_task("t", "work")
+            .service_task("u", "more")
+            .end_event("e")
+            .connect("s", "catch")
+            .connect("catch", "t")
+            .connect("t", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        let variables = [(
+            "order".to_string(),
+            nanobpmn_engine_core::Value::Str("o-1".into()),
+        )];
+        let mut events = Vec::new();
+        for command in [
+            Command::DeployProcess(process),
+            Command::create_instance_with("p", variables.into_iter().collect()),
+            Command::correlate_message("paid", "o-1"),
+        ] {
+            events.extend(engine.apply_command(command).unwrap());
+        }
+        let job = engine.activate_jobs("work", "w", 1, 60_000, 0)[0].key;
+        let assign = Command::complete_job(job).with_business_id(Some("b-1".into()));
+        events.extend(engine.apply_command(assign).unwrap());
+        let at = |wanted: fn(&Event) -> bool| events.iter().position(wanted).unwrap();
+        let correlated = at(|event| matches!(event, Event::MessageCorrelated { .. }));
+        let assigned = at(|event| matches!(event, Event::ProcessInstanceBusinessIdAssigned { .. }));
+        assert!(correlated < assigned);
+
+        let all: Vec<&Event> = events.iter().collect();
+        let exported = ReadStore::open(None).unwrap();
+        exported.export(&all).unwrap();
+        let expected = correlation_history(&exported);
+        assert_eq!(expected.0.len(), 1);
+        for floor in 1..=correlated {
+            let lost = ReadStore::open(None).unwrap();
+            let state = Some(engine.state());
+            catch_up_shard(&lost, floor as u64, &all[floor..], state, TailRoute::Local).unwrap();
+            assert_eq!(correlation_history(&lost), expected, "floor {floor}");
+        }
+    }
+
+    /// #4520 review: the correlation that started an instance outlives the loss of
+    /// the read model while the instance still runs, when its journal records are
+    /// gone. That holds for one that was exported, and for one that an earlier
+    /// recovery restored from the surviving tail.
+    #[test]
+    fn the_correlation_that_started_a_running_instance_is_archived() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        use crate::readstore::ReadStore;
+
+        let mut engine = Engine::new();
+        let process = ProcessBuilder::new("p")
+            .message_start_event("s", "begin")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut events = Vec::new();
+        for command in [
+            Command::DeployProcess(process),
+            Command::correlate_message("begin", "o-1"),
+        ] {
+            events.extend(engine.apply_command(command).unwrap());
+        }
+        let all: Vec<&Event> = events.iter().collect();
+        let end = all.len() as u64;
+        for restored in [false, true] {
+            let dir = temp_dir("4520-start-correlation");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("o.sqlite");
+            let store = ReadStore::open(Some(&path)).unwrap();
+            if restored {
+                let state = Some(engine.state());
+                catch_up_shard(&store, 1, &all[1..], state, TailRoute::Local).unwrap();
+            } else {
+                store.export(&all).unwrap();
+            }
+            let expected = correlation_history(&store).0;
+            assert_eq!(expected.len(), 1, "restored={restored}");
+            // What a checkpoint does before the journal is compacted.
+            store.archive_pending_captures(None).unwrap();
+            drop(store);
+            lose_read_model(&path);
+            let lost = ReadStore::open(Some(&path)).unwrap();
+            let state = Some(engine.state());
+            catch_up_shard(&lost, end, &[], state, TailRoute::Local).unwrap();
+            let history = correlation_history(&lost).0;
+            assert_eq!(history, expected, "restored={restored}");
+            drop(lost);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1948 review: a history deletion committed to the journal but never
