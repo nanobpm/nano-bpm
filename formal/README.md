@@ -103,9 +103,13 @@ The properties checked:
 
 - `JoinBookkeepingCoherent`: an open join holds tokens, a join holding tokens
   is open unless an activation into it is still queued, tokens sit only on its
-  own incoming flows, and a parallel join never has every incoming flow fed
-  without an activation on its way to fire it. This is the class behind the
+  own incoming flows, a parallel join never has every incoming flow fed
+  without an activation on its way to fire it, and only an element with more
+  than one incoming flow ever fires as a join. This is the class behind the
   missing-`ParallelJoinReset` bugs.
+- `CommandsWaitForSettledInstance`: no command (a task completion, an event
+  correlation, the instance's completion) can apply while the previous one still
+  has queued activations, or once the instance has completed.
 - `ParallelJoinWaitsForEveryFlow`: a parallel join fires only after every
   incoming flow has delivered, matching BPMN and Zeebe.
 - `NoStuckInstance`: a settled instance with no runnable task has no open join.

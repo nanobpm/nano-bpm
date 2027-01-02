@@ -344,6 +344,15 @@ JoinBookkeepingCoherent ==
     /\ \A n \in Nodes : \A g \in Flows \ In(n) : joinTokens[n][g] = 0
     /\ \A n \in Nodes \ (ParJoins \cup IncJoins) : ~joinOpen[n]
     /\ \A j \in ParJoins : (\A g \in In(j) : joinTokens[j][g] > 0) => InTransitTo(j)
+    /\ \A n \in Nodes : fireCount[n] > 0 => Cardinality(In(n)) > 1
+
+\* Commands run one at a time: none can apply while the previous one still has
+\* queued activations, and none can apply to a completed instance.
+CommandsWaitForSettledInstance ==
+    (~Quiescent \/ completed) =>
+        /\ \A t \in Tasks : ~ENABLED CompleteTask(t)
+        /\ \A n \in EvtGateways : \A g \in Out(n) : ~ENABLED CorrelateEvent(n, g)
+        /\ ~ENABLED CompleteInstance
 
 \* BPMN / Zeebe parity: a parallel join activates only once *every* incoming
 \* sequence flow has been taken (Zeebe counts distinct taken flows,

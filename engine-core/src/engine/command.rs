@@ -6755,15 +6755,14 @@ impl Engine {
             // mirroring the multi-instance-child branch above (the ad-hoc
             // completion path does not run the normal boundary-cleanup branch).
             let is_adhoc_tool = {
+                // The root (`0`) is never an ad-hoc container.
                 let container = self.scope_of(instance_key, scope);
-                container != 0
-                    && self
-                        .state
-                        .instances
-                        .get(&instance_key)
-                        .and_then(|i| i.adhoc_instances.get(&container))
-                        .map(|a| a.active.contains(&eik))
-                        .unwrap_or(false)
+                self.state
+                    .instances
+                    .get(&instance_key)
+                    .and_then(|i| i.adhoc_instances.get(&container))
+                    .map(|a| a.active.contains(&eik))
+                    .unwrap_or(false)
             };
             if is_adhoc_tool {
                 for event in self.cancel_boundary_timers_on(eik) {

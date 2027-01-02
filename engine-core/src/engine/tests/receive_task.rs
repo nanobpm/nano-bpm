@@ -118,12 +118,58 @@ fn interrupting_message_boundary_on_receive_task_withdraws_its_subscription() {
     assert!(completed(&fired, "cancelled"));
     assert!(!completed(&fired, "wait"));
     assert!(engine.is_completed(instance_key));
+    let withdrawn = fired
+        .iter()
+        .filter(|e| matches!(e, Event::MessageSubscriptionCanceled { .. }))
+        .count();
+    assert_eq!(withdrawn, 1, "only the task's own subscription was open");
     // The task's own subscription was withdrawn with the task.
     assert!(open_subs(&engine, "go").is_empty());
     let fired = engine.correlate_message("go", "A", BTreeMap::new(), 0);
     assert!(!fired
         .iter()
         .any(|e| matches!(e, Event::MessageCorrelated { .. })));
+}
+
+/// Interrupting the task withdraws its own subscription and the one of its
+/// other boundary event, each exactly once.
+#[test]
+fn interrupted_receive_task_withdraws_each_subscription_once() {
+    let process = ProcessBuilder::new("p")
+        .start_event("s")
+        .receive_task("wait", "go", "k")
+        .message_boundary_event("b", "wait", "cancel", "k")
+        .timer_boundary_event("t", "wait", 5_000)
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .connect("b", "e")
+        .connect("t", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(process))
+        .unwrap();
+    start(&mut engine, &[("k", Value::Str("A".into()))]);
+    let open: BTreeSet<Key> = engine
+        .message_subscriptions()
+        .iter()
+        .map(|s| s.key)
+        .collect();
+    assert_eq!(open.len(), 2);
+    let fired = engine.trigger_timers(6_000);
+    let withdrawn: Vec<Key> = fired
+        .iter()
+        .filter_map(|e| match e {
+            Event::MessageSubscriptionCanceled {
+                subscription_key, ..
+            } => Some(*subscription_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(withdrawn.len(), 2, "{fired:?}");
+    assert_eq!(withdrawn.into_iter().collect::<BTreeSet<_>>(), open);
 }
 
 #[test]

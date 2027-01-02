@@ -959,6 +959,75 @@ fn resolved_boundary_timer_failure_does_not_duplicate_host_job() {
     assert_eq!(engine.timers()[0].due_at, engine.now + 3_600_000);
 }
 
+/// A build before #1917 kept the host's job and the boundaries it had armed when
+/// a boundary timer failed, and recorded which boundary to resume at. Resolving
+/// such an incident arms that boundary and the ones after it, and no other.
+#[test]
+fn legacy_boundary_timer_incident_arms_only_the_boundaries_from_the_failed_one() {
+    let def = ProcessBuilder::new("suffix")
+        .start_event("s")
+        .service_task("work", "work")
+        .non_interrupting_timer_boundary_event("a", "work", 1_000)
+        .non_interrupting_timer_boundary_event("b", "work", 2_000)
+        .non_interrupting_timer_boundary_event("c", "work", 3_000)
+        .end_event("e")
+        .connect("s", "work")
+        .connect("work", "e")
+        .connect("a", "e")
+        .connect("b", "e")
+        .connect("c", "e")
+        .build()
+        .unwrap();
+    let (mut engine, inst) = start(def, BTreeMap::new());
+    let host = engine.pending_jobs()[0].element_instance_key;
+    // Rewind to the legacy state: `a` armed, `b` failed, `c` not reached.
+    let unarmed: Vec<Event> = engine
+        .timers()
+        .iter()
+        .filter(|t| t.due_at > engine.now + 1_000)
+        .map(|t| Event::TimerCanceled {
+            timer_key: t.key,
+            instance_key: inst,
+            element_instance_key: host,
+            element_id: "work".into(),
+        })
+        .collect();
+    assert_eq!(unarmed.len(), 2);
+    let mut log = Vec::new();
+    for event in unarmed {
+        engine.emit(&mut log, event);
+    }
+    let incident_key = engine.mint_key();
+    engine.emit(
+        &mut log,
+        Event::IncidentRaised {
+            incident_key,
+            instance_key: inst,
+            element_instance_key: host,
+            element_id: "work".into(),
+            kind: state::IncidentKind::ExtractValueError,
+            redrive: Some(state::IoMappingRedrive::BoundaryTimer {
+                boundary_element_id: "b".into(),
+                base: 0,
+            }),
+            reason: "legacy".into(),
+            job_key: None,
+            created_at: 0,
+        },
+    );
+    engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    let mut due: Vec<u64> = engine
+        .timers()
+        .iter()
+        .filter(|t| t.state == state::TimerState::Created)
+        .map(|t| t.due_at - engine.now)
+        .collect();
+    due.sort_unstable();
+    assert_eq!(due, vec![1_000, 2_000, 3_000], "each is armed exactly once");
+}
+
 #[test]
 fn mi_call_activity_completion_retry_reuses_projected_output_overlay() {
     // A multi-instance CALL ACTIVITY child whose `outputElement` fails: the

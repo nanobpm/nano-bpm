@@ -1,1 +1,44 @@
-{"mutants": []}
+{
+  "mutants": [
+    {
+      "id": "TokenFlow.tla:ArriveJoin:cup->cap#1",
+      "reason": "The changed expression is only evaluated when a join fires. A parallel join fires only when JoinFires finds a token on every incoming flow, so `\\E g \\in In(j) : ... = 0` is FALSE there and this THEN branch is never taken. `premature` is a ghost that records a broken guard; mutants of the guard itself are killed."
+    },
+    {
+      "id": "TokenFlow.tla:ArriveJoin:exists->forall#2",
+      "reason": "The changed expression is only evaluated when a join fires. A parallel join fires only when JoinFires finds a token on every incoming flow, so `\\E g \\in In(j) : ... = 0` is FALSE there. A join has at least two incoming flows, so the `\\A` form is FALSE as well. `premature` is a ghost that records a broken guard; mutants of the guard itself are killed."
+    },
+    {
+      "id": "TokenFlow.tla:CompleteTask:guard->TRUE#2",
+      "reason": "`completed` only becomes TRUE in CompleteInstance, which requires `waiting[n] = 0` for every node, and no later action raises `waiting` because nothing is queued. So `waiting[t] > 0` already implies `~completed`."
+    },
+    {
+      "id": "TokenFlow.tla:CorrelateEvent:guard->TRUE#2",
+      "reason": "`completed` only becomes TRUE in CompleteInstance, which requires `waiting[n] = 0` for every node, and no later action raises `waiting` because nothing is queued. So `waiting[n] > 0` already implies `~completed`."
+    },
+    {
+      "id": "TokenFlow.tla:DrainVia:guard->TRUE#2",
+      "reason": "Every use of DrainVia (Drain, DrainFair and the trace specs) already takes S from Choices(Target(f)), so the conjunct is TRUE wherever it is evaluated."
+    },
+    {
+      "id": "ZeebeTokenFlow.tla:ArriveJoin:cup->cap#1",
+      "reason": "The changed expression is only evaluated when a join fires. A parallel join fires only when ZeebeJoinReady finds a token on every incoming flow, so `\\E g \\in In(j) : ... = 0` is FALSE there and this THEN branch is never taken. `earlyPar` is a ghost that records a broken guard; mutants of the guard itself are killed."
+    },
+    {
+      "id": "ZeebeTokenFlow.tla:ArriveJoin:exists->forall#2",
+      "reason": "The changed expression is only evaluated when a join fires. A parallel join fires only when ZeebeJoinReady finds a token on every incoming flow, so `\\E g \\in In(j) : ... = 0` is FALSE there. A join has at least two incoming flows, so the `\\A` form is FALSE as well. `earlyPar` is a ghost that records a broken guard; mutants of the guard itself are killed."
+    },
+    {
+      "id": "ZeebeTokenFlow.tla:CompleteTask:guard->TRUE#2",
+      "reason": "`done` only becomes TRUE in CompleteInstance, which requires `active[n] = 0` for every node, and no later action raises `active` because nothing is queued. So `active[t] > 0` already implies `~done`."
+    },
+    {
+      "id": "ZeebeTokenFlow.tla:CorrelateEvent:guard->TRUE#2",
+      "reason": "`done` only becomes TRUE in CompleteInstance, which requires `active[n] = 0` for every node, and no later action raises `active` because nothing is queued. So `active[n] > 0` already implies `~done`."
+    },
+    {
+      "id": "ZeebeTokenFlow.tla:DrainVia:guard->TRUE#2",
+      "reason": "Every use of DrainVia (Drain, DrainFair and the trace specs) already takes S from Choices(Target(f)), so the conjunct is TRUE wherever it is evaluated."
+    }
+  ]
+}

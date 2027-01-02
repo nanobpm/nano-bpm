@@ -51,6 +51,9 @@ exclude_re = [
     'Engine::is_parked_join',      # read-only accessor
     'Engine::join_kind',           # read-only classifier
     'Engine::plan_command_inner',
+    'Engine::count_resource_scan',   # test-only probe: empty in a production build
+    'Engine::count_entries_examined', # test-only probe
+    'Engine::injected_backlog_scan', # test-only fault injection
 ]
 
 # The parity corpus: spec-trace replay (TokenFlow + ZeebeTokenFlow milestones)

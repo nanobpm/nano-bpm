@@ -56,8 +56,10 @@ export const OPERATORS = [
   ['gt->ge', /(?<![-<>|])>(?![=>])/g, '>='],
   ['le->lt', /<=/g, '<'],
   ['lt->le', /(?<!<)<(?![=<>-])/g, '<='],
-  ['and->or', /(?<=\S\s*)\/\\/g, '\\/'],
-  ['or->and', /(?<=\S\s*)\\\//g, '/\\'],
+  // Not the bullet that opens a list after IN/THEN/ELSE: it joins nothing, so
+  // changing it leaves the formula as it was.
+  ['and->or', /(?<=\S\s*)(?<!\b(?:IN|THEN|ELSE)\s*)\/\\/g, '\\/'],
+  ['or->and', /(?<=\S\s*)(?<!\b(?:IN|THEN|ELSE)\s*)\\\//g, '/\\'],
   ['forall->exists', /\\A(?=\s)/g, '\\E'],
   ['exists->forall', /\\E(?=\s)/g, '\\A'],
   ['drop-not', /~/g, ''],
@@ -170,10 +172,10 @@ function readExpected(family) {
     'set -euo pipefail; source "$1"; printf "%s\\n" "${SPEC_CONSTANTS[@]}"; echo "---"; printf "%s\\n" "${SPEC_INVARIANTS[@]}"; echo "---"; printf "%s\\n" "${SPEC_PROPERTIES[@]}"; echo "---"; printf "%s\\n" "${SPEC_EXPECTED[@]}"',
     '_', file], { encoding: 'utf8' });
   const [constants, invariants, properties, expected] = out.split('---\n').map((s) => s.split('\n').filter(Boolean));
-  const cfg = ['SPECIFICATION Spec', 'CONSTANTS', ...constants.map((c) => `    ${c}`),
-    'INVARIANTS', ...invariants.map((c) => `    ${c}`),
-    ...(properties.length ? ['PROPERTIES', ...properties.map((c) => `    ${c}`)] : [])].join('\n') + '\n';
-  return { cfg, properties, models: expected.map((r) => r.trim().split(/\s+/)).map(([m, v]) => ({ model: m, want: v })) };
+  const safety = ['SPECIFICATION Spec', 'CONSTANTS', ...constants.map((c) => `    ${c}`),
+    'INVARIANTS', ...invariants.map((c) => `    ${c}`)];
+  const cfg = [...safety, ...(properties.length ? ['PROPERTIES', ...properties.map((c) => `    ${c}`)] : [])].join('\n') + '\n';
+  return { cfg, safetyCfg: safety.join('\n') + '\n', properties, models: expected.map((r) => r.trim().split(/\s+/)).map(([m, v]) => ({ model: m, want: v })) };
 }
 
 function tlaJar() {
@@ -256,6 +258,55 @@ export class MutantError extends Error {}
 
 const INVALID = /\*\*\* Parse Error \*\*\*|Semantic errors:|Unknown operator|Parsing or semantic analysis failed/;
 
+/**
+ * What one TLC run says about a mutant: { killed: true, by, got } when it tells
+ * the mutant from the spec, { killed: false } when the verdict is the expected
+ * one, or null when TLC gave no verdict (out of memory, a warning, an
+ * unclassified error). No verdict is never a kill.
+ */
+export function judgeRun({ code, log }, m, want = m.want) {
+  if (/ran out of memory|OutOfMemoryError/.test(log)) return null;
+  // A `pass` model runs without -continue, so TLC stops at the first
+  // violation (the queue is not drained): any violation is a kill.
+  const got = verdict(log, m.properties, code, m.stopsAtFirst);
+  if (got === 'error') {
+    const cls = classifyError(log);
+    return cls && { killed: true, by: cls === 'invalid' ? 'invalid' : `${m.model}(${cls})`, got };
+  }
+  return got === want ? { killed: false } : { killed: true, by: m.model, got };
+}
+
+/** The verdict `want` becomes when only the invariants are checked. */
+export function safetyWant(want, properties) {
+  if (!want.startsWith('violates:')) return want;
+  const left = want.slice('violates:'.length).split(',').filter((p) => !properties.includes(p));
+  return left.length ? `violates:${left.join(',')}` : 'pass';
+}
+
+/**
+ * Check `mutant` against the models in `order`, using `tlc(model, cfg)`.
+ * A mutated fairness formula can be one TLC cannot build (it rejects it, or runs
+ * out of memory on the tableau). Such a model is run again with the invariants
+ * only. When that does not kill the mutant either, the model is inconclusive and
+ * the next one is tried. A mutant that no model kills while some model was
+ * inconclusive has no verdict: it must not pass for a survivor.
+ */
+export async function checkMutant(mutant, order, tlc) {
+  let inconclusive = null;
+  for (const m of order) {
+    const run = await tlc(m, m.cfg);
+    let r = judgeRun(run, m);
+    if (r === null) {
+      inconclusive ??= `no TLC verdict on ${m.model} for mutant ${mutant.id}:\n${run.log.slice(-2000)}`;
+      r = judgeRun(await tlc(m, m.safetyCfg), m, safetyWant(m.want, m.properties));
+      if (r?.killed && r.by !== 'invalid') r = { ...r, by: `${r.by}[invariants only]` };
+    }
+    if (r?.killed) return r;
+  }
+  if (inconclusive) throw new MutantError(inconclusive);
+  return { killed: false };
+}
+
 async function runMutant(jar, work, mutant, families, tier2 = null) {
   const dir = fs.mkdtempSync(path.join(work, 'm-'));
   try {
@@ -270,7 +321,7 @@ async function runMutant(jar, work, mutant, families, tier2 = null) {
     // against check.sh's EXPECTED verdict; exhaustive graphs against the
     // unmutated spec's verdict, both run with -continue -deadlock.
     const registered = families.flatMap((fam) => fam.models.map(({ model, want }) => ({
-      model, want: normalise(want), cfg: fam.cfg, properties: fam.properties,
+      model, want: normalise(want), cfg: fam.cfg, safetyCfg: fam.safetyCfg, properties: fam.properties,
       stopsAtFirst: want === 'pass', family: null,
     })));
     const t2 = (tier2 ? await tier2() : []).filter((t) => mutant.families.includes(t.family));
@@ -280,31 +331,13 @@ async function runMutant(jar, work, mutant, families, tier2 = null) {
       ...registered.filter((m) => !m.stopsAtFirst),
       ...t2.filter((t) => !t.evt),
     ];
-    for (const m of order) {
+    return await checkMutant(mutant, order, async (m, cfg) => {
       if (m.family) fs.writeFileSync(path.join(dir, `${m.model}.tla`), m.src);
       const t = Date.now();
-      const { code, log } = await runTlc(jar, dir, m.model, m.cfg, !m.stopsAtFirst);
+      const run = await runTlc(jar, dir, m.model, cfg, !m.stopsAtFirst);
       if (process.env.MUTATE_VERBOSE) console.log(`    ${mutant.id} ${m.model}: ${Date.now() - t}ms`);
-      // A resource failure says nothing about the mutant: fail the run
-      // rather than count it as a kill.
-      if (/ran out of memory|OutOfMemoryError/.test(log)) {
-        throw new MutantError(`TLC ran out of memory on ${m.model} for mutant ${mutant.id}`);
-      }
-      // A `pass` model runs without -continue, so TLC stops at the first
-      // violation (the queue is not drained): any violation is a kill.
-      const got = verdict(log, m.properties, code, m.stopsAtFirst);
-      if (got === 'error') {
-        const cls = classifyError(log);
-        if (!cls) {
-          // Warning-only output, a JVM killed before a verdict, a truncated
-          // -continue run: none says anything about the mutant.
-          throw new MutantError(`unclassified TLC error on ${m.model} for mutant ${mutant.id}:\n${log.slice(-2000)}`);
-        }
-        return { killed: true, by: cls === 'invalid' ? 'invalid' : `${m.model}(${cls})`, got };
-      }
-      if (got !== m.want) return { killed: true, by: m.model, got };
-    }
-    return { killed: false };
+      return run;
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -405,7 +438,7 @@ async function main(argv) {
     const models = entries.flatMap(({ graph, art }) => ['ZeebeTokenFlow', 'TokenFlow'].map((family) => ({
       family, model: graph.families[family].module, src: art.tla[family], stopsAtFirst: false,
       evt: Object.values(graph.nodes).includes('evt'),
-      cfg: families[family].cfg, properties: families[family].properties,
+      cfg: families[family].cfg, safetyCfg: families[family].safetyCfg, properties: families[family].properties,
     })));
     await pool(models, Math.max(1, Math.floor(os.availableParallelism() / 2)), async (m) => {
       // Own directory (and JVM temp dir) per concurrent TLC run: sharing one

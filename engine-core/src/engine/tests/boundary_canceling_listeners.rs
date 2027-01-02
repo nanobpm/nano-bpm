@@ -1431,3 +1431,166 @@ fn deferred_chain_index_tracks_every_drain() {
     assert_eq!(indexed(&engine), 0);
     assert!(completed_via(&engine, inst), "boundary flow taken");
 }
+
+/// A `canceling` chain running OUTSIDE the element whose boundary fires is not
+/// part of its interruption: adopting it would overwrite the boundary that
+/// chain resumes, and the flow of that boundary would be lost (#5296).
+#[test]
+fn outer_timeout_does_not_adopt_a_chain_outside_its_element() {
+    let def = ProcessBuilder::new("p")
+        .start_event("s")
+        .parallel_gateway("fork")
+        .user_task("x")
+        .timer_boundary_event("tx", "x", 3_000)
+        .end_event("xe")
+        .end_event("txe")
+        .sub_process("sub", "ss")
+        .start_event("ss")
+        .contained_in("ss", "sub")
+        .user_task("a")
+        .contained_in("a", "sub")
+        .end_event("se")
+        .contained_in("se", "sub")
+        .timer_boundary_event("t", "sub", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "fork")
+        .connect("fork", "x")
+        .connect("fork", "sub")
+        .connect("x", "xe")
+        .connect("tx", "txe")
+        .connect("ss", "a")
+        .connect("a", "se")
+        .connect("sub", "e")
+        .connect("t", "te")
+        .build()
+        .unwrap();
+    let (mut engine, mut journal) = engine_with(def, true);
+    let inst = start(&mut engine, &mut journal);
+    assert_eq!(listener_jobs(&engine.trigger_timers(4_000)), 1);
+    assert_eq!(listener_jobs(&engine.trigger_timers(6_000)), 1);
+    let jobs = listener_jobs_by_element(&mut engine);
+
+    let done = complete(&mut engine, &jobs, "a");
+    assert!(activated(&done, "te"), "only `a` holds `sub`: {done:?}");
+    let done = complete(&mut engine, &jobs, "x");
+    assert!(
+        activated(&done, "txe"),
+        "x resumes its own boundary: {done:?}"
+    );
+    assert!(completed_via(&engine, inst));
+}
+
+/// An ad-hoc container inside a deferred scope takes no activation turn: with
+/// `cancel_remaining` it would complete the container, and work the boundary
+/// already interrupted would go on (#5296).
+#[test]
+fn adhoc_activation_during_deferral_is_rejected() {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:subProcess id="sub">
+            <bpmn:startEvent id="ss" />
+            <bpmn:parallelGateway id="fork" />
+            <bpmn:userTask id="a">
+              <bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements>
+            </bpmn:userTask>
+            <bpmn:adHocSubProcess id="tools">
+              <bpmn:extensionElements>
+                <zeebe:taskDefinition type="agent-worker" />
+              </bpmn:extensionElements>
+              <bpmn:serviceTask id="tool">
+                <bpmn:extensionElements>
+                  <zeebe:taskDefinition type="tool" />
+                </bpmn:extensionElements>
+              </bpmn:serviceTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:sequenceFlow id="i1" sourceRef="ss" targetRef="fork" />
+            <bpmn:sequenceFlow id="i2" sourceRef="fork" targetRef="a" />
+            <bpmn:sequenceFlow id="i3" sourceRef="fork" targetRef="tools" />
+          </bpmn:subProcess>
+          <bpmn:boundaryEvent id="t" attachedToRef="sub">
+            <bpmn:timerEventDefinition><bpmn:timeDuration>PT5S</bpmn:timeDuration></bpmn:timerEventDefinition>
+          </bpmn:boundaryEvent>
+          <bpmn:endEvent id="e" />
+          <bpmn:endEvent id="te" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="sub" />
+          <bpmn:sequenceFlow id="f2" sourceRef="sub" targetRef="e" />
+          <bpmn:sequenceFlow id="f3" sourceRef="t" targetRef="te" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    let (mut engine, mut journal) = engine_with(def, true);
+    let inst = start(&mut engine, &mut journal);
+    let container = *engine
+        .instance(inst)
+        .unwrap()
+        .adhoc_instances
+        .keys()
+        .next()
+        .expect("ad-hoc container");
+    engine.trigger_timers(6_000);
+
+    let err = engine
+        .apply_command(Command::ActivateAdHocActivities {
+            ad_hoc_instance_key: container,
+            activate_elements: Vec::new(),
+            cancel_remaining: true,
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::AdHocSubProcessNotFound { ad_hoc_instance_key } if ad_hoc_instance_key == container),
+        "{err:?}"
+    );
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+}
+
+/// Completing an activity cancels only the boundary timers still armed on it:
+/// one that already fired has nothing left to cancel (#5296).
+#[test]
+fn completing_an_activity_does_not_cancel_a_fired_boundary_timer() {
+    let def = ProcessBuilder::new("p")
+        .start_event("s")
+        .service_task("w", "work")
+        .non_interrupting_timer_boundary_event("early", "w", 1_000)
+        .timer_boundary_event("late", "w", 9_000)
+        .end_event("e")
+        .end_event("ee")
+        .end_event("le")
+        .connect("s", "w")
+        .connect("w", "e")
+        .connect("early", "ee")
+        .connect("late", "le")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    let inst = deploy_and_start(&mut engine, vec![def]);
+    let fired: Vec<Key> = engine
+        .trigger_timers(2_000)
+        .iter()
+        .filter_map(|e| match e {
+            Event::TimerTriggered { timer_key, .. } => Some(*timer_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fired.len(), 1);
+    let job = engine
+        .activate_jobs("work", "W", 1, 60_000, 2_000)
+        .remove(0);
+    let canceled: Vec<Key> = engine
+        .apply_command(Command::complete_job(job.key))
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            Event::TimerCanceled { timer_key, .. } => Some(*timer_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(canceled.len(), 1, "only `late` is still armed");
+    assert!(!canceled.contains(&fired[0]));
+    assert!(completed_via(&engine, inst));
+}

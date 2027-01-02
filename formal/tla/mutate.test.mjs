@@ -1,7 +1,7 @@
 // Tests for the spec guard-mutation generator (#1248).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MutantError, classifyError, isAssignmentLhs, judge, mutantsOf, runAll, selectMutants, verdict } from './mutate.mjs';
+import { MutantError, checkMutant, classifyError, isAssignmentLhs, judge, mutantsOf, runAll, safetyWant, selectMutants, verdict } from './mutate.mjs';
 
 const lhs = (t) => isAssignmentLhs(t, t.indexOf('= '));
 
@@ -108,4 +108,45 @@ test('a justification is not stale because its mutant had no verdict', () => {
   const entry = [{ id: 'a', reason: 'equivalent' }];
   assert.deepEqual(judge([], new Set(['a']), entry, new Set(['a'])), []);
   assert.match(judge([], new Set(['a']), entry)[0], /stale/);
+});
+
+test('the bullet that opens a list is not an operator to mutate (#5296)', () => {
+  const ids = (body) => mutantsOf('T.tla', `---- MODULE T ----\n${body}\n====\n`)
+    .filter((m) => /and->or|or->and/.test(m.id)).length;
+  assert.equal(ids('Next ==\n    LET x == 1 IN\n    /\\ B\n'), 0);
+  assert.equal(ids('Next == IF C THEN /\\ B ELSE \\/ D\n'), 0);
+  assert.equal(ids('Next == B /\\ C\n'), 1);
+});
+
+test('only the invariants of an expected verdict are left without the properties', () => {
+  assert.equal(safetyWant('pass', ['Termination']), 'pass');
+  assert.equal(safetyWant('violates:Termination', ['Termination']), 'pass');
+  assert.equal(safetyWant('violates:NoStuck,Termination', ['Termination']), 'violates:NoStuck');
+});
+
+const PASS = { code: 0, log: 'Model checking completed. No error has been found.\n0 states left on queue.\n' };
+const KILL = { code: 12, log: 'Error: Invariant Safe is violated.\n0 states left on queue.\n' };
+const OOM = { code: 1, log: 'Error: Java ran out of memory.\n' };
+const model = (name) => ({ model: name, want: 'pass', properties: ['Termination'], cfg: 'full', safetyCfg: 'safety', stopsAtFirst: true });
+const scripted = (runs, seen = []) => async (m, cfg) => {
+  seen.push(`${m.model}/${cfg}`);
+  return runs[`${m.model}/${cfg}`];
+};
+
+test('a model TLC cannot finish is checked again with the invariants only (#5296)', async () => {
+  const r = await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': OOM, 'M1/safety': KILL }));
+  assert.equal(r.killed, true);
+  assert.match(r.by, /M1\[invariants only\]/);
+});
+
+test('an inconclusive model never makes a survivor, and a later model can still kill (#5296)', async () => {
+  const runs = { 'M1/full': OOM, 'M1/safety': PASS, 'M2/full': KILL };
+  assert.equal((await checkMutant({ id: 'x' }, [model('M1'), model('M2')], scripted(runs))).by, 'M2');
+  await assert.rejects(checkMutant({ id: 'x' }, [model('M1'), model('M2')], scripted({ ...runs, 'M2/full': PASS })), MutantError);
+});
+
+test('a mutant every model finishes without noticing survives', async () => {
+  const seen = [];
+  assert.deepEqual(await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': PASS }, seen)), { killed: false });
+  assert.deepEqual(seen, ['M1/full']);
 });
