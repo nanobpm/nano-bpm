@@ -2209,8 +2209,8 @@ async fn correlated_outcome(s: &ServerImpl, body: serde_json::Value) -> (u16, se
 }
 
 /// `rows` correlations of `instance`, message keys from `first`, inserted
-/// straight into the history (no definition snapshot: the instance's own
-/// definition attributes them).
+/// straight into the history, each consumed under the instance's definition.
+/// One that no store holds gets no snapshot.
 fn seed_correlations_of(f: &Fixture, rows: i64, first: i64, instance: u64) {
     hide(
         f,
@@ -2223,6 +2223,72 @@ fn seed_correlations_of(f: &Fixture, rows: i64, first: i64, instance: u64) {
         ),
         instance,
     );
+    hide(
+        f,
+        rows,
+        &format!(
+            "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+             instance_key, process_definition_key, event_position) \
+             SELECT i + {first}, i + {first} + 5000000, p.key, p.process_definition_key, 0 \
+             FROM n CROSS JOIN process_instances p WHERE p.key = ?1"
+        ),
+        instance,
+    );
+}
+
+/// #4692 review: a recovery can project a correlation without the process it
+/// was consumed under. The instance's current one may be another, so a caller
+/// limited to that one sees and counts the row in neither search.
+#[tokio::test]
+async fn a_correlation_of_unknown_process_is_hidden_from_restricted_searches() {
+    use apis::message_subscription::SearchMessageSubscriptionsResponse as Subscriptions;
+    let f = fixture().await;
+    let s = &f.server;
+    seed_agents_and_messages(&f);
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pb".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let subscriptions = async |body: serde_json::Value| {
+        let q = Some(serde_json::from_value(body).expect("a query"));
+        ok!(
+            s.search_message_subscriptions_impl(&q),
+            Subscriptions::Status200_TheMessageSubscriptionSearchResult
+        )
+    };
+    let bodies = [
+        serde_json::json!({}),
+        sorted_by("messageName"),
+        sorted_by("processInstanceKey"),
+        serde_json::json!({ "page": { "limit": 1 } }),
+    ];
+    for known in [true, false] {
+        if !known {
+            s.store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute("DELETE FROM message_correlation_definitions", [])?;
+                    Ok(())
+                })
+                .expect("no definitions");
+        }
+        for body in bodies.clone() {
+            let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+            assert_eq!(status, 200, "{body}: {page}");
+            assert_eq!(total(&page), usize::from(known), "{body}");
+            assert_eq!(page["page"]["totalItems"], i64::from(known), "{body}");
+            // The open one, and the settled one if its process is known.
+            let page = as_alice(subscriptions(body.clone())).await;
+            assert_eq!(page["page"]["totalItems"], 1 + i64::from(known), "{body}");
+            // A caller who may read every process sees both instances' rows.
+            let (_, all) = correlated_outcome(s, body.clone()).await;
+            assert_eq!(all["page"]["totalItems"], 2, "{body}");
+            let all = subscriptions(body.clone()).await;
+            assert_eq!(all["page"]["totalItems"], 4, "{body}");
+        }
+    }
 }
 
 /// R9309 (#4136): a restricted correlated search pushes the caller's
@@ -2300,6 +2366,108 @@ async fn visible_oversized_correlation_group_matches_the_unrestricted_result() {
     }
     let (status, _) = as_alice(correlated_outcome(s, sorted_by("processInstanceKey"))).await;
     assert_eq!(status, 400, "the visible group alone is over the budget");
+}
+
+/// #4692: correlations a store kept after their instance was removed from
+/// another partition are never answered, so they do not fail a restricted
+/// search either, whichever path reads them.
+#[tokio::test]
+async fn correlations_of_removed_instances_never_exhaust_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_correlations_of(&f, 3, 0, f.instances["pa"]);
+    seed_correlations_of(&f, HIDDEN_ROWS, 1000, 4_000_000_000);
+    // Attributed to the process the caller may read, before the removal.
+    s.store.shards()[0]
+        .1
+        .with_read_conn(|c| {
+            c.execute(
+                "UPDATE correlated_message_subscriptions SET process_definition_id = 'pa', \
+                 process_definition_key = 1, process_definition_version = 1 \
+                 WHERE instance_key = 4000000000",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("attributed rows");
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let mut descending = sorted_by("processInstanceKey");
+    descending["sort"][0]["order"] = serde_json::json!("DESC");
+    for body in [
+        serde_json::json!({}),
+        sorted_by("messageName"),
+        sorted_by("processInstanceKey"),
+        descending,
+    ] {
+        let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(total(&page), 3, "{body}");
+        assert_eq!(field_values(&page, "processDefinitionId"), ["pa"], "{body}");
+    }
+    // A filter list that fills the statement: the second read also binds the
+    // visible processes and a cursor.
+    let mut names: Vec<String> = (0..996).map(|i| format!("other-{i}")).collect();
+    names.push("m".into());
+    let body = serde_json::json!({ "filter": { "messageName": { "$in": names } } });
+    let (status, page) = as_alice(correlated_outcome(s, body)).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(total(&page), 3);
+    // A page that is full before those rows still has the exact total.
+    seed_correlations_of(&f, 1, 900_000, f.instances["pa"]);
+    for limit in [1, 3] {
+        let body = serde_json::json!({ "page": { "limit": limit } });
+        let (status, page) = as_alice(correlated_outcome(s, body)).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(limit));
+        assert_eq!(page["page"]["totalItems"], 4, "limit {limit}: {page}");
+        assert_eq!(page["page"]["hasMoreTotalItems"], false, "{page}");
+        // So does the page after it.
+        let after = page["page"]["endCursor"].clone();
+        let body = serde_json::json!({ "page": { "limit": 1, "after": after } });
+        let (status, page) = as_alice(correlated_outcome(s, body)).await;
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["page"]["totalItems"], 4, "after {limit}: {page}");
+    }
+}
+
+/// #4692: as above when all the removed instances consumed one message, so
+/// that their rows are one group of equal keys.
+#[tokio::test]
+async fn one_message_of_many_removed_instances_never_fails_a_restricted_search() {
+    let f = fixture().await;
+    let s = &f.server;
+    seed_correlations_of(&f, 3, 0, f.instances["pa"]);
+    hide(
+        &f,
+        HIDDEN_ROWS,
+        "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+         instance_key, element_instance_key, element_id, message_name, correlation_key, \
+         correlation_time_ms, partition_id, process_definition_id, process_definition_key, \
+         process_definition_version) \
+         SELECT 1, i + 7000000, ?1 + i, 1, 'work', 'm', 'k', 0, 1, 'pa', 1, 1 FROM n",
+        4_000_000_000,
+    );
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pa".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    for body in [
+        serde_json::json!({}),
+        sorted_by("messageKey"),
+        sorted_by("messageName"),
+        sorted_by("processInstanceKey"),
+    ] {
+        let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+        assert_eq!(status, 200, "{body}: {page}");
+        assert_eq!(total(&page), 3, "{body}");
+    }
 }
 
 /// R9309 (#4136): a restricted walk pages across several SQL chunks with
@@ -3053,6 +3221,244 @@ async fn a_subscription_projected_before_its_migration_never_leaks_to_the_source
         assert_eq!(open_rows(&r), [row("pb", "work")], "{body}");
         assert_eq!(r["page"]["totalItems"], 2, "open and correlated: {body}");
     }
+}
+
+/// #4692: correlations on the message partition of an instance that consumed
+/// under `pa` and then migrated to `pb`, and of one that runs `pb`. Once
+/// attributed, a `pa`-only caller sees and counts exactly the first, under
+/// `pa`, in the correlated and the subscription search. A later correlation of
+/// the same subscription that is not attributed yet hides the subscription
+/// rather than showing the earlier one as its latest.
+#[tokio::test]
+async fn an_attributed_cross_partition_correlation_is_visible_to_its_process_reader() {
+    use nanobpmn_engine_core::Event;
+
+    let (server, instances) =
+        multi_partition_instances(vec![service("pa"), service("pb")], &["pa", "pb"]).await;
+    let (first, second) = (9_500_001, 9_500_002);
+    let kind = nanobpmn_engine_core::MessageSubscriptionKind::NonInterruptingBoundary {
+        boundary_element_id: "b".to_string(),
+    };
+    let remote = |subscription: u64, instance: u64, message: u64| Event::RemoteMessageCorrelation {
+        subscription_key: subscription,
+        message_key: message,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".to_string(),
+        kind: kind.clone(),
+        variables: Default::default(),
+        delivery_key: 0,
+        ack_partition: None,
+    };
+    let consumed = |subscription: u64, instance: u64, message: u64| Event::MessageCorrelated {
+        subscription_key: subscription,
+        message_key: message,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".to_string(),
+        variables: Default::default(),
+        boundary_element_id: Some("b".to_string()),
+    };
+    let subscriptions = [(first, instances[0]), (second, instances[1])];
+    for (subscription, instance) in subscriptions {
+        let (_, message_shard) = owner_and_message_shard(&server, instance);
+        let mut created = subscription_event(subscription, instance, instance + 1, "work");
+        if let Event::MessageSubscriptionCreated { kind: k, .. } = &mut created {
+            *k = kind.clone();
+        }
+        message_shard
+            .export(&[
+                &created,
+                &remote(subscription, instance, subscription + 100),
+            ])
+            .expect("correlation projects");
+    }
+    let f = limited_to_pa(server).await;
+    let s = &f.server;
+
+    // `(processDefinitionId, totalItems)` of the correlated search, walked and
+    // in memory.
+    let correlated = || async {
+        use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
+        let mut answers = Vec::new();
+        for field in ["messageKey", "messageName"] {
+            let q = serde_json::json!({ "sort": [{ "field": field }] });
+            let q = Some(serde_json::from_value(q).expect("a query"));
+            let r = ok!(
+                s.search_correlated_message_subscriptions_impl(&q),
+                Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult
+            );
+            let r = serde_json::to_value(r).expect("json");
+            answers.push((
+                field_values(&r, "processDefinitionId"),
+                r["page"]["totalItems"].as_i64().expect("a total"),
+            ));
+        }
+        assert_eq!(answers[0], answers[1], "both paths agree");
+        answers.remove(0)
+    };
+    // The same of the subscription search.
+    let settled = || async {
+        let mut answers = Vec::new();
+        for body in &subscription_searches() {
+            let r = open_subscription_search(s, body).await;
+            answers.push((
+                field_values(&r, "processDefinitionId"),
+                r["page"]["totalItems"].as_i64().expect("a total"),
+            ));
+        }
+        assert_eq!(answers[0], answers[1], "both paths agree");
+        answers.remove(0)
+    };
+    let attribute =
+        || crate::readstore::CorrelationAttribution::default().pass(&[&s.store], 100, 8);
+    let nothing = (Vec::<String>::new(), 0);
+    let pa_only = (vec!["pa".to_string()], 1);
+
+    // The instances' partitions have not projected the consumptions.
+    attribute();
+    assert_eq!(as_alice(correlated()).await, nothing);
+
+    let migrated = migration_event(s, instances[0], "pb", ("work", "work"));
+    project_target(s, instances[0], "pb");
+    for (subscription, instance) in subscriptions {
+        let (owner, message_shard) = owner_and_message_shard(s, instance);
+        owner
+            .export(&[&consumed(subscription, instance, subscription + 100)])
+            .expect("consumption projects");
+        message_shard
+            .export(&[&Event::MessageSubscriptionCanceled {
+                subscription_key: subscription,
+                instance_key: instance,
+                element_instance_key: instance + 1,
+                element_id: "work".to_string(),
+            }])
+            .expect("cancellation projects");
+    }
+    let (owner, message_shard) = owner_and_message_shard(s, instances[0]);
+    owner.export(&[&migrated]).expect("migration projects");
+    attribute();
+    assert_eq!(as_alice(correlated()).await, pa_only);
+    assert_eq!(as_alice(settled()).await, pa_only);
+
+    // A later correlation the instance's partition has not projected.
+    let mut reopened = subscription_event(first, instances[0], instances[0] + 1, "work");
+    if let Event::MessageSubscriptionCreated { kind: k, .. } = &mut reopened {
+        *k = kind.clone();
+    }
+    message_shard
+        .export(&[
+            &reopened,
+            &remote(first, instances[0], first + 200),
+            &Event::MessageSubscriptionCanceled {
+                subscription_key: first,
+                instance_key: instances[0],
+                element_instance_key: instances[0] + 1,
+                element_id: "work".to_string(),
+            },
+        ])
+        .expect("second correlation projects");
+    attribute();
+    assert_eq!(as_alice(correlated()).await, pa_only);
+    assert_eq!(as_alice(settled()).await, nothing);
+
+    // Consumed after the migration, so `pb`'s: only the history row is `pa`'s.
+    owner
+        .export(&[&consumed(first, instances[0], first + 200)])
+        .expect("consumption projects");
+    attribute();
+    assert_eq!(as_alice(correlated()).await, pa_only);
+    assert_eq!(as_alice(settled()).await, nothing);
+
+    process_grant(
+        &f,
+        ResourceMatcher::Any,
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    assert_eq!(as_alice(correlated()).await.1, 3);
+    assert_eq!(as_alice(settled()).await.1, 2);
+}
+
+/// #4692: a routed search reads the voter's copy of the message partition,
+/// not the owned store, so the background pass attributes that copy too.
+#[tokio::test]
+async fn a_routed_search_sees_an_attributed_correlation_of_a_voter_store() {
+    use nanobpmn_engine_core::Event;
+
+    let (mut server, instances) =
+        multi_partition_instances(vec![service("pa"), service("pb")], &["pa"]).await;
+    let instance = instances[0];
+    let (owner, message_shard) = owner_and_message_shard(&server, instance);
+    let (partition, _) = server
+        .store
+        .shards()
+        .into_iter()
+        .find(|(_, s)| Arc::ptr_eq(s, &message_shard))
+        .expect("the message partition");
+    let copy = Arc::new(crate::readstore::ReadStore::open(None).expect("opens"));
+    let kind = nanobpmn_engine_core::MessageSubscriptionKind::NonInterruptingBoundary {
+        boundary_element_id: "b".to_string(),
+    };
+    let mut created = subscription_event(9_600_001, instance, instance + 1, "work");
+    if let Event::MessageSubscriptionCreated { kind: k, .. } = &mut created {
+        *k = kind.clone();
+    }
+    let correlated = Event::RemoteMessageCorrelation {
+        subscription_key: 9_600_001,
+        message_key: 9_600_101,
+        instance_key: instance,
+        element_instance_key: instance + 1,
+        element_id: "work".to_string(),
+        kind,
+        variables: Default::default(),
+        delivery_key: 0,
+        ack_partition: None,
+    };
+    copy.export(&[&created, &correlated])
+        .expect("correlation projects");
+    owner
+        .export(&[&Event::MessageCorrelated {
+            subscription_key: 9_600_001,
+            message_key: 9_600_101,
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "work".to_string(),
+            variables: Default::default(),
+            boundary_element_id: Some("b".to_string()),
+        }])
+        .expect("consumption projects");
+    let voter = crate::voter_read::VoterReads::new(&server.store, None);
+    voter
+        .view()
+        .replace_shard(partition, copy)
+        .expect("the view held the partition");
+    server.voter_reads = Some(Arc::clone(&voter));
+    let f = limited_to_pa(server).await;
+    let routed = crate::voter_route::ReadRouted::new(f.server.clone());
+    let search = || {
+        as_alice(crate::voter_route::from_voter_stores(async {
+            correlated_outcome(routed.as_ref(), serde_json::json!({})).await
+        }))
+    };
+    assert_eq!(total(&search().await.1), 0, "not attributed yet");
+
+    crate::read_model_maintenance::spawn_correlation_attribution(
+        Arc::downgrade(&f.server.store),
+        Some(Arc::downgrade(voter.view())),
+        std::time::Duration::from_millis(5),
+        f.server.maintenance.pause(),
+    );
+    for _ in 0..2000 {
+        let (status, page) = search().await;
+        assert_eq!(status, 200, "{page}");
+        if total(&page) == 1 {
+            assert_eq!(field_values(&page, "processDefinitionId"), ["pa"]);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the routed search shows the attributed correlation");
 }
 
 /// `(bpmnProcessId, elementId, elementType)` of each MESSAGE wait a

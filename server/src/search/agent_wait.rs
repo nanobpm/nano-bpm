@@ -32,6 +32,9 @@ pub(crate) mod interleave {
         /// After a search read open message subscription rows, before it
         /// turns them into entries.
         OpenSubscriptionsRead,
+        /// After a correlated search read a chunk of correlations, before it
+        /// looks their instances up.
+        CorrelationsRead,
         /// After a user task's audit search authorized the task, before it
         /// reads the task's entries.
         UserTaskAuditAuthorized,
@@ -1851,7 +1854,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod agent_layer_tests {
+pub(in crate::search) mod agent_layer_tests {
     //! The query-layer agent-instance search (#3641, #3398) against the
     //! in-memory pipeline it replaces: identical totals, cursors, rows and
     //! row order for every pushed operator, sort, direction and page walk.
@@ -2206,7 +2209,7 @@ mod agent_layer_tests {
     }
 
     /// An empty split store of partition `pid` in `dir`, ready to serve.
-    fn split_store(dir: &std::path::Path, pid: u64) -> readstore::ReadStore {
+    pub(in crate::search) fn split_store(dir: &std::path::Path, pid: u64) -> readstore::ReadStore {
         use nano_server_storage::split_history::{LogRange, SplitConfig};
         let store = readstore::ReadStore::open_split(
             &dir.join(format!("{pid}.db")),

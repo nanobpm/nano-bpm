@@ -228,17 +228,20 @@ fn latest_data_migration() -> MigrationChange {
         .expect("MIGRATION_CHANGES is not empty")
 }
 
-/// The columns the newest data-changing migration added (#4554).
-const FLOW_POSITIONS: [(&str, &str); 4] = [
+/// The journal positions the newest data-changing migrations added, from
+/// [`POSITIONS_SINCE`] on (#4554, #4692).
+const POSITIONS: [(&str, &str); 5] = [
     ("sequence_flows_taken", "event_position"),
     ("sequence_flow_ids_taken", "event_position"),
     ("sequence_flows_taken", "origin_position"),
     ("sequence_flow_ids_taken", "origin_position"),
+    ("message_correlation_definitions", "event_position"),
 ];
+const POSITIONS_SINCE: i64 = 61;
 
-/// Turns a current store into the shape of the version before the newest
-/// data-changing migration: the columns that migration added are dropped and
-/// the version rewound to just below it. Independent of how many additive
+/// Turns a current store into the shape of the version before the journal
+/// positions: their columns are dropped and the version rewound to just below
+/// them. Independent of how many additive
 /// versions follow it; returns the rewound version.
 fn downgrade_to_previous_version(path: &Path) -> i64 {
     // The drift guard ties this helper to the migration it undoes: a newer
@@ -246,20 +249,20 @@ fn downgrade_to_previous_version(path: &Path) -> i64 {
     let latest = latest_data_migration();
     let changed: Vec<ChangeScope> = MIGRATION_CHANGES
         .iter()
-        .filter(|c| c.version == latest.version)
+        .filter(|c| c.version >= POSITIONS_SINCE)
         .map(|c| c.scope)
         .collect();
     assert_eq!(
         changed,
-        FLOW_POSITIONS.map(|(t, c)| ChangeScope::Column(t, c)),
+        POSITIONS.map(|(t, c)| ChangeScope::Column(t, c)),
         "the newest data-changing migration (v{}) is no longer the \
-         positions of the taken flows: extend downgrade_to_previous_version \
+         journal positions: extend downgrade_to_previous_version \
          (read-model/src/digest/tests.rs) to undo it",
         latest.version,
     );
     let conn = Connection::open(path).unwrap();
-    let rewound = latest.version - 1;
-    for (table, column) in FLOW_POSITIONS {
+    let rewound = POSITIONS_SINCE - 1;
+    for (table, column) in POSITIONS {
         conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};"))
             .unwrap();
     }
@@ -290,6 +293,8 @@ fn digests_match_across_a_read_model_migration() {
          process_definition_id) VALUES (1, 'a', 'b', 'p'); \
          INSERT INTO sequence_flow_ids_taken (instance_key, flow_id, process_definition_id) \
          VALUES (1, 'f', 'p'); \
+         INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+         instance_key, process_definition_key) VALUES (1, 1, 1, '9000'); \
          INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 7);",
     );
     let rewound = downgrade_to_previous_version(&old);
@@ -299,7 +304,7 @@ fn digests_match_across_a_read_model_migration() {
     drop(ReadStore::open(Some(&copy)).unwrap());
     // #4554: the cursor is at or past the event of every flow it migrated.
     let migrated = Connection::open(&copy).unwrap();
-    for (table, column) in FLOW_POSITIONS {
+    for (table, column) in POSITIONS {
         let sql = format!("SELECT {column} FROM {table} WHERE instance_key = 1");
         let position: i64 = migrated.query_row(&sql, [], |r| r.get(0)).unwrap();
         assert_eq!(position, 7, "{table}.{column}");
@@ -318,9 +323,9 @@ fn digests_match_across_a_read_model_migration() {
         DigestPlan::between(&sc, &so).unwrap(),
         "the plan is symmetric"
     );
-    for (table, column) in FLOW_POSITIONS {
+    for (table, column) in POSITIONS {
         assert!(!plan.tables[table].contains(column));
-        assert!(plan.tables[table].contains("process_definition_id"));
+        assert!(plan.tables[table].contains("instance_key"));
     }
     let (a, b) = (digest(&co, &plan).unwrap(), digest(&cc, &plan).unwrap());
     assert!(
@@ -329,7 +334,7 @@ fn digests_match_across_a_read_model_migration() {
         a.mismatches(&b)
     );
     // Agreement is not a full pass: the result names the added columns.
-    let mut not_compared: BTreeSet<_> = FLOW_POSITIONS
+    let mut not_compared: BTreeSet<_> = POSITIONS
         .iter()
         .map(|(table, column)| NotCompared::Column(table.to_string(), column.to_string()))
         .collect();

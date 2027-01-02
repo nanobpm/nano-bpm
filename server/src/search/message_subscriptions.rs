@@ -32,6 +32,45 @@ pub(crate) use narrow_response;
 /// the caller to narrow it, never a silent full-table load.
 const CANDIDATE_BUDGET: usize = 100_000;
 
+/// The rows a restricted correlated search may read in its second attempt
+/// (#4692), over every shard and both of its plans, and the SQLite work for as
+/// many. It has room for the rows of removed instances, which are not charged
+/// against [`CANDIDATE_BUDGET`], and still ends: the attempt holds a scan permit
+/// even after its request is cancelled.
+const SCAN_WORK: usize = 10 * CANDIDATE_BUDGET;
+
+/// Definition a correlated subscription is reported against (#2045): the one
+/// `recorded` on the row (#4692), else the consumption-time snapshot when its
+/// definition still resolves, else the owning instance's `current` one. An
+/// unresolvable snapshot (deleted source definition, lagging definition
+/// projection) must never hide the row from a caller who may read every
+/// process. For a `restricted` one the `current` definition counts only if the
+/// snapshot names it, as in [`layer::CORRELATION_VISIBLE_SQL`]; `None` is a row
+/// it must not see (#4692 review). The process id, key and version always come
+/// from one of them together.
+pub(crate) fn correlation_definition_attribution(
+    recorded: Option<readstore::CorrelationDefinition>,
+    snapshot: Option<&String>,
+    definitions: &std::collections::HashMap<u64, readstore::ProcessDefinitionRow>,
+    current: &readstore::ProcessInstanceRow,
+    restricted: bool,
+) -> Option<(String, String, i32)> {
+    if let Some(d) = recorded {
+        return Some((d.process_id, d.key.to_string(), d.version));
+    }
+    if let Some(d) = snapshot.and_then(|key| definitions.get(&key.parse().ok()?)) {
+        return Some((d.process_id.clone(), d.key.to_string(), d.version));
+    }
+    if restricted && snapshot != Some(&current.process_definition_key) {
+        return None;
+    }
+    Some((
+        current.process_definition_id.clone(),
+        current.process_definition_key.clone(),
+        current.version,
+    ))
+}
+
 /// The equality-pushable part of a message-subscription filter: the
 /// candidate value set each indexed column is pinned to (`None` = unpinned).
 /// The in-memory matcher still runs over the narrowed rows, so this only
@@ -272,17 +311,16 @@ fn instances_by_key(
 /// (`(instance_key, message_key, subscription_key)`), read in bounded
 /// batches on the shard owning each instance, where the snapshot is written
 /// (`snapshot_correlation_definition`). A legacy correlation without one is
-/// absent and falls back to the instance's current definition.
+/// absent ([`correlation_definition_attribution`]).
 fn correlation_snapshots(
     store: &readstore::ReadModel,
     correlations: impl IntoIterator<Item = (u64, u64, u64)>,
 ) -> Result<std::collections::HashMap<(u64, u64), String>, NarrowFilter> {
     let mut out = std::collections::HashMap::new();
     for (shard, group) in by_owning_shard(store, correlations, |c| c.0) {
-        let pairs: Vec<(u64, u64)> = group.iter().map(|&(_, m, s)| (m, s)).collect();
         out.extend(
             shard
-                .with_read_conn(|c| layer::correlation_definitions(c, &pairs))
+                .with_read_conn(|c| layer::correlation_definitions(c, &group))
                 .map_err(narrow)?,
         );
     }
@@ -465,6 +503,12 @@ enum OpenMembership<'a> {
     Lookup,
 }
 
+/// A shard and the correlation rows read from it.
+type ShardCorrelations = (
+    Arc<ReadStore>,
+    Vec<readstore::CorrelatedMessageSubscriptionRow>,
+);
+
 impl ServerImpl {
     /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
     /// definition-scoped `START_EVENT` rows) matching a Zeebe
@@ -595,23 +639,44 @@ impl ServerImpl {
     /// who may not read every process, #4136) can be judged by: those whose
     /// instance `shard` itself holds. Any other instance is on a shard that
     /// commits independently, so its process may be the one it ran before a
-    /// migration the row already reflects: such a row is hidden, open or
-    /// settled (rulings R9316 and R9358). An unrestricted caller sees all.
+    /// migration the row already reflects: such a row is hidden (rulings R9316
+    /// and R9358) unless it is `recorded`, i.e. it carries the process it is
+    /// judged by, as a correlation does once attributed (#4692). An
+    /// unrestricted caller sees all.
     fn attributable<T>(
         &self,
         shard: &ReadStore,
         mut rows: Vec<T>,
         instance: impl Fn(&T) -> u64,
+        recorded: impl Fn(&T) -> bool,
         restricted: bool,
     ) -> Vec<T> {
         if restricted {
             rows.retain(|r| {
-                self.store
-                    .shard_for(instance(r))
-                    .is_some_and(|owner| std::ptr::eq(Arc::as_ptr(&owner), shard))
+                recorded(r)
+                    || self
+                        .store
+                        .shard_for(instance(r))
+                        .is_some_and(|owner| std::ptr::eq(Arc::as_ptr(&owner), shard))
             });
         }
         rows
+    }
+
+    /// [`Self::attributable`] for correlation `rows`.
+    fn attributable_correlations(
+        &self,
+        shard: &ReadStore,
+        rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
+        restricted: bool,
+    ) -> Vec<readstore::CorrelatedMessageSubscriptionRow> {
+        self.attributable(
+            shard,
+            rows,
+            |r| r.instance_key,
+            |r| r.definition.is_some(),
+            restricted,
+        )
     }
 
     /// The open (`CREATED`, `PROCESS_EVENT`) entries of `open`, read on
@@ -641,7 +706,7 @@ impl ServerImpl {
             rows,
             mut instances,
         } = open;
-        let rows = self.attributable(shard, rows, |r| r.instance_key, restricted);
+        let rows = self.attributable(shard, rows, |r| r.instance_key, |_| false, restricted);
         // Rows whose instance this shard does not hold. An instance this shard
         // owns but did not yet project stays absent: re-reading it would pair
         // the row with a later snapshot.
@@ -724,8 +789,8 @@ impl ServerImpl {
     }
 
     /// The correlation rows matching `pushed` on every shard, in shard then
-    /// projection (`rowid`) order, under `budget` per shard, less the ones
-    /// [`Self::attributable`] hides from a `restricted` caller.
+    /// projection (`rowid`) order, under `budget` per shard. `visible` hides
+    /// the rows of other processes, and those of an unknown process, in SQL.
     fn correlation_rows(
         &self,
         pushed: &Pushed,
@@ -733,8 +798,7 @@ impl ServerImpl {
         budget: usize,
         instance_scoped_only: bool,
         visible: Option<&[String]>,
-        restricted: bool,
-    ) -> Result<Vec<readstore::CorrelatedMessageSubscriptionRow>, NarrowFilter> {
+    ) -> Result<Vec<ShardCorrelations>, NarrowFilter> {
         let Some(preds) = pushed.predicates("subscriptionKey", with_message_key) else {
             return Ok(Vec::new());
         };
@@ -751,7 +815,7 @@ impl ServerImpl {
                     )
                 })
                 .map_err(narrow)?;
-            rows.extend(self.attributable(&shard, read, |r| r.instance_key, restricted));
+            rows.push((shard, read));
         }
         Ok(rows)
     }
@@ -773,6 +837,10 @@ impl ServerImpl {
     /// key; never `elementId`, which a migration can re-point), and the same
     /// pins narrowed `open`, so narrowing the history before checking open
     /// membership and picking each subscription's latest row is exact.
+    ///
+    /// A `restricted` caller sees no subscription whose latest correlation
+    /// [`Self::attributable`] hides. It is hidden only after it was picked, so
+    /// an earlier, already attributed correlation never poses as the latest.
     fn settled_history(
         &self,
         pushed: &Pushed,
@@ -780,13 +848,14 @@ impl ServerImpl {
         budget: usize,
         restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let rows = self.correlation_rows(pushed, false, budget, true, None, restricted)?;
+        let read = self.correlation_rows(pushed, false, budget, true, None)?;
         let looked_up;
         let open_keys = match membership {
             OpenMembership::Read(keys) => keys,
             OpenMembership::Lookup => {
-                let candidates: Vec<u64> = rows
+                let candidates: Vec<u64> = read
                     .iter()
+                    .flat_map(|(_, rows)| rows)
                     .map(|r| r.subscription_key)
                     .collect::<std::collections::BTreeSet<u64>>()
                     .into_iter()
@@ -795,32 +864,39 @@ impl ServerImpl {
                 &looked_up
             }
         };
-        let mut latest: std::collections::BTreeMap<
-            u64,
-            readstore::CorrelatedMessageSubscriptionRow,
-        > = std::collections::BTreeMap::new();
-        for row in rows {
-            if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
-                continue;
-            }
+        let mut settled = std::collections::BTreeMap::new();
+        for (shard, rows) in read {
+            let mut latest = std::collections::BTreeMap::new();
             // Rows arrive in durable journal (projection) order: every
             // correlation of one subscription is projected on that
             // subscription's shard, and each shard returns its rows in insert
             // (`rowid`) order. So the last row seen is the latest correlation.
             // Timestamps cannot order them (a projected batch shares one), nor
             // can message keys (they encode the minting partition).
-            latest.insert(row.subscription_key, row);
+            for row in rows {
+                if row.element_instance_key != 0 && !open_keys.contains(&row.subscription_key) {
+                    latest.insert(row.subscription_key, row);
+                }
+            }
+            let latest = latest.into_values().collect();
+            settled.extend(
+                self.attributable_correlations(&shard, latest, restricted)
+                    .into_iter()
+                    .map(|r| (r.subscription_key, r)),
+            );
         }
-        self.settled_entries(latest.into_values().collect())
+        self.settled_entries(settled.into_values().collect(), restricted)
     }
 
     /// The settled entries of `rows`, each the latest correlation of a
     /// subscription that is no longer open, in `rows` order: joined to the
     /// owning instance (a row whose instance is not projected is skipped) and
-    /// to the definition it ran when it consumed the message (#2045).
+    /// to the definition it ran when it consumed the message (#2045). A
+    /// `restricted` caller sees none whose definition then is not known.
     fn settled_entries(
         &self,
         rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let instances = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key))?;
         let snapshots = correlation_snapshots(
@@ -830,31 +906,23 @@ impl ServerImpl {
         )?;
         let definitions =
             correlation_definitions(&self.store, snapshots.values(), instances.values())?;
-        let definition_ids: std::collections::HashMap<String, &str> = definitions
-            .values()
-            .map(|d| (d.key.to_string(), d.process_id.as_str()))
-            .collect();
-        let versions: std::collections::HashMap<String, i32> = definitions
-            .values()
-            .map(|d| (d.key.to_string(), d.version))
-            .collect();
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let Some(inst) = instances.get(&row.instance_key) else {
                 continue;
             };
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
-            let (process_definition_id, process_definition_key) =
+            let Some((process_definition_id, process_definition_key, process_definition_version)) =
                 correlation_definition_attribution(
+                    row.definition,
                     snapshot,
-                    &definition_ids,
-                    &inst.process_definition_id,
-                    &inst.process_definition_key,
-                );
-            let process_definition_version = versions
-                .get(&process_definition_key)
-                .copied()
-                .unwrap_or(inst.version);
+                    &definitions,
+                    inst,
+                    restricted,
+                )
+            else {
+                continue;
+            };
             out.push(MsgSubEntry {
                 subscription_key: row.subscription_key,
                 process_definition_id,
@@ -1102,7 +1170,35 @@ impl ServerImpl {
             ReadScope::All => None,
             ReadScope::Only(ids) => Some(ids.iter().cloned().collect()),
         };
-        let read = self.correlated_page(filter, &sort, page_request, visible_ids.as_deref());
+        let mut read =
+            self.correlated_page(filter, &sort, page_request, visible_ids.as_deref(), None);
+        // Rows kept on another partition than their instance outlive it, and
+        // may have spent the budget, before the page was full or while its
+        // total was counted: read again under scan admission, charging only
+        // the rows of a readable instance.
+        let spent_on_gone = match &read {
+            Ok(page) => page.capped_by_gone,
+            Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) => true,
+            Err(_) => false,
+        };
+        if spent_on_gone && !visible.is_all() {
+            let server = self.clone();
+            let body = scoped.clone();
+            let again = super::scan_blocking(move || {
+                server.correlated_page(
+                    body.as_ref().and_then(|q| q.filter.as_ref()),
+                    &sort,
+                    body.as_ref().and_then(|q| q.page.as_ref()),
+                    visible_ids.as_deref(),
+                    Some(&mut Allowance::for_rows(SCAN_WORK).over_every_store()),
+                )
+            })
+            .await?;
+            // A page with a lower bound is better than a refusal.
+            if again.is_ok() || read.is_err() {
+                read = again;
+            }
+        }
         let page = match read {
             Ok(page) => page,
             Err(CorrPageError::Narrow(n)) => return Ok(narrow_response!(n, Resp)),
@@ -1331,6 +1427,7 @@ fn page_correlations(
     Ok(CorrPage {
         items: page.items,
         response: page.response,
+        capped_by_gone: false,
     })
 }
 
@@ -1384,6 +1481,10 @@ fn first_chunk(shard: &ReadStore, keep: usize) -> usize {
 struct CorrPage {
     items: Vec<CorrEntry>,
     response: models::SearchQueryPageResponse,
+    /// The total is only a lower bound, and rows whose instance is gone spent
+    /// part of the budget it was counted with: a scan ([`CorrWalk::scan`])
+    /// may count further.
+    capped_by_gone: bool,
 }
 
 /// Why a correlated search page could not be read.
@@ -1410,6 +1511,14 @@ struct CorrWalk<'a> {
     /// A restricted caller's visible process ids (#4136; `None`: every
     /// row). Applied in SQL, so hidden rows are never read or charged.
     visible: Option<&'a [String]>,
+    /// Charge only the rows the search can answer with against `budget`, not
+    /// those whose instance is gone (#4692). Every row read is then charged to
+    /// the allowance of the walk: only under scan admission
+    /// ([`super::scan_blocking`]).
+    scan: bool,
+    /// Read in the order of the stored rows instead of `order`, which then reads
+    /// no group of equal keys whole ([`layer::correlations_by_row`]).
+    by_row: bool,
 }
 
 /// What a walk found on one shard.
@@ -1421,6 +1530,9 @@ struct WalkOut<T> {
     /// The walk stopped at the row budget after keeping what it needed: more
     /// matches may exist beyond `counted`.
     budget_stopped: bool,
+    /// Rows charged against the budget that no search answers, because their
+    /// instance is gone.
+    gone: bool,
 }
 
 /// The page window a walked search request asks for, over cursor keys `K`.
@@ -1491,10 +1603,6 @@ impl ServerImpl {
         )?;
         let definitions =
             correlation_definitions(&self.store, snapshots.values(), instances.values())?;
-        let definition_ids: std::collections::HashMap<String, &str> = definitions
-            .values()
-            .map(|d| (d.key.to_string(), d.process_id.as_str()))
-            .collect();
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
             let Some(inst) = instances.get(&row.instance_key) else {
@@ -1502,15 +1610,21 @@ impl ServerImpl {
             };
             // The definition the instance ran when it CONSUMED the message
             // (#2045); the current-instance join is only the fallback for
-            // rows projected before the snapshot existed.
+            // rows projected before the snapshot existed. A restricted
+            // caller's rows were judged by SQL already, which takes no such
+            // fallback.
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
-            let (process_definition_id, process_definition_key) =
+            let Some((process_definition_id, process_definition_key, _)) =
                 correlation_definition_attribution(
+                    row.definition,
                     snapshot,
-                    &definition_ids,
-                    &inst.process_definition_id,
-                    &inst.process_definition_key,
-                );
+                    &definitions,
+                    inst,
+                    false,
+                )
+            else {
+                continue;
+            };
             entries.push(CorrEntry {
                 message_key: row.message_key,
                 subscription_key: row.subscription_key,
@@ -1565,14 +1679,32 @@ impl ServerImpl {
     /// `visible` is a restricted caller's readable process ids (#4136;
     /// `None`: every process). The restriction is part of every SQL read, so
     /// hidden rows are never loaded and never count against the candidate or
-    /// group budget: one bounded attempt serves every caller.
+    /// group budget. `scan` ([`CorrWalk::scan`]) is the restricted caller's
+    /// second attempt and all it may read.
     fn correlated_page(
         &self,
         filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
         sort: &[query::SortKey],
         page_request: Option<&models::SearchQueryPageRequest>,
         visible: Option<&[String]>,
+        mut scan: Option<&mut Allowance>,
     ) -> Result<CorrPage, CorrPageError> {
+        // One shard set for the whole page: a store replaced meanwhile would
+        // answer the join of rows read from the one before it.
+        let fixed = Self {
+            store: std::sync::Arc::new(self.store.fixed()),
+            ..self.clone()
+        };
+        // One snapshot for both plans, off the indexed readers. A restricted
+        // caller's first attempt needs one too: an attribution between the page
+        // and its total would count a row the page misses.
+        let _snapshot = if scan.is_some() {
+            fixed.store.pin_scan_snapshot()
+        } else if visible.is_some() {
+            fixed.store.pin_snapshot()
+        } else {
+            fixed.store.pin()
+        };
         let pushed = Pushed::correlated(filter);
         // A sort the history can be walked in (#4126) reads only the page's
         // candidates; any other sort (a joined attribute, several keys) keeps
@@ -1583,19 +1715,66 @@ impl ServerImpl {
         // (and its 400 above the candidate budget).
         // The walk's cursor seek binds extra parameters: a filter list that
         // leaves no room for them keeps the reference path, which accepts it.
-        match correlated_walk_order(sort)
+        if let Some(walk_order) = correlated_walk_order(sort)
             .filter(|(order, _)| walk_admitted(*order, &pushed, visible.is_some()))
         {
-            Some(walk_order) => self.correlated_page_walked(
+            let limits = (CANDIDATE_BUDGET, visible, scan.as_deref_mut());
+            match fixed.correlated_page_walked(
                 filter,
                 &pushed,
                 sort,
                 walk_order,
                 page_request,
-                (CANDIDATE_BUDGET, visible),
-            ),
-            None => self.correlated_page_in_memory(filter, &pushed, sort, page_request, visible),
+                limits,
+            ) {
+                // The walk reads a tie group whole, so one gone instance can
+                // fail it; the scan below reads past that group.
+                Err(CorrPageError::Narrow(NarrowFilter::Budget(_))) if scan.is_some() => {}
+                page => return page,
+            }
         }
+        if let Some(work) = scan {
+            return fixed.correlated_page_scanned(
+                filter,
+                &pushed,
+                sort,
+                page_request,
+                (visible, work),
+            );
+        }
+        fixed.correlated_page_in_memory(filter, &pushed, sort, page_request, visible)
+    }
+
+    /// [`Self::correlated_page_in_memory`] charging only the rows whose
+    /// instance is still projected ([`CorrWalk::scan`]).
+    fn correlated_page_scanned(
+        &self,
+        filter: Option<&models::CorrelatedMessageSubscriptionFilter>,
+        pushed: &Pushed,
+        sort: &[query::SortKey],
+        page: Option<&models::SearchQueryPageRequest>,
+        (visible, work): (Option<&[String]>, &mut Allowance),
+    ) -> Result<CorrPage, CorrPageError> {
+        let mut matched = Vec::new();
+        if let Some(predicates) = pushed.predicates("subscriptionKey", true) {
+            let walk = CorrWalk {
+                filter,
+                predicates: &predicates,
+                order: layer::CorrelationOrder::MessageKey,
+                descending: false,
+                backwards: false,
+                budget: CANDIDATE_BUDGET,
+                visible,
+                scan: true,
+                by_row: true,
+            };
+            for (_, shard) in self.store.shards() {
+                let out =
+                    self.walk_correlations(&shard, &walk, None, (usize::MAX, usize::MAX), work)?;
+                matched.extend(out.kept);
+            }
+        }
+        page_correlations(matched, sort, page)
     }
 
     /// The reference path: every candidate under the per-shard budget,
@@ -1610,7 +1789,11 @@ impl ServerImpl {
         visible: Option<&[String]>,
     ) -> Result<CorrPage, CorrPageError> {
         let _snapshot = self.store.pin();
-        let rows = self.correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible, false)?;
+        let rows = self
+            .correlation_rows(pushed, true, CANDIDATE_BUDGET, false, visible)?
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
         let matched: Vec<CorrEntry> = self
             .correlated_entries(rows)?
             .into_iter()
@@ -1622,7 +1805,7 @@ impl ServerImpl {
     /// Walks `shard`'s history in `walk` order strictly after `from`, in
     /// bounded chunks, checking the residual filter over each chunk: keeps
     /// the first `keep` matches and counts matches up to `count_upto` (at
-    /// least `keep`). Reads at most [`CANDIDATE_BUDGET`] rows; running out
+    /// least `keep`). Charges at most `walk.budget` rows; running out
     /// before `keep` matches is the caller's 400 (narrow the filter), after
     /// it only bounds the count.
     fn walk_correlations(
@@ -1638,8 +1821,9 @@ impl ServerImpl {
             kept: Vec::new(),
             counted: 0,
             budget_stopped: false,
+            gone: false,
         };
-        let mut scanned = 0usize;
+        let mut charged = 0usize;
         let mut chunk = first_chunk(shard, keep);
         // Up to `budget + 1` rows are read: the extra row is only a probe
         // that another candidate exists, so a shard holding exactly
@@ -1647,18 +1831,31 @@ impl ServerImpl {
         // reference path serves it.
         let reach = walk.budget.saturating_add(1);
         while out.counted < count_upto.max(keep) {
-            let n = chunk.min(reach.saturating_sub(scanned));
+            let n = if walk.scan {
+                chunk.min(reach)
+            } else {
+                chunk.min(reach.saturating_sub(charged))
+            };
             let read = shard.with_read_conn(|c| {
-                layer::correlations_in_order_visible(
-                    c,
-                    walk.predicates,
-                    (walk.order, walk.descending, walk.backwards),
-                    pos.as_ref(),
-                    (n, walk.budget),
-                    walk.visible,
-                    split,
-                )
+                let from = pos.as_ref();
+                if walk.by_row {
+                    layer::correlations_by_row(c, walk.predicates, from, n, walk.visible, split)
+                } else {
+                    layer::correlations_in_order_visible(
+                        c,
+                        walk.predicates,
+                        (walk.order, walk.descending, walk.backwards),
+                        from,
+                        (n, walk.budget),
+                        walk.visible,
+                        split,
+                    )
+                }
             });
+            #[cfg(test)]
+            super::agent_wait::interleave::reach(
+                super::agent_wait::interleave::Point::CorrelationsRead,
+            );
             let mut rows = match read.map_err(narrow) {
                 // Nothing is left to count with: the total is a lower bound.
                 Err(NarrowFilter::Budget(_)) if split.is_spent() && out.kept.len() >= keep => {
@@ -1668,19 +1865,30 @@ impl ServerImpl {
                 r => r?,
             };
             let exhausted = rows.len() < n;
-            let in_budget = walk.budget.saturating_sub(scanned);
-            let over = rows.len() > in_budget;
-            rows.truncate(in_budget);
-            scanned = scanned.saturating_add(rows.len());
+            let in_budget = walk.budget.saturating_sub(charged);
+            let mut over = false;
+            if !walk.scan {
+                over = rows.len() > in_budget;
+                rows.truncate(in_budget);
+                charged = charged.saturating_add(rows.len());
+            }
             pos = rows.last().map(|r| walk.order.row_pos(r));
             // Count-only chunks skip the definition hydration when the
             // filter cannot observe it (#4151).
             let hydrate = out.kept.len() < keep || filter_needs_definition(walk.filter);
-            let entries = if hydrate {
+            let read = rows.len();
+            let mut entries = if hydrate {
                 self.correlated_entries(rows)?
             } else {
                 self.correlated_entries_unhydrated(rows)?
             };
+            if !walk.scan {
+                out.gone |= entries.len() < read;
+            } else {
+                over = entries.len() > in_budget;
+                entries.truncate(in_budget);
+                charged = charged.saturating_add(entries.len());
+            }
             for e in entries {
                 if !corr_matches(walk.filter, &e) {
                     continue;
@@ -1756,9 +1964,10 @@ impl ServerImpl {
         sort: &[query::SortKey],
         (order, descending): (layer::CorrelationOrder, bool),
         page: Option<&models::SearchQueryPageRequest>,
-        (budget, visible): (usize, Option<&[String]>),
+        (budget, visible, work): (usize, Option<&[String]>, Option<&mut Allowance>),
     ) -> Result<CorrPage, CorrPageError> {
         let _snapshot = self.store.pin();
+        let scan = work.is_some();
         let window = page_window::<(u64, u64)>(page).map_err(CorrPageError::Cursor)?;
         let pinned = match window {
             PageWindow::Forward { after, .. } => after,
@@ -1774,6 +1983,7 @@ impl ServerImpl {
                 _ if pinned.is_some() => Ok(CorrPage {
                     items: Vec::new(),
                     response: query::page_response::<(u64, u64)>(0, None, None),
+                    capped_by_gone: false,
                 }),
                 PageWindow::Forward { after: Some(_), .. } => {
                     Err(CorrPageError::Cursor(query::InvalidCursor {
@@ -1786,6 +1996,7 @@ impl ServerImpl {
                 PageWindow::Forward { .. } => Ok(CorrPage {
                     items: Vec::new(),
                     response: query::page_response::<(u64, u64)>(0, None, None),
+                    capped_by_gone: false,
                 }),
             };
         };
@@ -1815,9 +2026,12 @@ impl ServerImpl {
             backwards,
             budget,
             visible,
+            scan,
+            by_row: false,
         };
         // One allowance for all the split stores; the page is paid first.
-        let mut split = Allowance::for_files(budget.saturating_add(1));
+        let mut own = Allowance::for_files(budget.saturating_add(1));
+        let split = work.unwrap_or(&mut own);
         let page_first = shards.iter().any(|s| s.is_split());
         // (from, backwards, keep, whether this walk also counts the total)
         let (from, backwards, keep, counts) = match window {
@@ -1851,6 +2065,8 @@ impl ServerImpl {
         let mut found = Vec::new();
         let mut total = 0usize;
         let mut capped = false;
+        let mut capped_by_gone = false;
+        let mut page_gone = false;
         for shard in &shards {
             let count_upto = if counts {
                 budget.saturating_add(1)
@@ -1862,12 +2078,15 @@ impl ServerImpl {
                 &walk(backwards),
                 from.clone(),
                 (keep, count_upto),
-                &mut split,
+                split,
             )?;
             if counts {
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
+                capped_by_gone |= out.budget_stopped && out.gone;
             }
+            // Its cost is taken from what the count has.
+            page_gone |= out.gone;
             found.extend(out.kept);
         }
         if !counts {
@@ -1877,10 +2096,12 @@ impl ServerImpl {
                     &walk(false),
                     None,
                     (0, budget.saturating_add(1)),
-                    &mut split,
+                    split,
                 )?;
                 total = total.saturating_add(out.counted);
                 capped |= out.budget_stopped;
+                page_gone |= out.gone;
+                capped_by_gone |= out.budget_stopped && page_gone;
             }
         }
         sort_corr_entries(&mut found, sort);
@@ -1905,7 +2126,11 @@ impl ServerImpl {
             corr_sort_val,
         );
         response.has_more_total_items = capped;
-        Ok(CorrPage { items, response })
+        Ok(CorrPage {
+            items,
+            response,
+            capped_by_gone,
+        })
     }
 }
 
@@ -2077,6 +2302,20 @@ impl ServerImpl {
         scope: Option<&ReadScope>,
         restricted: bool,
     ) -> Result<MsgSubPage, CorrPageError> {
+        // As in [`Self::correlated_page`].
+        let fixed = Self {
+            store: std::sync::Arc::new(self.store.fixed()),
+            ..self.clone()
+        };
+        // One snapshot for every plan, as there: each reads in several steps,
+        // and an attribution between two of them would show a part of it.
+        let _snapshot = if scope.is_some() {
+            fixed.store.pin_scan_snapshot()
+        } else if restricted {
+            fixed.store.pin_snapshot()
+        } else {
+            fixed.store.pin()
+        };
         let pushed = Pushed::open(filter);
         // A sort every source can be walked in (#4142) reads only the page's
         // candidates; any other sort (a joined attribute, `elementId`,
@@ -2089,7 +2328,7 @@ impl ServerImpl {
                 .filter(|(order, _)| subscription_walk_admitted(*order, &pushed)),
             scope,
         ) {
-            (Some(walk_order), _) => self.subscription_page_walked(
+            (Some(walk_order), _) => fixed.subscription_page_walked(
                 filter,
                 &pushed,
                 sort,
@@ -2098,9 +2337,9 @@ impl ServerImpl {
                 (CANDIDATE_BUDGET, scope, restricted),
             ),
             (None, None) => {
-                self.subscription_page_in_memory(filter, sort, page_request, restricted)
+                fixed.subscription_page_in_memory(filter, sort, page_request, restricted)
             }
-            (None, Some(scope)) => self.subscription_page_scoped(
+            (None, Some(scope)) => fixed.subscription_page_scoped(
                 filter,
                 &pushed,
                 sort,
@@ -2147,7 +2386,6 @@ impl ServerImpl {
         budget: usize,
         scope: &ReadScope,
     ) -> Result<MsgSubPage, CorrPageError> {
-        let _snapshot = self.store.pin();
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         // One allowance for all the split stores.
         let mut split = Allowance::for_files(budget.saturating_add(1));
@@ -2245,6 +2483,10 @@ impl ServerImpl {
                         layer::settled_correlations_in_order(c, walk.predicates, read, split)
                     })
                     .map_err(narrow)?;
+                #[cfg(test)]
+                super::agent_wait::interleave::reach(
+                    super::agent_wait::interleave::Point::CorrelationsRead,
+                );
                 let returned = rows.len();
                 rows.truncate(in_budget);
                 let last = rows.last().map(|r| layer::SubscriptionPos {
@@ -2276,12 +2518,10 @@ impl ServerImpl {
                     read: returned,
                     kept_rows: rows.len(),
                     last,
-                    entries: self.settled_entries(self.attributable(
-                        shard,
-                        latest,
-                        |r| r.instance_key,
+                    entries: self.settled_entries(
+                        self.attributable_correlations(shard, latest, walk.restricted),
                         walk.restricted,
-                    ))?,
+                    )?,
                 })
             }
         }
@@ -2312,6 +2552,7 @@ impl ServerImpl {
             kept: Vec::new(),
             counted: 0,
             budget_stopped: false,
+            gone: false,
         };
         let mut scanned = 0usize;
         let mut chunk = first_chunk(shard, keep);
@@ -2424,12 +2665,10 @@ impl ServerImpl {
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
-                    .settled_entries(self.attributable(
-                        &shard,
-                        vec![row],
-                        |r| r.instance_key,
+                    .settled_entries(
+                        self.attributable_correlations(&shard, vec![row], restricted),
                         restricted,
-                    ))?
+                    )?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2457,7 +2696,6 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         (budget, scope, restricted): (usize, Option<&ReadScope>, bool),
     ) -> Result<MsgSubPage, CorrPageError> {
-        let _snapshot = self.store.pin();
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         let open_preds = wants
@@ -2703,6 +2941,15 @@ mod tests {
                         ],
                     )?;
                 }
+                // Each was consumed under what its instance runs.
+                c.execute(
+                    "INSERT OR IGNORE INTO message_correlation_definitions (message_key, \
+                     subscription_key, instance_key, process_definition_key, event_position) \
+                     SELECT h.message_key, h.subscription_key, i.key, i.process_definition_key, 0 \
+                     FROM correlated_message_subscriptions h \
+                     JOIN process_instances i ON i.key = h.instance_key",
+                    [],
+                )?;
                 Ok(())
             })
             .expect("seed");
@@ -2792,10 +3039,10 @@ mod tests {
             CANDIDATE_BUDGET,
             false,
             None,
-            false,
         ) else {
             panic!("rows");
         };
+        let rows: Vec<_> = rows.into_iter().flat_map(|(_, rows)| rows).collect();
         let Ok(full) = server.correlated_entries(rows.clone()) else {
             panic!("hydrated");
         };
@@ -2893,7 +3140,7 @@ mod tests {
                                 &sort,
                                 (order, desc),
                                 page.as_ref(),
-                                (CANDIDATE_BUDGET, None),
+                                (CANDIDATE_BUDGET, None, None),
                             )
                             .ok()
                             .expect("walked page");
@@ -2975,7 +3222,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (CANDIDATE_BUDGET, None),
+                (CANDIDATE_BUDGET, None, None),
             );
             let reference = server.correlated_page_in_memory(None, &pushed, &[], Some(&p), None);
             assert!(matches!(walked, Err(CorrPageError::Cursor(_))));
@@ -3005,7 +3252,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (budget, None),
+                (budget, None, None),
             )
         };
         let exact = page(None, &pushed, 90).ok().expect("exact budget");
@@ -3039,7 +3286,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (89, None),
+                (89, None, None),
             )
             .ok()
             .expect("bounded");
@@ -3124,7 +3371,7 @@ mod tests {
                             &sort,
                             (order, desc),
                             Some(&page),
-                            (CANDIDATE_BUDGET, None),
+                            (CANDIDATE_BUDGET, None, None),
                         )
                         .ok()
                         .expect("walked page");
@@ -3197,7 +3444,7 @@ mod tests {
                 &[],
                 (layer::CorrelationOrder::MessageKey, false),
                 Some(&p),
-                (400, None),
+                (400, None, None),
             )
         };
         let in_budget = (0..400).filter(|i| i % 37 == 0).count();
@@ -3785,5 +4032,405 @@ mod tests {
             .unwrap_err();
         assert!(!format!("{p:?}").contains(secret));
         assert!(!format!("{p:?}").contains("InvalidQuery"));
+    }
+
+    /// Two partitions in `dir`, `split` or each one file: the second has
+    /// `instances` completed instances, each of which consumed a message of
+    /// the first. The correlations are attributed, except the last
+    /// `unattributed`.
+    fn stored_correlations(
+        dir: &std::path::Path,
+        instances: u64,
+        unattributed: u64,
+        split: bool,
+    ) -> ServerImpl {
+        std::fs::create_dir_all(dir).expect("dir");
+        let store = |pid| {
+            if split {
+                super::super::agent_wait::agent_layer_tests::split_store(dir, pid)
+            } else {
+                ReadStore::open(Some(&dir.join(format!("{pid}.db")))).expect("store")
+            }
+        };
+        correlations_in([store(1), store(2)], instances, unattributed)
+    }
+
+    /// [`stored_correlations`] in these stores.
+    fn correlations_in(stores: [ReadStore; 2], instances: u64, unattributed: u64) -> ServerImpl {
+        use nanobpmn_engine_core::{Event, MessageSubscriptionKind, compose_key};
+        let [messages, owner] = stores.map(std::sync::Arc::new);
+        for i in 0..instances {
+            let instance_key = compose_key(2, 10 + i);
+            let message_key = compose_key(1, 5_000 + i);
+            let subscription_key = compose_key(1, 9_000 + i);
+            let waits = Event::MessageSubscriptionCreated {
+                subscription_key,
+                instance_key,
+                element_instance_key: instance_key,
+                element_id: "e".into(),
+                message_name: "m".into(),
+                correlation_key: "c".into(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            };
+            let sent = Event::RemoteMessageCorrelation {
+                subscription_key,
+                message_key,
+                instance_key,
+                element_instance_key: instance_key,
+                element_id: "e".into(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                variables: Default::default(),
+                delivery_key: 0,
+                ack_partition: None,
+            };
+            messages.export(&[&waits, &sent]).expect("export");
+            let created = Event::ProcessInstanceCreated {
+                instance_key,
+                process_id: "p".into(),
+                variables: Default::default(),
+                created_at: 1,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 42,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            };
+            let completed = Event::ProcessInstanceCompleted { instance_key };
+            owner.export(&[&created, &completed]).expect("export");
+        }
+        let rows = messages
+            .unattributed_correlations(None, 1_000)
+            .expect("rows");
+        assert_eq!(rows.len() as u64, instances);
+        // Newest first.
+        attribute(&messages, &rows[unattributed as usize..]);
+        ServerImpl {
+            store: std::sync::Arc::new(readstore::ReadModel::from_shards(vec![
+                (1, messages),
+                (2, owner),
+            ])),
+            ..ServerImpl::default()
+        }
+    }
+
+    fn attribute(store: &ReadStore, rows: &[readstore::UnattributedCorrelation]) {
+        let definition = readstore::CorrelationDefinition {
+            process_id: "p".into(),
+            key: 42,
+            version: 1,
+        };
+        let rows: Vec<_> = rows.iter().map(|r| (*r, definition.clone())).collect();
+        let filled = store.attribute_correlations(&rows).expect("attributed");
+        assert_eq!(filled, rows.len());
+    }
+
+    /// #4692 review: a restricted page after a cursor and its total are two
+    /// reads. A correlation attributed in between is in both or in neither.
+    #[test]
+    fn an_attribution_between_a_page_and_its_total_is_in_neither() {
+        use super::super::agent_wait::interleave::{self, Point};
+        let visible = ["p".to_string()];
+        let scope = ReadScope::Only(visible.iter().cloned().collect());
+        let cases = [false, true].into_iter().flat_map(|subscriptions| {
+            [(false, false), (true, false), (false, true)]
+                .map(|(split, memory)| (subscriptions, split, memory))
+        });
+        for (subscriptions, split, memory) in cases {
+            let case = format!("{subscriptions} {split} {memory}");
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4692-total-{subscriptions}-{split}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = if memory {
+                let stores = [(); 2].map(|()| ReadStore::open(None).expect("a store"));
+                correlations_in(stores, 3, 1)
+            } else {
+                stored_correlations(&dir, 3, 1, split)
+            };
+            // (items, total, cursor of the last item) of two rows after `after`.
+            let search = |after: Option<String>, limit: i32| {
+                let page = serde_json::from_value(match after {
+                    Some(after) => serde_json::json!({ "after": after, "limit": limit }),
+                    None => serde_json::json!({ "limit": limit }),
+                })
+                .expect("a page request");
+                let (items, response) = if subscriptions {
+                    let page = server
+                        .subscription_page(None, &[], Some(&page), Some(&scope), true)
+                        .ok()
+                        .expect("a page");
+                    (page.items.len(), page.response)
+                } else {
+                    let page = server
+                        .correlated_page(
+                            None,
+                            &sorted("messageKey"),
+                            Some(&page),
+                            Some(&visible),
+                            None,
+                        )
+                        .ok()
+                        .expect("a page");
+                    (page.items.len(), page.response)
+                };
+                let cursor = serde_json::to_value(&response).expect("json")["endCursor"]
+                    .as_str()
+                    .map(str::to_string);
+                (items, response.total_items, cursor)
+            };
+            let (items, total, first) = search(None, 1);
+            assert_eq!((items, total), (1, 2), "{case}");
+            let messages = server.store.shard_for_partition(1).expect("a shard");
+            let rows = messages.unattributed_correlations(None, 10).expect("rows");
+            assert_eq!(rows.len(), 1);
+            let definition = readstore::CorrelationDefinition {
+                process_id: "p".into(),
+                key: 42,
+                version: 1,
+            };
+            let last = [(rows[0], definition)];
+            let writer = std::sync::Arc::clone(&messages);
+            let meanwhile = last.clone();
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&reached);
+            let (items, total, _) = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead && !seen.replace(true) {
+                        let filled = writer.attribute_correlations(&meanwhile).expect("written");
+                        // A store without snapshots puts it off.
+                        assert_eq!(filled, usize::from(!memory));
+                    }
+                },
+                || search(first.clone(), 2),
+            );
+            assert!(reached.get(), "{case}");
+            assert_eq!((items, total), (1, 2), "{case}");
+            let filled = messages.attribute_correlations(&last).expect("written");
+            assert_eq!(filled, usize::from(memory), "{case}");
+            let (items, total, _) = search(first, 2);
+            assert_eq!((items, total), (2, 3), "{case}: in both of the next search");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: a store replaced between a page of subscriptions and its
+    /// total, as a voter's refill does, changes neither.
+    #[test]
+    fn a_store_replaced_between_a_page_and_its_total_is_in_neither() {
+        use super::super::agent_wait::interleave::{self, Point};
+        for split in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("nano-4692-replaced-{split}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = stored_correlations(&dir, 3, 0, split);
+            let scope = ReadScope::Only(["p".to_string()].into());
+            let search = |page: serde_json::Value| {
+                let page = serde_json::from_value(page).expect("a page request");
+                let page = server
+                    .subscription_page(None, &[], Some(&page), Some(&scope), true)
+                    .ok()
+                    .expect("a page");
+                (page.items.len(), page.response)
+            };
+            let (_, first) = search(serde_json::json!({ "limit": 1 }));
+            let after = serde_json::to_value(&first).expect("json")["endCursor"].clone();
+            let model = std::sync::Arc::clone(&server.store);
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&reached);
+            let (items, response) = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead && !seen.replace(true) {
+                        let empty = ReadStore::open(None).expect("a store");
+                        model.replace_shard(2, std::sync::Arc::new(empty));
+                    }
+                },
+                || search(serde_json::json!({ "after": after, "limit": 2 })),
+            );
+            assert!(reached.get(), "{split}");
+            assert_eq!((items, response.total_items), (2, 3), "{split}");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn sorted(field: &str) -> Vec<query::SortKey> {
+        vec![query::SortKey {
+            field: field.to_string(),
+            descending: false,
+        }]
+    }
+
+    /// #4692: the second attempt of a restricted search reads the correlations
+    /// and their instances in one snapshot, in both of its plans,
+    /// also when a store is replaced in between, as a voter's refill does.
+    #[test]
+    fn a_removal_during_the_second_attempt_drops_no_row() {
+        use super::super::agent_wait::interleave::{self, Point};
+        let visible = ["p".to_string()];
+        let cases = ["messageKey", "elementId"].into_iter().flat_map(|field| {
+            [(true, false), (false, false), (true, true), (false, true)]
+                .map(|(split, replaced)| (field, split, replaced))
+        });
+        for (field, split, replaced) in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4692-pin-{field}-{split}-{replaced}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = stored_correlations(&dir, 1, 0, split);
+            let search = || {
+                let mut work = Allowance::for_rows(1_000);
+                server
+                    .correlated_page(None, &sorted(field), None, Some(&visible), Some(&mut work))
+                    .ok()
+                    .expect("a page")
+                    .items
+                    .len()
+            };
+            let model = std::sync::Arc::clone(&server.store);
+            let owner = model.shard_for_partition(2).expect("a shard");
+            let removed = nanobpmn_engine_core::Event::ProcessInstanceHistoryDeleted {
+                instance_key: nanobpmn_engine_core::compose_key(2, 10),
+            };
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&reached);
+            let found = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead && !seen.replace(true) {
+                        if replaced {
+                            let empty = ReadStore::open(None).expect("a store");
+                            model.replace_shard(2, std::sync::Arc::new(empty));
+                        } else {
+                            owner.export(&[&removed]).expect("removed");
+                        }
+                    }
+                },
+                search,
+            );
+            assert!(reached.get(), "{field} {split} {replaced}");
+            assert_eq!(found, 1, "{field} {split} {replaced}");
+            assert_eq!(
+                search(),
+                0,
+                "{field} {split} {replaced}: removed for the next search"
+            );
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: a restricted subscription search reads its rows in chunks.
+    /// One attribution that fills a row in the first chunk and one in the next
+    /// is in neither, also in the plan no walk orders.
+    #[test]
+    fn an_attribution_between_two_chunks_is_in_neither() {
+        use super::super::agent_wait::interleave::{self, Point};
+        let scope = ReadScope::Only(["p".to_string()].into());
+        let instances = WALK_CHUNK as u64 + 10;
+        for (split, memory) in [(false, false), (true, false), (false, true)] {
+            let case = format!("split {split}, memory {memory}");
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4692-chunks-{split}-{memory}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = if memory {
+                let stores = [(); 2].map(|()| ReadStore::open(None).expect("a store"));
+                correlations_in(stores, instances, instances)
+            } else {
+                stored_correlations(&dir, instances, instances, split)
+            };
+            let search = || {
+                let page = server
+                    .subscription_page(
+                        None,
+                        &sorted("processDefinitionVersion"),
+                        None,
+                        Some(&scope),
+                        true,
+                    )
+                    .ok()
+                    .expect("a page");
+                (page.items.len(), page.response.total_items)
+            };
+            let messages = server.store.shard_for_partition(1).expect("a shard");
+            let rows = messages
+                .unattributed_correlations(None, 1_000)
+                .expect("rows");
+            let definition = readstore::CorrelationDefinition {
+                process_id: "p".into(),
+                key: 42,
+                version: 1,
+            };
+            let ends = [rows[0], rows[rows.len() - 1]].map(|r| (r, definition.clone()));
+            let writer = std::sync::Arc::clone(&messages);
+            let meanwhile = ends.clone();
+            let chunks = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = std::rc::Rc::clone(&chunks);
+            let found = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead {
+                        // The first chunk is done, the second is under way.
+                        if seen.get() == 1 {
+                            let filled = writer.attribute_correlations(&meanwhile);
+                            // A store without snapshots puts it off.
+                            assert_eq!(filled.expect("written"), if memory { 0 } else { 2 });
+                        }
+                        seen.set(seen.get() + 1);
+                    }
+                },
+                search,
+            );
+            assert!(chunks.get() > 1, "{case}: the rows take two chunks");
+            assert_eq!(found, (0, 0), "{case}");
+            let filled = messages.attribute_correlations(&ends).expect("written");
+            assert_eq!(filled, if memory { 2 } else { 0 }, "{case}");
+            assert_eq!(search(), (2, 2), "{case}: both in the next search");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692: the plans of the second attempt share one finite allowance, over
+    /// split stores and others.
+    #[test]
+    fn the_second_attempt_of_a_restricted_search_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("nano-4692-work-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let split = stored_correlations(&dir, 20, 0, true);
+        let one = ServerImpl::default();
+        seed_correlations(&one);
+        let visible = ["p".to_string(), "proc0".to_string()];
+        for server in [&split, &one] {
+            for field in ["messageKey", "elementId"] {
+                let search = |rows| {
+                    let mut work = Allowance::for_rows(rows).over_every_store();
+                    let page = server.correlated_page(
+                        None,
+                        &sorted(field),
+                        None,
+                        Some(&visible),
+                        Some(&mut work),
+                    );
+                    (page, work)
+                };
+                let (page, left) = search(10_000);
+                assert!(!page.ok().expect("a page").items.is_empty(), "{field}");
+                assert!(left.rows() < 10_000, "{field}: the work is charged");
+                let (page, left) = search(5);
+                assert!(
+                    matches!(page, Err(CorrPageError::Narrow(NarrowFilter::Budget(5)))),
+                    "{field}"
+                );
+                assert!(left.is_spent(), "{field}");
+            }
+        }
+        drop(split);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

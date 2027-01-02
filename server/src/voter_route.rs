@@ -303,6 +303,12 @@ pub(crate) async fn current_view(server: &ServerImpl) -> Option<Result<ServerImp
     Some(server.voter_stores_current().await.map(|()| view))
 }
 
+/// Runs `read` as a routed read this node answers from its voter stores.
+#[cfg(test)]
+pub(crate) async fn from_voter_stores<F: Future>(read: F) -> F::Output {
+    FROM_VOTER_STORES.scope((), read).await
+}
+
 fn unavailable(detail: &str, instance: &str) -> Response {
     crate::error_parity::problem_response(StatusCode::SERVICE_UNAVAILABLE, detail, instance, None)
 }
