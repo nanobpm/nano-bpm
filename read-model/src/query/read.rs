@@ -16,7 +16,7 @@ use super::ReadModelError;
 use super::compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
     compile_driven, drive, matching_rows_sql, order_criteria, predicate_clauses, resolved_order,
-    row_order_resolved,
+    row_order_resolved, within_variable_limit,
 };
 use super::field::{ResourceDecl, Value};
 use super::negation::{self, Driver, Floors, Purpose, SPARSE_ROWS};
@@ -834,7 +834,8 @@ pub(crate) fn count_sql(
 ) -> Result<(String, Vec<Value>, QueryStats), ReadModelError> {
     let mut all = Allowance::for_steps(u64::MAX);
     let (source, params, cost) = count_source(conn, resource, predicates, &mut all)?;
-    Ok((format!("SELECT COUNT(*) FROM {source}"), params, cost))
+    let (sql, params) = within_variable_limit(format!("SELECT COUNT(*) FROM {source}"), params);
+    Ok((sql, params, cost))
 }
 
 /// The first `spec.limit` keys the pushed predicates of `spec` admit, for a
@@ -990,6 +991,7 @@ fn count_rows(
             i64::try_from(cap.saturating_add(1)).unwrap_or(i64::MAX),
         ));
     }
+    let (sql, params) = within_variable_limit(sql, params);
     let mut stmt = conn.prepare_cached(&sql)?;
     // A cached statement keeps its counters across uses.
     stmt.reset_status(StatementStatus::VmStep);
@@ -1255,6 +1257,7 @@ fn cursor_sort_values_in(
         .join(", ");
     let sql = format!("SELECT {select} FROM {}{filter}", resource.table);
     params.push(Value::Int(key));
+    let (sql, params) = within_variable_limit(sql, params);
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     match rows.next()? {

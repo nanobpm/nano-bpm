@@ -652,7 +652,9 @@ mod tests {
     use crate::ReadStore;
     use crate::query::compiler::{Cursor, Sort, compile, compile_driven, sought_behind_equality};
     use crate::query::field::FieldDecl;
-    use crate::query::read::{count_matching_stats, exact_where, explain};
+    use crate::query::read::{
+        Allowance, count_matching_stats, cursor_sort_values, exact_where, explain,
+    };
     use crate::query::resources::FAMILIES;
     use crate::query::resources::agent_wait::AGENT_INSTANCES;
     use crate::query::resources::decisions::DECISION_INSTANCES;
@@ -2219,6 +2221,54 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// A filter that repeats its values up to SQLite's variable limit stays
+    /// readable by the plans that no driver shares the bindings of: a first
+    /// trial, and the ordinary plan after it (#5173).
+    #[test]
+    fn repeated_values_leave_the_variable_limit_alone() {
+        let text = |v: &str| Value::Text(v.into());
+        // Through the one match, and, where there are many, by the ordinary plan.
+        for jobs in [1, 4_000] {
+            for copies in [32_765, 40_000] {
+                let store = ReadStore::open(None).unwrap();
+                store
+                    .with_read_conn(|c| {
+                        seed(c, jobs, |_| ("x".into(), 4));
+                        let p = vec![
+                            Predicate::new("type", Op::In, vec![text("x"); copies]),
+                            Predicate::new("elementId", Op::Neq, vec![text("none")]),
+                        ];
+                        let all = u64::try_from(jobs).unwrap();
+                        let (n, capped, stats) = count_matching_capped_stats(c, &JOBS, &p, 10_000)?;
+                        assert_eq!((n, capped), (all, false));
+                        assert!(stats.planning_steps > 0, "{stats:?}");
+                        assert_eq!(count_matching(c, &JOBS, &p)?, all);
+
+                        let mut s = QuerySpec {
+                            predicates: p.clone(),
+                            limit: 10,
+                            ..QuerySpec::default()
+                        };
+                        let want: Vec<i64> = (1..=jobs.min(10)).collect();
+                        assert_eq!(page(c, &s).0, want);
+                        assert_eq!(candidate_keys(c, &JOBS, &s)?.0, want);
+
+                        let mut split = Allowance::for_rows(1_000);
+                        let at = cursor_sort_values(c, &JOBS, &p, 1, &[], &mut split)?;
+                        assert_eq!(at, Some(vec![Value::Int(1)]));
+                        s.cursor = Some(Cursor {
+                            sort_values: Vec::new(),
+                            key: 1,
+                        });
+                        let next: Vec<i64> = (2..=jobs.min(11)).collect();
+                        assert_eq!(page(c, &s).0, next);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
     }
 
     /// 4,000 jobs with times: few of type `rare`, many of `half`.
