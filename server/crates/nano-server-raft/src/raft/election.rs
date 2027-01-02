@@ -84,6 +84,12 @@ impl ElectionTrigger {
     ///
     /// The core can still count a vote between the look and the election. That is
     /// harmless: it ignores the command once it leads.
+    ///
+    /// Accepted limit: openraft has no election that depends on the state, so the
+    /// look and the command are two messages. If this member's election timer
+    /// fires between them, the command replaces that election by one in the next
+    /// term. That costs one unnecessary election and no committed entry: the
+    /// winner still needs a majority and an up-to-date log.
     pub(super) async fn campaign_if_vote_is(&self, vote: Vote) -> anyhow::Result<bool> {
         let gate = VoteGate::of(&self.raft);
         let Ok(_no_rpc) = gate.0.try_write() else {
