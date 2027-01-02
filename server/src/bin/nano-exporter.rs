@@ -71,6 +71,12 @@
 //! (for example after backfilling the directory from Elasticsearch) declares
 //! the directory complete.
 //!
+//! History sink (issue #4595, ADR 0075): with `NANO_EXPORTER_HISTORY_DIR` set,
+//! `POST /history/{state,reserve,records,backfill}` take the versioned history
+//! stream of each partition into one SQLite database there. Records are applied
+//! in order and once, and only the partition's newest leader may send. Without
+//! the directory they answer 501. `/ingest` is another stream and is unchanged.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
 //! * [`StdoutTarget`] — logs batch summaries (and rejects `/archive`: it is not
@@ -94,6 +100,9 @@ use nano_server_storage::remote_sink::{
 };
 use serde_json::Value;
 
+#[path = "nano-exporter/history.rs"]
+mod history;
+
 /// Default concurrent `/ingest` requests admitted before shedding with 503.
 const DEFAULT_MAX_CONCURRENCY: usize = 64;
 
@@ -111,6 +120,8 @@ struct AppState {
     target: Arc<dyn RemoteTarget>,
     /// The readable archive directory (`NANO_EXPORTER_ARCHIVE_DIR`, #2678).
     archive_dir: Option<Arc<ArchiveDir>>,
+    /// Where the history stream goes (`NANO_EXPORTER_HISTORY_DIR`, #4595).
+    history: Option<Arc<nanobpmn_read_model::sink::SqliteTarget>>,
     secret: Arc<[u8]>,
     gate: Arc<tokio::sync::Semaphore>,
     request_timeout: std::time::Duration,
@@ -139,6 +150,9 @@ fn app(state: AppState, max_body: usize) -> Router {
             "/archive/files/{name}",
             get(archive_file).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
         )
+        .merge(
+            history::routes().route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
@@ -158,6 +172,7 @@ struct Config {
     max_concurrency: usize,
     max_body: usize,
     archive_dir: Option<std::path::PathBuf>,
+    history_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -175,6 +190,11 @@ impl Config {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| n > 0)
         };
+        let directory = |k: &str| {
+            lookup(k)
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        };
         // axum defaults request bodies to 2 MiB; a drained export batch blows
         // past that and returns 413. Raise the limit generously.
         Ok(Self {
@@ -183,9 +203,8 @@ impl Config {
             max_concurrency: positive("NANO_EXPORTER_MAX_CONCURRENCY")
                 .unwrap_or(DEFAULT_MAX_CONCURRENCY),
             max_body: positive("NANO_EXPORTER_MAX_BODY_BYTES").unwrap_or(64 * 1024 * 1024),
-            archive_dir: lookup("NANO_EXPORTER_ARCHIVE_DIR")
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from),
+            archive_dir: directory("NANO_EXPORTER_ARCHIVE_DIR"),
+            history_dir: directory("NANO_EXPORTER_HISTORY_DIR"),
         })
     }
 }
@@ -256,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_concurrency,
         max_body,
         archive_dir,
+        history_dir,
     } = Config::from_lookup(|k| std::env::var(k).ok())?;
     let target = build_target();
     tracing::info!("nano-exporter: target = {}", target.name());
@@ -294,10 +314,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    let history = match history_dir {
+        Some(dir) => {
+            let target = history::open(&dir).map_err(|e| {
+                format!(
+                    "nano-exporter: NANO_EXPORTER_HISTORY_DIR {} unusable: {e}",
+                    dir.display()
+                )
+            })?;
+            tracing::info!("nano-exporter: history in {}", dir.display());
+            Some(Arc::new(target))
+        }
+        None => None,
+    };
+
     let app = app(
         AppState {
             target,
             archive_dir,
+            history,
             secret: Arc::from(secret.into_bytes()),
             gate: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -1764,10 +1799,11 @@ mod tests {
 
     use super::*;
 
-    fn state(permits: usize) -> AppState {
+    pub(super) fn state(permits: usize) -> AppState {
         AppState {
             target: Arc::new(StdoutTarget),
             archive_dir: None,
+            history: None,
             secret: Arc::from(b"s3cret".to_vec()),
             gate: Arc::new(tokio::sync::Semaphore::new(permits)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -1885,6 +1921,7 @@ mod tests {
         let st = AppState {
             target: Arc::new(StallTarget),
             archive_dir: None,
+            history: None,
             secret: Arc::from(b"s3cret".to_vec()),
             gate: gate.clone(),
             request_timeout: std::time::Duration::from_millis(50),

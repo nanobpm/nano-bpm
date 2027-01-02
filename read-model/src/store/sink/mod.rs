@@ -14,7 +14,7 @@ pub use cursor::{BadCursor, Cursor};
 pub use outbox::{OutboxBatch, parse_lines};
 pub use receiver::{
     BackfillSubmission, PartitionState, Refusal, Submission, Target, TargetTx, Writer, backfill,
-    reserve, submit,
+    partition_state, reserve, submit,
 };
 pub use record::{Body, RECORD_VERSION, Record, RecordError, Removed, Rows};
 pub use replicas::{Replica, ReplicaGate, ReplicaSettings, ReplicaVerdict};

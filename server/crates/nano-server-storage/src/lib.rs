@@ -30,6 +30,7 @@ pub mod history_archive;
 pub mod history_archive_s3;
 pub mod history_cold;
 pub mod history_cold_remote;
+pub mod history_link;
 #[cfg(test)]
 #[cfg(unix)]
 mod history_power_loss_tests;

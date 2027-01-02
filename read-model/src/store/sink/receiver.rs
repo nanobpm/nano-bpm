@@ -168,6 +168,11 @@ pub trait Target: Send + Sync {
     }
 }
 
+/// What `target` knows of `partition`.
+pub fn partition_state(target: &impl Target, partition: u64) -> Result<PartitionState, Refusal> {
+    settle(target, partition, |_, _| Ok(()))
+}
+
 /// Makes `writer` the only sender of `partition`, unless a later one is.
 pub fn reserve(
     target: &impl Target,
