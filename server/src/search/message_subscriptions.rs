@@ -2307,6 +2307,15 @@ impl ServerImpl {
             store: std::sync::Arc::new(self.store.fixed()),
             ..self.clone()
         };
+        // One snapshot for every plan, as there: each reads in several steps,
+        // and an attribution between two of them would show a part of it.
+        let _snapshot = if scope.is_some() {
+            fixed.store.pin_scan_snapshot()
+        } else if restricted {
+            fixed.store.pin_snapshot()
+        } else {
+            fixed.store.pin()
+        };
         let pushed = Pushed::open(filter);
         // A sort every source can be walked in (#4142) reads only the page's
         // candidates; any other sort (a joined attribute, `elementId`,
@@ -2377,7 +2386,6 @@ impl ServerImpl {
         budget: usize,
         scope: &ReadScope,
     ) -> Result<MsgSubPage, CorrPageError> {
-        let _snapshot = self.store.pin();
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         // One allowance for all the split stores.
         let mut split = Allowance::for_files(budget.saturating_add(1));
@@ -2688,12 +2696,6 @@ impl ServerImpl {
         page: Option<&models::SearchQueryPageRequest>,
         (budget, scope, restricted): (usize, Option<&ReadScope>, bool),
     ) -> Result<MsgSubPage, CorrPageError> {
-        // As in [`Self::correlated_page`].
-        let _snapshot = if restricted {
-            self.store.pin_snapshot()
-        } else {
-            self.store.pin()
-        };
         let window = page_window::<u64>(page).map_err(CorrPageError::Cursor)?;
         let wants = SourceWants::of(filter, SubscriptionHistory::Include);
         let open_preds = wants
@@ -4317,6 +4319,78 @@ mod tests {
                 0,
                 "{field} {split} {replaced}: removed for the next search"
             );
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: a restricted subscription search reads its rows in chunks.
+    /// One attribution that fills a row in the first chunk and one in the next
+    /// is in neither, also in the plan no walk orders.
+    #[test]
+    fn an_attribution_between_two_chunks_is_in_neither() {
+        use super::super::agent_wait::interleave::{self, Point};
+        let scope = ReadScope::Only(["p".to_string()].into());
+        let instances = WALK_CHUNK as u64 + 10;
+        for (split, memory) in [(false, false), (true, false), (false, true)] {
+            let case = format!("split {split}, memory {memory}");
+            let dir = std::env::temp_dir().join(format!(
+                "nano-4692-chunks-{split}-{memory}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let server = if memory {
+                let stores = [(); 2].map(|()| ReadStore::open(None).expect("a store"));
+                correlations_in(stores, instances, instances)
+            } else {
+                stored_correlations(&dir, instances, instances, split)
+            };
+            let search = || {
+                let page = server
+                    .subscription_page(
+                        None,
+                        &sorted("processDefinitionVersion"),
+                        None,
+                        Some(&scope),
+                        true,
+                    )
+                    .ok()
+                    .expect("a page");
+                (page.items.len(), page.response.total_items)
+            };
+            let messages = server.store.shard_for_partition(1).expect("a shard");
+            let rows = messages
+                .unattributed_correlations(None, 1_000)
+                .expect("rows");
+            let definition = readstore::CorrelationDefinition {
+                process_id: "p".into(),
+                key: 42,
+                version: 1,
+            };
+            let ends = [rows[0], rows[rows.len() - 1]].map(|r| (r, definition.clone()));
+            let writer = std::sync::Arc::clone(&messages);
+            let meanwhile = ends.clone();
+            let chunks = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = std::rc::Rc::clone(&chunks);
+            let found = interleave::with(
+                move |point| {
+                    if point == Point::CorrelationsRead {
+                        // The first chunk is done, the second is under way.
+                        if seen.get() == 1 {
+                            let filled = writer.attribute_correlations(&meanwhile);
+                            // A store without snapshots puts it off.
+                            assert_eq!(filled.expect("written"), if memory { 0 } else { 2 });
+                        }
+                        seen.set(seen.get() + 1);
+                    }
+                },
+                search,
+            );
+            assert!(chunks.get() > 1, "{case}: the rows take two chunks");
+            assert_eq!(found, (0, 0), "{case}");
+            let filled = messages.attribute_correlations(&ends).expect("written");
+            assert_eq!(filled, if memory { 2 } else { 0 }, "{case}");
+            assert_eq!(search(), (2, 2), "{case}: both in the next search");
             drop(server);
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -2542,6 +2542,75 @@ fn a_correlation_moved_before_its_attribution_is_attributed_in_its_file() {
     assert!(sweep(rig.store()).is_empty());
 }
 
+/// Gives the history files of the closed `rig` the correlation tables v0.31.0
+/// wrote, without the columns of read-model schema 62.
+fn as_v0_31_tables(rig: &Rig) {
+    assert!(rig.store.is_none());
+    for file in rig.files("segment") {
+        let conn = Connection::open(file).unwrap();
+        conn.execute_batch(
+            "DROP INDEX idx_correlated_message_subscriptions_unattributed;
+             ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_id;
+             ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_key;
+             ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_version;
+             ALTER TABLE message_correlation_definitions DROP COLUMN event_position;",
+        )
+        .unwrap();
+    }
+}
+
+/// #4692 review: a history file of an earlier build has no column for the
+/// process of a correlation until the store opens it. Neither the attribution
+/// nor a restricted search fails over it. One of v0.31.0 holds no correlation;
+/// one of an unreleased build may.
+#[test]
+fn a_history_file_from_before_the_attribution_stops_neither_it_nor_a_search() {
+    for moved in [false, true] {
+        let mut rig = narrow();
+        rig.push([created(10, None)]);
+        if moved {
+            rig.push(consumed(10, compose_key(0, 510)));
+        }
+        rig.push([completed(10)]);
+        rig.drain();
+        rig.push([created(20, None)]);
+        rig.push(consumed(20, compose_key(0, 520)));
+        assert_eq!(rig.files("segment").len(), 1);
+        rig.store = None;
+        as_v0_31_tables(&rig);
+        rig.open().unwrap();
+
+        let store = rig.store();
+        let mut position = None;
+        assert_eq!(rig_since(store, &mut position), 0);
+        let in_file = swept(store);
+        assert_eq!(in_file.len(), usize::from(moved));
+        let hot = store.unattributed_correlations(None, 100).unwrap();
+        assert_eq!(hot.len(), 1);
+        let visible = || {
+            let ids = ["p".to_string()];
+            let rows = store
+                .with_read_conn(|c| {
+                    crate::query::resources::message_subscriptions::correlations_visible(
+                        c,
+                        Vec::new(),
+                        100,
+                        false,
+                        Some(&ids),
+                    )
+                })
+                .unwrap();
+            rows.iter().filter(|r| r.definition.is_some()).count()
+        };
+        assert_eq!(visible(), 0);
+        assert_eq!(store.attribute_correlations(&attributed(&hot)).unwrap(), 1);
+        assert_eq!(visible(), 1, "the hot row is filled");
+        let filled = store.attribute_correlations(&attributed(&in_file)).unwrap();
+        assert_eq!(filled, in_file.len());
+        assert_eq!(visible(), 1 + in_file.len());
+    }
+}
+
 /// #4692: looking for new correlations costs the same however many a split
 /// store keeps.
 #[test]
