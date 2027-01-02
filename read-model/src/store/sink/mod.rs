@@ -2,7 +2,12 @@
 //! sends to an external history, in log order.
 
 pub mod cursor;
+pub(in crate::store) mod outbox;
 pub mod record;
 
 pub use cursor::{BadCursor, Cursor};
+pub use outbox::{OutboxBatch, parse_lines};
 pub use record::{Body, RECORD_VERSION, Record, RecordError, Removed, Rows};
+
+#[cfg(test)]
+mod tests;

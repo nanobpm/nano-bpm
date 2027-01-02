@@ -8,7 +8,7 @@ use crate::query::step_budget::settle;
 use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
 
 /// The table a remote correlation's only row is in.
-pub(super) const CORRELATIONS: &str = "correlated_message_subscriptions";
+pub(in crate::store) const CORRELATIONS: &str = "correlated_message_subscriptions";
 
 /// `(table, WHERE clause, parameters)` of everything that belongs to `id`.
 pub(super) fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
@@ -28,14 +28,17 @@ pub(super) fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
 /// Tracking of the tokens that wait at a join (#4207). An ended instance has
 /// none waiting, and the row keys are only unique within one store, so a row
 /// that moved could not always come back. It is deleted, never moved.
-pub(super) const NOT_MOVED: &str = "join_waiting_flows";
+pub(in crate::store) const NOT_MOVED: &str = "join_waiting_flows";
 
 /// The ascending rowids of a unit's rows, by table, as [`read_rows_with_ids`]
 /// found them. Only of use for the file they were read from.
 pub(super) type RowIds = Vec<(&'static str, Vec<i64>)>;
 
 /// Every row of `id` in `conn` that moves; tables without one are left out.
-pub(super) fn read_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<Vec<TableRows>> {
+pub(in crate::store) fn read_rows(
+    conn: &Connection,
+    id: UnitId,
+) -> rusqlite::Result<Vec<TableRows>> {
     Ok(read_rows_with_ids(conn, id)?.0)
 }
 
@@ -67,7 +70,7 @@ pub(super) fn read_table(
     }
 }
 
-fn read_part(
+pub(in crate::store) fn read_part(
     conn: &Connection,
     (table, filter, params): (&'static str, String, Vec<i64>),
 ) -> rusqlite::Result<Option<(TableRows, Vec<i64>)>> {

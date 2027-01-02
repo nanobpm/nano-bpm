@@ -259,6 +259,8 @@ pub fn is_bookkeeping_table(name: &str) -> bool {
         // The ownership record of the history split (ADR 0075): where a row
         // is, never what it says.
         || name.starts_with("split_")
+        // The outbox of the history stream: what is still to be sent.
+        || name.starts_with("sink_")
         // #4207: which take came last and which tokens are parked at a join is
         // per-store tracking, dropped or re-keyed by a gap or a reseed.
         || name == "join_last_take"

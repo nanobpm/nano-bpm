@@ -1,0 +1,379 @@
+//! What the history stream holds after a log was projected.
+
+use std::collections::BTreeMap;
+
+use nanobpmn_engine_core::{Event, Key, MessageSubscriptionKind, Value, compose_key};
+
+use super::{Body, Cursor, Record, parse_lines};
+use crate::store::ReadStore;
+
+const ALL: usize = usize::MAX;
+
+fn key(local: u64) -> Key {
+    compose_key(1, local)
+}
+
+fn created(k: Key, parent: Option<Key>) -> Event {
+    Event::ProcessInstanceCreated {
+        instance_key: k,
+        process_id: "p".to_string(),
+        variables: BTreeMap::from([("a".to_string(), Value::Int(1))]),
+        created_at: 5,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 42,
+        version: 1,
+        parent_process_instance_key: parent,
+        parent_element_instance_key: None,
+    }
+}
+
+fn completed(k: Key) -> Event {
+    Event::ProcessInstanceCompleted { instance_key: k }
+}
+
+fn deleted(k: Key) -> Event {
+    Event::ProcessInstanceHistoryDeleted { instance_key: k }
+}
+
+fn updated(k: Key, to: i64) -> Event {
+    Event::VariablesUpdated {
+        instance_key: k,
+        variables: BTreeMap::from([("a".to_string(), Value::Int(to))]),
+    }
+}
+
+fn entry(index: u64) -> Event {
+    Event::RaftEntryApplied {
+        index,
+        raft_state: String::new(),
+        start_dispatch_rr: 0,
+        at_ms: 1_000 + index,
+    }
+}
+
+fn stream() -> ReadStore {
+    let store = ReadStore::open(None).unwrap();
+    store.open_history_stream(1, true).unwrap();
+    store
+}
+
+fn export(store: &ReadStore, events: &[Event]) {
+    store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+}
+
+fn records(store: &ReadStore) -> Vec<Record> {
+    store
+        .history_outbox(Cursor::START, ALL)
+        .unwrap()
+        .map_or_else(Vec::new, |b| parse_lines(&b).unwrap())
+}
+
+fn kinds(store: &ReadStore) -> Vec<(String, &'static str)> {
+    records(store)
+        .iter()
+        .map(|r| {
+            let kind = match &r.body {
+                Body::Instance { .. } => "instance",
+                Body::Patch { .. } => "patch",
+                Body::Correlation { .. } => "correlation",
+                Body::Delete { .. } => "delete",
+                Body::Epoch { .. } => "epoch",
+                Body::Gap { .. } => "gap",
+            };
+            (r.cursor.to_string(), kind)
+        })
+        .collect()
+}
+
+fn at(cursor: &str, kind: &'static str) -> (String, &'static str) {
+    (cursor.to_string(), kind)
+}
+
+#[test]
+fn a_store_without_a_stream_keeps_no_records() {
+    let store = ReadStore::open(None).unwrap();
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    let conn = store.conn.lock().unwrap();
+    assert!(!crate::store::table_exists(&conn, "sink_outbox").unwrap());
+}
+
+#[test]
+fn an_instance_is_one_record_when_it_ends() {
+    let store = stream();
+    export(&store, &[created(key(1), None), created(key(2), None)]);
+    assert_eq!(kinds(&store), []);
+    export(&store, &[updated(key(1), 7), completed(key(1))]);
+    assert_eq!(kinds(&store), [at("1.4.1", "instance")]);
+    let Body::Instance { key: k, tables } = &records(&store)[0].body else {
+        panic!("not an instance");
+    };
+    assert_eq!(*k, key(1));
+    let names: Vec<&str> = tables.iter().map(|t| t.table.as_str()).collect();
+    assert!(names.contains(&"process_instances") && names.contains(&"variables"));
+    for t in tables {
+        for (table, column) in super::outbox::NODE_LOCAL {
+            assert!(t.table != *table || !t.columns.iter().any(|c| c == column));
+        }
+    }
+}
+
+#[test]
+fn a_change_after_the_end_is_a_patch_of_the_changed_rows() {
+    let store = stream();
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    export(&store, &[updated(key(1), 9)]);
+    assert_eq!(
+        kinds(&store),
+        [at("1.2.1", "instance"), at("1.3.1", "patch")]
+    );
+    let Body::Patch {
+        tables, removed, ..
+    } = &records(&store)[1].body
+    else {
+        panic!("not a patch");
+    };
+    let names: Vec<&str> = tables.iter().map(|t| t.table.as_str()).collect();
+    assert_eq!(names, ["variables"]);
+    assert_eq!(tables[0].rows.len(), 1);
+    assert!(removed.is_empty());
+}
+
+#[test]
+fn a_deletion_names_the_descendants_and_sends_nothing_else() {
+    let store = stream();
+    export(
+        &store,
+        &[
+            created(key(1), None),
+            created(key(2), Some(key(1))),
+            completed(key(2)),
+            completed(key(1)),
+            deleted(key(1)),
+        ],
+    );
+    let last = records(&store).pop().unwrap();
+    assert_eq!(last.cursor, Cursor::new(1, 5, 1));
+    assert_eq!(
+        last.body,
+        Body::Delete {
+            key: key(1),
+            descendants: vec![key(2)]
+        }
+    );
+    assert_eq!(records(&store).len(), 3);
+}
+
+/// An entry that ends an instance and deletes it has nothing but the deletion.
+#[test]
+fn an_instance_deleted_in_the_entry_that_ended_it_is_only_deleted() {
+    let store = stream();
+    export(
+        &store,
+        &[
+            created(key(1), None),
+            completed(key(1)),
+            deleted(key(1)),
+            entry(4),
+        ],
+    );
+    assert_eq!(kinds(&store), [at("1.4.1", "delete")]);
+}
+
+#[test]
+fn a_correlation_to_an_instance_of_another_partition_is_its_own_record() {
+    let store = stream();
+    let other = compose_key(2, 8);
+    export(
+        &store,
+        &[
+            Event::MessageSubscriptionCreated {
+                subscription_key: key(20),
+                instance_key: other,
+                element_instance_key: other + 1,
+                element_id: "e".into(),
+                message_name: "m".to_string(),
+                correlation_key: "c".to_string(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                start_message_key: None,
+                process_id: None,
+            },
+            Event::RemoteMessageCorrelation {
+                subscription_key: key(20),
+                message_key: key(3),
+                instance_key: other,
+                element_instance_key: other + 1,
+                element_id: "e".into(),
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                variables: BTreeMap::new(),
+                delivery_key: 0,
+                ack_partition: None,
+            },
+        ],
+    );
+    let all = records(&store);
+    let Body::Correlation { tables } = &all.last().unwrap().body else {
+        panic!("not a correlation: {all:?}");
+    };
+    assert!(
+        tables
+            .iter()
+            .any(|t| t.table == "correlated_message_subscriptions")
+    );
+}
+
+/// S1: what an entry renders depends on the log alone.
+#[test]
+fn every_voter_has_the_same_records_however_it_batches_the_log() {
+    let log = [
+        created(key(1), None),
+        created(key(2), Some(key(1))),
+        entry(3),
+        updated(key(1), 2),
+        completed(key(2)),
+        completed(key(1)),
+        entry(5),
+        updated(key(2), 3),
+        entry(6),
+        deleted(key(1)),
+        entry(9),
+    ];
+    let whole = stream();
+    export(&whole, &log);
+    let lines = |s: &ReadStore| s.history_outbox(Cursor::START, ALL).unwrap().unwrap().lines;
+    assert_eq!(
+        kinds(&whole),
+        [
+            at("1.5.1", "instance"),
+            at("1.5.2", "instance"),
+            at("1.6.1", "patch"),
+            at("1.9.1", "delete")
+        ]
+    );
+    // An entry is one frame of the journal, so no batch ends inside one.
+    for cut in (1..log.len()).filter(|i| matches!(log[i - 1], Event::RaftEntryApplied { .. })) {
+        let voter = stream();
+        // A voter knows that its log is a Raft log from its first entry.
+        export(&voter, &[entry(1)]);
+        export(&voter, &log[..cut]);
+        export(&voter, &log[cut..]);
+        assert_eq!(lines(&voter), lines(&whole), "cut at {cut}");
+    }
+}
+
+/// S2: a rebuild of the read model neither loses nor repeats a record.
+#[test]
+fn a_replay_renders_nothing_again_and_keeps_what_is_unsent() {
+    let store = stream();
+    let log = [
+        created(key(1), None),
+        completed(key(1)),
+        created(key(2), None),
+    ];
+    export(&store, &log);
+    let before = records(&store);
+    store.reset().unwrap();
+    assert_eq!(records(&store), before);
+    export(&store, &log);
+    assert_eq!(records(&store), before);
+    export(&store, &[completed(key(2))]);
+    assert_eq!(
+        kinds(&store),
+        [at("1.2.1", "instance"), at("1.4.1", "instance")]
+    );
+}
+
+#[test]
+fn retention_is_no_change_of_the_history() {
+    let store = stream();
+    for n in 1..=2 {
+        export(&store, &[created(key(n), None), completed(key(n))]);
+    }
+    let before = kinds(&store);
+    assert_eq!(before.len(), 2);
+    assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+    export(&store, &[created(key(3), None)]);
+    assert_eq!(kinds(&store), before);
+}
+
+#[test]
+fn a_batch_holds_whole_entries_and_goes_on_after_its_cursor() {
+    let store = stream();
+    export(
+        &store,
+        &[
+            created(key(1), None),
+            created(key(2), None),
+            completed(key(1)),
+            completed(key(2)),
+            entry(1),
+            created(key(3), None),
+            completed(key(3)),
+            entry(2),
+        ],
+    );
+    let first = store.history_outbox(Cursor::START, 1).unwrap().unwrap();
+    assert_eq!(
+        (first.from, first.through),
+        (Cursor::START, Cursor::new(1, 1, 2))
+    );
+    assert_eq!(first.lines.len(), 2);
+    let second = store.history_outbox(first.through, 1).unwrap().unwrap();
+    assert_eq!(second.through, Cursor::new(1, 2, 1));
+    assert_eq!(store.history_outbox(second.through, 1).unwrap(), None);
+}
+
+/// S3: only what the sink confirmed is deleted here.
+#[test]
+fn an_acknowledgement_is_cumulative_and_never_past_the_end() {
+    let store = stream();
+    for n in 1..=3 {
+        export(&store, &[created(key(n), None), completed(key(n))]);
+    }
+    assert!(store.acknowledge_history(Cursor::new(1, 4, 1)).unwrap());
+    assert_eq!(kinds(&store), [at("1.6.1", "instance")]);
+    // A late answer to an earlier batch.
+    assert!(store.acknowledge_history(Cursor::new(1, 2, 1)).unwrap());
+    assert_eq!(store.history_stream_acked().unwrap(), Cursor::new(1, 4, 1));
+    assert!(!store.acknowledge_history(Cursor::new(1, 7, 1)).unwrap());
+    assert!(!store.acknowledge_history(Cursor::new(2, 1, 1)).unwrap());
+    assert_eq!(kinds(&store), [at("1.6.1", "instance")]);
+}
+
+/// S6: a Raft log starts at index 1, so without a higher epoch its records
+/// would be before those the single node sent.
+#[test]
+fn a_single_node_that_grows_goes_on_in_a_higher_epoch() {
+    let store = stream();
+    for n in 1..=3 {
+        export(&store, &[created(key(n), None), completed(key(n))]);
+    }
+    let single = store.history_stream_end().unwrap();
+    export(
+        &store,
+        &[created(key(4), None), completed(key(4)), entry(2)],
+    );
+    let all = records(&store);
+    assert_eq!(all[3].cursor, Cursor::new(2, 0, 1));
+    assert_eq!(all[3].body, Body::Epoch { continues: single });
+    assert_eq!(all[4].cursor, Cursor::new(2, 2, 1));
+    assert!(all.windows(2).all(|w| w[0].cursor < w[1].cursor));
+}
+
+#[test]
+fn an_epoch_only_rises() {
+    let store = stream();
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    assert!(!store.begin_history_epoch(1).unwrap());
+    assert!(store.begin_history_epoch(5).unwrap());
+    assert!(!store.begin_history_epoch(5).unwrap());
+    export(&store, &[created(key(2), None), completed(key(2))]);
+    assert_eq!(
+        kinds(&store),
+        [
+            at("1.2.1", "instance"),
+            at("5.0.1", "epoch"),
+            at("5.4.1", "instance")
+        ]
+    );
+}

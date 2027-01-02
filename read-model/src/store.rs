@@ -1532,8 +1532,9 @@ fn drop_all_user_tables(conn: &Connection) -> rusqlite::Result<()> {
     let mut drop_sql = String::new();
     for name in list_user_tables(conn)? {
         // The split's ownership record outlives the read model: no log can
-        // rebuild it (ADR 0075).
-        if name.starts_with("split_") {
+        // rebuild it (ADR 0075). Nor can one restore which history records
+        // the sink has.
+        if name.starts_with("split_") || name.starts_with("sink_") {
             continue;
         }
         drop_sql.push_str(&format!(
@@ -11644,6 +11645,7 @@ impl ReadStore {
         // voter that projects this log stores the same dates; `now` only dates
         // events no entry covers.
         let instants = entry_instant::entry_instants(events, now);
+        let mut sink = sink::outbox::SinkBatch::begin(&tx, events)?;
         for (i, (&event, &now)) in events.iter().zip(&instants).enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
             if let Some(batch) = split.as_mut()
@@ -11653,6 +11655,9 @@ impl ReadStore {
                 // the engine may still hold the instance.
                 audit::project_audit(&tx, event, position, now)?;
                 terminal_keys.extend(event.terminal_instance_key());
+                if let Some(sink) = sink.as_mut() {
+                    sink.projected(&tx, event, i, position)?;
+                }
                 continue;
             }
             if (archived || enqueue)
@@ -11713,10 +11718,16 @@ impl ReadStore {
             if let Some(batch) = split.as_mut() {
                 batch.projected(&tx, event, position, now)?;
             }
+            if let Some(sink) = sink.as_mut() {
+                sink.projected(&tx, event, i, position)?;
+            }
             inflight_delta += d;
             if let Some(k) = terminal {
                 terminal_keys.push(k);
             }
+        }
+        if let Some(sink) = sink {
+            sink.finish(&tx)?;
         }
         // #4089: retire finished staged-signal generations the cursor this
         // batch started at already covers (bounded, so a backlog drains across
