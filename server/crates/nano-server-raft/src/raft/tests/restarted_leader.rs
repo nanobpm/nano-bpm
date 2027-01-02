@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use openraft::raft::{VoteRequest, VoteResponse};
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
 
 use super::*;
 use crate::oraft::LogId;
@@ -30,6 +30,9 @@ struct CountVotes {
     cut_off: Arc<Mutex<BTreeSet<NodeId>>>,
     /// Answers to [`FORMER`]'s pre-votes that were given before it asked.
     early_answers: Arc<Mutex<BTreeMap<NodeId, VoteResponse<RaftConfig>>>>,
+    /// [`FORMER`] hears from the leader with this vote before it gets an early
+    /// answer.
+    successor: Arc<Mutex<Option<Vote>>>,
 }
 
 impl CountVotes {
@@ -59,7 +62,21 @@ impl RaftTransport for CountVotes {
             && let Some(early) = self.early_answers.lock().expect("lock").get(&target)
         {
             let early = RaftRpcResponse::PreVote(early.clone());
-            return Box::pin(async { Ok(early) });
+            let Some(vote) = *self.successor.lock().expect("lock") else {
+                return Box::pin(async { Ok(early) });
+            };
+            self.cut_off(&[]);
+            return Box::pin(async move {
+                let heartbeat = AppendEntriesRequest {
+                    vote,
+                    prev_log_id: None,
+                    entries: Vec::new(),
+                    leader_commit: None,
+                };
+                let heartbeat = RaftRpcRequest::AppendEntries(heartbeat);
+                self.inner.send(FORMER, partition, heartbeat).await?;
+                Ok(early)
+            });
         }
         self.inner.send(target, partition, req)
     }
@@ -219,10 +236,110 @@ async fn a_restarted_leader_among_old_members_campaigns_when_its_lease_ended() {
     stop(members, &dir).await;
 }
 
+/// #5282: a member that once copied a leader's log keeps the evidence on disk and
+/// starts with its elections off until its membership is known to be current.
+/// That must not cost it the early campaign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_leader_with_old_copy_evidence_leads_again_without_a_timer() {
+    let dir = unique_log_dir("5282-copy-evidence");
+    let transport = CountVotes::default();
+    let mut members = led_by_former(&dir, &transport).await;
+    for (part, _) in &members {
+        part.raft.runtime_config().elect(false);
+    }
+    kill_former(&mut members, &transport).await;
+    let raft_dir = dir.join(FORMER.to_string()).join("raft");
+    let state_file = raft_dir.join("state.json");
+    let state = std::fs::read(&state_file).expect("the log's state");
+    let mut state: serde_json::Value = serde_json::from_slice(&state).expect("JSON");
+    state["copy"] = serde_json::json!({ "source": [0, 0], "committed": null });
+    std::fs::write(&state_file, state.to_string()).expect("write the evidence");
+    let planted = crate::raft_logstore::peek_copy_evidence(&raft_dir).expect("readable");
+    assert!(planted.is_some());
+
+    transport.votes_asked.store(0, Ordering::SeqCst);
+    members.push(boot(&dir, FORMER, &transport).await);
+    let former = &members[2].0;
+    assert!(former.raft.runtime_config().is_elect_enabled());
+    former.raft.runtime_config().elect(false);
+    let leads = || members.iter().all(|(p, _)| leader_of(p) == Some(FORMER));
+    assert!(wait_until(20_000, leads).await, "it leads again");
+    stop(members, &dir).await;
+}
+
 /// Where the log of `part` ends.
 async fn last_log(part: &RaftPartition) -> Option<LogId> {
     let end = part.raft.with_raft_state(|s| s.log_ids.last().copied());
     end.await.expect("a running member")
+}
+
+/// Both voters answer that they elected nobody since `term`, and then elect
+/// member 0, which cannot reach [`FORMER`].
+async fn replace_after_early_answers(
+    members: &Members,
+    transport: &CountVotes,
+    term: u64,
+    last: Option<LogId>,
+) {
+    for voter in [0, 1] {
+        let ask = VoteRequest::new(Vote::new(term + 1, FORMER), last);
+        let reply = transport
+            .inner
+            .send(voter, 0, RaftRpcRequest::PreVote(ask))
+            .await
+            .expect("an answer");
+        let RaftRpcResponse::PreVote(reply) = reply else {
+            panic!("not a pre-vote answer: {reply:?}");
+        };
+        assert_eq!(reply.vote, Vote::new_committed(term, FORMER));
+        let mut early = transport.early_answers.lock().expect("lock");
+        early.insert(voter, reply);
+    }
+    transport.cut_off(&[FORMER]);
+    let replaced = async {
+        while leader_of(&members[0].0) != Some(0) {
+            let elect = members[0].0.raft.trigger().elect(true).await;
+            elect.expect("campaign");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let replaced = tokio::time::timeout(std::time::Duration::from_secs(20), replaced);
+    replaced.await.expect("a successor");
+}
+
+/// #5282: the successor reaches the restarted leader while the voters' outdated
+/// answers are still on their way. The answers must not make it campaign: its
+/// higher term would depose the successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outdated_answers_do_not_depose_a_successor_it_already_follows() {
+    let dir = unique_log_dir("5282-followed-successor");
+    let transport = CountVotes::default();
+    let mut members = led_by_former(&dir, &transport).await;
+    let term = members[2].0.raft.metrics().borrow_watched().current_term;
+    let last = last_log(&members[2].0).await;
+    for (part, _) in &members {
+        part.raft.runtime_config().elect(false);
+    }
+    kill_former(&mut members, &transport).await;
+    replace_after_early_answers(&members, &transport, term, last).await;
+    let vote = members[0].0.raft.metrics().borrow_watched().vote;
+    assert!(vote.committed);
+    *transport.successor.lock().expect("lock") = Some(vote);
+
+    transport.votes_asked.store(0, Ordering::SeqCst);
+    members.push(boot(&dir, FORMER, &transport).await);
+    let former = &members[2].0;
+    former.raft.runtime_config().elect(false);
+    let follows = || leader_of(former) == Some(0);
+    assert!(wait_until(20_000, follows).await, "it follows");
+    // Past the last moment at which it would campaign by itself.
+    let lease = former.raft.config().election_timeout_max;
+    tokio::time::sleep(std::time::Duration::from_millis(lease + 500)).await;
+    assert_eq!(transport.votes_asked.load(Ordering::SeqCst), 0);
+    for (part, _) in &members {
+        assert_eq!(part.raft.metrics().borrow_watched().vote, vote);
+    }
+    stop(members, &dir).await;
 }
 
 /// #5282: both voters answer that they elected nobody, and then elect one of
@@ -241,32 +358,7 @@ async fn a_voter_that_answers_and_then_elects_another_keeps_its_entries() {
     }
     kill_former(&mut members, &transport).await;
 
-    for voter in [0, 1] {
-        let ask = VoteRequest::new(Vote::new(term + 1, FORMER), last);
-        let reply = transport
-            .inner
-            .send(voter, 0, RaftRpcRequest::PreVote(ask))
-            .await
-            .expect("an answer");
-        let RaftRpcResponse::PreVote(reply) = reply else {
-            panic!("not a pre-vote answer: {reply:?}");
-        };
-        assert_eq!(reply.vote, Vote::new_committed(term, FORMER));
-        let mut early = transport.early_answers.lock().expect("lock");
-        early.insert(voter, reply);
-    }
-
-    // The successor cannot tell the former leader that it leads.
-    transport.cut_off(&[FORMER]);
-    let replaced = async {
-        while leader_of(&members[0].0) != Some(0) {
-            let elect = members[0].0.raft.trigger().elect(true).await;
-            elect.expect("campaign");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    };
-    let replaced = tokio::time::timeout(std::time::Duration::from_secs(20), replaced);
-    replaced.await.expect("a successor");
+    replace_after_early_answers(&members, &transport, term, last).await;
     let write = members[0].0.propose(deploy_command(), 1_000);
     write.await.expect("the successor commits");
     let committed = last_log(&members[0].0).await.expect("an entry");

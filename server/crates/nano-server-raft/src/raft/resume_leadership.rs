@@ -79,7 +79,9 @@ pub(super) fn spawn(raft: &Raft, stored: Option<Vote>, probe: VoterProbe) {
     else {
         return;
     };
-    if !config.enable_elect {
+    // Not `config.enable_elect`: a member with old copy evidence starts with that
+    // off, and has its elections on again by now if its membership is current.
+    if !raft.runtime_config().is_elect_enabled() {
         return;
     }
     let lease = Duration::from_millis(config.election_timeout_max);
@@ -125,17 +127,26 @@ async fn resume(
             return;
         }
         match ask(&probe, mine, last, &voter_sets, &voters, patience).await {
-            Answer::Supports => {
-                tracing::info!(
-                    partition = probe.partition(),
-                    "no other member led since this one stopped: campaigning at once"
-                );
-                elections.trigger();
-                return;
-            }
+            // The answers can be older than a leader that this member follows by
+            // now. Then the next round sees its vote.
+            Answer::Supports => match elections.campaign_if_vote_is(vote).await {
+                Ok(true) => {
+                    tracing::info!(
+                        partition = probe.partition(),
+                        "no other member led since this one stopped: campaigned at once"
+                    );
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("could not resume the leadership: {e}");
+                    return;
+                }
+            },
             Answer::MovedOn => return,
-            Answer::Unknown => tokio::time::sleep(patience / ROUNDS_PER_HEARTBEAT).await,
+            Answer::Unknown => {}
         }
+        tokio::time::sleep(patience / ROUNDS_PER_HEARTBEAT).await;
     }
 }
 

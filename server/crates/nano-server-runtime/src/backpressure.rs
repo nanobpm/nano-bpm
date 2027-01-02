@@ -1218,6 +1218,7 @@ impl GlobalGuard {
     /// `write_busy` is the share of this window the fsyncs took, summed over all
     /// raft logs (so it can pass 1). Below [`Tier1Config::min_busy`] the fsync term
     /// never attacks, in recovery or out of it: the path is slow, not saturated.
+    /// Such a window does not raise the baseline either.
     ///
     /// Returns the published shed fraction in per-mille (for the
     /// `nanobpm_tier1_pressure` gauge).
@@ -1323,19 +1324,24 @@ impl GlobalGuard {
                 );
             }
         } else {
-            // One of two headroom cases, both of which learn the baseline and release:
+            // One of two headroom cases, both of which release:
             //   (a) `signal <= threshold`: genuine headroom below the knee.
             //   (b) `signal > threshold`, but the backlog is not latency-causal (flat,
             //       zero or draining) or the path is hardly used (`min_busy`): the
-            //       knee is crossed but shedding buys no latency. The elevated fsync
-            //       is the *normal operating point*, not a create-driven saturation.
+            //       knee is crossed but shedding buys no latency. On a used path the
+            //       elevated fsync is the *normal operating point*, not a
+            //       create-driven saturation.
             //       Per ADR-0021 do not shed; and, crucially, *learn* this level
             //       (creep the baseline up toward it) so the knee reflects
             //       steady-state load. This breaks the idle-seed latch where the
             //       baseline froze at the sub-ms warmup floor and the knee then sat
             //       permanently below the multi-ms loaded fsync.
+            // Only a path that is used teaches a slower level: an idle stretch on a
+            // slow disk says nothing about the load, and would lift the knee above
+            // the same latency under a real overload (#5282).
             st.baseline_us = Some(match st.baseline_us {
                 Some(b) if signal < b => signal,
+                Some(b) if !saturated => b,
                 Some(b) => b + (signal - b) * self.cfg.baseline_creep,
                 None => signal,
             });
@@ -2419,6 +2425,25 @@ mod tests {
                 let shed = g.step(4_000.0, true, recovering, 0.0, causal, busy);
                 assert_eq!(shed, 0, "second {second}, recovering {recovering}");
             }
+        }
+    }
+
+    /// #5282: a long idle stretch on a slow disk, with or without a backlog, must
+    /// not teach the guard that slow is healthy: an overload at the same fsync
+    /// latency is still shed.
+    #[test]
+    fn tier1_sheds_an_overload_after_a_long_idle_time_on_a_slow_disk() {
+        for causal in [false, true] {
+            let g = GlobalGuard::new(Tier1Config::default());
+            g.step(300.0, true, false, 0.0, causal, 0.001); // healthy baseline
+            for _ in 0..600 {
+                assert_eq!(g.step(4_000.0, true, false, 0.0, causal, 0.04), 0);
+            }
+            let mut shed = 0;
+            for _ in 0..10 {
+                shed = g.step(4_000.0, true, false, 0.0, true, BUSY);
+            }
+            assert!(shed > 500, "causal while idle {causal}: {shed}");
         }
     }
 

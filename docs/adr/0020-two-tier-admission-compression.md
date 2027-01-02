@@ -115,7 +115,9 @@ above the band at λ = 0, and the shed keeps it from growing or shrinking. When 
 fsync then went from 0.3 to 4 ms, creates were refused for tens of seconds. So the
 fsync term also needs the raft-log fsyncs to take at least
 `NANOBPMN_TIER1_MIN_BUSY` (default 0.5) of the time, summed over the node's raft
-logs. Below that it releases, and learns the slower fsync as its baseline.
+logs. Below that it releases, and keeps its baseline unless the fsync is faster: a
+long idle time on a slow disk must not lift the knee above the latency of a later
+overload.
 
 **Recovery relaxation — defer the soft knee to the recovery throttle (2026-07-18).**
 A GCP bounce soak exposed a failure mode where Tier-1 and the recovery admission

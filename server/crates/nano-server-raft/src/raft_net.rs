@@ -689,6 +689,10 @@ pub async fn dispatch(
             );
         }
     }
+    let _gate = match &req {
+        RaftRpcRequest::PreVote(_) => None,
+        _ => Some(crate::raft::election::VoteGate::of(raft).rpc().await),
+    };
     Ok(match req {
         RaftRpcRequest::AppendEntries(r) => RaftRpcResponse::AppendEntries(
             AppendEntriesResponse::from(replayed_vote.append(raft, me, &voters, r).await?),

@@ -116,7 +116,7 @@ mod debug_cut;
 mod debug_stall;
 mod digest_ledger;
 mod discarded_write;
-mod election;
+pub(crate) mod election;
 mod event_disposal;
 mod first_copy;
 mod halt;
