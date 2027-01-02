@@ -61,7 +61,7 @@ js-sys = "0.3"
 
 # The directory barrier (`dir_sync`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 # Build-time only. `build.rs` uses `cc` to compile the trimmed, core-SQL-only
 # `libwsqlite3.a` for the `wasm` backend (see the size follow-up in `build.rs`).
