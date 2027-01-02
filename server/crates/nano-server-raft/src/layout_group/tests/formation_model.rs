@@ -100,7 +100,7 @@ impl Model {
         if let Some(&known) = complete.as_ref().and_then(|lives| self.by_lives.get(lives)) {
             return Some(known);
         }
-        let hello = |member: usize, life| self.settings(member, life).hello(None);
+        let hello = |member: usize, life| self.settings(member, life).hello(None, None);
         let hellos: Vec<Hello> = (0..answers.len())
             .filter(|&m| m != self.proposer)
             .filter_map(|m| Some(hello(m, answers[m]?)))

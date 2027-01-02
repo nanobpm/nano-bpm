@@ -73,6 +73,36 @@ async fn an_unused_server_releases_its_threads_and_stores() {
     started.assert_released().await;
 }
 
+/// The layout group reaches the partitions through the server, which holds the
+/// group: neither may keep the other. The same for a node that only asks the
+/// others for their layout.
+#[tokio::test]
+async fn a_clustered_server_releases_its_threads_and_stores() {
+    let dir = tempfile::tempdir().expect("a data directory");
+    let first = layout_group::tests::first_start(dir.path());
+    for start in [Some(first), None] {
+        let has_group = start.is_some();
+        let topology = cluster::Topology::genesis(cluster::ClusterSettings {
+            node_id: 1,
+            peers: (1..=3).map(|p| format!("http://127.0.0.1:{p}")).collect(),
+            num_partitions: PARTITIONS,
+            replication_factor: 2,
+            observers: vec![2],
+        });
+        let owned = (0..PARTITIONS).filter(|p| topology.owner_of(*p) == topology.node_id);
+        let journals = owned.map(Journal::in_memory_partition).collect();
+        let server = build_server_in_memory(journals, topology);
+        let started = started_by(&server);
+        server.start_layout_group(start);
+        assert_eq!(server.layout_group.get().is_some(), has_group);
+        assert_eq!(server.origin_watch.get().is_some(), !has_group);
+        // The task runs, and waits for the other members.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(server);
+        started.assert_released().await;
+    }
+}
+
 /// The exporter hands work back to the engines (eviction), so it must be able
 /// to reach them without keeping them running.
 #[tokio::test]

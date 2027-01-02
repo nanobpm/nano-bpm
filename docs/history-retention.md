@@ -340,7 +340,10 @@ directory. Each shard writes the following files:
 - `.lock-p<partition>`: an exclusive `flock` held by the writing process,
   which records its pid there. A second process that opens the same shard's
   archive fails at startup with an error naming the holder's pid, and retention
-  stays disabled for that shard. Give every node its own archive directory.
+  stays disabled for that shard.
+- `.nano-writer.lock`: held by every node that uses the directory. The nodes of one
+  cluster can share it. A single node needs a directory of its own: another node
+  that uses the same one refuses to start.
 
 Each record has the form
 `{"format":1,"instanceKey":<key>,"tables":{"process_instances":[…],"variables":[…],"jobs":[…],…}}`.

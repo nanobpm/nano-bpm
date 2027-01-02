@@ -650,6 +650,29 @@ An existing cluster upgrades one node at a time, and no partition moves.
 - A document directory on disk must be shared before the first growth step (section 4).
 - It handles the archive lock of https://github.com/nanobpm/nano-bpm/pull/4544 in G1.
 
+**How slice 2 was built:**
+
+- **G1 needs a restart** of the single node. It converts its data under the data directory lock before it serves.
+- **The steps are not stored as a list.** The layout stores what is finished, and `next_grow_step` or
+  `next_cancel_step` (`nano-server-runtime/src/layout_change.rs`) derives the next step from it. An exhaustive test
+  covers both for two members and two partitions.
+- **A start record names the record it replaces.** Without that, a runner that was stopped could store an old start
+  record over the one of a newer runner or of a cancel, and then send a late request. The TLA+ model found this.
+- **A runner reads only the committed membership entry.** openraft's effective one may still be lost with its leader, and
+  the layout would then record voters that never committed. The model found this too.
+- The check of the expected entry (C3) is in the Raft core, in the turn that appends. `change_membership_once` sends one
+  `append_membership` request per phase, with `Precondition::LastMembershipLogId`. From one voter to three that is two
+  requests: the joint entry, then the final one.
+- A new leader refuses membership changes until it has committed an entry of its own term (`UncommittedLeaderLog`). A
+  step waits up to five seconds for that, and then the runner tries it again.
+- **An emptied member of a grown cluster has no vote**, also when `NANOBPMN_GROW` was unset (M3). A member without
+  the record answers a partition message only when its sender said that the cluster did not grow. That includes a
+  member without a data directory: it has no layout file, so it asks the others (`OriginWatch`). In a cluster that did
+  not grow, an emptied voter still votes, as in section 1.
+- A new voter counts as caught up when it is at most 1000 log entries behind.
+- `formal/tla/raft/LayoutGrow.tla` checks the rules. The case of a forced recovery is left to slice 5.
+- With `NANOBPMN_READ_MODEL_REPLICAS=owner` the change skips G7, and only the first node is searchable.
+
 ## Consequences
 
 **Better**
@@ -686,7 +709,4 @@ An existing cluster upgrades one node at a time, and no partition moves.
 - Whether and when a release turns full per-node history on by default, after
   https://github.com/nanobpm/nano-bpm/issues/4603 has reported its cost.
 - How a restored, older data directory with the right identity is recognised (slice 4).
-- Whether G1 can run without a restart, and how long the write pause is on a large data directory (slice 2).
-- How many events a target keeps while it waits for its stores (slice 2).
-- How many entries behind "caught up" allows, for voting and for reads (slice 2 and
-  https://github.com/nanobpm/nano-bpm/issues/4603).
+- How long the write pause of G1 is on a large data directory. It was not measured.

@@ -44,6 +44,13 @@ pub fn shard_db_path(db_path: Option<&Path>, pid: u64, single: bool) -> Option<P
     Some(base.with_file_name(name))
 }
 
+/// The durable archive-epoch file of the read model at `db_path` (#2678).
+pub fn archive_epoch_path(db_path: &Path) -> PathBuf {
+    let mut p = db_path.as_os_str().to_owned();
+    p.push(".archive-epoch");
+    p.into()
+}
+
 /// Names the [`ReadStore`] query method each gateway REST read routes through.
 ///
 /// This is the gateway-side anchor for the shared [`ReadQuery`] surface enum

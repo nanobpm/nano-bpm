@@ -191,7 +191,6 @@ impl LayoutStore {
             let reason = match layout.start_decision() {
                 StartDecision::Run => None,
                 StartDecision::RefuseGeneration => Some("it was made by a forced recovery"),
-                StartDecision::RefuseChangedLayout => Some("it was changed"),
                 StartDecision::RefuseExclusion => Some("it excludes a member"),
             };
             if let Some(reason) = reason {
@@ -222,6 +221,31 @@ impl LayoutStore {
              (node-identity.json). Restore both files from the same backup of this node",
             self.0.dir.join(LAYOUT_FILE).display()
         ))
+    }
+
+    /// Ends the writes of a stopped member, as the end of its process would. An
+    /// aborted task leaves its write running, which would meet the writes of the
+    /// same member once it is started again.
+    #[cfg(test)]
+    pub(super) fn end_writes(&self) {
+        let mut failed = self.0.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        *failed = true;
+    }
+
+    /// A write that waits for `turn` before it changes anything.
+    #[cfg(test)]
+    pub(super) async fn slow_write(&self, turn: std::sync::mpsc::Receiver<()>) {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = turn.recv();
+            tokio::runtime::Handle::current().block_on(store.update(|doc| {
+                doc.directory_id = "written after the stop".into();
+                true
+            }))
+        })
+        .await
+        .unwrap()
+        .unwrap_or_default();
     }
 
     fn doc(&self) -> Arc<Doc> {
@@ -456,44 +480,56 @@ impl RaftStateMachine<LayoutConfig> for LayoutStore {
             + OptionalSend,
     {
         use futures_util::StreamExt as _;
-        // Every member computes the same layout. One that is impossible stops the
-        // group on this member before anything is applied.
+        // Every member computes the same layout. A first one that is impossible
+        // stops the group on this member before anything is applied.
+        let mut layout = self.layout();
         let mut entries = Vec::new();
-        let mut responders = Vec::new();
+        let mut answers = Vec::new();
         while let Some(item) = stream.next().await {
             let (entry, responder) = item?;
-            let layout = match &entry.payload {
-                EntryPayload::Normal(LayoutEntry::Genesis(genesis)) => {
-                    Some(genesis.layout().ok_or_else(|| {
-                        std::io::Error::other(format!(
-                            "layout log entry {} describes no cluster layout",
-                            entry.log_id
-                        ))
-                    })?)
+            let refusal = match &entry.payload {
+                EntryPayload::Normal(change) => {
+                    let next = match (&layout, change) {
+                        (None, LayoutEntry::Genesis(genesis)) => {
+                            Ok(genesis.layout().ok_or_else(|| {
+                                std::io::Error::other(format!(
+                                    "layout log entry {} describes no cluster layout",
+                                    entry.log_id
+                                ))
+                            })?)
+                        }
+                        (None, _) => Err("the cluster has no layout yet".into()),
+                        // Also a second genesis: a new leader may commit it again
+                        // when it cannot know that the last one did.
+                        (Some(layout), change) => layout.after(change),
+                    };
+                    match next {
+                        Ok(next) => {
+                            layout = Some(next);
+                            None
+                        }
+                        Err(refusal) => Some(refusal),
+                    }
                 }
                 EntryPayload::Blank | EntryPayload::Membership(_) => None,
             };
-            entries.push((entry, layout));
-            responders.extend(responder);
+            entries.push(entry);
+            answers.extend(responder.map(|responder| (responder, refusal)));
         }
         self.update(move |doc| {
-            for (entry, layout) in entries {
+            for entry in entries {
                 doc.applied = Some(entry.log_id);
                 if let EntryPayload::Membership(m) = entry.payload {
                     doc.membership = StoredMembership::new(Some(entry.log_id), m);
                 }
-                // Only the first one counts: a new leader may commit it again
-                // when it cannot know that the last one did.
-                if doc.layout.is_none() {
-                    doc.layout = layout;
-                }
             }
+            doc.layout = layout;
             true
         })
         .await?;
         // Answered only now, when it is on disk.
-        for responder in responders {
-            responder.send(());
+        for (responder, refusal) in answers {
+            responder.send(refusal);
         }
         Ok(())
     }

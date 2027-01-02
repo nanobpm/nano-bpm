@@ -33,6 +33,11 @@ struct StoredIdentity {
     /// noticed. A release that does not know the field ignores it.
     #[serde(default)]
     layout_file: bool,
+    /// Whether the cluster starts from one node and grows (#4337). Until the
+    /// layout is stored, only this keeps the settings of an ordinary cluster or
+    /// of a single node from placing the data elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    growing: bool,
 }
 
 fn path(root: &Path) -> PathBuf {
@@ -143,6 +148,12 @@ pub(crate) fn cluster_and_directory(root: &Path) -> Result<Option<(String, Strin
     Ok(read(root)?.map(|s| (s.cluster_id.to_string(), s.directory_id.to_string())))
 }
 
+/// Whether the directory `root` is from a cluster that grows from one node.
+/// `None` without an identity.
+pub(crate) fn is_growing(root: &Path) -> Result<Option<bool>, String> {
+    Ok(read(root)?.map(|s| s.growing))
+}
+
 /// Whether the directory `root` must have a cluster layout file.
 pub(crate) fn has_layout_file(root: &Path) -> Result<bool, String> {
     Ok(read(root)?.is_some_and(|s| s.layout_file))
@@ -158,6 +169,7 @@ pub(crate) fn has_layout_file(root: &Path) -> Result<bool, String> {
 /// or from a layout, so
 /// that its node id is the configured one. An `Err` is the reason to refuse the
 /// start; nothing was written then, unless the write itself failed.
+/// `growing` is recorded with a new identity.
 /// `create_layout_file` runs after the checks when the directory of a clustered
 /// node is not known to have a layout file, before that is recorded. It gets the
 /// directory id, which is on disk by then: a crash in between leaves no layout
@@ -166,6 +178,7 @@ pub(crate) fn check_or_record(
     root: &Path,
     dirs: &[PathBuf],
     topology: &Topology,
+    growing: bool,
     create_layout_file: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let stored = checked(root, topology)?;
@@ -186,6 +199,7 @@ pub(crate) fn check_or_record(
                 member_id: topology.node_id,
                 directory_id: Uuid::new_v4(),
                 layout_file: false,
+                growing,
             };
             write(root, &identity)?;
             identity
@@ -222,6 +236,7 @@ mod tests {
             root,
             &[root.to_path_buf()],
             &topology(nodes, id),
+            false,
             |_| Ok(()),
         )
     }
@@ -259,7 +274,7 @@ mod tests {
         assert!(!has_layout_file(dir.path()).unwrap());
         let mut created = 0;
         for _ in 0..2 {
-            check_or_record(dir.path(), &[], &topology(NODES, "1"), |_| {
+            check_or_record(dir.path(), &[], &topology(NODES, "1"), false, |_| {
                 created += 1;
                 Ok(())
             })
@@ -276,7 +291,7 @@ mod tests {
         let mut ids = Vec::new();
         for result in [Err("stopped".to_string()), Ok(())] {
             let interrupted = result.is_err();
-            let done = check_or_record(dir.path(), &[], &topology(NODES, "1"), |id| {
+            let done = check_or_record(dir.path(), &[], &topology(NODES, "1"), false, |id| {
                 assert_eq!(stored(dir.path()).directory_id.to_string(), id);
                 ids.push(id.to_string());
                 result
@@ -306,7 +321,8 @@ mod tests {
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains("NANOBPMN_NODE_ID is 2"), "{e}");
         // Without peers the node would run as member 0.
-        let e = check_or_record(dir.path(), &[], &Topology::single(3), |_| Ok(())).unwrap_err();
+        let e =
+            check_or_record(dir.path(), &[], &Topology::single(3), false, |_| Ok(())).unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         assert_eq!(std::fs::read(path(dir.path())).unwrap(), before);
     }
@@ -314,7 +330,7 @@ mod tests {
     #[test]
     fn a_single_node_gets_no_identity() {
         let dir = tempfile::tempdir().unwrap();
-        check_or_record(dir.path(), &[], &Topology::single(3), |_| Ok(())).unwrap();
+        check_or_record(dir.path(), &[], &Topology::single(3), false, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -327,18 +343,20 @@ mod tests {
         let files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
 
         check(other.path(), NODES, "1").unwrap();
-        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2"), |_| Ok(())).unwrap_err();
+        let e = check_or_record(root.path(), &dirs, &topology(NODES, "2"), false, |_| Ok(()))
+            .unwrap_err();
         assert!(e.contains("belongs to cluster member 1"), "{e}");
         assert!(e.contains(&other.path().display().to_string()), "{e}");
-        let e = check_or_record(root.path(), &dirs, &Topology::single(3), |_| Ok(())).unwrap_err();
+        let e = check_or_record(root.path(), &dirs, &Topology::single(3), false, |_| Ok(()))
+            .unwrap_err();
         assert!(e.contains("this node is member 0"), "{e}");
         std::fs::write(path(other.path()), "{").unwrap();
-        check_or_record(root.path(), &dirs, &topology(NODES, "2"), |_| Ok(())).unwrap_err();
+        check_or_record(root.path(), &dirs, &topology(NODES, "2"), false, |_| Ok(())).unwrap_err();
         assert_eq!(files(root.path()), 0, "a refused start records nothing");
 
         // A directory without an identity is accepted, and gets none.
         std::fs::remove_file(path(other.path())).unwrap();
-        check_or_record(root.path(), &dirs, &topology(NODES, "2"), |_| Ok(())).unwrap();
+        check_or_record(root.path(), &dirs, &topology(NODES, "2"), false, |_| Ok(())).unwrap();
         assert_eq!(stored(root.path()).member_id, 2);
         assert_eq!(files(other.path()), 0);
     }

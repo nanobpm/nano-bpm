@@ -38,6 +38,7 @@ pub mod cmd_profile;
 pub mod command_admission;
 pub mod deepthi;
 pub mod drain_guard;
+pub mod layout_change;
 pub mod net_exposure;
 pub mod node_identity;
 pub mod observer_promotion;

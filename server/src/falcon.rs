@@ -885,9 +885,79 @@ pub fn parse_internal_addr(raw: Option<&str>) -> Result<Option<std::net::SocketA
     }
 }
 
+/// Where the internal cluster listener binds, `None` without one: on `configured`
+/// (`NANOBPMN_INTERNAL_ADDR`), else on the IP of the public listener. An `Err`
+/// when the public listener already takes that address, so that the second of the
+/// two could never bind. It only compares settings, so a start can ask before it
+/// changes any data.
+pub fn internal_listener_addr(
+    mount: ClusterMount,
+    configured: Option<std::net::SocketAddr>,
+    public: std::net::SocketAddr,
+) -> Result<Option<std::net::SocketAddr>, String> {
+    let ClusterMount::Internal { port } = mount else {
+        return Ok(None);
+    };
+    let internal = configured.unwrap_or_else(|| std::net::SocketAddr::new(public.ip(), port));
+    // Linux never lets a wildcard and one address share a port; other systems may.
+    // Whether an IPv6 wildcard also takes IPv4 addresses is up to the host.
+    let same_ip = public.ip() == internal.ip()
+        || (cfg!(target_os = "linux")
+            && public.is_ipv4() == internal.is_ipv4()
+            && (public.ip().is_unspecified() || internal.ip().is_unspecified()));
+    // Port 0 is a free port of the host's choice.
+    if same_ip && public.port() == internal.port() && public.port() != 0 {
+        return Err(format!(
+            "the public listener address {public} (PORT) is also the address of the internal \
+             cluster listener {internal}, where peers dial /cluster (the NANOBPMN_NODES port + \
+             {}); set PORT to another port (ADR 0070)",
+            nano_server_net::cluster_channel_kernel::CLUSTER_PORT_OFFSET
+        ));
+    }
+    Ok(Some(internal))
+}
+
 #[cfg(test)]
 mod internal_addr_tests {
-    use super::parse_internal_addr;
+    use super::{ClusterMount, internal_listener_addr, parse_internal_addr};
+
+    #[test]
+    fn the_internal_listener_does_not_share_the_public_address() {
+        let at = |configured: Option<&str>, public: &str| {
+            internal_listener_addr(
+                ClusterMount::Internal { port: 9080 },
+                configured.map(|a| a.parse().unwrap()),
+                public.parse().unwrap(),
+            )
+        };
+        let bound = |a: &str| Ok(Some(a.parse().unwrap()));
+        assert_eq!(at(None, "127.0.0.1:8080"), bound("127.0.0.1:9080"));
+        assert_eq!(at(None, "127.0.0.1:0"), bound("127.0.0.1:9080"));
+        for (configured, public) in [
+            ("127.0.0.2:9080", "127.0.0.1:9080"),
+            ("[::1]:9080", "127.0.0.1:9080"),
+            ("127.0.0.1:9080", "[::]:9080"),
+        ] {
+            assert_eq!(at(Some(configured), public), bound(configured));
+        }
+        let e = at(None, "127.0.0.1:9080").unwrap_err();
+        assert!(e.contains("internal cluster listener"), "{e}");
+        #[cfg(target_os = "linux")]
+        for (configured, public) in [
+            (Some("127.0.0.1:9080"), "0.0.0.0:9080"),
+            (Some("0.0.0.0:9080"), "127.0.0.1:9080"),
+            (Some("[::1]:9080"), "[::]:9080"),
+        ] {
+            let e = at(configured, public).unwrap_err();
+            assert!(e.contains("internal cluster listener"), "{e}");
+        }
+        let public = "127.0.0.1:9080".parse().unwrap();
+        assert_eq!(
+            internal_listener_addr(ClusterMount::None, None, public),
+            Ok(None),
+            "a single node has no internal listener"
+        );
+    }
 
     #[test]
     fn unset_or_empty_is_none() {

@@ -3889,6 +3889,10 @@ async fn a_handed_back_observer_refuses_the_lost_lineage(mode: ReplicationMode) 
             .propose(Command::DeployProcess(process), 9_000)
             .await
             .expect("voter 0 commits");
+        // Voter 0 purged the start of its log, so the empty observer needs a
+        // snapshot. The compaction governor takes one only after two of its 5 s
+        // ticks, which is as long as the wait below.
+        leader.raft.trigger().snapshot().await.expect("snapshot");
     }
     assert!(
         applies_every_log_after_a_newer_snapshot(observer, &nodes[0]).await,
