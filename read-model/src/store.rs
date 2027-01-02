@@ -1939,30 +1939,60 @@ const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlat
      message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, position INTEGER NOT NULL, \
      PRIMARY KEY (message_key, subscription_key))";
 
-/// Writes the correlation history rows projected since the last call through
-/// to the durable archive (`INSERT OR REPLACE`: the main store's row wins,
-/// see [`copy_correlations_to_archive`]) and clears the pending set (#2147). With no archive the set is
-/// only cleared. Best-effort like terminal capture; on failure the set is kept
-/// so the next export retries.
-fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+/// Writes at most `max_rows` of the correlation history rows queued for the
+/// durable archive through to it (the main store's row wins, see
+/// [`copy_correlations_to_archive`]) and takes them off the queue (#2147).
+/// Returns whether the queue is now empty. With no archive it is only cleared.
+/// On failure it is kept: the next export retries, and a snapshot waits for it
+/// (#4520 review).
+fn archive_pending_correlations(
+    conn: &Connection,
+    archive: Option<&Path>,
+    max_rows: usize,
+) -> rusqlite::Result<bool> {
     conn.execute_batch(CORRELATION_PENDING_DDL)?;
-    let pending: i64 =
-        conn.query_row("SELECT COUNT(*) FROM temp._correlation_pending", [], |r| {
-            r.get(0)
-        })?;
-    if pending == 0 {
-        return Ok(());
+    let is_empty = || {
+        conn.prepare_cached("SELECT 1 FROM temp._correlation_pending LIMIT 1")?
+            .exists([])
+            .map(|queued| !queued)
+    };
+    if is_empty()? {
+        return Ok(true);
     }
-    if let Some(archive) = archive {
-        copy_correlations_to_archive(conn, archive, true)?;
-    }
-    conn.execute_batch("DELETE FROM temp._correlation_pending")
+    let Some(archive) = archive else {
+        conn.execute_batch("DELETE FROM temp._correlation_pending")?;
+        return Ok(true);
+    };
+    copy_correlations_to_archive(conn, archive, Some(max_rows))?;
+    conn.execute(
+        &format!(
+            "DELETE FROM temp._correlation_pending \
+             WHERE (message_key, subscription_key) IN ({CORRELATION_PENDING_PAGE})"
+        ),
+        [max_rows as i64],
+    )?;
+    is_empty()
+}
+
+/// The keys of the next `?1` queued correlation history rows.
+const CORRELATION_PENDING_PAGE: &str = "SELECT message_key, subscription_key \
+     FROM temp._correlation_pending ORDER BY message_key, subscription_key LIMIT ?1";
+
+/// Queues every correlation history row for [`archive_pending_correlations`]:
+/// after a reconcile that failed or had to wait, nothing else names the rows it
+/// left out (#4520 review).
+fn queue_all_correlations(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(CORRELATION_PENDING_DDL)?;
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key, position) \
+         SELECT message_key, subscription_key, 0 FROM main.correlated_message_subscriptions",
+    )
 }
 
 /// Copies correlation history rows from the main store into the archive
 /// (`INSERT OR REPLACE`: the main store's row wins over an archived row with
 /// the same key, so a replay after an authoritative [`ReadStore::reset`] that
-/// reuses a key overwrites the stale row from the discarded history). With `pending_only`, only the rows
+/// reuses a key overwrites the stale row from the discarded history). With `pending`, only that many rows
 /// keyed in `temp._correlation_pending`; the join is driven from that small
 /// table (`CROSS JOIN` fixes the order) and probes the history table's
 /// primary key, so export cost scales with the batch, not the history.
@@ -1971,7 +2001,7 @@ fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> ru
 fn copy_correlations_to_archive(
     conn: &Connection,
     archive: &Path,
-    pending_only: bool,
+    pending: Option<usize>,
 ) -> rusqlite::Result<()> {
     attach_archive(conn, archive)?;
     let copy = (|| -> rusqlite::Result<()> {
@@ -1986,13 +2016,18 @@ fn copy_correlations_to_archive(
             .map(|c| format!("c.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let source = if pending_only {
-            "temp._correlation_pending p CROSS JOIN main.correlated_message_subscriptions c \
+        let page = format!(
+            "({CORRELATION_PENDING_PAGE}) p CROSS JOIN main.correlated_message_subscriptions c \
              ON c.message_key = p.message_key AND c.subscription_key = p.subscription_key"
-        } else {
-            "main.correlated_message_subscriptions c"
+        );
+        let source = match pending {
+            Some(_) => page.as_str(),
+            None => "main.correlated_message_subscriptions c",
         };
-        conn.execute(&archive_correlation_upsert(&cols, &select, source), [])?;
+        conn.execute(
+            &archive_correlation_upsert(&cols, &select, source),
+            rusqlite::params_from_iter(pending.map(|rows| rows as i64)),
+        )?;
         Ok(())
     })();
     detach_archive(conn);
@@ -2116,13 +2151,48 @@ mod commit_or_rollback_tests {
     }
 }
 
+/// The file SQLite opens for `archive`, which a `file:` URI only names (#4520
+/// review).
+fn archive_file(archive: &Path) -> std::borrow::Cow<'_, Path> {
+    let text = archive.to_string_lossy();
+    let Some(uri) = text.strip_prefix("file:") else {
+        return archive.into();
+    };
+    let uri = uri.split(['?', '#']).next().unwrap_or_default();
+    // An authority is empty or `localhost`; SQLite refuses any other.
+    let name = match uri.strip_prefix("//") {
+        Some(rest) => rest.find('/').and_then(|at| rest.get(at..)).unwrap_or(""),
+        None => uri,
+    };
+    let hex = |digit: Option<&u8>| digit.and_then(|d| char::from(*d).to_digit(16));
+    let name = name.as_bytes();
+    let mut file = Vec::with_capacity(name.len());
+    let mut at = 0;
+    while let Some(&byte) = name.get(at) {
+        let escaped = match (byte, hex(name.get(at + 1)), hex(name.get(at + 2))) {
+            (b'%', Some(high), Some(low)) => u8::try_from(high * 16 + low).ok(),
+            _ => None,
+        };
+        file.push(escaped.unwrap_or(byte));
+        at += if escaped.is_some() { 3 } else { 1 };
+    }
+    let file = String::from_utf8_lossy(&file).into_owned();
+    // `/C:/dir` is `C:/dir`.
+    #[cfg(windows)]
+    let file = match file.strip_prefix('/') {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => file,
+    };
+    PathBuf::from(file).into()
+}
+
 /// Whether the terminal archive file at `archive` exists (#2478 review),
 /// failing closed: a metadata error (e.g. `EACCES` on its directory) is an
 /// error, never "no archive". `Path::exists()` folds such errors into
 /// `false`, which would let a deletion path skip the archive and later
 /// replay resurrect deleted history.
 fn archive_present(archive: &Path) -> rusqlite::Result<bool> {
-    archive.try_exists().map_err(|e| {
+    archive_file(archive).try_exists().map_err(|e| {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
             Some(format!(
@@ -9895,16 +9965,21 @@ impl ReadStore {
             // #2147: the write-through queue is TEMP, so a crash between the
             // projection commit and the archive copy drops it; reconcile.
             // #4534 review: a retraction still queued would later delete the
-            // rows copied here, so leave them to the next open.
-            if drained.is_ok()
-                && let Some(archive) = store.archive_path.as_deref()
-                && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
-            {
-                tracing::warn!(
-                    error = %e,
-                    "failed to reconcile correlation history into the durable \
-                     audit archive at open (#2147)"
-                );
+            // rows copied here, so leave them to the next export or snapshot,
+            // which drain it first (#4520 review).
+            if let Some(archive) = store.archive_path.as_deref() {
+                let reconciled = drained.and_then(|()| {
+                    copy_correlations_to_archive(&conn, archive, None).inspect_err(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to reconcile correlation history into the durable \
+                             audit archive at open (#2147); queued for retry"
+                        );
+                    })
+                });
+                if reconciled.is_err() {
+                    queue_all_correlations(&conn)?;
+                }
             }
             drop(conn);
             if let Some(archive) = store.archive_path.as_deref() {
@@ -10058,7 +10133,7 @@ impl ReadStore {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             // #4534 review: a queued retraction must not delete these copies.
             drain_archive_retractions(&conn, Some(archive))?;
-            copy_correlations_to_archive(&conn, archive, false)?;
+            copy_correlations_to_archive(&conn, archive, None)?;
             // Deliveries still in flight (and open subscriptions) at the
             // boundary may be acknowledged later, creating a first row above a
             // floor derived from archived rows alone: protect their owners too.
@@ -11236,7 +11311,7 @@ impl ReadStore {
             // the bulk copy below writes a corrected replacement, or replay
             // would apply the old retraction to the replacement. Fail closed.
             drain_archive_retractions(&conn, Some(archive))?;
-            copy_correlations_to_archive(&conn, archive, false)?;
+            copy_correlations_to_archive(&conn, archive, None)?;
             // #2291 review: a terminal instance whose best-effort capture
             // failed lives only here; archive it before the wipe, so the
             // correlation GC's archive-absence proof stays sound.
@@ -11332,7 +11407,8 @@ impl ReadStore {
     }
 
     /// Returns once the archive durably has every terminal instance the live
-    /// store had when this was called (#4520). Until then the live store has the
+    /// store had when this was called (#4520), and the deletions and correlation
+    /// history queued for it ([`Self::settle_archive_queues`]). Until then the live store has the
     /// only copy of an instance that the engine dropped after its export, so a
     /// journal snapshot without that instance must wait for this.
     ///
@@ -11374,6 +11450,7 @@ impl ReadStore {
             if !self.queue_untracked_captures(epoch, &in_time)? {
                 continue;
             }
+            self.settle_archive_queues(archive, &in_time)?;
             if archived_in == Some(epoch) {
                 return Ok(());
             }
@@ -11388,6 +11465,36 @@ impl ReadStore {
             #[cfg(test)]
             if let Some(hook) = AFTER_CAPTURES.with(|hook| hook.borrow_mut().take()) {
                 hook();
+            }
+        }
+    }
+
+    /// Carries out what exports queued for the archive and could not write to it,
+    /// in bounded steps (#4520 review): the deletions first, then the correlation
+    /// history, as an export does. An idle store has no later export to retry
+    /// them, and once the journal is compacted, losing the read model's file
+    /// would undo the deletions and lose the history. The correlation queue is a
+    /// TEMP table, so this runs on the projection's connection.
+    #[cfg(feature = "native")]
+    fn settle_archive_queues(
+        &self,
+        archive: &Path,
+        in_time: &dyn Fn() -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
+        loop {
+            in_time()?;
+            let _write = lock_for_capture(&self.write_lock);
+            let conn = lock_for_capture(&self.conn);
+            let drained = drain_archive_retractions_up_to(
+                &conn,
+                Some(archive),
+                TERMINAL_CAPTURE_HOLD_ROWS,
+                TERMINAL_CAPTURE_HOLD_INSTANCES,
+            )?;
+            if drained
+                && archive_pending_correlations(&conn, Some(archive), TERMINAL_CAPTURE_HOLD_ROWS)?
+            {
+                return Ok(());
             }
         }
     }
@@ -11767,7 +11874,12 @@ impl ReadStore {
         // review: not while a retraction is queued, which would later delete
         // the rows a replay wrote again; the pending set is kept instead.
         if matches!(drained, Ok(true))
-            && let Err(e) = archive_pending_correlations(&conn, self.archive_path.as_deref())
+            && let Err(e) = archive_pending_correlations(
+                &conn,
+                self.archive_path.as_deref(),
+                // As many as this batch can add, and part of a backlog.
+                TERMINAL_CAPTURE_HOLD_ROWS.saturating_add(events.len()),
+            )
         {
             tracing::warn!(
                 error = %e,
@@ -35088,6 +35200,51 @@ mod decision_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4520 review: a deletion that could not be carried out in the archive is,
+    /// before a snapshot, also when no later export comes. Otherwise the loss of
+    /// the read model's file brings the deleted history back. Likewise when the
+    /// store was opened with a `file:` URI.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn a_snapshot_waits_for_deletions_queued_for_the_archive() {
+        for uri in [false, true] {
+            let dir = temp_dir("snapshot-failed-drain");
+            let file = dir.join("read-model.sqlite");
+            let path = match uri {
+                true => format!("file:{}?mode=rwc", file.display()).into(),
+                false => file.clone(),
+            };
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 2), &completed])
+                .unwrap();
+            store.archive_pending_captures(None).unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            let refused = store.archive_pending_captures(None);
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            assert!(refused.is_err(), "uri={uri}: still archived");
+            store.archive_pending_captures(None).unwrap();
+            drop(store);
+
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+            }
+            let rebuilt = ReadStore::open(Some(&file)).unwrap();
+            assert_eq!(rebuilt.replay_terminal_archive().unwrap(), 1);
+            let evaluations = rebuilt.try_decision_instances_by_evaluation_key(100);
+            assert!(evaluations.unwrap().is_empty(), "uri={uri}: it came back");
+            drop(rebuilt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// #2478 review: after a FAILED drain of a resolved legacy deletion (queued
     /// by activation identity `(5, 60)`, not by its definition-keyed
     /// evaluation key), neither archive-aware lookup returns the deleted row.
@@ -40180,6 +40337,77 @@ mod element_instance_tests {
             assert_eq!(after.len(), 1, "reopen={reopen}: the correlation survives");
             assert_eq!(after[0].message_key, 43);
             drop(shard_b);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4520 review: a backlog of correlation history is written to the archive in
+    /// bounded steps.
+    #[test]
+    fn queued_correlation_history_is_archived_in_bounded_steps() {
+        let base = temp_base("4520-correlation-steps");
+        let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let archive = store.archive_path.clone().unwrap();
+        for n in 0..3 {
+            let events = remote_correlation_events(7_000_002 + n, 43 + n);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&archive).unwrap();
+        let sql = "DELETE FROM correlated_message_subscriptions";
+        assert_eq!(conn.execute(sql, []).unwrap(), 3);
+        super::queue_all_correlations(&store.conn.lock().unwrap()).unwrap();
+        for (archived, done) in [(2, false), (3, true), (3, true)] {
+            let step = super::archive_pending_correlations(
+                &store.conn.lock().unwrap(),
+                Some(archive.as_path()),
+                2,
+            );
+            assert_eq!(step.unwrap(), done);
+            assert_eq!(archived_sub_keys(&store).len(), archived);
+        }
+        drop((conn, store));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #4520 review: correlation history that could not be written to the archive,
+    /// at an export or at open, reaches it before a snapshot, also when no later
+    /// export comes. So it survives the loss of the read model's file.
+    #[test]
+    fn a_snapshot_waits_for_correlation_history_that_was_not_archived() {
+        for at_open in [false, true] {
+            let base = temp_base("4520-correlation");
+            let path = base.join("b.sqlite");
+            let mut store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().unwrap();
+            let on_archive = |sql: &str| {
+                let conn = rusqlite::Connection::open(&archive).unwrap();
+                conn.execute_batch(sql).unwrap();
+            };
+            let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON correlated_message_subscriptions \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END";
+            on_archive(refuse);
+            let events = remote_correlation_events(7_000_002, 43);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            if at_open {
+                // The queue is a TEMP table: gone with the process.
+                drop(store);
+                store = ReadStore::open(Some(&path)).unwrap();
+            }
+            assert!(archived_sub_keys(&store).is_empty(), "at_open={at_open}");
+            let refused = store.archive_pending_captures(None);
+            assert!(refused.is_err(), "at_open={at_open}: not archived yet");
+            on_archive("DROP TRIGGER refuse");
+            store.archive_pending_captures(None).unwrap();
+            drop(store);
+
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+            let rebuilt = ReadStore::open(Some(&path)).unwrap();
+            rebuilt.replay_terminal_archive().unwrap();
+            let history = rebuilt.correlated_message_subscriptions();
+            assert_eq!(history.len(), 1, "at_open={at_open}: history lost");
+            drop(rebuilt);
             let _ = std::fs::remove_dir_all(&base);
         }
     }
@@ -54840,6 +55068,31 @@ mod terminal_capture_tests {
         let error = store.archive_pending_captures(None).unwrap_err();
         assert!(error.to_string().contains("is missing"), "{error}");
         assert!(!archive.exists());
+    }
+
+    /// #4520 review: the archive of a store opened with a `file:` URI is found
+    /// where SQLite puts it, and noticed when it is missing.
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_of_a_uri_path_is_found() {
+        for (scheme, name, query) in [
+            ("file:", "read-model", "?mode=rwc"),
+            ("file://", "read%20model", ""),
+            ("file://localhost", "read-model", "?mode=rwc#x"),
+        ] {
+            let d = dir("await-uri");
+            let uri = format!("{scheme}{}/{name}.sqlite{query}", d.0.display());
+            let store = ReadStore::open(Some(Path::new(&uri))).unwrap();
+            store
+                .export(&completes(10).iter().collect::<Vec<_>>())
+                .unwrap();
+            store.archive_pending_captures(None).unwrap();
+            let name = name.replace("%20", " ");
+            let archive = d.0.join(format!("{name}.terminal-archive.sqlite"));
+            std::fs::remove_file(&archive).unwrap();
+            let error = store.archive_pending_captures(None).unwrap_err();
+            assert!(error.to_string().contains("is missing"), "{uri}: {error}");
+        }
     }
 
     /// #4520: also once the last instance was evicted, and its capture row with

@@ -506,6 +506,8 @@ pub struct ReadModel {
     /// its replica engines' deployments ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
+    /// See [`Self::archive_turn`].
+    archive_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One immutable snapshot of a [`ReadModel`]'s shard set.
@@ -652,6 +654,7 @@ impl ReadModel {
             boot_deferred_entries: std::sync::Mutex::default(),
             boot_phases: std::sync::Mutex::new(BTreeMap::new()),
             definition_mirror: std::sync::RwLock::new(None),
+            archive_turn: Arc::default(),
         }
     }
 
@@ -3202,6 +3205,14 @@ impl ReadModel {
             }
         }
         Ok(v)
+    }
+
+    /// The turn to run [`Self::archive_pending_captures`] on the blocking pool.
+    /// Whoever runs it there keeps the turn until it returns, also when its
+    /// caller no longer waits: a busy shard then keeps one thread waiting, not
+    /// one more per attempt (#4520 review).
+    pub async fn archive_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.archive_turn).lock_owned().await
     }
 
     /// [`ReadStore::archive_pending_captures`] of every owned partition

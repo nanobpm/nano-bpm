@@ -38,25 +38,38 @@ const UNDER_PERMIT: Duration = Duration::from_secs(10);
 /// model has now, at most `within`. That includes the time the work is queued on
 /// the blocking pool: it never starts late. The wait is over by then even if the
 /// work is stuck behind a busy store: it goes on alone until its next step, which
-/// finds that the time is up.
+/// finds that the time is up. Until it has ended, later waits for the same read
+/// model start no work of their own: a store that stays busy keeps one thread
+/// waiting, not one more per round.
 async fn archive_completed(store: &Arc<ReadModel>, within: Duration) -> io::Result<()> {
     let store = Arc::clone(store);
     let started = Instant::now();
-    let mut archiving = tokio::task::spawn_blocking(move || {
-        store.archive_pending_captures(Some(within.saturating_sub(started.elapsed())))
-    });
-    match tokio::time::timeout(within, &mut archiving).await {
-        Ok(done) => done.unwrap_or_else(|e| Err(io::Error::other(e))),
-        Err(_) => {
-            // Still queued, it never runs. Once it runs, this does nothing.
-            archiving.abort();
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the terminal archive is still behind when the time is up",
-            ))
+    let late = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the terminal archive is still behind when the time is up",
+        )
+    };
+    let archived = match tokio::time::timeout(within, store.archive_turn()).await {
+        Ok(turn) => {
+            let mut archiving = tokio::task::spawn_blocking(move || {
+                // Kept until the work ends, not only until no one waits for it.
+                let _turn = turn;
+                store.archive_pending_captures(Some(within.saturating_sub(started.elapsed())))
+            });
+            let left = within.saturating_sub(started.elapsed());
+            match tokio::time::timeout(left, &mut archiving).await {
+                Ok(done) => done.unwrap_or_else(|e| Err(io::Error::other(e))),
+                Err(_) => {
+                    // Still queued, it never runs. Once it runs, this does nothing.
+                    archiving.abort();
+                    Err(late())
+                }
+            }
         }
-    }
-    .map_err(|e| {
+        Err(_) => Err(late()),
+    };
+    archived.map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("archiving the completed instances it leaves out failed: {e}"),
@@ -295,10 +308,19 @@ mod tests {
         let within = Duration::from_millis(50);
         let waiting = write_snapshot_within(&store, within, |_| Ok(()));
         let late = tokio::time::timeout(Duration::from_secs(30), waiting).await;
+        // Later rounds do not each add a thread that waits for the store. Each
+        // of those holds on to the read model.
+        for _ in 0..3 {
+            assert!(archive_completed(&store, within).await.is_err());
+        }
+        let stuck = Arc::strong_count(&store) - 1;
         release.send(()).unwrap();
         holder.join().unwrap();
         let error = late.expect("still waiting").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stuck, 1, "threads that wait for the store");
+        let free = archive_completed(&store, Duration::from_secs(30)).await;
+        free.unwrap();
     }
 
     /// #4520: a wait behind a full blocking pool ends when the time is up.

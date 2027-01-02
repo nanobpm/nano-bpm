@@ -107,6 +107,7 @@ async fn restarted_node_reports_pre_crash_uncompacted_backlog() {
         &h,
         std::slice::from_ref(&handle),
         &shared,
+        None,
         Err(SNAPSHOT_CAPTURE_ABORTED.to_string()),
     )
     .await;
@@ -493,4 +494,47 @@ fn disk_space_reads_the_data_volume() {
         disk_space_bytes(&std::env::temp_dir()).map(|(_, total)| total),
         Some(total)
     );
+}
+
+// #4520 review: a Raft snapshot adoption needs the checkpoint permit, so a tick
+// does not keep it while it asks an engine that is busy.
+#[tokio::test]
+async fn a_tick_gives_the_permit_back_before_it_asks_a_busy_engine() {
+    let dir = scratch("permit");
+    let (journal, recovery) = journal::Journal::open_segmented(&dir).expect("open segmented");
+    let shared = Arc::clone(&recovery.shared);
+    let handle = DeepthiHandle::spawn(journal, 0, None);
+    let (busy, is_busy) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let engine = handle.clone();
+    let blocked = tokio::spawn(async move {
+        engine
+            .with(move |_| {
+                let _ = busy.send(());
+                let _ = released.recv();
+            })
+            .await;
+    });
+    is_busy.await.unwrap();
+
+    let h = snapshot_health::SnapshotHealth::new();
+    let permit = shared.checkpoint_permit().await;
+    let tick = record_snapshot_health_tick(
+        &h,
+        std::slice::from_ref(&handle),
+        &shared,
+        Some(permit),
+        Err(SNAPSHOT_CAPTURE_ABORTED.to_string()),
+    );
+    let adoption = async {
+        let permit =
+            tokio::time::timeout(Duration::from_secs(30), shared.checkpoint_permit()).await;
+        release.send(()).unwrap();
+        permit.is_ok()
+    };
+    let ((), adopted) = tokio::join!(tick, adoption);
+    assert!(adopted, "the tick kept the permit");
+    blocked.await.unwrap();
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&dir);
 }

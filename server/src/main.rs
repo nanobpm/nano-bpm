@@ -30457,12 +30457,18 @@ async fn journal_quarantine_state(
 /// reminder), a recovery once, and each degraded cause once on entry/exit.
 /// Shared by the single- and multi-partition snapshot loops so both report
 /// identically.
+///
+/// It gives back the tick's checkpoint `permit` first, if it has one: the query
+/// below waits for the engine actor, which may wait for a busy store, and a Raft
+/// snapshot adoption needs the permit (#4520 review).
 async fn record_snapshot_health_tick(
     health: &snapshot_health::SnapshotHealth,
     handles: &[DeepthiHandle],
     shared: &seglog::SegShared,
+    permit: Option<seglog::CheckpointPermit>,
     outcome: Result<(), String>,
 ) {
+    drop(permit);
     let now = std::time::Instant::now();
     let (quarantined, blockers) = journal_quarantine_state(handles).await;
     let (segments, bytes) = shared.uncompacted_usage();
@@ -32321,6 +32327,7 @@ async fn async_main() {
                                 health,
                                 std::slice::from_ref(&handle),
                                 &shared,
+                                None,
                                 Err(reason),
                             )
                             .await;
@@ -32328,8 +32335,8 @@ async fn async_main() {
                         }
                         // Serialize this capture -> publish cycle with a Raft
                         // snapshot adoption's base checkpoint (#1405): taken off
-                        // the engine actor, held until the tick ends.
-                        let _permit = shared.checkpoint_permit().await;
+                        // the engine actor, held until the tick reports its outcome.
+                        let permit = shared.checkpoint_permit().await;
                         // Capture the streaming halves + seal on the engine
                         // thread (a consistent read), then stream to disk OFF it
                         // so the whole cold/spilled set is never resident at once
@@ -32342,6 +32349,7 @@ async fn async_main() {
                                 health,
                                 std::slice::from_ref(&handle),
                                 &shared,
+                                Some(permit),
                                 Err(SNAPSHOT_CAPTURE_ABORTED.to_string()),
                             )
                             .await;
@@ -32360,6 +32368,7 @@ async fn async_main() {
                                 health,
                                 std::slice::from_ref(&handle),
                                 &shared,
+                                Some(permit),
                                 Err(format!("journal snapshot write failed: {e}")),
                             )
                             .await;
@@ -32407,6 +32416,7 @@ async fn async_main() {
                             health,
                             std::slice::from_ref(&handle),
                             &shared,
+                            Some(permit),
                             compacted.map(drop),
                         )
                         .await;
@@ -32479,14 +32489,20 @@ async fn async_main() {
                         if let Err(reason) =
                             journal_compaction::archive_before_capture(&store).await
                         {
-                            record_snapshot_health_tick(health, &handles, &shared, Err(reason))
-                                .await;
+                            record_snapshot_health_tick(
+                                health,
+                                &handles,
+                                &shared,
+                                None,
+                                Err(reason),
+                            )
+                            .await;
                             continue;
                         }
                         // Serialize this capture -> publish cycle with a Raft
                         // snapshot adoption's base checkpoint (#1405): taken off
-                        // the engine actor, held until the tick ends.
-                        let _permit = shared.checkpoint_permit().await;
+                        // the engine actor, held until the tick reports its outcome.
+                        let permit = shared.checkpoint_permit().await;
                         // Snapshot each owned partition; a `None` (writer gone)
                         // aborts this tick so compaction never runs on a partial
                         // watermark set. The non-lean path captures the STREAMING
@@ -32582,8 +32598,14 @@ async fn async_main() {
                             }
                         }
                         if let Some(reason) = failure {
-                            record_snapshot_health_tick(health, &handles, &shared, Err(reason))
-                                .await;
+                            record_snapshot_health_tick(
+                                health,
+                                &handles,
+                                &shared,
+                                Some(permit),
+                                Err(reason),
+                            )
+                            .await;
                             continue;
                         }
                         // The covered watermarks for the partitions THIS node owns
@@ -32628,6 +32650,7 @@ async fn async_main() {
                                 health,
                                 &handles,
                                 &shared,
+                                Some(permit),
                                 Err(format!("multi-partition snapshot write failed: {e}")),
                             )
                             .await;
@@ -32673,8 +32696,14 @@ async fn async_main() {
                             );
                         }
                         prev_floor = seglog::cold_prune_floor(&owned_covered);
-                        record_snapshot_health_tick(health, &handles, &shared, compacted.map(drop))
-                            .await;
+                        record_snapshot_health_tick(
+                            health,
+                            &handles,
+                            &shared,
+                            Some(permit),
+                            compacted.map(drop),
+                        )
+                        .await;
                         for &(pid, covered_p) in &owned_pairs {
                             tracing::info!(
                                 partition = pid,
