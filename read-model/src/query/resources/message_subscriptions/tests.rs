@@ -1443,10 +1443,9 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
 }
 
 /// R9309 (#4136): the visibility restriction resolves each correlation's
-/// process id in the same SQL read (definition snapshot first, then the
-/// owning instance), before tie grouping and the budget: a hidden tie group
-/// larger than the group budget is never read, rows without a projected
-/// instance are hidden, and the unrestricted read still fails on it.
+/// process id in the same SQL read, before tie grouping and the budget: a
+/// hidden tie group larger than the group budget is never read, rows without a
+/// projected instance are hidden, and the unrestricted read still fails on it.
 #[test]
 fn visibility_is_resolved_in_sql_before_the_group_budget() {
     with_seeded(|c| {
@@ -1471,6 +1470,12 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
         // definition (#2045 snapshot): it is visible.
         c.execute(
             "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70', 0)",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO message_correlation_definitions \
+             SELECT message_key, subscription_key, instance_key, '70', 0 \
+             FROM correlated_message_subscriptions WHERE instance_key = 10",
             [],
         )?;
         let visible = vec!["vis".to_owned()];
@@ -1524,6 +1529,14 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
             ),
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
+        // #4692 review: a recovery can record no definition, and a snapshot can
+        // outlive its definition. What the instance runs now proves nothing.
+        c.execute(
+            "INSERT INTO message_correlation_definitions VALUES (9001, 9001, 11, '99', 0)",
+            [],
+        )?;
+        let hidden = vec!["hid".to_owned()];
+        assert!(correlations_visible(c, vec![], 20, false, Some(&hidden))?.is_empty());
         // No visible process: nothing is read.
         assert!(correlations_visible(c, vec![], 20, false, Some(&[]))?.is_empty());
         Ok(())
@@ -1547,7 +1560,8 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
              INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
                instance_key, element_instance_key, element_id, message_name, correlation_key, \
                correlation_time_ms, partition_id) VALUES \
-               (8000, 8000, 10, 1, 'e', 'm', 'k', 0, 1);",
+               (8000, 8000, 10, 1, 'e', 'm', 'k', 0, 1);
+             INSERT INTO message_correlation_definitions VALUES (8000, 8000, 10, '70', 0);",
         )?;
         let visible = vec!["vis".to_owned()];
         let all_before = correlations(c, vec![], 10_000, false)?.len();

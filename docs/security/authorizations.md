@@ -330,9 +330,10 @@ process-instance search still loads every instance before filtering
   upgrade, and in the read models a node keeps as a voter. Rows that cannot be
   filled yet do not delay newer ones. Until then, a caller limited to certain processes does not see the
   row and it is not counted. It stays that way while the answering node does
-  not host the instance's partition, and for a correlation whose process was
-  never recorded there (consumed before read models recorded it) or whose
-  process definition was deleted before the row was filled, or if the instance's
+  not host the instance's partition, and, on whichever partition the row is
+  held, for a correlation whose process was never recorded (consumed before read
+  models recorded it, or not known after a recovery) or whose process definition
+  was deleted before the row was filled, unless the instance still runs it, or if the instance's
   partition lost the end of its journal and nothing shows that the recorded
   process is from before the loss. A filled row keeps
   its process when the definition is deleted later, also in the archive.

@@ -1986,7 +1986,9 @@ fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> ru
 /// table (`CROSS JOIN` fixes the order) and probes the history table's
 /// primary key, so export cost scales with the batch, not the history.
 /// Without it, every row: the reconcile that recovers write-through work a
-/// crash or a failed copy lost with the TEMP queue (#2147).
+/// crash or a failed copy lost with the TEMP queue (#2147). Both give the
+/// correlations from after the last rebuild the order they have here: a reused
+/// key must not keep its old place in the archive (#4692 review).
 fn copy_correlations_to_archive(
     conn: &Connection,
     archive: &Path,
@@ -2011,22 +2013,32 @@ fn copy_correlations_to_archive(
         } else {
             "main.correlated_message_subscriptions c"
         };
-        if pending_only {
-            conn.execute(
+        let moved = if pending_only {
+            format!(
+                "temp._correlation_pending WHERE {}",
+                past_correlation_replay("position")
+            )
+        } else {
+            format!(
+                "main.correlated_message_subscriptions WHERE rowid >= \
+                 (SELECT v FROM main.meta WHERE k = '{CORRELATION_NEW_ROWS_KEY}')"
+            )
+        };
+        // In the order they were projected, not that of the pending keys.
+        let sql = archive_correlation_upsert_in_order(&cols, &select, source, "ORDER BY c.rowid");
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = conn
+            .execute(
                 &format!(
                     "DELETE FROM terminal_archive.correlated_message_subscriptions \
                      WHERE (message_key, subscription_key) IN \
-                     (SELECT message_key, subscription_key FROM temp._correlation_pending \
-                      WHERE {})",
-                    past_correlation_replay("position")
+                     (SELECT message_key, subscription_key FROM {moved})"
                 ),
                 [],
-            )?;
-        }
-        // In the order they were projected, not that of the pending keys.
-        let sql = archive_correlation_upsert_in_order(&cols, &select, source, "ORDER BY c.rowid");
-        conn.execute(&sql, [])?;
-        Ok(())
+            )
+            .and_then(|_| conn.execute(&sql, []))
+            .map(|_| ());
+        commit_or_rollback(conn, body)
     })();
     detach_archive(conn);
     copy
@@ -20342,6 +20354,12 @@ fn snapshot_correlation_definition(
 /// [`ReadStore::record_correlation_replay_end`].
 const CORRELATION_REPLAY_END_KEY: &str = "correlation_replay_end";
 
+/// `meta` key: the lowest `rowid` of a correlation from after the last rebuild
+/// ([`past_correlation_replay`]), written with the row. Those from there on are
+/// in the order they happened, which a copy of the whole history gives the
+/// archive too: the queue that knows their positions does not survive a crash.
+const CORRELATION_NEW_ROWS_KEY: &str = "correlation_new_rows";
+
 /// `meta` key: the journal position up to which
 /// [`ReadStore::restore_surviving_definitions`] alone records what the instances
 /// ran, because a replay up to there crosses an adopted state (#4692 review).
@@ -20425,6 +20443,20 @@ fn insert_correlation_history(
             (partition_of(h.subscription_key) + 1) as i64,
             h.subscription_business_id.flatten(),
             h.subscription_business_id.is_some() as i64,
+        ],
+    )?;
+    tx.cexecute(
+        &format!(
+            "INSERT INTO main.meta (k, v) SELECT '{CORRELATION_NEW_ROWS_KEY}', rowid \
+             FROM correlated_message_subscriptions \
+             WHERE message_key = ?1 AND subscription_key = ?2 AND {} \
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE excluded.v < v",
+            past_correlation_replay("?3")
+        ),
+        params![
+            h.message_key as i64,
+            h.subscription_key as i64,
+            h.position as i64
         ],
     )?;
     // #2147: queue the row for the post-commit write-through to the archive.
@@ -41284,6 +41316,53 @@ mod element_instance_tests {
             assert_eq!(live, expected, "{case}");
             let archived = keys(store.archived_correlated_message_subscriptions().unwrap());
             assert_eq!(archived, expected, "{case}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692 review: a crash before the archive copy loses the queue of rows
+    /// projected again. The next open still gives the archive the live order.
+    #[test]
+    fn a_reused_key_stays_the_latest_when_a_crash_loses_its_archive_copy() {
+        const SUB: Key = 7_000_025;
+        // Whether the archive already holds 70 and 71, written before the reuse.
+        for copied in [false, true] {
+            let base = temp_base("4692-reuse-crash");
+            let path = base.join("b.sqlite");
+            let mut store = ReadStore::open(Some(&path)).unwrap();
+            let batch = |store: &ReadStore, message: Key| {
+                let events = remote_correlation_events(SUB, message);
+                store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            };
+            batch(&store, 64);
+            store.reset_for_reseed().unwrap();
+            store.record_correlation_replay_end(0).unwrap();
+            store.replay_terminal_archive().unwrap();
+            // Without its path the store copies nothing and drops the queue.
+            let archive = store.archive_path.clone();
+            if !copied {
+                store.archive_path = None;
+            }
+            batch(&store, 70);
+            batch(&store, 71);
+            store.archive_path = None;
+            batch(&store, 64);
+            drop(store);
+
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert_eq!(store.archive_path, archive);
+            let keys = |rows: Vec<crate::CorrelatedMessageSubscriptionRow>| {
+                rows.iter().map(|r| r.message_key).collect::<Vec<_>>()
+            };
+            let live = keys(store.correlated_message_subscriptions());
+            assert_eq!(live, [70, 71, 64], "copied {copied}");
+            let archived = keys(store.archived_correlated_message_subscriptions().unwrap());
+            assert_eq!(archived, [70, 71, 64], "copied {copied}");
+            store.reset_for_reseed().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let restored = keys(store.correlated_message_subscriptions());
+            assert_eq!(restored, [70, 71, 64], "copied {copied}");
             drop(store);
             let _ = std::fs::remove_dir_all(&base);
         }

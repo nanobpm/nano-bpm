@@ -2209,8 +2209,8 @@ async fn correlated_outcome(s: &ServerImpl, body: serde_json::Value) -> (u16, se
 }
 
 /// `rows` correlations of `instance`, message keys from `first`, inserted
-/// straight into the history (no definition snapshot: the instance's own
-/// definition attributes them).
+/// straight into the history, each consumed under the instance's definition.
+/// One that no store holds gets no snapshot.
 fn seed_correlations_of(f: &Fixture, rows: i64, first: i64, instance: u64) {
     hide(
         f,
@@ -2223,6 +2223,72 @@ fn seed_correlations_of(f: &Fixture, rows: i64, first: i64, instance: u64) {
         ),
         instance,
     );
+    hide(
+        f,
+        rows,
+        &format!(
+            "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+             instance_key, process_definition_key, event_position) \
+             SELECT i + {first}, i + {first} + 5000000, p.key, p.process_definition_key, 0 \
+             FROM n CROSS JOIN process_instances p WHERE p.key = ?1"
+        ),
+        instance,
+    );
+}
+
+/// #4692 review: a recovery can project a correlation without the process it
+/// was consumed under. The instance's current one may be another, so a caller
+/// limited to that one sees and counts the row in neither search.
+#[tokio::test]
+async fn a_correlation_of_unknown_process_is_hidden_from_restricted_searches() {
+    use apis::message_subscription::SearchMessageSubscriptionsResponse as Subscriptions;
+    let f = fixture().await;
+    let s = &f.server;
+    seed_agents_and_messages(&f);
+    process_grant(
+        &f,
+        ResourceMatcher::Id("pb".into()),
+        PermissionType::ReadProcessInstance,
+    )
+    .await;
+    let subscriptions = async |body: serde_json::Value| {
+        let q = Some(serde_json::from_value(body).expect("a query"));
+        ok!(
+            s.search_message_subscriptions_impl(&q),
+            Subscriptions::Status200_TheMessageSubscriptionSearchResult
+        )
+    };
+    let bodies = [
+        serde_json::json!({}),
+        sorted_by("messageName"),
+        sorted_by("processInstanceKey"),
+        serde_json::json!({ "page": { "limit": 1 } }),
+    ];
+    for known in [true, false] {
+        if !known {
+            s.store.shards()[0]
+                .1
+                .with_read_conn(|c| {
+                    c.execute("DELETE FROM message_correlation_definitions", [])?;
+                    Ok(())
+                })
+                .expect("no definitions");
+        }
+        for body in bodies.clone() {
+            let (status, page) = as_alice(correlated_outcome(s, body.clone())).await;
+            assert_eq!(status, 200, "{body}: {page}");
+            assert_eq!(total(&page), usize::from(known), "{body}");
+            assert_eq!(page["page"]["totalItems"], i64::from(known), "{body}");
+            // The open one, and the settled one if its process is known.
+            let page = as_alice(subscriptions(body.clone())).await;
+            assert_eq!(page["page"]["totalItems"], 1 + i64::from(known), "{body}");
+            // A caller who may read every process sees both instances' rows.
+            let (_, all) = correlated_outcome(s, body.clone()).await;
+            assert_eq!(all["page"]["totalItems"], 2, "{body}");
+            let all = subscriptions(body.clone()).await;
+            assert_eq!(all["page"]["totalItems"], 4, "{body}");
+        }
+    }
 }
 
 /// R9309 (#4136): a restricted correlated search pushes the caller's

@@ -758,11 +758,13 @@ pub fn correlations(
 /// id is resolved in the same query, exactly as the search attributes it
 /// (#2045): the row's own `process_definition_id` once it is recorded (#4692),
 /// else the consumption-time definition snapshot's `process_id` when the
-/// snapshot and its definition are known, else the owning instance's current
-/// `process_definition_id`. A row without a recorded process whose instance is
-/// not projected on this shard resolves to no process and is hidden: only a
-/// caller that may read every process (who passes no visibility) sees it.
-/// Bound by
+/// snapshot and its definition are known, else the owning instance's
+/// `process_definition_id` if it still runs the snapshot's definition. Without
+/// a snapshot the instance's process proves nothing: it may have migrated since
+/// (#4692 review). Such a row, and one without a recorded process whose
+/// instance is not projected on this shard, resolves to no process and is
+/// hidden: only a caller that may read every process (who passes no
+/// visibility) sees it. Bound by
 /// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
 /// rows are never read and never count against a candidate or group budget.
 ///
@@ -787,8 +789,12 @@ pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
         AND s.instance_key = correlated_message_subscriptions.instance_key \
         AND EXISTS (SELECT 1 FROM process_instances i \
                     WHERE i.key = correlated_message_subscriptions.instance_key)), \
-     (SELECT i.process_definition_id FROM process_instances i \
-      WHERE i.key = correlated_message_subscriptions.instance_key)) \
+     (SELECT i.process_definition_id FROM message_correlation_definitions s \
+      JOIN process_instances i ON i.key = s.instance_key \
+        AND i.process_definition_key = s.process_definition_key \
+      WHERE s.message_key = correlated_message_subscriptions.message_key \
+        AND s.subscription_key = correlated_message_subscriptions.subscription_key \
+        AND s.instance_key = correlated_message_subscriptions.instance_key)) \
      IN (SELECT value FROM json_each(?))";
 
 /// The JSON array parameter of [`CORRELATION_VISIBLE_SQL`].

@@ -43,25 +43,32 @@ const SCAN_WORK: usize = 10 * CANDIDATE_BUDGET;
 /// `recorded` on the row (#4692), else the consumption-time snapshot when its
 /// definition still resolves, else the owning instance's `current` one. An
 /// unresolvable snapshot (deleted source definition, lagging definition
-/// projection) must never hide the row. The process id, key and version always
-/// come from one of them together.
+/// projection) must never hide the row from a caller who may read every
+/// process. For a `restricted` one the `current` definition counts only if the
+/// snapshot names it, as in [`layer::CORRELATION_VISIBLE_SQL`]; `None` is a row
+/// it must not see (#4692 review). The process id, key and version always come
+/// from one of them together.
 pub(crate) fn correlation_definition_attribution(
     recorded: Option<readstore::CorrelationDefinition>,
     snapshot: Option<&String>,
     definitions: &std::collections::HashMap<u64, readstore::ProcessDefinitionRow>,
     current: &readstore::ProcessInstanceRow,
-) -> (String, String, i32) {
+    restricted: bool,
+) -> Option<(String, String, i32)> {
     if let Some(d) = recorded {
-        return (d.process_id, d.key.to_string(), d.version);
+        return Some((d.process_id, d.key.to_string(), d.version));
     }
-    match snapshot.and_then(|key| definitions.get(&key.parse().ok()?)) {
-        Some(d) => (d.process_id.clone(), d.key.to_string(), d.version),
-        None => (
-            current.process_definition_id.clone(),
-            current.process_definition_key.clone(),
-            current.version,
-        ),
+    if let Some(d) = snapshot.and_then(|key| definitions.get(&key.parse().ok()?)) {
+        return Some((d.process_id.clone(), d.key.to_string(), d.version));
     }
+    if restricted && snapshot != Some(&current.process_definition_key) {
+        return None;
+    }
+    Some((
+        current.process_definition_id.clone(),
+        current.process_definition_key.clone(),
+        current.version,
+    ))
 }
 
 /// The equality-pushable part of a message-subscription filter: the
@@ -304,7 +311,7 @@ fn instances_by_key(
 /// (`(instance_key, message_key, subscription_key)`), read in bounded
 /// batches on the shard owning each instance, where the snapshot is written
 /// (`snapshot_correlation_definition`). A legacy correlation without one is
-/// absent and falls back to the instance's current definition.
+/// absent ([`correlation_definition_attribution`]).
 fn correlation_snapshots(
     store: &readstore::ReadModel,
     correlations: impl IntoIterator<Item = (u64, u64, u64)>,
@@ -878,16 +885,18 @@ impl ServerImpl {
                     .map(|r| (r.subscription_key, r)),
             );
         }
-        self.settled_entries(settled.into_values().collect())
+        self.settled_entries(settled.into_values().collect(), restricted)
     }
 
     /// The settled entries of `rows`, each the latest correlation of a
     /// subscription that is no longer open, in `rows` order: joined to the
     /// owning instance (a row whose instance is not projected is skipped) and
-    /// to the definition it ran when it consumed the message (#2045).
+    /// to the definition it ran when it consumed the message (#2045). A
+    /// `restricted` caller sees none whose definition then is not known.
     fn settled_entries(
         &self,
         rows: Vec<readstore::CorrelatedMessageSubscriptionRow>,
+        restricted: bool,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let instances = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key))?;
         let snapshots = correlation_snapshots(
@@ -903,8 +912,17 @@ impl ServerImpl {
                 continue;
             };
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
-            let (process_definition_id, process_definition_key, process_definition_version) =
-                correlation_definition_attribution(row.definition, snapshot, &definitions, inst);
+            let Some((process_definition_id, process_definition_key, process_definition_version)) =
+                correlation_definition_attribution(
+                    row.definition,
+                    snapshot,
+                    &definitions,
+                    inst,
+                    restricted,
+                )
+            else {
+                continue;
+            };
             out.push(MsgSubEntry {
                 subscription_key: row.subscription_key,
                 process_definition_id,
@@ -1592,10 +1610,21 @@ impl ServerImpl {
             };
             // The definition the instance ran when it CONSUMED the message
             // (#2045); the current-instance join is only the fallback for
-            // rows projected before the snapshot existed.
+            // rows projected before the snapshot existed. A restricted
+            // caller's rows were judged by SQL already, which takes no such
+            // fallback.
             let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
-            let (process_definition_id, process_definition_key, _) =
-                correlation_definition_attribution(row.definition, snapshot, &definitions, inst);
+            let Some((process_definition_id, process_definition_key, _)) =
+                correlation_definition_attribution(
+                    row.definition,
+                    snapshot,
+                    &definitions,
+                    inst,
+                    false,
+                )
+            else {
+                continue;
+            };
             entries.push(CorrEntry {
                 message_key: row.message_key,
                 subscription_key: row.subscription_key,
@@ -2481,11 +2510,10 @@ impl ServerImpl {
                     read: returned,
                     kept_rows: rows.len(),
                     last,
-                    entries: self.settled_entries(self.attributable_correlations(
-                        shard,
-                        latest,
+                    entries: self.settled_entries(
+                        self.attributable_correlations(shard, latest, walk.restricted),
                         walk.restricted,
-                    ))?,
+                    )?,
                 })
             }
         }
@@ -2629,7 +2657,10 @@ impl ServerImpl {
                 .map_err(narrow)?;
             if let Some(row) = row {
                 return self
-                    .settled_entries(self.attributable_correlations(&shard, vec![row], restricted))?
+                    .settled_entries(
+                        self.attributable_correlations(&shard, vec![row], restricted),
+                        restricted,
+                    )?
                     .into_iter()
                     .find(|e| msg_sub_matches(filter, e))
                     .ok_or_else(invalid);
@@ -2908,6 +2939,15 @@ mod tests {
                         ],
                     )?;
                 }
+                // Each was consumed under what its instance runs.
+                c.execute(
+                    "INSERT OR IGNORE INTO message_correlation_definitions (message_key, \
+                     subscription_key, instance_key, process_definition_key, event_position) \
+                     SELECT h.message_key, h.subscription_key, i.key, i.process_definition_key, 0 \
+                     FROM correlated_message_subscriptions h \
+                     JOIN process_instances i ON i.key = h.instance_key",
+                    [],
+                )?;
                 Ok(())
             })
             .expect("seed");

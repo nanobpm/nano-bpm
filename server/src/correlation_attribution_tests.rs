@@ -35,7 +35,9 @@ fn a_definition_is_attributed_whole() {
             snapshot.as_ref(),
             &definitions,
             &instance,
+            false,
         )
+        .expect("an unrestricted caller sees every row")
     };
     let current = ("current".to_string(), "2".to_string(), 7);
     assert_eq!(
@@ -61,4 +63,35 @@ fn a_definition_is_attributed_whole() {
             ("recorded".to_string(), "9".to_string(), 3)
         );
     }
+}
+
+/// #4692 review: a restricted caller is shown the instance's current process
+/// only for a correlation known to be consumed under it.
+#[test]
+fn a_restricted_caller_gets_no_unverified_definition() {
+    let current = ProcessInstanceRow {
+        process_definition_id: "current".to_string(),
+        process_definition_key: "2".to_string(),
+        version: 7,
+        key: 1,
+        process_id: "current".to_string(),
+        state: nanobpmn_engine_core::ProcessInstanceState::Active,
+        start_date_ms: 0,
+        has_incident: false,
+        tags: Vec::new(),
+        business_id: None,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+        suspended_date_ms: None,
+        end_date_ms: None,
+    };
+    let none = std::collections::HashMap::new();
+    let attr = |snapshot: Option<&str>| {
+        let snapshot = snapshot.map(str::to_string);
+        attr(None, snapshot.as_ref(), &none, &current, true)
+    };
+    assert_eq!(attr(None), None);
+    assert_eq!(attr(Some("9")), None, "its definition is deleted");
+    let whole = ("current".to_string(), "2".to_string(), 7);
+    assert_eq!(attr(Some("2")), Some(whole), "deleted, but still run");
 }

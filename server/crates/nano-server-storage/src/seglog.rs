@@ -13986,6 +13986,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// #4692 review: as above, for what a restricted caller then sees. The
+    /// instance came back under `p22`, which says nothing about the consumption
+    /// before the adoption, so a reader of `p22` sees only the later one.
+    #[test]
+    fn a_consumption_before_an_adoption_is_not_shown_under_the_adopted_process() {
+        use nanobpmn_engine_core::{Engine, MessageSubscriptionKind, compose_key};
+        use nanobpmn_read_model::query::resources::message_subscriptions::correlations_visible;
+
+        use crate::readstore::ReadStore;
+
+        let c = Consumer {
+            key: compose_key(1, 100),
+        };
+        let waiting = Event::MessageSubscriptionCreated {
+            start_message_key: None,
+            subscription_key: 5,
+            instance_key: c.key,
+            element_instance_key: c.key + 1,
+            element_id: "e".to_string(),
+            message_name: "m".to_string(),
+            correlation_key: "k".to_string(),
+            kind: MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
+        };
+        let history = [
+            Consumer::deployed(21),
+            Consumer::deployed(22),
+            c.created(),
+            waiting.clone(),
+            c.consumed(1),
+        ];
+        let adopted = Engine::replay(history.iter().cloned().chain([c.migrated(22)]));
+        let later = [waiting, c.consumed(2)];
+        let fence = history.len() as u64;
+        let dir = temp_dir("4692-adopted-visible");
+        fs::create_dir_all(&dir).unwrap();
+        write_rebase_floor(&dir, None, fence).unwrap();
+        let marker = mark_reseed_pending(&dir, 1, fence, adopted.state(), true).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        let store = ReadStore::open(Some(&dir.join("o.sqlite"))).unwrap();
+        let tail: Vec<&Event> = history.iter().chain(&later).collect();
+        let state = Some(adopted.state());
+        restore_pending_reseeds_before_tail(&store, &dir, 1, 0, &tail, TailRoute::Local, state)
+            .unwrap();
+        catch_up_shard(&store, 0, &tail, state, TailRoute::Local).unwrap();
+        let messages = |visible: Option<&[String]>| {
+            store
+                .with_read_conn(|conn| correlations_visible(conn, vec![], 10, false, visible))
+                .unwrap()
+                .iter()
+                .map(|r| r.message_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(messages(None), [1, 2]);
+        assert_eq!(messages(Some(&["p22".to_string()])), [2]);
+        assert_eq!(messages(Some(&["p21".to_string()])), [0u64; 0]);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #4692 review: a rebuild keeps the time of a correlation the journal still
     /// has, which a single node cannot date again. A correlation that gets the
     /// keys of a lost one next, for an instance with the same key, has its own
