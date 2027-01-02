@@ -39,18 +39,18 @@ const ENDPOINT: &str = "NANOBPMN_HISTORY_SINK_ENDPOINT";
 
 /// A nano-exporter that keeps the history, on a port that stays the same.
 struct Target {
-    dir: tempfile::TempDir,
     port: u16,
     guard: Option<ServerGuard>,
+    dir: tempfile::TempDir,
 }
 
 impl Target {
     fn new() -> Self {
         let [port] = ports::reserve_node_ports::<1>();
         let mut t = Self {
-            dir: tempfile::tempdir().unwrap(),
             port,
             guard: None,
+            dir: tempfile::tempdir().unwrap(),
         };
         t.start();
         t
