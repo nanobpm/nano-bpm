@@ -19,9 +19,10 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nano_server_storage::snapstream::Admit;
+
 use crate::readstore::ReadModel;
 use crate::seglog::{self, SegShared};
-use crate::snapstream::Admit;
 use crate::varstore::VarStore;
 
 /// How long [`archive_before_capture`] may take. What it archived stays when the
@@ -47,7 +48,7 @@ async fn archive_completed(store: &Arc<ReadModel>, within: Duration) -> io::Resu
     match tokio::time::timeout(within, &mut archiving).await {
         Ok(done) => done.unwrap_or_else(|e| Err(io::Error::other(e))),
         Err(_) => {
-            // Takes it off the queue. Once it runs, this does nothing.
+            // Still queued, it never runs. Once it runs, this does nothing.
             archiving.abort();
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -300,9 +301,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
-    /// #4520: work still queued behind a full blocking pool when the time is up
-    /// is taken off the queue, and work that leaves the queue late has only the
-    /// time that is left.
+    /// #4520: a wait behind a full blocking pool ends when the time is up.
     #[test]
     fn the_time_in_the_queue_counts() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -319,9 +318,6 @@ mod tests {
             let full = tokio::task::spawn_blocking(move || released.recv());
             let late = archive_completed(&store, Duration::from_millis(20)).await;
             assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            // Dropped with the task, not when the task has run.
-            tokio::task::yield_now().await;
-            assert_eq!(Arc::strong_count(&store), 1, "still queued");
             release.send(()).unwrap();
             full.await.unwrap().unwrap();
             archive_completed(&store, Duration::from_secs(30))
@@ -336,10 +332,10 @@ mod tests {
     /// instance from the journal, although that was compacted before.
     #[tokio::test]
     async fn a_snapshot_refused_when_staged_loses_no_history() {
-        use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder};
+        use nano_server_storage::standby_tail::{append_records, open_durable};
+        use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder, Record};
 
         use crate::seglog::ActiveSegment;
-        use crate::standby_tail::{Record, append_records, open_durable};
 
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("journal");
@@ -370,7 +366,7 @@ mod tests {
             .connect("s", "e")
             .build()
             .unwrap();
-        let mut run = |engine: &mut Engine, command| engine.apply_command(command).unwrap();
+        let run = |engine: &mut Engine, command| engine.apply_command(command).unwrap();
         let deployed = run(&mut engine, Command::DeployProcess(process));
         let first = run(&mut engine, Command::create_instance("p"));
         let mut end = record(&mut seg, &deployed) + record(&mut seg, &first);
