@@ -1144,7 +1144,9 @@ const MAX_VARIABLES: usize = 32_766;
 /// A statement and its bindings, as they are when SQLite takes that many, else
 /// with one binding per distinct value. So a filter that repeats its values is
 /// readable by every plan, not only by a driven one ([`drive`], #5173). What has
-/// too many distinct values too stays as it is, for SQLite to refuse.
+/// too many distinct values too stays as it is, for SQLite to refuse. Only for a
+/// finished statement: a `LIMIT` may then share its binding with a filter value,
+/// so neither can be taken away from it.
 pub(crate) fn within_variable_limit(sql: String, params: Vec<Value>) -> (String, Vec<Value>) {
     if params.len() <= MAX_VARIABLES {
         return (sql, params);
