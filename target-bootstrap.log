@@ -1,0 +1,147 @@
+Required:
+  [32m✓[0m cargo      cargo 1.100.1 (3acc79c0c 2026-11-05)
+  [32m✓[0m uv         uv 0.11.16 (135a36367 2026-05-21 aarch64-apple-darwin)
+  [32m✓[0m java       openjdk version "26.0.1" 2026-04-21
+Optional (web console / wasm):
+  [32m✓[0m node       v24.16.0
+  [32m✓[0m npm        11.13.0
+  [32m✓[0m wasm-pack  wasm-pack 0.15.0
+uv sync
+Using CPython 3.13.13
+Creating virtual environment at: .venv
+Resolved 2 packages in 54ms
+Installed 1 package in 25ms
+ + pyyaml==6.0.3
+/Library/Developer/CommandLineTools/usr/bin/make generate
+./scripts/generate.sh
+Downloading openapi-generator-cli 7.21.0 into build/tools
+Sanitizing spec into build/spec
+Sanitized/overlaid spec files:
+  agent-instances.yaml (overlay)
+  authorizations.yaml (overlay)
+  batch-operations.yaml
+  cluster.yaml (overlay)
+  deployments.yaml (overlay)
+  exporting.yaml (overlay)
+  groups.yaml (overlay)
+  jobs.yaml (overlay)
+  mapping-rules.yaml (overlay)
+  messages.yaml (overlay)
+  process-instances.yaml (overlay)
+  roles.yaml (overlay)
+  search-models.yaml (overlay)
+  secrets.yaml
+  system.yaml (overlay)
+  tenants.yaml (overlay)
+  users.yaml (overlay)
+Generating Rust REST layer with openapi-generator-cli 7.21.0 (local Java)
+  spec:   build/spec/rest-api.yaml
+  output: generated
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.github.benmanes.caffeine.cache.UnsafeAccess (file:/Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/build/tools/openapi-generator-cli-7.21.0.jar)
+WARNING: Please consider reporting this to the maintainers of class com.github.benmanes.caffeine.cache.UnsafeAccess
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+[main] INFO  o.o.codegen.DefaultGenerator - Generating with dryRun=false
+[main] INFO  o.o.c.ignore.CodegenIgnoreProcessor - Output directory (/Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/generated) does not exist, or is inaccessible. No file (.openapi-generator-ignore) will be evaluated.
+[main] INFO  o.o.codegen.DefaultGenerator - OpenAPI Generator: rust-axum (server)
+[main] INFO  o.o.codegen.DefaultGenerator - Generator 'rust-axum' is considered beta.
+[main] INFO  o.o.c.l.RustAxumServerCodegen - Environment variable RUST_POST_PROCESS_FILE not defined. rustfmt will be used by default. To choose a different tool, try 'export RUST_POST_PROCESS_FILE="/usr/local/bin/rustfmt"' (Linux/Mac)
+[main] INFO  o.o.c.l.RustAxumServerCodegen - NOTE: To enable file post-processing, 'enablePostProcessFile' must be set to `true`  (--enable-post-process-file for CLI).
+[main] WARN  o.o.c.l.RustAxumServerCodegen - generateAliasAsModel is set to false, which means array/map will be generated as model instead and the resulting code may have issues. Please enable `generateAliasAsModel` to address the issue.
+[main] WARN  o.o.codegen.utils.ModelUtils - Failed to get the schema name: null
+[main] INFO  o.o.codegen.InlineModelResolver - Inline schema created as createDeployment_request. To have complete control of the model name, set the `title` field or use the modelNameMapping option (e.g. --model-name-mappings createDeployment_request=NewModel,ModelA=NewModelA in CLI) or inlineSchemaNameMapping option (--inline-schema-name-mappings createDeployment_request=NewModel,ModelA=NewModelA in CLI).
+[main] INFO  o.o.codegen.InlineModelResolver - Inline schema created as createDocument_request. To have complete control of the model name, set the `title` field or use the modelNameMapping option (e.g. --model-name-mappings createDocument_request=NewModel,ModelA=NewModelA in CLI) or inlineSchemaNameMapping option (--inline-schema-name-mappings createDocument_request=NewModel,ModelA=NewModelA in CLI).
+[main] INFO  o.o.codegen.InlineModelResolver - Inline schema created as createDocuments_request. To have complete control of the model name, set the `title` field or use the modelNameMapping option (e.g. --model-name-mappings createDocuments_request=NewModel,ModelA=NewModelA in CLI) or inlineSchemaNameMapping option (--inline-schema-name-mappings createDocuments_request=NewModel,ModelA=NewModelA in CLI).
+[main] INFO  o.o.codegen.InlineModelResolver - Inline schema created as ClusterVariableResultBase_metadata_value. To have complete control of the model name, set the `title` field or use the modelNameMapping option (e.g. --model-name-mappings ClusterVariableResultBase_metadata_value=NewModel,ModelA=NewModelA in CLI) or inlineSchemaNameMapping option (--inline-schema-name-mappings ClusterVariableResultBase_metadata_value=NewModel,ModelA=NewModelA in CLI).
+[main] INFO  o.o.codegen.InlineModelResolver - Inline schema created as AdvancedMetadataValueFilter__eq. To have complete control of the model name, set the `title` field or use the modelNameMapping option (e.g. --model-name-mappings AdvancedMetadataValueFilter__eq=NewModel,ModelA=NewModelA in CLI) or inlineSchemaNameMapping option (--inline-schema-name-mappings AdvancedMetadataValueFilter__eq=NewModel,ModelA=NewModelA in CLI).
+[main] INFO  o.o.codegen.InlineModelResolver - Inline schema created as AdvancedMetadataValueFilter__neq. To have complete control of the model name, set the `title` field or use the modelNameMapping optiopenapi-generator: hid 3163 expected noise line(s) [3105 identifier-rename warning(s), 53 file-write log(s), 5 banner line(s)] — full log: /Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/build/openapi-generate.log (set GEN_VERBOSE=1 to show all)
+on (e.g. --model-name-mappings AdvancedMetadataValueFilter__neq=NewModel,ModelA=NewModelA in CLI) or inlineSchemaNameMapping option (--inline-schema-name-mappings AdvancedMetadataValueFilter__neq=NewModel,ModelA=NewModelA in CLI).
+[main] INFO  o.o.codegen.DefaultGenerator - Model GlobalTaskListenerEventTypes not generated since it's an alias to array (without property) and `generateAliasAsModel` is set to false (default)
+[main] WARN  o.o.c.l.RustAxumServerCodegen - Ignoring additionalProperties (see https://github.com/OpenAPITools/openapi-generator/issues/318) alongside defined properties
+[main] INFO  o.o.codegen.DefaultGenerator - Model TagSet not generated since it's an alias to array (without property) and `generateAliasAsModel` is set to false (default)
+[main] INFO  o.o.codegen.DefaultGenerator - Model createDeployment_request not generated since it's marked as unused (due to form parameters) and `skipFormModel` (global property) set to true (default)
+[main] INFO  o.o.codegen.DefaultGenerator - Model createDocument_request not generated since it's marked as unused (due to form parameters) and `skipFormModel` (global property) set to true (default)
+[main] INFO  o.o.codegen.DefaultGenerator - Model createDocuments_request not generated since it's marked as unused (due to form parameters) and `skipFormModel` (global property) set to true (default)
+[main] WARN  o.o.codegen.utils.ExamplesUtils - No application/json content media type found in response. Response examples can currently only be generated for application/json media type.
+[main] WARN  o.o.codegen.DefaultCodegen - Could not compute datatypeWithEnum from file, null
+[main] WARN  o.o.codegen.DefaultCodegen - Could not compute datatypeWithEnum from file, null
+[main] WARN  o.o.codegen.DefaultCodegen - Could not compute datatypeWithEnum from DocumentMetadata, null
+[main] WARN  o.o.codegen.utils.ModelUtils - Failed to get the schema name: null
+Post-processing generated code to fix known rust-axum generator bugs
+Post-processed generated code:
+  oneOf date-time variant occurrences fixed: 6
+  optional discriminators fixed: r_type
+  pagination structs disambiguated: LimitPagination, OffsetPagination, CursorForwardPagination, CursorBackwardPagination
+  discriminator mapping keys applied: 21
+  creation instruction by-version-tag tried before by-id: yes
+  creation instruction strict version-tag decode: yes
+  HTML-escaped regex patterns unescaped: 95
+  input XSS guard removed (validators rerouted): 6
+  FromStr impls scoped-allowed for Infallible (= !) errors: 720
+  optional JSON bodies made bodyless-tolerant: 70
+  strictly-decoded request bodies: 7
+  models-only build gated behind the `server` feature: yes
+Generating stub trait implementations for the server
+Generated stub impls for 41 API traits -> /Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/server/src/stub_impls.rs
+Generating spec-derived response contract for the server
+Generated response contract: 248 operations (197 implemented), 351 schemas -> /Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/server/src/response_contract_schema.json
+Formatting generated crate with cargo fmt (nightly-2026-06-26)
+Formatting generated server stub impls with rustfmt (nightly-2026-06-26)
+Done. Generated crate is in generated
+./scripts/generate-console.sh
+Generating console API Rust layer with openapi-generator-cli 7.21.0 (local Java)
+  spec:   spec-console/console-api.yaml
+  output: generated-console
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by com.github.benmanes.caffeine.cache.UnsafeAccess (file:/Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/build/tools/openapi-generator-cli-7.21.0.jar)
+WARNING: Please consider reporting this to the maintainers of class com.github.benmanes.caffeine.cache.UnsafeAccess
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+[main] WARN  o.o.c.config.CodegenConfigurator - There were issues with the specification, but validation has been explicitly disabled.
+Errors: 
+	-attribute components.schemas.ProcessDefinitionGroup.when it has one. is unexpected
+
+[main] INFO  o.o.codegen.DefaultGenerator - Generating with dryRun=false
+[main] INFO  o.o.c.ignore.CodegenIgnoreProcessor - Output directory (/Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/generated-console) does not exist, or is inaccessible. No file (.openapi-generator-ignore) will be evaluated.
+[main] INFO  o.o.codegen.DefaultGenerator - OpenAPI Generator: rust-axum (server)
+[main] INFO  o.o.codegen.DefaultGenerator - Generator 'rust-axum' is considered beta.
+[main] INFO  o.o.c.l.RustAxumServerCodegen - Environment variable RUST_POST_PROCESS_FILE not defined. rustfmt will be used by default. To choose a different tool, try 'export RUST_POST_PROCESS_FILE="/usr/local/bin/rustfmt"' (Linux/Mac)
+[main] INFO  o.o.c.l.RustAxumServerCodegen - NOTE: To enable file post-processing, 'enablePostProcessFile' must be set to `true`  (--enable-post-process-file for CLI).
+[main] WARN  o.o.c.l.RustAxumServerCodegen - generateAliasAsModel is set to false, which means array/map will be generated as model instead and the resulting code may have issues. Please enable `generateAliasAsModel` to address the issue.
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] WARN  o.o.codegen.utils.ExamplesUtils - No application/json content media type found in response. Response examples can currently only be generated for application/json media type.
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in thopenapi-generator: hid 395 expected noise line(s) [365 identifier-rename warning(s), 25 file-write log(s), 5 banner line(s)] — full log: /Users/jwulf/.local/share/c8ctl-nano-agent-runs/worker-90924-mydzhzej-722fd49ad9c0/run-VBMJ2o/workspace/build/openapi-generate-console.log (set GEN_VERBOSE=1 to show all)
+e spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+[main] INFO  o.o.codegen.utils.URLPathUtils - 'host' (OAS 2.0) or 'servers' (OAS 3.0) not defined in the spec. Default to [http://localhost] for server URL [http://localhost/console/api]
+Post-processing generated code to fix known rust-axum generator bugs
+Post-processed generated code:
+  oneOf date-time variant occurrences fixed: 0
+  optional discriminators fixed: none
+  pagination structs disambiguated: none
+  discriminator mapping keys applied: 0
+  creation instruction by-version-tag tried before by-id: no
+  creation instruction strict version-tag decode: no
+  HTML-escaped regex patterns unescaped: 0
+  input XSS guard removed (validators rerouted): 6
+  FromStr impls scoped-allowed for Infallible (= !) errors: 140
+  optional JSON bodies made bodyless-tolerant: 1
+  strictly-decoded request bodies: 0
+  models-only build gated behind the `server` feature: yes
+Formatting generated console crate with cargo fmt (nightly-2026-06-26)
+Done. Generated console crate is in generated-console
+
+Setup complete. Build everything with: make all
+  stubbed console/dist (build the real console with: cd console && npm install && npm run build)
+  stubbed console/dist-observe (build the real console with: cd console && npm install && npm run build)
+exit 0

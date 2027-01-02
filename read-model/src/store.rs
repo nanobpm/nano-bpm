@@ -73,7 +73,7 @@ pub use open_waits::{
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-pub(crate) const SCHEMA_VERSION: i64 = 61;
+pub(crate) const SCHEMA_VERSION: i64 = 62;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -176,6 +176,10 @@ const JOB_PRIORITY_SCHEMA_VERSION: i64 = 60;
 /// warm cursor, which is at or past its events. Archived rows keep `0`
 /// (unknown).
 const FLOW_EVENT_POSITION_SCHEMA_VERSION: i64 = 61;
+/// v62: `event_position` on `message_correlation_definitions` (#4692), so the
+/// definition of a consumption the journal lost never answers for another one
+/// under the same keys. Migrated rows are stamped as in v61.
+const CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION: i64 = 62;
 /// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
 /// backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
@@ -320,7 +324,7 @@ const EXPORT_CLOCK_ROWS_KEY: &str = "export_clock_rows";
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -7824898895140821432;
+const SCHEMA_FINGERPRINT: i64 = -5295280444497284442;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -859,9 +863,22 @@ CREATE TABLE correlated_message_subscriptions (
     -- never recorded it.
     subscription_business_id          TEXT,
     subscription_business_id_captured INTEGER NOT NULL DEFAULT 0,
+    -- The BPMN process id the instance ran under when it CONSUMED the message
+    -- (#4692), so a read is authorized by the correlation's own process even
+    -- when the instance is on another shard. Copied after the projection from
+    -- the owning shard's `message_correlation_definitions` snapshot
+    -- (`ReadStore::attribute_correlations`), never from the instance's current
+    -- row, which a migration changes. NULL = not known yet. Filled at
+    -- each node's own pace (`history_tracker::UNSENT_COLUMNS`). The key
+    -- and version of that definition are written with the id, all three or
+    -- none, so none is ever paired with the current definition's.
+    process_definition_id             TEXT,
+    process_definition_key            INTEGER,
+    process_definition_version        INTEGER,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_correlated_message_subscriptions_instance ON correlated_message_subscriptions(instance_key);
+CREATE INDEX idx_correlated_message_subscriptions_unattributed ON correlated_message_subscriptions(message_key, subscription_key) WHERE process_definition_id IS NULL;
 -- In-flight ack-paced (#1949) deliveries: the open wait's metadata captured at
 -- reservation time, so a consuming acknowledgement still records history after
 -- a routed close already dropped the open wait. Removed on a settling ack.
@@ -893,6 +910,8 @@ CREATE TABLE message_correlation_definitions (
     subscription_key       INTEGER NOT NULL,
     instance_key           INTEGER NOT NULL,
     process_definition_key TEXT NOT NULL,
+    -- The journal position of the consumption; 0 = unknown (#4692).
+    event_position         INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_message_correlation_definitions_instance ON message_correlation_definitions(instance_key);
@@ -1655,19 +1674,19 @@ const TAKEN_FLOW_TABLES: [&str; 2] = ["sequence_flows_taken", "sequence_flow_ids
 /// The archived history of an instance that no engine state carries, with the
 /// journal position of each row (`event_position`, 0 = unknown).
 /// [`ReadStore::retract_archived_running`] keeps the rows the journal has.
-const POSITIONED_HISTORY_TABLES: [&str; 3] = [
+const POSITIONED_HISTORY_TABLES: [&str; 4] = [
     "decision_instances",
+    "message_correlation_definitions",
     TAKEN_FLOW_TABLES[0],
     TAKEN_FLOW_TABLES[1],
 ];
 
 /// The archived history [`ReadStore::retract_archived_running`] leaves in place
-/// for a running instance: [`POSITIONED_HISTORY_TABLES`], and the
-/// consumption-time definition snapshots, which correlation history refers to.
+/// for a running instance, as far as the journal has it.
 /// [`ReadStore::restore_kept_history`] restores exactly these. (Correlation
 /// history itself stays as well, but needs no instance to be restored.)
 fn kept_for_running(table: &str) -> bool {
-    table == "message_correlation_definitions" || POSITIONED_HISTORY_TABLES.contains(&table)
+    POSITIONED_HISTORY_TABLES.contains(&table)
 }
 
 /// The statement that copies the taken flows `select` yields into
@@ -1969,7 +1988,9 @@ fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> ru
 /// table (`CROSS JOIN` fixes the order) and probes the history table's
 /// primary key, so export cost scales with the batch, not the history.
 /// Without it, every row: the reconcile that recovers write-through work a
-/// crash or a failed copy lost with the TEMP queue (#2147).
+/// crash or a failed copy lost with the TEMP queue (#2147). Both give the
+/// correlations from after the last rebuild the order they have here: a reused
+/// key must not keep its old place in the archive (#4692 review).
 fn copy_correlations_to_archive(
     conn: &Connection,
     archive: &Path,
@@ -1994,12 +2015,44 @@ fn copy_correlations_to_archive(
         } else {
             "main.correlated_message_subscriptions c"
         };
-        conn.execute(&archive_correlation_upsert(&cols, &select, source), [])?;
-        Ok(())
+        let moved = if pending_only {
+            format!(
+                "temp._correlation_pending WHERE {}",
+                past_correlation_replay("position")
+            )
+        } else {
+            format!(
+                "main.correlated_message_subscriptions WHERE rowid >= \
+                 (SELECT v FROM main.meta WHERE k = '{CORRELATION_NEW_ROWS_KEY}')"
+            )
+        };
+        // In the order they were projected, not that of the pending keys.
+        let sql = archive_correlation_upsert_in_order(&cols, &select, source, "ORDER BY c.rowid");
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = conn
+            .execute(
+                &format!(
+                    "DELETE FROM terminal_archive.correlated_message_subscriptions \
+                     WHERE (message_key, subscription_key) IN \
+                     (SELECT message_key, subscription_key FROM {moved})"
+                ),
+                [],
+            )
+            .and_then(|_| conn.execute(&sql, []))
+            .map(|_| ());
+        commit_or_rollback(conn, body)
     })();
     detach_archive(conn);
     copy
 }
+
+/// The columns of `correlated_message_subscriptions` that
+/// [`ReadStore::attribute_correlations`] fills together (#4692).
+pub(crate) const CORRELATION_DEFINITION_COLS: [&str; 3] = [
+    "process_definition_id",
+    "process_definition_key",
+    "process_definition_version",
+];
 
 /// The write-through of correlation history rows into the archive: an UPSERT
 /// on the history key, so the main store's row wins over an archived row with
@@ -2008,7 +2061,21 @@ fn copy_correlations_to_archive(
 /// newer ones; archive reads and the restore order history by `rowid`, so the
 /// older correlation would then pose as the subscription's latest. `cols` are
 /// the target columns, `select` the matching source expressions.
+///
+/// A row projected again also clears the archived definition (#4692): equal
+/// keys do not prove the same consumption, because a journal that lost its end
+/// gives them out again. The row is attributed again from its own snapshot.
 fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String {
+    archive_correlation_upsert_in_order(cols, select, source, "")
+}
+
+/// [`archive_correlation_upsert`] of the rows in `order`, an `ORDER BY` clause.
+fn archive_correlation_upsert_in_order(
+    cols: &str,
+    select: &str,
+    source: &str,
+    order: &str,
+) -> String {
     let updates = cols
         .split(", ")
         .filter(|c| *c != "\"message_key\"" && *c != "\"subscription_key\"")
@@ -2019,7 +2086,7 @@ fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String 
     // ambiguity when `source` is a join.
     format!(
         "INSERT INTO terminal_archive.correlated_message_subscriptions ({cols}) \
-         SELECT {select} FROM {source} WHERE true \
+         SELECT {select} FROM {source} WHERE true {order} \
          ON CONFLICT(message_key, subscription_key) DO UPDATE SET {updates}"
     )
 }
@@ -3590,6 +3657,10 @@ fn drain_archive_retractions_up_to(
 enum RebuildKeep {
     /// Replay-from-journal `reset`: the journal re-derives everything.
     RetractionsOnly,
+    /// Replay of a journal that ends at `end` and may no longer have its start
+    /// ([`ReadStore::rewind_to_journal`]): keeps the correlation definition
+    /// snapshots, which are settled against it, and records `end`.
+    SettledDefinitions { end: i64 },
     /// Incompatible-schema fallback: keeps the immutable correlation
     /// definition snapshots (#2045) but NOT final-state deletion tombstones,
     /// because catch-up replays the journal from cursor 0 (#2278 review).
@@ -3697,10 +3768,9 @@ fn rebuild_schema_queueing_retractions(
         // correlation to the instance's current, post-migration definition.
         // Unreadable (legacy/corrupt) tables have nothing to keep.
         //
-        // Only a rebuild that is NOT followed by a full journal replay keeps
-        // them: when the journal is replayed (store ahead of a truncated log),
-        // the replay is the source of truth and may reissue the same keys for a
-        // different consumption, which a stale first-write-wins row would shadow.
+        // A plain reset drops them: nothing says which of them the journal it
+        // replays still has, and a stale first-write-wins row would shadow a
+        // different consumption that got the same keys.
         let snapshots = if keep != RebuildKeep::RetractionsOnly {
             correlation_definition_snapshots(conn).unwrap_or_default()
         } else {
@@ -3811,13 +3881,28 @@ fn rebuild_schema_queueing_retractions(
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
+        // #4692 review: the fallback wipes the cursor, and with it the trace of a
+        // journal that lost its end, but keeps the snapshots of any lost
+        // consumption. The other rebuilds know where their journal ends.
+        let replay_end: Option<i64> = match keep {
+            RebuildKeep::SettledDefinitions { end } => Some(end),
+            RebuildKeep::CorrelationSnapshots if table_exists(conn, "meta")? => conn.query_row(
+                "SELECT MAX(v) FROM meta WHERE k IN ('exported_position', ?1)",
+                params![CORRELATION_REPLAY_END_KEY],
+                |r| r.get(0),
+            )?,
+            _ => None,
+        };
         history::hot::before_wipe(conn)?;
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         if keep == RebuildKeep::ReseedState {
             persist_opening_business_ids(conn)?;
         }
-        restore_correlation_definition_snapshots(conn, &snapshots)?;
+        insert_correlation_definitions(conn, &snapshots)?;
+        if let Some(end) = replay_end {
+            record_replay_end(conn, end)?;
+        }
         for (key, at) in &instance_tombstones {
             conn.execute(
                 "INSERT OR IGNORE INTO deleted_process_instances (key, deleted_at_ms) \
@@ -4260,11 +4345,10 @@ fn retract_lost_flows(
     running: Option<i64>,
     end: i64,
 ) -> rusqlite::Result<()> {
-    let lost = |column: &str| match running {
-        Some(_) => format!("instance_key = ?2 AND ({column} = 0 OR {column} > ?1)"),
-        None => format!("?2 IS NULL AND {column} > ?1"),
-    };
-    let (take, stamp) = (lost("event_position"), lost("origin_position"));
+    let (take, stamp) = (
+        lost_rows("event_position", running),
+        lost_rows("origin_position", running),
+    );
     for table in TAKEN_FLOW_TABLES {
         conn.prepare_cached(&format!("DELETE FROM {schema}.{table} WHERE {take}"))?
             .execute(params![end, running])?;
@@ -4275,6 +4359,225 @@ fn retract_lost_flows(
         .execute(params![end, running])?;
     }
     Ok(())
+}
+
+/// The rows whose `column` is a position the journal, which ends at `?1`, lost;
+/// `?2` is `running` (see [`retract_lost_flows`]).
+fn lost_rows(column: &str, running: Option<i64>) -> String {
+    match running {
+        Some(_) => format!("instance_key = ?2 AND ({column} = 0 OR {column} > ?1)"),
+        None => format!("?2 IS NULL AND {column} > ?1"),
+    }
+}
+
+/// Removes from `schema` the definitions of the consumptions the journal lost
+/// (#4692), by the rules of [`retract_lost_flows`]. Another consumption may get
+/// the same keys. Rows of unknown position that stay are replaced then
+/// ([`REPLACE_UNVERIFIED_DEFINITION`]).
+fn retract_lost_definitions(
+    conn: &Connection,
+    schema: &str,
+    running: Option<i64>,
+    end: i64,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM {schema}.message_correlation_definitions WHERE {}",
+        lost_rows("event_position", running)
+    ))?
+    .execute(params![end, running])?;
+    Ok(())
+}
+
+/// The `(message, subscription, instance)` keys under which the consumption
+/// `event` records is kept in `message_correlation_definitions` (#4692).
+fn consumption_keys(event: &Event) -> Option<(Key, Key, Key)> {
+    match event {
+        Event::MessageCorrelated {
+            subscription_key,
+            message_key,
+            instance_key,
+            ..
+        } => Some((*message_key, *subscription_key, *instance_key)),
+        Event::MessageStartEventCorrelated {
+            message_key,
+            process_definition_key,
+            instance_key,
+            message_name,
+            ..
+        } => Some((
+            *message_key,
+            message_start_subscription_key(*process_definition_key, message_name),
+            *instance_key,
+        )),
+        _ => None,
+    }
+}
+
+/// The furthest journal position this store is known to have seen (#4692
+/// review): its cursor, the end of its last rebuild, or a consumption-time
+/// definition, here or in the archive if `archived`. A wipe clears the first and
+/// an older store has only some of the last, so each alone can miss a loss.
+fn furthest_position(conn: &Connection, archived: bool) -> rusqlite::Result<i64> {
+    let furthest = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let mut position = furthest(&format!(
+        "SELECT COALESCE(MAX(v), 0) FROM main.meta \
+         WHERE k IN ('exported_position', '{CORRELATION_REPLAY_END_KEY}')"
+    ))?;
+    for schema in ["main", "terminal_archive"] {
+        if schema == "main" || archived {
+            position = position.max(furthest(&format!(
+                "SELECT COALESCE(MAX(event_position), 0) \
+                 FROM {schema}.message_correlation_definitions"
+            ))?);
+        }
+    }
+    Ok(position)
+}
+
+/// The body of [`ReadStore::settle_rewound_definitions`], for a journal that
+/// ends at `end`. With `archived`, the archive is attached.
+fn settle_definitions(
+    conn: &Connection,
+    archived: bool,
+    floor: u64,
+    surviving: &[&Event],
+    end: i64,
+) -> rusqlite::Result<()> {
+    let settle = |schema: &str, ahead: bool| -> rusqlite::Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = (|| -> rusqlite::Result<()> {
+            let mut place = conn.prepare(&format!(
+                "UPDATE {schema}.message_correlation_definitions SET event_position = ?4 \
+                 WHERE message_key = ?1 AND subscription_key = ?2 AND instance_key = ?3 \
+                 AND (event_position = 0 OR event_position > ?4)"
+            ))?;
+            for (event, position) in surviving.iter().zip(floor + 1..) {
+                if let Some((message, subscription, instance)) = consumption_keys(event) {
+                    place.execute(params![
+                        message as i64,
+                        subscription as i64,
+                        instance as i64,
+                        position as i64
+                    ])?;
+                }
+            }
+            conn.execute(
+                &format!(
+                    "DELETE FROM {schema}.message_correlation_definitions \
+                     WHERE event_position > ?1 OR (?2 AND event_position = 0)"
+                ),
+                params![end, ahead],
+            )?;
+            Ok(())
+        })();
+        commit_or_rollback(conn, body)
+    };
+    if archived {
+        recapture::settle_published(conn)?;
+    }
+    let furthest = furthest_position(conn, archived)?;
+    if furthest > end {
+        // The definitions beyond the end may be the only trace of the loss. Keep
+        // it, should this stop between the two files. The rebuild replaces it.
+        record_replay_end(conn, furthest)?;
+    }
+    settle("main", furthest > end)?;
+    if archived {
+        settle("terminal_archive", furthest > end)?;
+    }
+    Ok(())
+}
+
+/// Sets [`CORRELATION_REPLAY_END_KEY`].
+fn record_replay_end(conn: &Connection, end: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
+        params![CORRELATION_REPLAY_END_KEY, end],
+    )
+    .map(|_| ())
+}
+
+/// The definition the instance of each consumption in `events` ran at that time
+/// (#4692 review), as `(message, subscription, instance, definition, position)`.
+/// `events` is the end of a journal, after position `floor`, and `state` the
+/// engine state there. The events before a consumption say it, else what the
+/// instance runs in `state`, or ran before its only migration since. One that
+/// none of them says is left out.
+///
+/// The journal took over another voter's state at position `adopted` (0: never),
+/// which can hold a migration no event here shows. So nothing is concluded
+/// across that position, nor before it, where earlier ones may lie.
+fn consumed_definitions(
+    state: &nanobpmn_engine_core::State,
+    floor: u64,
+    events: &[&Event],
+    adopted: u64,
+) -> Vec<CarriedDefinition> {
+    let mut later: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+    for (event, position) in events.iter().zip(floor + 1..) {
+        if position > adopted
+            && let Event::ProcessInstanceMigrated { instance_key, .. } = event
+        {
+            *later.entry(*instance_key).or_default() += 1;
+        }
+    }
+    let mut runs: std::collections::HashMap<Key, Key> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (event, position) in events.iter().zip(floor + 1..) {
+        match event {
+            _ if position <= adopted => {}
+            // `0`: written before instances were pinned to a version.
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_definition_key,
+                ..
+            } if *process_definition_key != 0 => {
+                runs.insert(*instance_key, *process_definition_key);
+            }
+            Event::ProcessInstanceMigrated {
+                instance_key,
+                target_process_definition_key,
+                ..
+            } => {
+                runs.insert(*instance_key, *target_process_definition_key);
+                if let Some(later) = later.get_mut(instance_key) {
+                    *later = later.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        let Some((message, subscription, instance)) = consumption_keys(event) else {
+            continue;
+        };
+        let in_state = || {
+            let found = state.instances.get(&instance)?;
+            match later.get(&instance).copied().unwrap_or(0) {
+                0 => Some(found.process_definition_key),
+                // Before the last migration, whose entry the log always has.
+                1 => Some(found.migrations.last()?.source_process_definition_key),
+                // The log drops older entries, so it cannot tell.
+                _ => None,
+            }
+        };
+        let definition = match event {
+            Event::MessageStartEventCorrelated {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ if position <= adopted => None,
+            _ => runs.get(&instance).copied().or_else(in_state),
+        };
+        if let Some(definition) = definition.filter(|d| *d != 0) {
+            out.push((
+                message as i64,
+                subscription as i64,
+                instance as i64,
+                definition.to_string(),
+                position as i64,
+            ));
+        }
+    }
+    out
 }
 
 /// Every statement that reads or writes the parked tokens of one join in one
@@ -5239,37 +5542,44 @@ fn is_resource_tombstoned(
     .map(|r| r.is_some())
 }
 
-/// Every `(message_key, subscription_key, instance_key, process_definition_key)`
-/// consumption-time snapshot on `conn` (#2045), read so a schema rebuild can
-/// carry them over.
-fn correlation_definition_snapshots(
-    conn: &Connection,
-) -> rusqlite::Result<Vec<(i64, i64, i64, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT message_key, subscription_key, instance_key, process_definition_key \
-         FROM message_correlation_definitions",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+/// A carried consumption-time snapshot: `(message_key, subscription_key,
+/// instance_key, process_definition_key, event_position)`.
+type CarriedDefinition = (i64, i64, i64, String, i64);
+
+/// Every consumption-time snapshot on `conn` (#2045), read so a schema rebuild
+/// can carry them over.
+fn correlation_definition_snapshots(conn: &Connection) -> rusqlite::Result<Vec<CarriedDefinition>> {
+    let table = "message_correlation_definitions";
+    let position = column_or(conn, table, "event_position", "0")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT message_key, subscription_key, instance_key, process_definition_key, {position} \
+         FROM {table}"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
     rows.collect()
 }
 
-/// Re-inserts snapshots read by [`correlation_definition_snapshots`] into the
-/// freshly created schema (first write wins, like projection).
-fn restore_correlation_definition_snapshots(
+/// Inserts consumption-time snapshots: those [`correlation_definition_snapshots`]
+/// read, into a freshly created schema, or those [`consumed_definitions`] found.
+/// They meet recorded ones as projected ones do.
+fn insert_correlation_definitions(
     conn: &Connection,
-    snapshots: &[(i64, i64, i64, String)],
+    snapshots: &[CarriedDefinition],
 ) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-         instance_key, process_definition_key) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT(message_key, subscription_key) DO NOTHING",
-    )?;
-    for (message_key, subscription_key, instance_key, definition_key) in snapshots {
+         instance_key, process_definition_key, event_position) VALUES (?1, ?2, ?3, ?4, ?5) \
+         {REPLACE_UNVERIFIED_DEFINITION}"
+    ))?;
+    for (message_key, subscription_key, instance_key, definition_key, position) in snapshots {
         stmt.execute(params![
             message_key,
             subscription_key,
             instance_key,
-            definition_key
+            definition_key,
+            position
         ])?;
     }
     Ok(())
@@ -5740,9 +6050,16 @@ fn terminal_capture_trigger_sql() -> Vec<CaptureTrigger> {
     for (op, tag) in [("INSERT", "ins"), ("UPDATE", "upd")] {
         for table in TERMINAL_ARCHIVE_DEP_TABLES {
             let name = format!("{TERMINAL_CAPTURE_TRIGGER_PREFIX}{tag}_{table}");
+            // #4692: filling a correlation's definition writes the archived
+            // row itself, so the instance is not copied again.
+            let unattributed = if op == "UPDATE" && table == "correlated_message_subscriptions" {
+                "NEW.process_definition_id IS OLD.process_definition_id AND "
+            } else {
+                ""
+            };
             let ddl = format!(
                 "CREATE TRIGGER {name} AFTER {op} ON {table} \
-                 WHEN EXISTS (SELECT 1 FROM process_instances \
+                 WHEN {unattributed}EXISTS (SELECT 1 FROM process_instances \
                    WHERE key = NEW.instance_key AND {}) \
                  BEGIN {} END",
                 evictable_terminal_predicate("state"),
@@ -8021,6 +8338,91 @@ pub struct CorrelatedMessageSubscriptionRow {
     /// message-subscription view reports. Outer `None` marks a pre-upgrade row
     /// that never recorded it; inner `None` means it opened without one.
     pub subscription_business_id: Option<Option<String>>,
+    /// The definition the instance ran when it consumed the message (#4692).
+    /// `None` until [`ReadStore::attribute_correlations`] copied it from the
+    /// owning shard.
+    pub definition: Option<CorrelationDefinition>,
+}
+
+/// The process definition an instance ran when it consumed a message (#4692).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorrelationDefinition {
+    pub process_id: String,
+    pub key: Key,
+    pub version: i32,
+}
+
+/// A correlation history row whose process is not known yet (#4692).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnattributedCorrelation {
+    pub message_key: Key,
+    pub subscription_key: Key,
+    pub instance_key: Key,
+    /// The history segment of a split store it was read from; `None`: hot.
+    pub segment: Option<u64>,
+}
+
+/// How far [`ReadStore::unattributed_correlations_since`] has read (#4692).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshCorrelations {
+    /// The `rowid` up to which rows were read.
+    after: i64,
+    /// The newest row of the last read and its `rowid`.
+    newest: Option<(i64, UnattributedCorrelation)>,
+    /// The rows below this `rowid` are being read again, newest first.
+    again_below: Option<i64>,
+    /// The newest batch in the history when every row up to `after` was read.
+    /// A segment without a later one has no newer row. `0` without a split.
+    seq: u64,
+    /// The `rowid` up to which rows were read in the history too.
+    moved_after: i64,
+    /// The unfinished read of the history, which spans pages.
+    files: Option<FreshFiles>,
+}
+
+/// A read of the new rows a split store already moved (#4692), one segment
+/// after another, so that a page opens few files and keeps few rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreshFiles {
+    /// The `rowid` of the last row to read.
+    end: i64,
+    /// The newest batch when it began; later ones are for the next read.
+    seq: u64,
+    /// The next segment, and the `rowid` its rows were read up to.
+    segment: u64,
+    after: i64,
+}
+
+/// The most history files one page of new correlations reads.
+const FRESH_FILES: usize = 8;
+
+impl FreshCorrelations {
+    /// Leaves the rest of a second read of older rows to the sweep.
+    pub fn end_pass(&mut self) {
+        self.again_below = None;
+    }
+}
+
+/// The next place [`ReadStore::unattributed_correlations_in_history`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistorySweep {
+    segment: u64,
+    /// The last row read there.
+    below: Option<(Key, Key)>,
+}
+
+/// A row [`ReadStore::unattributed_correlations_since`] reads.
+struct FreshRow {
+    row: UnattributedCorrelation,
+    rowid: i64,
+    unattributed: bool,
+}
+
+impl UnattributedCorrelation {
+    /// The row's primary key, and its position in the attribution sweep.
+    pub fn id(&self) -> (Key, Key) {
+        (self.message_key, self.subscription_key)
+    }
 }
 
 pub struct ProcessDefinitionRow {
@@ -9346,6 +9748,12 @@ pub struct ReadStore {
     /// them queue behind each other and never take a reader an indexed search
     /// needs. `None` for an in-memory store.
     pub(crate) scan_pool: Option<Arc<crate::query::conn::ReadPool>>,
+    /// The requests that read this store, which has no `read_pool` to take a
+    /// snapshot from, as if they had one: [`Self::attribute_correlations`]
+    /// waits for them (#4692).
+    pub(crate) attribution_holds: Arc<std::sync::atomic::AtomicUsize>,
+    /// See [`Self::set_adopted_at`].
+    adopted_at: std::sync::atomic::AtomicU64,
     /// The connection terminal captures run on ([`CaptureConnection`]), opened
     /// by the first capture. Lock order: write lock, then this; never taken
     /// while holding `conn`.
@@ -9743,6 +10151,7 @@ impl ReadStore {
             write_lock: HeldMutex::new("write lock", ()),
             prune_gate: std::sync::RwLock::new(()),
             history_hold: std::sync::atomic::AtomicU64::new(0),
+            adopted_at: std::sync::atomic::AtomicU64::new(0),
             engine_state_projections: std::sync::atomic::AtomicU64::new(0),
             deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
@@ -9776,6 +10185,7 @@ impl ReadStore {
                     .over(sources.clone()),
                 )
             }),
+            attribution_holds: Arc::default(),
             search_file,
             #[cfg(feature = "native")]
             wal_file,
@@ -10404,6 +10814,14 @@ impl ReadStore {
                 )?;
             }
         }
+        if stored_version.is_none_or(|v| v < CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE message_correlation_definitions SET event_position = \
+                 COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
+                 WHERE event_position = 0",
+                [],
+            )?;
+        }
         if stored_version.is_none_or(|v| v < DECISION_INSTANCE_KEY_SCHEMA_VERSION) {
             assign_decision_instance_keys(conn)?;
         }
@@ -10973,6 +11391,30 @@ impl ReadStore {
         &self,
         replayed: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
+        self.reset_keeping(RebuildKeep::RetractionsOnly, replayed)
+    }
+
+    /// Resets a store that is then rebuilt from `surviving`, the events the
+    /// journal still has after position `floor`, as [`Self::reset_for_replay`]
+    /// does. The consumption-time definitions stay, with their positions, as far
+    /// as the journal has them ([`Self::settle_rewound_definitions`]): a replay
+    /// cannot bring back one from below `floor`, and would take one of an
+    /// instance that migrated since from its new definition (#4692 review).
+    pub fn rewind_to_journal(&self, floor: u64, surviving: &[&Event]) -> rusqlite::Result<()> {
+        self.settle_rewound_definitions(floor, surviving)?;
+        let end = floor.saturating_add(surviving.len() as u64);
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        self.reset_keeping(
+            RebuildKeep::SettledDefinitions { end },
+            surviving.iter().copied(),
+        )
+    }
+
+    fn reset_keeping<'a>(
+        &self,
+        keep: RebuildKeep,
+        replayed: impl IntoIterator<Item = &'a Event>,
+    ) -> rusqlite::Result<()> {
         self.drain_before_wipe()?;
         let retract = match &self.archive_path {
             Some(_) => created_instances(replayed),
@@ -10997,14 +11439,19 @@ impl ReadStore {
         // journal), so archived row positions no longer order against
         // the positions replayed next: mark them unknown, which falls back to
         // the in-batch look-ahead instead of protecting a row from a deletion
-        // that really followed it.
+        // that really followed it. Settled definitions have positions of the
+        // journal that is replayed, and keep them.
         if let Some(archive) = self.archive_path.as_deref()
             && archive_present(archive)?
         {
             attach_archive(&conn, archive)?;
             let settled = recapture::settle_published(&conn);
             let cleared = settled.and_then(|()| {
-                POSITIONED_HISTORY_TABLES.iter().try_for_each(|table| {
+                let settled = matches!(keep, RebuildKeep::SettledDefinitions { .. });
+                let mut tables = POSITIONED_HISTORY_TABLES
+                    .iter()
+                    .filter(|table| !settled || **table != "message_correlation_definitions");
+                tables.try_for_each(|table| {
                     conn.execute(
                         &format!(
                             "UPDATE terminal_archive.{table} SET event_position = 0 \
@@ -11032,9 +11479,7 @@ impl ReadStore {
         }
         // #1948: a queued archive retraction survives the reset, so the archive
         // replay that typically follows still honours the deletion.
-        // #2045: a replay-from-journal rebuild re-derives every correlation
-        // snapshot, so stale ones must not survive to shadow the replayed rows.
-        rebuild_schema_queueing_retractions(&conn, RebuildKeep::RetractionsOnly, &retract)
+        rebuild_schema_queueing_retractions(&conn, keep, &retract)
     }
 
     /// Queues the archived history of the instances `replayed` creates for
@@ -11067,12 +11512,13 @@ impl ReadStore {
     /// instance, a reseed then has what `state` holds. Correlation history
     /// stays: a reseed keeps it on purpose ([`Self::reset_for_reseed`]).
     ///
-    /// Decision evaluations and taken flows at or before `end`, the journal's
-    /// last position, stay as well: `state` has none, so no reseed could bring
-    /// them back. One of unknown position goes: a lost flow was never taken,
+    /// Decision evaluations, taken flows and the definitions of consumptions at
+    /// or before `end`, the journal's last position, stay as well: `state` has
+    /// none, so no reseed could bring them back. One of unknown position goes: a lost flow was never taken,
     /// and a lost evaluation happens again, possibly under the same key, where
     /// the old row would hide the new one. A kept flow whose process id a lost
-    /// migration set loses that id ([`retract_lost_flows`]).
+    /// migration set loses that id ([`retract_lost_flows`]). The definition of a
+    /// lost consumption goes whatever its instance, which may be lost as well.
     ///
     /// Call it before [`Self::replay_terminal_archive`]. Idempotent.
     pub fn retract_archived_running(
@@ -11097,7 +11543,7 @@ impl ReadStore {
                 !archived_independently(table) && !kept_for_running(table)
             });
             let end = i64::try_from(end).unwrap_or(i64::MAX);
-            let body = running_instances(state).try_for_each(|key| {
+            let retract = |key| {
                 retract_archived_parent(&conn, key, usize::MAX)?;
                 // Also without that row: a first capture may be half done.
                 delete_dependent_rows(&conn, &tables, key, usize::MAX, DISCARD_CHUNK_ROWS)?;
@@ -11106,17 +11552,21 @@ impl ReadStore {
                      AND (event_position = 0 OR event_position > ?2)",
                 )?
                 .execute(params![key, end])?;
+                retract_lost_definitions(&conn, "terminal_archive", Some(key), end)?;
                 retract_lost_flows(&conn, "terminal_archive", Some(key), end)
-            });
+            };
+            let body = retract_lost_definitions(&conn, "terminal_archive", None, end)
+                .and_then(|()| running_instances(state).try_for_each(retract));
             commit_or_rollback(&conn, body)
         })();
         detach_archive(&conn);
         body
     }
 
-    /// Drops from the live taken flows what the journal lost (#4554): `state` is
-    /// the engine state at its end, `end` its last position.
-    /// [`Self::reset_for_reseed`] carries every flow over, lost ones included.
+    /// Drops from the live taken flows and consumption-time definitions what the
+    /// journal lost (#4554, #4692): `state` is the engine state at its end, `end`
+    /// its last position.
+    /// [`Self::reset_for_reseed`] carries every row over, lost ones included.
     /// One of unknown position (restored from an archive older than the
     /// positions) goes only if its instance runs in `state`: an ended
     /// instance's events are all in the journal. See [`retract_lost_flows`].
@@ -11130,11 +11580,94 @@ impl ReadStore {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let body = retract_lost_flows(&conn, "main", None, end).and_then(|()| {
-            running_instances(state)
-                .try_for_each(|key| retract_lost_flows(&conn, "main", Some(key), end))
-        });
+        let retract = |running| {
+            retract_lost_definitions(&conn, "main", running, end)?;
+            retract_lost_flows(&conn, "main", running, end)
+        };
+        let body = retract(None)
+            .and_then(|()| running_instances(state).try_for_each(|key| retract(Some(key))));
         commit_or_rollback(&conn, body)
+    }
+
+    /// Records, after the reset of a rebuild, that the journal it rebuilds from
+    /// ends at position `end`. A correlation projected from a later position is
+    /// not the one a restored row with its keys stands for (#4692 review).
+    pub fn record_correlation_replay_end(&self, end: u64) -> rusqlite::Result<()> {
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        self.set_voter_meta(&[(CORRELATION_REPLAY_END_KEY, end)])
+    }
+
+    /// [`Self::settle_rewound_definitions`] for a journal that lost (more of) its
+    /// end before a wiped store replayed it. The cursor does not show that loss,
+    /// but the definitions kept for the replay, or the end it had, lie beyond the
+    /// new end. A no-op otherwise.
+    pub fn settle_interrupted_rewind(
+        &self,
+        floor: u64,
+        surviving: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let end = floor.saturating_add(surviving.len() as u64);
+        let furthest = {
+            let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(v), 0) FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )?;
+            // A store that has its cursor needs no scan of the archive.
+            match self.archive_path.as_deref() {
+                Some(archive) if cursor == 0 && archive_present(archive)? => {
+                    attach_archive(&conn, archive)?;
+                    let furthest = furthest_position(&conn, true);
+                    detach_archive(&conn);
+                    furthest?
+                }
+                _ => furthest_position(&conn, false)?,
+            }
+        };
+        if furthest <= i64::try_from(end).unwrap_or(i64::MAX) {
+            return Ok(());
+        }
+        self.settle_rewound_definitions(floor, surviving)?;
+        self.record_correlation_replay_end(end)
+    }
+
+    /// Settles the consumption-time definitions of a store before it is rebuilt
+    /// (#4692 review): `surviving` are the events its journal has after position
+    /// `floor`. A recorded position can be a bound (a store upgraded to
+    /// [`CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION`]) or unknown (an archive
+    /// from before it), so a consumption the journal still has gives its
+    /// definition the exact one. Then the definitions of lost consumptions go. If
+    /// anything here is ahead of the journal ([`furthest_position`]), which then
+    /// lost its end, so do those of unknown position: their keys may be given out
+    /// again, and the message's partition would take them for the new consumption.
+    ///
+    /// Call it before the reset, which clears the cursor that shows the loss. An
+    /// interrupted rebuild left the end it replays to instead
+    /// ([`CORRELATION_REPLAY_END_KEY`]). Idempotent.
+    pub fn settle_rewound_definitions(
+        &self,
+        floor: u64,
+        surviving: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let end = floor.saturating_add(surviving.len() as u64);
+        self.drain_before_wipe()?;
+        let end = i64::try_from(end).unwrap_or(i64::MAX);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let archive = match self.archive_path.as_deref() {
+            Some(archive) if archive_present(archive)? => Some(archive),
+            _ => None,
+        };
+        if let Some(archive) = archive {
+            attach_archive(&conn, archive)?;
+        }
+        let body = settle_definitions(&conn, archive.is_some(), floor, surviving, end);
+        if archive.is_some() {
+            detach_archive(&conn);
+        }
+        body
     }
 
     /// Restores the archived history that [`Self::retract_archived_running`]
@@ -11905,6 +12438,47 @@ impl ReadStore {
             Ok(())
         })();
         commit_or_rollback(&conn, body)
+    }
+
+    /// Records the consumption-time definitions of the surviving `events`, as
+    /// far as they and `state`, the engine state after the last of them, show
+    /// them ([`consumed_definitions`]). For a rebuild that does not project them,
+    /// or projects them before the instances that started below `floor`: else the
+    /// correlations of those would stay unattributed for good. One recorded at a
+    /// known position stays. Idempotent.
+    ///
+    /// If the events reach across the position of [`Self::set_adopted_at`], the
+    /// projection of them cannot tell either what an instance ran: it then records
+    /// only what is recorded here ([`CORRELATION_ANSWERED_KEY`]).
+    pub fn restore_surviving_definitions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        floor: u64,
+        events: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let adopted = self.adopted_at.load(std::sync::atomic::Ordering::Relaxed);
+        let definitions = consumed_definitions(state, floor, events, adopted);
+        let end = floor.saturating_add(events.len() as u64);
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = insert_correlation_definitions(&conn, &definitions).and_then(|()| {
+            if adopted > floor && !events.is_empty() {
+                conn.execute(
+                    "INSERT OR REPLACE INTO main.meta (k, v) VALUES (?1, ?2)",
+                    params![CORRELATION_ANSWERED_KEY, end as i64],
+                )?;
+            }
+            Ok(())
+        });
+        commit_or_rollback(&conn, body)
+    }
+
+    /// Tells the store the journal position at which its partition last took over
+    /// another voter's state (0: never), before a boot catches it up.
+    pub fn set_adopted_at(&self, position: u64) {
+        self.adopted_at
+            .store(position, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Backfills the taken-flow tables of a store migrated from before
@@ -14219,6 +14793,243 @@ impl ReadStore {
         Ok(moved)
     }
 
+    /// The next `limit` correlation history rows without a process id (#4692),
+    /// in descending primary-key order below `below`, on a pooled read connection through
+    /// the partial index of exactly those rows. On a split store these are the
+    /// hot ones; [`Self::unattributed_correlations_in_history`] has the others.
+    pub fn unattributed_correlations(
+        &self,
+        below: Option<(Key, Key)>,
+        limit: usize,
+    ) -> Result<Vec<UnattributedCorrelation>, crate::query::ReadModelError> {
+        let (m, s) = below.map_or((i64::MAX, i64::MAX), |(m, s)| (m as i64, s as i64));
+        self.with_read_conn(|c| {
+            let mut stmt = c.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?;
+            let rows = stmt.query_map(
+                params![m, s, i64::try_from(limit).unwrap_or(i64::MAX)],
+                map_unattributed_correlation,
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The next rows without a process id (#4692) that a split store moved to
+    /// its history, newest segment first: at most `limit`, all from one, through that
+    /// segment's own partial index. `position` goes past them, and past a
+    /// segment that cannot be read, so it holds up no other. It is `None`
+    /// before the first segment and after the last.
+    pub fn unattributed_correlations_in_history(
+        &self,
+        position: &mut Option<HistorySweep>,
+        limit: usize,
+    ) -> Result<Vec<UnattributedCorrelation>, crate::query::ReadModelError> {
+        let was = position.take();
+        self.with_read_conn(|c| {
+            let Some(request) = history::sources::placed(
+                c,
+                &crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            ) else {
+                return Ok(Vec::new());
+            };
+            let at = was.unwrap_or(HistorySweep {
+                segment: u64::MAX,
+                below: None,
+            });
+            let mut ids = request.segments_since(0).map_err(rusqlite::Error::from)?;
+            ids.retain(|id| *id <= at.segment);
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            let Some(&segment) = ids.first() else {
+                return Ok(Vec::new());
+            };
+            *position = ids.get(1).map(|next| HistorySweep {
+                segment: *next,
+                below: None,
+            });
+            let (m, s) = at
+                .below
+                .filter(|_| segment == at.segment)
+                .map_or((i64::MAX, i64::MAX), |(m, s)| (m as i64, s as i64));
+            let max = i64::try_from(limit).unwrap_or(i64::MAX);
+            let mut rows: Vec<UnattributedCorrelation> = request.on_segment(segment, |file| {
+                file.prepare_cached(UNATTRIBUTED_CORRELATIONS_SQL)?
+                    .query_map(params![m, s, max], map_unattributed_correlation)?
+                    .collect()
+            })?;
+            for row in &mut rows {
+                row.segment = Some(segment);
+            }
+            if let Some(last) = rows.last().filter(|_| rows.len() >= limit) {
+                *position = Some(HistorySweep {
+                    segment,
+                    below: Some(last.id()),
+                });
+            }
+            Ok(rows)
+        })
+    }
+
+    /// A page of the correlation history rows without a process id (#4692)
+    /// projected since `position` was taken, which it moves past them, and
+    /// whether there may be more. It reads at most about `limit` rows from
+    /// before `position`, so rows that stay unattributed never delay new ones.
+    /// `None` reads no row and takes the current end.
+    ///
+    /// A new row gets the `rowid` after the newest one, so once the newest rows
+    /// are deleted, new ones reuse their `rowid`s. `position` therefore also
+    /// names the newest row it saw. When that one is gone, the history is read
+    /// again from its end, newest first, for as many pages as the caller asks
+    /// ([`FreshCorrelations::end_pass`]).
+    ///
+    /// A new row of a split store may be in the history already. Only segments
+    /// that took a batch since `position` can hold one. A `rowid` moves with
+    /// its row and is not used again after that. They are read after the hot
+    /// rows, so a row that moves in between is not missed, and share the
+    /// page's `limit`. A page also reads at most [`FRESH_FILES`] of them, so it
+    /// can be empty although there is more.
+    pub fn unattributed_correlations_since(
+        &self,
+        position: &mut Option<FreshCorrelations>,
+        limit: usize,
+    ) -> Result<(Vec<UnattributedCorrelation>, bool), crate::query::ReadModelError> {
+        let max = i64::try_from(limit).unwrap_or(i64::MAX);
+        let was = *position;
+        let (rows, now, more) = self.with_read_conn(|c| {
+            let read = |sql: &str, params: &[i64]| -> rusqlite::Result<Vec<FreshRow>> {
+                c.prepare_cached(sql)?
+                    .query_map(rusqlite::params_from_iter(params), map_fresh_correlation)?
+                    .collect()
+            };
+            // One statement, so the newest row and its `rowid` belong together.
+            let newest = read(NEWEST_CORRELATIONS_SQL, &[i64::MAX, 1])?
+                .first()
+                .map(|r| (r.rowid, r.row));
+            let request = history::sources::placed(
+                c,
+                &crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS,
+            );
+            let (moved, seq) = match &request {
+                Some(r) => (
+                    history::hot::control(c, "correlation_rowid")?,
+                    r.committed_seq().map_err(rusqlite::Error::from)?,
+                ),
+                None => (0, 0),
+            };
+            let end = newest.map_or(0, |(rowid, _)| rowid).max(moved);
+            let Some(mut at) = was else {
+                let now = FreshCorrelations {
+                    after: end,
+                    newest,
+                    again_below: None,
+                    seq,
+                    moved_after: end,
+                    files: None,
+                };
+                return Ok((Vec::new(), now, false));
+            };
+            if let Some((rowid, row)) = at.newest.filter(|(rowid, _)| *rowid > moved) {
+                let same = c
+                    .prepare_cached(CORRELATION_AT_SQL)?
+                    .query_row([rowid], map_unattributed_correlation)
+                    .optional()?
+                    == Some(row);
+                if !same {
+                    at.after = end;
+                    at.again_below = Some(i64::MAX);
+                    at.moved_after = end;
+                }
+            }
+            at.newest = newest;
+            if at.after < end || at.files.is_some() {
+                let mut rows = Vec::new();
+                // Files that are begun come first; what is hot can wait.
+                if at.files.is_none() {
+                    rows = read(FRESH_UNATTRIBUTED_CORRELATIONS_SQL, &[at.after, end, max])?;
+                    if let Some(last) = rows.last().filter(|_| rows.len() >= limit) {
+                        at.after = last.rowid;
+                        return Ok((rows, at, true));
+                    }
+                    at.after = end;
+                    at.files =
+                        (request.is_some() && at.moved_after < moved).then_some(FreshFiles {
+                            end,
+                            seq,
+                            segment: 0,
+                            after: at.moved_after,
+                        });
+                    if at.files.is_none() {
+                        at.moved_after = end;
+                        at.seq = seq;
+                    }
+                }
+                if let Some(request) = &request {
+                    read_fresh_files(request, &mut at, &mut rows, limit)?;
+                }
+                let more = at.files.is_some() || at.after < end || at.again_below.is_some();
+                return Ok((rows, at, more));
+            }
+            at.moved_after = end;
+            at.seq = seq;
+            let Some(below) = at.again_below else {
+                return Ok((Vec::new(), at, false));
+            };
+            let mut rows = read(NEWEST_CORRELATIONS_SQL, &[below, max])?;
+            at.again_below = rows.last().filter(|_| rows.len() >= limit).map(|r| r.rowid);
+            rows.retain(|r| r.unattributed);
+            Ok((rows, at, at.again_below.is_some()))
+        })?;
+        *position = Some(now);
+        Ok((rows.into_iter().map(|r| r.row).collect(), more))
+    }
+
+    /// Records the definition each correlation was consumed under (#4692), in
+    /// one short write transaction. The caller resolved it from the owning
+    /// shard's consumption-time snapshot. The first value wins, and a row that
+    /// went or was rewritten for another instance since it was listed is left
+    /// alone. Returns the rows filled.
+    ///
+    /// The archived copies are filled in the same transaction: once the
+    /// definition is deleted, a row restored from the archive could not be
+    /// attributed again. A row a split store moved to its history is filled
+    /// there, in the segment it was read from. One that moved after it was read
+    /// as a hot row is filled if the newest segment has it, and is left to the
+    /// next sweep otherwise. So is every row while a request holds the
+    /// attribution off ([`Self::attribution_holds`]).
+    pub fn attribute_correlations(
+        &self,
+        attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
+    ) -> rusqlite::Result<usize> {
+        if attributed.is_empty() {
+            return Ok(0);
+        }
+        let write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .attribution_holds
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            return Ok(0);
+        }
+        let archive = match self.archive_path.as_deref() {
+            Some(archive) if archive_present(archive)? => Some(archive),
+            _ => None,
+        };
+        if let Some(archive) = archive {
+            attach_archive(&conn, archive)?;
+        }
+        let filled =
+            attribute_correlations_in(&mut conn, attributed, archive.is_some(), &mut |_| {});
+        if archive.is_some() {
+            detach_archive(&conn);
+        }
+        let filled = filled?;
+        // The mover takes its own lock before these.
+        drop(conn);
+        drop(write);
+        // In this order a row that moves in between is filled by then.
+        Ok(filled.saturating_add(self.attribute_moved_correlations(attributed)?))
+    }
+
     /// The open message subscriptions — every one, or one process instance's
     /// (#4311). The table holds open subscriptions only (a correlated one
     /// leaves it), so the read is bounded by the live wait states, like
@@ -16040,10 +16851,166 @@ pub(crate) fn map_message_start_subscription(
     })
 }
 
+// These name `main`, so each reads the rows of one file through its own
+// indexes. On a split store the unqualified table is one over all the files,
+// which takes neither an order nor a limit and would be read whole (#4692).
+
+/// The page read of [`ReadStore::unattributed_correlations`].
+const UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, instance_key \
+     FROM main.correlated_message_subscriptions \
+     WHERE process_definition_id IS NULL AND (message_key, subscription_key) < (?1, ?2) \
+     ORDER BY message_key DESC, subscription_key DESC LIMIT ?3";
+
+/// The page read of [`ReadStore::unattributed_correlations_since`]. `NOT
+/// INDEXED` makes it a `rowid` range: the partial index would read, and sort,
+/// every older unattributed row.
+const FRESH_UNATTRIBUTED_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, \
+     instance_key, rowid, 1 FROM main.correlated_message_subscriptions NOT INDEXED \
+     WHERE process_definition_id IS NULL AND rowid > ?1 AND rowid <= ?2 \
+     ORDER BY rowid LIMIT ?3";
+
+/// Correlations below a `rowid`, newest first, attributed ones too, so `LIMIT`
+/// bounds the rows read.
+const NEWEST_CORRELATIONS_SQL: &str = "SELECT message_key, subscription_key, instance_key, \
+     rowid, process_definition_id IS NULL FROM main.correlated_message_subscriptions NOT INDEXED \
+     WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2";
+
+const CORRELATION_AT_SQL: &str = "SELECT message_key, subscription_key, instance_key \
+     FROM main.correlated_message_subscriptions WHERE rowid = ?1";
+
+/// Goes on with the read of the history in `at.files` (#4692): adds to `rows`
+/// until they are `limit`, from at most [`FRESH_FILES`] files.
+fn read_fresh_files(
+    request: &history::sources::Request,
+    at: &mut FreshCorrelations,
+    rows: &mut Vec<FreshRow>,
+    limit: usize,
+) -> rusqlite::Result<()> {
+    let Some(mut files) = at.files else {
+        return Ok(());
+    };
+    // A file can still hold a void copy of a hot row.
+    let hot: std::collections::BTreeSet<i64> = rows.iter().map(|r| r.rowid).collect();
+    let mut ids = request.segments_since(at.seq)?;
+    ids.retain(|id| *id >= files.segment);
+    ids.sort_unstable();
+    for (read, id) in ids.into_iter().enumerate() {
+        let left = limit.saturating_sub(rows.len());
+        if id != files.segment {
+            (files.segment, files.after) = (id, at.moved_after);
+        }
+        at.files = Some(files);
+        if left == 0 || read >= FRESH_FILES {
+            return Ok(());
+        }
+        let found = request.on_segment(id, |file| {
+            file.prepare_cached(FRESH_UNATTRIBUTED_CORRELATIONS_SQL)?
+                .query_map(
+                    params![
+                        files.after,
+                        files.end,
+                        i64::try_from(left).unwrap_or(i64::MAX)
+                    ],
+                    map_fresh_correlation,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        match found {
+            Ok(mut found) => {
+                let last = found
+                    .last()
+                    .map(|r| r.rowid)
+                    .filter(|_| found.len() >= left);
+                found.retain(|r| !hot.contains(&r.rowid));
+                for r in &mut found {
+                    r.row.segment = Some(id);
+                }
+                rows.extend(found);
+                if let Some(last) = last {
+                    files.after = last;
+                    at.files = Some(files);
+                    return Ok(());
+                }
+            }
+            // The sweep reads it again.
+            Err(e) => tracing::warn!(
+                segment = id,
+                error = %e,
+                "new correlations in a history file could not be read (#4692)"
+            ),
+        }
+        (files.segment, files.after) = (id.saturating_add(1), at.moved_after);
+    }
+    at.files = None;
+    at.moved_after = files.end;
+    at.seq = files.seq;
+    Ok(())
+}
+
+fn map_fresh_correlation(r: &rusqlite::Row) -> rusqlite::Result<FreshRow> {
+    Ok(FreshRow {
+        row: map_unattributed_correlation(r)?,
+        rowid: r.get(3)?,
+        unattributed: r.get(4)?,
+    })
+}
+
+fn map_unattributed_correlation(r: &rusqlite::Row) -> rusqlite::Result<UnattributedCorrelation> {
+    Ok(UnattributedCorrelation {
+        message_key: r.get::<_, i64>(0)? as Key,
+        subscription_key: r.get::<_, i64>(1)? as Key,
+        instance_key: r.get::<_, i64>(2)? as Key,
+        segment: None,
+    })
+}
+
+/// The transaction of [`ReadStore::attribute_correlations`], over the attached
+/// archive too when `archived`. Returns the live rows filled, which
+/// `before_commit` is told while no reader sees them yet.
+pub(crate) fn attribute_correlations_in(
+    conn: &mut Connection,
+    attributed: &[(UnattributedCorrelation, CorrelationDefinition)],
+    archived: bool,
+    before_commit: &mut dyn FnMut(&[UnattributedCorrelation]),
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let fill = |schema: &str| -> rusqlite::Result<Vec<UnattributedCorrelation>> {
+        let mut stmt = tx.prepare(&format!(
+            "UPDATE {schema}.correlated_message_subscriptions SET ({}) = (?4, ?5, ?6) \
+             WHERE process_definition_id IS NULL AND message_key = ?1 \
+             AND subscription_key = ?2 AND instance_key = ?3",
+            CORRELATION_DEFINITION_COLS.join(", ")
+        ))?;
+        let mut filled = Vec::new();
+        for (row, definition) in attributed {
+            let n = stmt.execute(params![
+                row.message_key as i64,
+                row.subscription_key as i64,
+                row.instance_key as i64,
+                definition.process_id,
+                definition.key as i64,
+                definition.version,
+            ])?;
+            if n > 0 {
+                filled.push(*row);
+            }
+        }
+        Ok(filled)
+    };
+    if archived {
+        fill("terminal_archive")?;
+    }
+    let filled = fill("main")?;
+    before_commit(&filled);
+    tx.commit()?;
+    Ok(filled.len())
+}
+
 /// Column list for `correlated_message_subscriptions` selects.
 pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
-     subscription_business_id, subscription_business_id_captured";
+     subscription_business_id, subscription_business_id_captured, process_definition_id, \
+     process_definition_key, process_definition_version";
 
 pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
@@ -16063,6 +17030,14 @@ pub(crate) fn map_correlated_message_subscription(
             Some(r.get(10)?)
         } else {
             None
+        },
+        definition: match (r.get(12)?, r.get::<_, Option<i64>>(13)?, r.get(14)?) {
+            (Some(process_id), Some(key), Some(version)) => Some(CorrelationDefinition {
+                process_id,
+                key: key as Key,
+                version,
+            }),
+            _ => None,
         },
     })
 }
@@ -19391,29 +20366,106 @@ fn repoint_open_wait_element(
     Ok(())
 }
 
+/// How a projected consumption meets a definition recorded for the same keys
+/// (#4692 review). One of a known position is of this consumption, as a
+/// recovery removes those the journal lost, and stays. One of unknown position
+/// may be of a lost consumption whose keys were given out again: it gives way.
+const REPLACE_UNVERIFIED_DEFINITION: &str = "ON CONFLICT(message_key, subscription_key) DO UPDATE SET \
+     instance_key = excluded.instance_key, \
+     process_definition_key = excluded.process_definition_key, \
+     event_position = excluded.event_position \
+     WHERE event_position = 0";
+
 /// Snapshots the definition `instance_key` runs on this shard at the moment it
 /// consumes `message_key` through `subscription_key` (#2045). A no-op when the
-/// instance is not projected here; first write wins, so a replay after a later
-/// migration never re-attributes the correlation.
+/// instance is not projected here; a replay of the same event after a later
+/// migration never re-attributes the correlation ([`REPLACE_UNVERIFIED_DEFINITION`]).
 fn snapshot_correlation_definition(
     tx: &rusqlite::Transaction,
     message_key: Key,
     subscription_key: Key,
     instance_key: Key,
+    position: u64,
 ) -> rusqlite::Result<()> {
     tx.cexecute(
-        "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-         instance_key, process_definition_key) \
-         SELECT ?1, ?2, key, process_definition_key FROM process_instances WHERE key = ?3 \
-         ON CONFLICT(message_key, subscription_key) DO NOTHING",
+        &format!(
+            "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+             instance_key, process_definition_key, event_position) \
+             SELECT ?1, ?2, key, process_definition_key, ?4 FROM process_instances WHERE key = ?3 \
+             AND ?4 > COALESCE((SELECT v FROM meta WHERE k = '{CORRELATION_ANSWERED_KEY}'), 0) \
+             {REPLACE_UNVERIFIED_DEFINITION}"
+        ),
         params![
             message_key as i64,
             subscription_key as i64,
-            instance_key as i64
+            instance_key as i64,
+            position as i64
         ],
     )?;
     Ok(())
 }
+
+/// `meta` key: the journal position up to which the last rebuild replays, see
+/// [`ReadStore::record_correlation_replay_end`].
+const CORRELATION_REPLAY_END_KEY: &str = "correlation_replay_end";
+
+/// `meta` key: the lowest `rowid` of a correlation from after the last rebuild
+/// ([`past_correlation_replay`]), written with the row. Those from there on are
+/// in the order they happened, which a copy of the whole history gives the
+/// archive too: the queue that knows their positions does not survive a crash.
+const CORRELATION_NEW_ROWS_KEY: &str = "correlation_new_rows";
+
+/// `meta` key: the journal position up to which
+/// [`ReadStore::restore_surviving_definitions`] alone records what the instances
+/// ran, because a replay up to there crosses an adopted state (#4692 review).
+pub(crate) const CORRELATION_ANSWERED_KEY: &str = "correlation_answered";
+
+/// Whether the event at `position` comes after those the last rebuild replays
+/// ([`ReadStore::record_correlation_replay_end`]). A correlation from there is
+/// never the one a row of the same keys stands for: that one is of a lost event.
+fn past_correlation_replay(position: &str) -> String {
+    format!("{position} > (SELECT v FROM main.meta WHERE k = '{CORRELATION_REPLAY_END_KEY}')")
+}
+
+/// Removes the restored row whose keys the correlation at `position` got again
+/// ([`past_correlation_replay`]), so that the new one is projected last, as it
+/// happened last: searches take the order, and a subscription's latest
+/// correlation, from the `rowid` (#4692 review).
+fn drop_reused_correlation(
+    tx: &rusqlite::Transaction,
+    message_key: Key,
+    subscription_key: Key,
+    position: u64,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        &format!(
+            "DELETE FROM correlated_message_subscriptions \
+             WHERE message_key = ?1 AND subscription_key = ?2 AND {}",
+            past_correlation_replay("?3")
+        ),
+        params![message_key as i64, subscription_key as i64, position as i64],
+    )
+    .map(|_| ())
+}
+
+/// How a replayed correlation meets a row of the same keys, which a reseed
+/// restored from the archive (#4692 review): it replaces the whole row and
+/// leaves it without a definition, as in the archive
+/// ([`archive_correlation_upsert`]). The row keeps its `rowid`, so its order,
+/// and for the same instance its time: a replay can carry no instant of its own.
+/// A later correlation finds no such row ([`drop_reused_correlation`]).
+const REPLACE_CORRELATION: &str = "ON CONFLICT(message_key, subscription_key) DO UPDATE SET \
+     instance_key = excluded.instance_key, \
+     element_instance_key = excluded.element_instance_key, \
+     element_id = excluded.element_id, message_name = excluded.message_name, \
+     correlation_key = excluded.correlation_key, \
+     correlation_time_ms = CASE WHEN instance_key = excluded.instance_key \
+         THEN correlation_time_ms ELSE excluded.correlation_time_ms END, \
+     partition_id = excluded.partition_id, business_id = excluded.business_id, \
+     subscription_business_id = excluded.subscription_business_id, \
+     subscription_business_id_captured = excluded.subscription_business_id_captured, \
+     process_definition_id = NULL, process_definition_key = NULL, \
+     process_definition_version = NULL";
 
 /// The single canonical insert of an instance-scoped correlation history row.
 fn insert_correlation_history(
@@ -19421,13 +20473,17 @@ fn insert_correlation_history(
     now_ms: u64,
     h: CorrelationHistory<'_>,
 ) -> rusqlite::Result<()> {
+    drop_reused_correlation(tx, h.message_key, h.subscription_key, h.position)?;
     tx.cexecute(
-        "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
-         instance_key, element_instance_key, element_id, message_name, correlation_key, \
-         correlation_time_ms, partition_id, business_id, subscription_business_id, \
-         subscription_business_id_captured) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT business_id FROM process_instances WHERE key = ?3), ?10, ?11) \
-         ON CONFLICT(message_key, subscription_key) DO NOTHING",
+        &format!(
+            "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+             instance_key, element_instance_key, element_id, message_name, correlation_key, \
+             correlation_time_ms, partition_id, business_id, subscription_business_id, \
+             subscription_business_id_captured) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
+             (SELECT business_id FROM process_instances WHERE key = ?3), ?10, ?11) \
+             {REPLACE_CORRELATION}"
+        ),
         params![
             h.message_key as i64,
             h.subscription_key as i64,
@@ -19442,6 +20498,20 @@ fn insert_correlation_history(
             (partition_of(h.subscription_key) + 1) as i64,
             h.subscription_business_id.flatten(),
             h.subscription_business_id.is_some() as i64,
+        ],
+    )?;
+    tx.cexecute(
+        &format!(
+            "INSERT INTO main.meta (k, v) SELECT '{CORRELATION_NEW_ROWS_KEY}', rowid \
+             FROM correlated_message_subscriptions \
+             WHERE message_key = ?1 AND subscription_key = ?2 AND {} \
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE excluded.v < v",
+            past_correlation_replay("?3")
+        ),
+        params![
+            h.message_key as i64,
+            h.subscription_key as i64,
+            h.position as i64
         ],
     )?;
     // #2147: queue the row for the post-commit write-through to the archive.
@@ -20235,6 +21305,15 @@ fn project_event(
                 // re-upserting could resurrect reclaimed variables.
                 upsert_variables(tx, *instance_key, *instance_key, variables)?;
             }
+            // A created instance has consumed nothing yet, so a definition of
+            // unknown position is of a lost instance that had its key (#4692
+            // review). The message's partition may ask for it before this
+            // instance's own consumption is projected.
+            tx.cexecute(
+                "DELETE FROM message_correlation_definitions \
+                 WHERE instance_key = ?1 AND event_position = 0",
+                params![*instance_key as i64],
+            )?;
         }
 
         Event::ProcessInstanceCompleted { instance_key } => {
@@ -20681,7 +21760,13 @@ fn project_event(
             // Emitted on the INSTANCE partition for every consumption
             // (local or remote, paced or not), so this shard knows the
             // definition the instance runs at consumption (#2045).
-            snapshot_correlation_definition(tx, *message_key, *subscription_key, *instance_key)?;
+            snapshot_correlation_definition(
+                tx,
+                *message_key,
+                *subscription_key,
+                *instance_key,
+                position,
+            )?;
             project_message_correlation(
                 tx,
                 now_ms,
@@ -20865,12 +21950,22 @@ fn project_event(
             correlation_key,
             ..
         } => {
+            drop_reused_correlation(
+                tx,
+                *message_key,
+                message_start_subscription_key(*process_definition_key, message_name),
+                position,
+            )?;
             tx.cexecute(
-                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
-                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
-                 correlation_time_ms, partition_id, business_id) \
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, (SELECT business_id FROM process_instances WHERE key = ?3)) \
-                 ON CONFLICT(message_key, subscription_key) DO NOTHING",
+                &format!(
+                    "INSERT INTO correlated_message_subscriptions (message_key, \
+                     subscription_key, instance_key, element_instance_key, element_id, \
+                     message_name, correlation_key, correlation_time_ms, partition_id, \
+                     business_id) \
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, \
+                     (SELECT business_id FROM process_instances WHERE key = ?3)) \
+                     {REPLACE_CORRELATION}"
+                ),
                 params![
                     *message_key as i64,
                     message_start_subscription_key(*process_definition_key, message_name) as i64,
@@ -20886,14 +21981,17 @@ fn project_event(
             )?;
             // The instance was just created from this definition (#2045).
             tx.cexecute(
-                "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
-                 instance_key, process_definition_key) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(message_key, subscription_key) DO NOTHING",
+                &format!(
+                    "INSERT INTO message_correlation_definitions (message_key, \
+                     subscription_key, instance_key, process_definition_key, event_position) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) {REPLACE_UNVERIFIED_DEFINITION}"
+                ),
                 params![
                     *message_key as i64,
                     message_start_subscription_key(*process_definition_key, message_name) as i64,
                     *instance_key as i64,
                     process_definition_key.to_string(),
+                    position as i64,
                 ],
             )?;
         }
@@ -25397,6 +26495,7 @@ mod definition_xml_tests {
         );
         for keep in [
             super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::SettledDefinitions { end: 0 },
             super::RebuildKeep::CorrelationSnapshots,
             super::RebuildKeep::ReseedState,
         ] {
@@ -25650,6 +26749,7 @@ mod definition_xml_tests {
         // An already-current store keeps the floor; so does every rebuild.
         for keep in [
             super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::SettledDefinitions { end: 0 },
             super::RebuildKeep::CorrelationSnapshots,
             super::RebuildKeep::ReseedState,
         ] {
@@ -38781,6 +39881,117 @@ mod element_instance_tests {
         assert_eq!(store.message_correlation_definitions(), before);
     }
 
+    /// #4692 review: the definition of a consumption the journal lost is gone
+    /// after the recovery, so another consumption under the same keys records
+    /// its own. One the journal still has stays.
+    #[test]
+    fn a_lost_consumption_leaves_no_definition_for_its_reused_keys() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deploy(), &created(), &consumed(4001, 9)])
+            .unwrap();
+        let end = store.exported_position();
+        let kept = store.message_correlation_definitions();
+        assert_eq!(kept.len(), 1);
+        store.export(&[&consumed(4002, 10)]).unwrap();
+        assert_eq!(store.message_correlation_definitions().len(), 2);
+
+        store.reset_for_reseed().unwrap();
+        store
+            .retract_lost_sequence_flows(&nanobpmn_engine_core::State::default(), end as u64)
+            .unwrap();
+        assert_eq!(store.message_correlation_definitions(), kept);
+    }
+
+    /// #4692 review: definitions of unknown position (of an older release)
+    /// outlive a recovery, as their instance may have ended with the journal.
+    /// One whose instance was lost must not answer for the consumption that
+    /// gets its keys next, whichever event records it.
+    #[test]
+    fn a_reused_key_does_not_take_a_definition_of_unknown_position() {
+        let other = INST + 1;
+        let created_as = |instance: Key, definition: u64| {
+            let mut event = created();
+            if let Event::ProcessInstanceCreated {
+                instance_key,
+                process_definition_key,
+                ..
+            } = &mut event
+            {
+                *instance_key = instance;
+                *process_definition_key = definition;
+            }
+            event
+        };
+        let caught = |instance: Key| {
+            let mut event = consumed(4001, 9);
+            if let Event::MessageCorrelated { instance_key, .. } = &mut event {
+                *instance_key = instance;
+            }
+            event
+        };
+        let started = |instance: Key| Event::MessageStartEventCorrelated {
+            message_key: 9,
+            subscription_key: 700,
+            instance_key: instance,
+            process_definition_key: 700,
+            process_id: "p2".to_string(),
+            element_id: "s2".to_string(),
+            message_name: "OrderPlaced".to_string(),
+            correlation_key: "A1".to_string(),
+            lock_partition: None,
+        };
+        let start_key = super::message_start_subscription_key(700, "OrderPlaced");
+        for (instance, start) in [(INST, false), (other, false), (INST, true), (other, true)] {
+            let case = format!("same instance: {}, start: {start}", instance == INST);
+            let store = ReadStore::open(None).unwrap();
+            let key = if start { start_key } else { 4001 };
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO message_correlation_definitions VALUES \
+                     (9, ?1, ?2, '600', 0), (8, 3999, 77, '600', 0)",
+                    [key as i64, INST as i64],
+                )
+                .unwrap();
+            store
+                .retract_lost_sequence_flows(&nanobpmn_engine_core::State::default(), 3)
+                .unwrap();
+            assert_eq!(store.message_correlation_definitions().len(), 2, "{case}");
+
+            let event = if start {
+                started(instance)
+            } else {
+                caught(instance)
+            };
+            store.export(&[&created_as(instance, 700)]).unwrap();
+            // The message's partition may ask before the consumption is here.
+            let early = crate::query::resources::message_subscriptions::correlation_definitions(
+                &store.conn.lock().unwrap(),
+                &[(instance, 9, key)],
+            );
+            assert!(early.unwrap().is_empty(), "{case}");
+            store.export(&[&event]).unwrap();
+            let definitions =
+                crate::query::resources::message_subscriptions::correlation_definitions(
+                    &store.conn.lock().unwrap(),
+                    &[(instance, 9, key), (77, 8, 3999)],
+                )
+                .unwrap();
+            assert_eq!(
+                definitions,
+                [
+                    ((9, key), "700".to_string()),
+                    ((8, 3999), "600".to_string())
+                ]
+                .into(),
+                "{case}"
+            );
+        }
+    }
+
     /// #4554 review: the live store is lost and the instance, which ended after
     /// it migrated, runs again. A pending adoption supplies it only after the
     /// archive was replayed, so the later restore must bring the snapshot back.
@@ -38807,8 +40018,12 @@ mod element_instance_tests {
         store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
         let before = store.message_correlation_definitions();
         assert_eq!(before.len(), 1);
+        // The journal loses both of these.
         store
-            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .export(&[
+                &consumed(4002, 10),
+                &Event::ProcessInstanceCompleted { instance_key: INST },
+            ])
             .unwrap();
         while store.drain_terminal_captures(16).unwrap() {}
         drop(store);
@@ -39406,7 +40621,8 @@ mod element_instance_tests {
                  SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
                    c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                    c.correlation_key, c.correlation_time_ms, c.partition_id, \
-               c.subscription_business_id, c.subscription_business_id_captured \
+               c.subscription_business_id, c.subscription_business_id_captured, \
+               c.process_definition_id, c.process_definition_key, c.process_definition_version \
                  FROM correlated_message_subscriptions c, n",
                 rusqlite::params![extra],
             )
@@ -39442,7 +40658,8 @@ mod element_instance_tests {
              SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                c.correlation_key, c.correlation_time_ms, c.partition_id, \
-               c.subscription_business_id, c.subscription_business_id_captured \
+               c.subscription_business_id, c.subscription_business_id_captured, \
+               c.process_definition_id, c.process_definition_key, c.process_definition_version \
              FROM correlated_message_subscriptions c, n",
             rusqlite::params![2 * chunk],
         )
@@ -39466,7 +40683,8 @@ mod element_instance_tests {
              SELECT c.business_id, c.message_key + 1000000 + n.i, c.subscription_key + 1000000 + n.i, \
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
                c.correlation_key, c.correlation_time_ms, c.partition_id, \
-               c.subscription_business_id, c.subscription_business_id_captured \
+               c.subscription_business_id, c.subscription_business_id_captured, \
+               c.process_definition_id, c.process_definition_key, c.process_definition_version \
              FROM (SELECT * FROM correlated_message_subscriptions LIMIT 1) c, n",
             [],
         )
@@ -39976,6 +41194,275 @@ mod element_instance_tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].element_id, "replayed", "the replayed row wins");
         drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn definition(process_id: &str) -> super::CorrelationDefinition {
+        super::CorrelationDefinition {
+            process_id: process_id.to_string(),
+            key: 77,
+            version: 4,
+        }
+    }
+
+    /// #4692: the definition a correlation was attributed to is archived with
+    /// it, and a recovery restores it. Nothing else could: the definition may be
+    /// deleted by then.
+    #[test]
+    fn an_attributed_definition_survives_recovery_from_the_archive() {
+        let base = temp_base("4692-archive");
+        let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let events = remote_correlation_events(7_000_020, 60);
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let rows = store.unattributed_correlations(None, 10).unwrap();
+        let attributed: Vec<_> = rows.into_iter().map(|r| (r, definition("p"))).collect();
+        assert_eq!(store.attribute_correlations(&attributed).unwrap(), 1);
+        store.reset_for_reseed().unwrap();
+        store.replay_terminal_archive().unwrap();
+        let after = store.correlated_message_subscriptions();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].definition, Some(definition("p")));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #4692 review: after a journal lost its end, other instances of other
+    /// processes get the same keys. A correlation projected again is therefore
+    /// attributed again: neither the archive nor a restore from it gives it the
+    /// definition recorded before, also when the archive was not written since.
+    #[test]
+    fn a_reused_key_does_not_take_the_archived_definition() {
+        for (other_instance, stale_archive) in [(false, false), (false, true), (true, false)] {
+            let case = format!("{other_instance} {stale_archive}");
+            let base = temp_base("4692-archive-reuse");
+            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let fill = |process: &str| {
+                let rows = store.unattributed_correlations(None, 10).unwrap();
+                let filled = store.attribute_correlations(&[(rows[0], definition(process))]);
+                assert_eq!(filled.unwrap(), 1, "{case}");
+            };
+            let archived = || {
+                let rows = store.archived_correlated_message_subscriptions().unwrap();
+                assert_eq!(rows.len(), 1, "{case}");
+                rows[0].definition.clone()
+            };
+            let live = || {
+                let rows = store.correlated_message_subscriptions();
+                assert_eq!(rows.len(), 1, "{case}");
+                rows[0].definition.clone()
+            };
+            let mut events = remote_correlation_events(7_000_021, 61);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            fill("p");
+            assert_eq!(archived(), Some(definition("p")));
+            store.reset().unwrap();
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { instance_key, .. }
+                | Event::MessageSubscriptionCreated { instance_key, .. } = e
+                {
+                    *instance_key += Key::from(other_instance);
+                }
+            }
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            assert_eq!(archived(), None, "{case}");
+            if stale_archive {
+                rusqlite::Connection::open(store.archive_path.as_ref().unwrap())
+                    .unwrap()
+                    .execute(
+                        "UPDATE correlated_message_subscriptions SET process_definition_id = 'p', \
+                         process_definition_key = 77, process_definition_version = 4",
+                        [],
+                    )
+                    .unwrap();
+            }
+            store.replay_terminal_archive().unwrap();
+            assert_eq!(live(), None, "{case}");
+            fill("q");
+            store.reset_for_reseed().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert_eq!(live(), Some(definition("q")), "{case}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692 review: a reseed restores the correlations the journal lost, with
+    /// their recorded process. The consumption that gets their keys next
+    /// replaces them: it must not be read by the process of the lost one.
+    #[test]
+    fn a_reused_key_replaces_a_restored_correlation() {
+        for other_instance in [false, true] {
+            let base = temp_base("4692-restored-reuse");
+            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let mut events = remote_correlation_events(7_000_023, 63);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let rows = store.unattributed_correlations(None, 10).unwrap();
+            store
+                .attribute_correlations(&[(rows[0], definition("p"))])
+                .unwrap();
+            store.reset_for_reseed().unwrap();
+            store.record_correlation_replay_end(0).unwrap();
+            store.replay_terminal_archive().unwrap();
+            let restored = store.correlated_message_subscriptions();
+            assert_eq!(restored[0].definition, Some(definition("p")));
+            let entry = Event::RaftEntryApplied {
+                index: 1,
+                raft_state: String::new(),
+                start_dispatch_rr: 0,
+                at_ms: 2_000,
+            };
+
+            let instance = INST + Key::from(other_instance);
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { instance_key, .. }
+                | Event::MessageSubscriptionCreated { instance_key, .. } = e
+                {
+                    *instance_key = instance;
+                }
+            }
+            events.push(entry);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            for rows in [
+                store.correlated_message_subscriptions(),
+                store.archived_correlated_message_subscriptions().unwrap(),
+            ] {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].instance_key, instance);
+                assert_eq!(rows[0].correlation_time_ms, 2_000, "{other_instance}");
+                assert_eq!(rows[0].definition, None, "{other_instance}");
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692 review: a correlation that gets the keys of a restored one is the
+    /// latest, also of its subscription, when another one came in between. One
+    /// that the journal still has keeps its place.
+    #[test]
+    fn a_reused_key_is_the_latest_correlation_of_its_subscription() {
+        const SUB: Key = 7_000_024;
+        for (replay_end, one_batch, expected) in [
+            (0, false, [70, 64]),
+            (0, true, [70, 64]),
+            (100, false, [64, 70]),
+            (100, true, [64, 70]),
+        ] {
+            let case = format!("replay end {replay_end}, one batch {one_batch}");
+            let base = temp_base("4692-reuse-order");
+            let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let lost = remote_correlation_events(SUB, 64);
+            store.export(&lost.iter().collect::<Vec<_>>()).unwrap();
+            store.reset_for_reseed().unwrap();
+            store.record_correlation_replay_end(replay_end).unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert_eq!(store.correlated_message_subscriptions().len(), 1, "{case}");
+
+            let mut tail = remote_correlation_events(SUB, 70);
+            tail.extend(remote_correlation_events(SUB, 64));
+            let tail: Vec<&Event> = tail.iter().collect();
+            for batch in tail.chunks(if one_batch { 4 } else { 2 }) {
+                store.export(batch).unwrap();
+            }
+            let keys = |rows: Vec<crate::CorrelatedMessageSubscriptionRow>| {
+                rows.iter().map(|r| r.message_key).collect::<Vec<_>>()
+            };
+            let live = keys(store.correlated_message_subscriptions());
+            assert_eq!(live, expected, "{case}");
+            let archived = keys(store.archived_correlated_message_subscriptions().unwrap());
+            assert_eq!(archived, expected, "{case}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692 review: a crash before the archive copy loses the queue of rows
+    /// projected again. The next open still gives the archive the live order.
+    #[test]
+    fn a_reused_key_stays_the_latest_when_a_crash_loses_its_archive_copy() {
+        const SUB: Key = 7_000_025;
+        // Whether the archive already holds 70 and 71, written before the reuse.
+        for copied in [false, true] {
+            let base = temp_base("4692-reuse-crash");
+            let path = base.join("b.sqlite");
+            let mut store = ReadStore::open(Some(&path)).unwrap();
+            let batch = |store: &ReadStore, message: Key| {
+                let events = remote_correlation_events(SUB, message);
+                store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            };
+            batch(&store, 64);
+            store.reset_for_reseed().unwrap();
+            store.record_correlation_replay_end(0).unwrap();
+            store.replay_terminal_archive().unwrap();
+            // Without its path the store copies nothing and drops the queue.
+            let archive = store.archive_path.clone();
+            if !copied {
+                store.archive_path = None;
+            }
+            batch(&store, 70);
+            batch(&store, 71);
+            store.archive_path = None;
+            batch(&store, 64);
+            drop(store);
+
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert_eq!(store.archive_path, archive);
+            let keys = |rows: Vec<crate::CorrelatedMessageSubscriptionRow>| {
+                rows.iter().map(|r| r.message_key).collect::<Vec<_>>()
+            };
+            let live = keys(store.correlated_message_subscriptions());
+            assert_eq!(live, [70, 71, 64], "copied {copied}");
+            let archived = keys(store.archived_correlated_message_subscriptions().unwrap());
+            assert_eq!(archived, [70, 71, 64], "copied {copied}");
+            store.reset_for_reseed().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let restored = keys(store.correlated_message_subscriptions());
+            assert_eq!(restored, [70, 71, 64], "copied {copied}");
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4692: filling the definition of a captured instance's correlation does
+    /// not queue the instance's whole capture again; any other change does.
+    #[test]
+    fn attribution_does_not_requeue_a_terminal_capture() {
+        let base = temp_base("4692-capture");
+        let store = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        store
+            .export(&[&deploy(), &created(), &consumed(7_000_022, 62)])
+            .unwrap();
+        let sql = |sql: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(sql, [INST as i64]).unwrap();
+        };
+        sql(
+            "INSERT OR IGNORE INTO correlated_message_subscriptions (message_key, \
+               subscription_key, instance_key, element_instance_key, element_id, message_name, \
+               correlation_key, correlation_time_ms, partition_id) \
+             VALUES (62, 7000022, ?1, 1, 'e', 'm', 'k', 0, 1)",
+        );
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .unwrap();
+        sql("UPDATE terminal_capture SET stage = 7, cursor = 9 WHERE key = ?1");
+        let stage = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            let sql = "SELECT stage FROM terminal_capture WHERE key = ?1";
+            conn.query_row(sql, [INST as i64], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(stage(), 7);
+        let rows = store.unattributed_correlations(None, 10).unwrap();
+        assert_eq!(
+            store
+                .attribute_correlations(&[(rows[0], definition("p"))])
+                .unwrap(),
+            1
+        );
+        assert_eq!(stage(), 7, "attribution leaves the capture alone");
+        sql("UPDATE correlated_message_subscriptions SET element_id = 'x' WHERE instance_key = ?1");
+        assert_eq!(stage(), 0, "another change is captured");
+        drop(store);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -49509,6 +50996,167 @@ mod agent_instance_search_tests {
                 .collect()
         };
         assert_eq!(sizes(1), sizes(500));
+    }
+
+    /// #4692: a store from before the correlation history recorded its process
+    /// gains the column and its index on open, keeps its rows, and lists them
+    /// for the attribution, paged through the partial index.
+    #[test]
+    fn upgrade_lists_existing_correlations_as_unattributed() {
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS nano_capture_upd_correlated_message_subscriptions; \
+                 DROP INDEX idx_correlated_message_subscriptions_unattributed; \
+                 ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_id; \
+                 ALTER TABLE correlated_message_subscriptions DROP COLUMN process_definition_key; \
+                 ALTER TABLE correlated_message_subscriptions \
+                   DROP COLUMN process_definition_version; \
+                 INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                   instance_key, element_instance_key, element_id, message_name, \
+                   correlation_key, correlation_time_ms, partition_id) VALUES \
+                   (1, 5, 10, 11, 'e', 'm', 'k', 0, 1), (2, 5, 10, 11, 'e', 'm', 'k', 0, 1), \
+                   (-9, 6, 12, 13, 'e', 'm', 'k', 0, 1);",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        let first = store.unattributed_correlations(None, 2).unwrap();
+        let ids: Vec<_> = first.iter().map(|r| (r.id(), r.instance_key)).collect();
+        // Keys are ordered by their signed bit pattern.
+        assert_eq!(ids, [((2, 5), 10), ((1, 5), 10)]);
+        let rest = store
+            .unattributed_correlations(Some(first[1].id()), 2)
+            .unwrap();
+        let ids: Vec<_> = rest.iter().map(|r| (r.id(), r.instance_key)).collect();
+        assert_eq!(ids, [((-9i64 as u64, 6), 12)]);
+
+        let as_p = |row, id: &str| {
+            let definition = super::CorrelationDefinition {
+                process_id: id.to_string(),
+                key: u64::MAX - 1,
+                version: 3,
+            };
+            (row, definition)
+        };
+        assert_eq!(
+            store
+                .attribute_correlations(&[as_p(first[1], "p")])
+                .unwrap(),
+            1
+        );
+        // The first value wins; a row now of another instance is left alone.
+        let moved = super::UnattributedCorrelation {
+            instance_key: 99,
+            ..rest[0]
+        };
+        assert_eq!(
+            store
+                .attribute_correlations(&[as_p(first[1], "q"), as_p(moved, "q")])
+                .unwrap(),
+            0
+        );
+        let recorded: Vec<_> = store
+            .correlated_message_subscriptions()
+            .into_iter()
+            .filter_map(|r| Some((r.message_key, r.definition?)))
+            .collect();
+        assert_eq!(recorded, [(1, as_p(first[1], "p").1)]);
+
+        // Rows projected from here on are read by their projection order.
+        let mut position = None;
+        let mut since = |end_pass: bool| {
+            let (rows, more) = store
+                .unattributed_correlations_since(&mut position, 2)
+                .unwrap();
+            if end_pass {
+                position.as_mut().unwrap().end_pass();
+            }
+            let keys: Vec<_> = rows.iter().map(|r| r.message_key as i64).collect();
+            (keys, more)
+        };
+        let insert = |keys: &[i64]| {
+            let conn = store.conn.lock().unwrap();
+            for key in keys {
+                conn.execute(
+                    "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                       instance_key, element_instance_key, element_id, message_name, \
+                       correlation_key, correlation_time_ms, partition_id) VALUES \
+                       (?1, 5, 10, 11, 'e', 'm', 'k', 0, 1)",
+                    [key],
+                )
+                .unwrap();
+            }
+        };
+        let delete = |keys: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM correlated_message_subscriptions WHERE message_key IN ({keys})"
+            ))
+            .unwrap();
+        };
+        assert_eq!(since(false), (vec![], false));
+        insert(&[9, 3, -10]);
+        assert_eq!(since(false), (vec![9, 3], true));
+        assert_eq!(since(false), (vec![-10], false));
+        assert_eq!(since(false), (vec![], false));
+        // #4692 review: the newest rows go and new ones reuse their `rowid`s:
+        // as many, fewer or more. The new rows still come first.
+        delete("-10");
+        insert(&[20]);
+        assert_eq!(since(true), (vec![20, 3], true));
+        assert_eq!(since(false), (vec![], false));
+        delete("20, 3");
+        insert(&[21]);
+        assert_eq!(since(true), (vec![21, 9], true));
+        delete("21");
+        insert(&[22, 23, 24]);
+        assert_eq!(since(false), (vec![24, 23], true));
+        assert_eq!(since(true).0[0], 22);
+        assert_eq!(since(false), (vec![], false));
+
+        {
+            let conn = store.conn.lock().unwrap();
+            let fresh: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    super::FRESH_UNATTRIBUTED_CORRELATIONS_SQL
+                ))
+                .unwrap()
+                .query_map([0, 0, 1], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                fresh.len() == 1 && fresh[0].contains("INTEGER PRIMARY KEY (rowid>? AND rowid<?)"),
+                "{fresh:?}"
+            );
+            let plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    super::UNATTRIBUTED_CORRELATIONS_SQL
+                ))
+                .unwrap()
+                .query_map([0, 0, 1], |r| r.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.len() == 1
+                    && plan[0].starts_with("SEARCH")
+                    && plan[0].contains("idx_correlated_message_subscriptions_unattributed"),
+                "{plan:?}"
+            );
+        }
+        drop(store);
+        remove_scratch(&path);
     }
 
     /// An index whose definition changed in `SCHEMA` is rebuilt on upgrade

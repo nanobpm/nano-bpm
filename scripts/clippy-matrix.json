@@ -342,6 +342,13 @@
       "trackedIn": 4712
     },
     {
+      "file": "server/crates/nano-server-runtime/src/layout_change.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the layout change step kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 5145
+    },
+    {
       "file": "server/crates/nano-server-runtime/src/node_identity.rs",
       "pred": "kani",
       "count": 1,

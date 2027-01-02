@@ -820,6 +820,25 @@ impl HistoryStore for SqliteHistory {
         Ok(())
     }
 
+    fn attribute(
+        &self,
+        id: u64,
+        attributed: &[(
+            crate::store::UnattributedCorrelation,
+            crate::store::CorrelationDefinition,
+        )],
+        before_commit: &mut dyn FnMut(&[crate::store::UnattributedCorrelation]),
+    ) -> Result<usize, HistoryError> {
+        let _w = self.lock();
+        let mut conn = self.open_segment(id)?;
+        Ok(crate::store::attribute_correlations_in(
+            &mut conn,
+            attributed,
+            false,
+            before_commit,
+        )?)
+    }
+
     fn existing_segments(&self) -> Result<Vec<u64>, HistoryError> {
         super::split::count("directory listed");
         let dir = if self.dir.as_os_str().is_empty() {

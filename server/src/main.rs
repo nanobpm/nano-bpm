@@ -5310,7 +5310,14 @@ fn build_server(
             server.trace_store.clone(),
         );
     }
-    read_model_maintenance::spawn(&server.store, &server.maintenance);
+    read_model_maintenance::spawn(
+        &server.store,
+        server
+            .voter_reads
+            .as_ref()
+            .map(|v| Arc::downgrade(v.view())),
+        &server.maintenance,
+    );
     if split_history::enabled() {
         split_history_tasks::spawn_exchange(server.clone());
     }
@@ -34054,6 +34061,7 @@ async fn async_main() {
                             recovering,
                             exporter_fill,
                             latency_causal,
+                            if dt > 0.0 { d_sum / dt } else { 0.0 },
                         );
                         crate::metrics::set_tier1_pressure(tier1_permille as i64);
                         let cap = recovery_throttle.observe(fsync_avg_us, recovering);
@@ -35848,22 +35856,6 @@ mod process_instance_deletion_tests;
 /// #3850: non-Raft commands on a dead engine actor answer 503.
 #[cfg(test)]
 mod dead_actor_command_tests;
-
-/// Definition a correlated subscription is reported against (#2045): the
-/// consumption-time snapshot when its definition still resolves, else the
-/// owning instance's current definition. An unresolvable snapshot (deleted
-/// source definition, lagging definition projection) must never hide the row.
-fn correlation_definition_attribution(
-    snapshot: Option<&String>,
-    definition_ids: &std::collections::HashMap<String, &str>,
-    current_id: &str,
-    current_key: &str,
-) -> (String, String) {
-    match snapshot.and_then(|key| definition_ids.get(key).map(|id| (*id, key))) {
-        Some((id, key)) => (id.to_owned(), key.clone()),
-        None => (current_id.to_owned(), current_key.to_owned()),
-    }
-}
 
 #[cfg(test)]
 mod correlation_attribution_tests;

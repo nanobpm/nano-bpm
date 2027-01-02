@@ -169,16 +169,17 @@ impl ReplayedVote {
     }
 
     /// Runs `elect` unless this member is the only voter by an old membership.
-    /// Its own vote would hide that the membership is old.
+    /// Its own vote would hide that the membership is old. Answers whether an
+    /// election started.
     pub(crate) async fn elect_unless_replaying(
         &self,
         raft: &Raft,
-        elect: impl Future<Output = anyhow::Result<()>>,
-    ) -> anyhow::Result<()> {
+        elect: impl Future<Output = anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
         let copying = self.0.lock().await;
         if replays(raft, &copying).await? {
             tracing::debug!("the only voter by an old membership, do not elect");
-            return Ok(());
+            return Ok(false);
         }
         elect.await
     }

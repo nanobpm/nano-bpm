@@ -1058,6 +1058,23 @@ pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId>, Option<LogId>) {
     (state.committed, state.last_purged)
 }
 
+/// Test-only env gate (#5282): names a file that holds how many milliseconds every
+/// Raft-log fsync takes at least, read at each one, so that an e2e test can give a
+/// running server a slow disk. Production never sets it.
+pub const FSYNC_FLOOR_FILE_ENV: &str = "NANOBPMN_TEST_RAFT_FSYNC_FLOOR_MS_FILE";
+
+/// Waits until an fsync that began at `started` took as long as
+/// [`FSYNC_FLOOR_FILE_ENV`] asks for.
+fn hold_to_test_floor(started: std::time::Instant) {
+    static FLOOR: std::sync::LazyLock<Option<PathBuf>> =
+        std::sync::LazyLock::new(|| std::env::var_os(FSYNC_FLOOR_FILE_ENV).map(PathBuf::from));
+    let floor = FLOOR.as_ref().and_then(|f| fs::read_to_string(f).ok());
+    if let Some(ms) = floor.and_then(|ms| ms.trim().parse().ok()) {
+        let floor = std::time::Duration::from_millis(ms);
+        std::thread::sleep(floor.saturating_sub(started.elapsed()));
+    }
+}
+
 /// `sync_all()` a Raft-log data file, timing the barrier into the
 /// `nanobpm_raft_fsync_seconds` histogram. This is the disk-saturation signal the
 /// recovery admission throttle reads: on a failover node carrying a down peer's
@@ -1066,6 +1083,7 @@ pub fn peek_committed_and_purged(dir: &Path) -> (Option<LogId>, Option<LogId>) {
 fn timed_log_sync(file: &File) -> io::Result<()> {
     let t0 = std::time::Instant::now();
     let r = nano_server_storage::durable_fs::sync_file(file);
+    hold_to_test_floor(t0);
     crate::metrics::observe_raft_fsync(t0.elapsed());
     r
 }

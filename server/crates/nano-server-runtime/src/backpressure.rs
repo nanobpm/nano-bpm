@@ -1080,6 +1080,15 @@ pub struct Tier1Config {
     /// instance): the hold zone around the band so a backlog hovering at target does
     /// not chatter the gate. Default 0.1; `NANOBPMN_TIER1_DEADBAND_FRAC`.
     pub deadband_frac: f64,
+    /// The share of the time the raft-log fsyncs must take before the write path
+    /// counts as saturated (#5282). Below one half a write waits for less than one
+    /// fsync on average, so the disk is slow but holds nothing back, and fewer
+    /// creates cannot make it faster. Without this a nearly idle node whose fsync
+    /// went from 0.3 to 4 ms refused creates for tens of seconds: resident
+    /// instances that wait for a job or a timer are above the band at λ = 0, and
+    /// the shed itself keeps them from growing. Default 0.5;
+    /// `NANOBPMN_TIER1_MIN_BUSY`.
+    pub min_busy: f64,
 }
 
 impl Default for Tier1Config {
@@ -1098,6 +1107,7 @@ impl Default for Tier1Config {
             exporter_knee: 0.3,
             w_target_s: 30.0,
             deadband_frac: 0.1,
+            min_busy: 0.5,
         }
     }
 }
@@ -1142,6 +1152,7 @@ impl Tier1Config {
             exporter_knee: f("NANOBPMN_TIER1_EXPORTER_KNEE", d.exporter_knee).clamp(0.0, 1.0),
             w_target_s: f("NANOBPMN_TIER1_W_TARGET_MS", d.w_target_s * 1000.0) / 1000.0,
             deadband_frac: f("NANOBPMN_TIER1_DEADBAND_FRAC", d.deadband_frac),
+            min_busy: f("NANOBPMN_TIER1_MIN_BUSY", d.min_busy),
         }
     }
 }
@@ -1204,6 +1215,11 @@ impl GlobalGuard {
     /// there punishes admission for no latency gain. The gate applies only to the
     /// fsync term; the exporter term (memory protection) is always evaluated.
     ///
+    /// `write_busy` is the share of this window the fsyncs took, summed over all
+    /// raft logs (so it can pass 1). Below [`Tier1Config::min_busy`] the fsync term
+    /// never attacks, in recovery or out of it: the path is slow, not saturated.
+    /// Such a window does not raise the baseline either.
+    ///
     /// Returns the published shed fraction in per-mille (for the
     /// `nanobpm_tier1_pressure` gauge).
     pub fn step(
@@ -1213,6 +1229,7 @@ impl GlobalGuard {
         recovering: bool,
         exporter_fill: f64,
         latency_causal: bool,
+        write_busy: f64,
     ) -> u32 {
         // Second shared-write-path saturation input: the read-model export queue.
         // Already a normalised fill fraction, so it needs no baseline learning and
@@ -1235,6 +1252,8 @@ impl GlobalGuard {
             let fsync_permille = (st.pressure * 1000.0).round().clamp(0.0, 1000.0) as u32;
             return self.finish(fsync_permille, exporter_permille);
         }
+
+        let saturated = write_busy >= self.cfg.min_busy;
 
         // Low-pass the signal.
         let signal = {
@@ -1260,7 +1279,7 @@ impl GlobalGuard {
                 Some(b) => {
                     let baseline = b.max(self.cfg.baseline_floor_us);
                     let threshold = baseline * self.cfg.recovery_ratio;
-                    if signal > threshold {
+                    if signal > threshold && saturated {
                         let severity = (signal / threshold - 1.0).clamp(0.0, 1.0);
                         let step = self.cfg.attack * (1.0 + self.cfg.attack_gain * severity);
                         st.pressure = (st.pressure + step).min(1.0);
@@ -1288,7 +1307,7 @@ impl GlobalGuard {
             .max(self.cfg.baseline_floor_us);
         let threshold = baseline * self.cfg.congestion_ratio;
 
-        if signal > threshold && latency_causal {
+        if signal > threshold && latency_causal && saturated {
             // Shared write path saturating *and* the backlog is above its Little's-law
             // band and rising (ADR-0021 latency-causal gate): the busy write path is
             // actually backing work up, so pacing intake buys latency. Freeze the
@@ -1305,18 +1324,24 @@ impl GlobalGuard {
                 );
             }
         } else {
-            // One of two headroom cases, both of which learn the baseline and release:
+            // One of two headroom cases, both of which release:
             //   (a) `signal <= threshold`: genuine headroom below the knee.
-            //   (b) `signal > threshold` but NOT latency-causal (backlog flat/zero or
-            //       draining): the knee is crossed but shedding buys no latency — the
-            //       elevated fsync is the *normal loaded operating point*, not a
-            //       create-driven saturation. Per ADR-0021 do not shed; and, crucially,
-            //       *learn* this loaded level (creep the baseline up toward it) so the
-            //       knee reflects steady-state load. This breaks the idle-seed latch
-            //       where the baseline froze at the sub-ms warmup floor and the knee
-            //       then sat permanently below the multi-ms loaded fsync.
+            //   (b) `signal > threshold`, but the backlog is not latency-causal (flat,
+            //       zero or draining) or the path is hardly used (`min_busy`): the
+            //       knee is crossed but shedding buys no latency. On a used path the
+            //       elevated fsync is the *normal operating point*, not a
+            //       create-driven saturation.
+            //       Per ADR-0021 do not shed; and, crucially, *learn* this level
+            //       (creep the baseline up toward it) so the knee reflects
+            //       steady-state load. This breaks the idle-seed latch where the
+            //       baseline froze at the sub-ms warmup floor and the knee then sat
+            //       permanently below the multi-ms loaded fsync.
+            // Only a path that is used teaches a slower level: an idle stretch on a
+            // slow disk says nothing about the load, and would lift the knee above
+            // the same latency under a real overload (#5282).
             st.baseline_us = Some(match st.baseline_us {
                 Some(b) if signal < b => signal,
+                Some(b) if !saturated => b,
                 Some(b) => b + (signal - b) * self.cfg.baseline_creep,
                 None => signal,
             });
@@ -2075,7 +2100,7 @@ mod tests {
         // Idle-then-healthy raft fsync (sub-ms, under the floored knee): baseline
         // calibrates, pressure stays at zero.
         for _ in 0..10 {
-            assert_eq!(g.step(700.0, true, false, 0.0, true), 0);
+            assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0);
         }
         assert!(!g.should_shed());
     }
@@ -2084,16 +2109,16 @@ mod tests {
     fn tier1_attacks_when_the_fsync_knee_is_crossed_and_releases_on_recovery() {
         let g = tight_guard();
         // Calibrate a healthy baseline of ~0.7ms (floored to 500us → knee 1ms).
-        assert_eq!(g.step(700.0, true, false, 0.0, true), 0);
+        assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0);
 
         // Shared write path saturates (fsync 3ms >> 1ms knee): attack.
-        let p1 = g.step(3_000.0, true, false, 0.0, true);
-        let p2 = g.step(3_000.0, true, false, 0.0, true);
+        let p1 = g.step(3_000.0, true, false, 0.0, true, BUSY);
+        let p2 = g.step(3_000.0, true, false, 0.0, true, BUSY);
         assert!(p1 > 0, "crossing the fsync knee must raise pressure");
         assert!(p2 > p1, "sustained saturation keeps rising: {p1} -> {p2}");
 
         // Write path recovers (fsync back under the knee): release.
-        let p3 = g.step(700.0, true, false, 0.0, true);
+        let p3 = g.step(700.0, true, false, 0.0, true, BUSY);
         assert!(p3 < p2, "headroom must release pressure: {p2} -> {p3}");
     }
 
@@ -2102,10 +2127,10 @@ mod tests {
         let g = tight_guard();
         // A near-zero idle baseline (50us) would give a 100us knee and trip on any
         // real load; the 500us floor keeps the knee at 1ms so ~700us load is fine.
-        g.step(50.0, true, false, 0.0, true); // baseline calibrates to 50us
+        g.step(50.0, true, false, 0.0, true, BUSY); // baseline calibrates to 50us
         for _ in 0..5 {
             assert_eq!(
-                g.step(700.0, true, false, 0.0, true),
+                g.step(700.0, true, false, 0.0, true, BUSY),
                 0,
                 "sub-knee load must not trip the floored guard"
             );
@@ -2118,7 +2143,7 @@ mod tests {
         // saturating signal.
         let g = tight_guard();
         for _ in 0..10 {
-            assert_eq!(g.step(5_000.0, false, false, 0.0, true), 0);
+            assert_eq!(g.step(5_000.0, false, false, 0.0, true, BUSY), 0);
         }
         assert!(!g.should_shed());
 
@@ -2128,7 +2153,7 @@ mod tests {
             ..tight_guard_cfg()
         });
         for _ in 0..10 {
-            assert_eq!(g.step(5_000.0, true, false, 0.0, true), 0);
+            assert_eq!(g.step(5_000.0, true, false, 0.0, true, BUSY), 0);
         }
         assert!(!g.should_shed());
     }
@@ -2136,10 +2161,10 @@ mod tests {
     #[test]
     fn tier1_should_shed_paces_the_pressure_fraction() {
         let g = tight_guard();
-        g.step(700.0, true, false, 0.0, true); // baseline
+        g.step(700.0, true, false, 0.0, true, BUSY); // baseline
         let mut permille = 0;
         for _ in 0..20 {
-            permille = g.step(5_000.0, true, false, 0.0, true); // drive pressure up under saturation
+            permille = g.step(5_000.0, true, false, 0.0, true, BUSY); // drive pressure up under saturation
         }
         assert!(permille > 0);
         let n = 10_000;
@@ -2158,13 +2183,13 @@ mod tests {
         // under the wide hard-ceiling backstop: with the recovery window flagged,
         // Tier-1 must NOT shed its own creates (the recovery throttle owns pacing).
         let g = tight_guard();
-        assert_eq!(g.step(700.0, true, false, 0.0, true), 0); // healthy baseline (knee 1.4ms, ceiling 2.8ms)
+        assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0); // healthy baseline (knee 1.4ms, ceiling 2.8ms)
 
         // 2.5ms fsync: crosses the 1.4ms soft knee (would attack in steady state) but
         // is under the 2.8ms hard ceiling → no shed while recovering.
         for _ in 0..20 {
             assert_eq!(
-                g.step(2_500.0, true, true, 0.0, true),
+                g.step(2_500.0, true, true, 0.0, true, BUSY),
                 0,
                 "recovery window must defer the soft knee to the recovery throttle"
             );
@@ -2176,10 +2201,10 @@ mod tests {
     fn tier1_recovery_hard_ceiling_still_sheds_a_drowning_node() {
         // Backstop: even in recovery, fsync past the wide hard ceiling still sheds.
         let g = tight_guard();
-        assert_eq!(g.step(700.0, true, false, 0.0, true), 0); // baseline (hard ceiling 2.8ms)
+        assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0); // baseline (hard ceiling 2.8ms)
 
-        let p1 = g.step(10_000.0, true, true, 0.0, true); // 10ms >> 2.8ms hard ceiling
-        let p2 = g.step(10_000.0, true, true, 0.0, true);
+        let p1 = g.step(10_000.0, true, true, 0.0, true, BUSY); // 10ms >> 2.8ms hard ceiling
+        let p2 = g.step(10_000.0, true, true, 0.0, true, BUSY);
         assert!(
             p1 > 0,
             "past the hard ceiling a drowning node must still shed"
@@ -2192,16 +2217,16 @@ mod tests {
         // Recovery must not calibrate the baseline toward the congested latency, or
         // the steady-state knee would inflate afterward and stop protecting latency.
         let g = tight_guard();
-        assert_eq!(g.step(700.0, true, false, 0.0, true), 0); // baseline ~500us floor → knee 1ms
+        assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0); // baseline ~500us floor → knee 1ms
 
         // A long recovery window at elevated (but sub-hard-ceiling) fsync.
         for _ in 0..30 {
-            g.step(3_000.0, true, true, 0.0, true);
+            g.step(3_000.0, true, true, 0.0, true, BUSY);
         }
 
         // Back to steady state: the soft knee is still ~1ms, so a fresh 3ms spike
         // attacks as before (baseline was NOT dragged up to 3ms during recovery).
-        let p = g.step(3_000.0, true, false, 0.0, true);
+        let p = g.step(3_000.0, true, false, 0.0, true, BUSY);
         assert!(
             p > 0,
             "post-recovery soft knee must be intact (baseline stayed frozen)"
@@ -2216,17 +2241,17 @@ mod tests {
         let g = tight_guard();
         for _ in 0..10 {
             assert_eq!(
-                g.step(5_000.0, true, true, 0.0, true),
+                g.step(5_000.0, true, true, 0.0, true, BUSY),
                 0,
                 "no baseline yet → defer, don't seed from congestion"
             );
         }
         // Recovery clears with healthy load: baseline calibrates, still no shed.
         for _ in 0..5 {
-            assert_eq!(g.step(700.0, true, false, 0.0, true), 0);
+            assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0);
         }
         // A genuine steady-state spike now attacks off the healthy baseline.
-        assert!(g.step(3_000.0, true, false, 0.0, true) > 0);
+        assert!(g.step(3_000.0, true, false, 0.0, true, BUSY) > 0);
     }
 
     #[test]
@@ -2237,8 +2262,8 @@ mod tests {
             recovery_relax: false,
             ..tight_guard_cfg()
         });
-        assert_eq!(g.step(700.0, true, false, 0.0, true), 0); // baseline
-        let p = g.step(3_000.0, true, true, 0.0, true); // 3ms > 1ms soft knee, recovery ignored
+        assert_eq!(g.step(700.0, true, false, 0.0, true, BUSY), 0); // baseline
+        let p = g.step(3_000.0, true, true, 0.0, true, BUSY); // 3ms > 1ms soft knee, recovery ignored
         assert!(p > 0, "relax disabled must keep the soft knee in recovery");
     }
 
@@ -2251,33 +2276,33 @@ mod tests {
         let g = tight_guard();
 
         // Below the knee (0.8): no shed, in any mode.
-        assert_eq!(g.step(700.0, false, false, 0.5, true), 0);
+        assert_eq!(g.step(700.0, false, false, 0.5, true, BUSY), 0);
         // Above the knee while the fsync guard is INACTIVE: still sheds (graded).
         // fill=0.9 → (0.9-0.8)/(1-0.8) = 0.5 → ~500 permille.
-        let mid = g.step(700.0, false, false, 0.9, true);
+        let mid = g.step(700.0, false, false, 0.9, true, BUSY);
         assert!(
             (400..=600).contains(&mid),
             "graded exporter shed even with fsync inactive, got {mid}"
         );
         // At/above budget → full shed.
-        assert_eq!(g.step(700.0, false, false, 1.0, true), 1000);
-        assert_eq!(g.step(700.0, false, false, 1.5, true), 1000);
+        assert_eq!(g.step(700.0, false, false, 1.0, true, BUSY), 1000);
+        assert_eq!(g.step(700.0, false, false, 1.5, true, BUSY), 1000);
     }
 
     #[test]
     fn tier1_publishes_max_of_fsync_and_exporter_pressure() {
         // When both inputs are hot the guard publishes the larger of the two.
         let g = tight_guard();
-        g.step(700.0, true, false, 0.0, true); // calibrate healthy baseline
+        g.step(700.0, true, false, 0.0, true, BUSY); // calibrate healthy baseline
         // Drive fsync pressure up under saturation with no export pressure.
         let mut fsync_only = 0;
         for _ in 0..20 {
-            fsync_only = g.step(5_000.0, true, false, 0.0, true);
+            fsync_only = g.step(5_000.0, true, false, 0.0, true, BUSY);
         }
         assert!(fsync_only > 0, "fsync term should be shedding");
         // A full export queue must pin the published pressure to the max (1000),
         // regardless of the (lower) fsync term.
-        let combined = g.step(700.0, true, false, 1.0, true);
+        let combined = g.step(700.0, true, false, 1.0, true, BUSY);
         assert_eq!(combined, 1000, "export saturation dominates via max");
     }
 
@@ -2325,11 +2350,11 @@ mod tests {
         // loaded operating point, and a shed buys no latency. (Reproduces the soak:
         // ~9ms loaded fsync vs a 1ms knee, active_backlog=0, shedding 99% for nothing.)
         let g = tight_guard();
-        g.step(700.0, true, false, 0.0, true); // calibrate a healthy ~0.7ms baseline
+        g.step(700.0, true, false, 0.0, true, BUSY); // calibrate a healthy ~0.7ms baseline
         let mut permille = 0;
         for _ in 0..40 {
             // fsync 9ms >> 1ms knee, but latency_causal=false (backlog flat/zero).
-            permille = g.step(9_000.0, true, false, 0.0, false);
+            permille = g.step(9_000.0, true, false, 0.0, false, BUSY);
         }
         assert_eq!(
             permille, 0,
@@ -2350,19 +2375,19 @@ mod tests {
             baseline_creep: 0.5, // fast creep so the test converges quickly
             ..tight_guard_cfg()
         });
-        g.step(700.0, true, false, 0.0, true); // seed a ~0.7ms (floored 500us) baseline
+        g.step(700.0, true, false, 0.0, true, BUSY); // seed a ~0.7ms (floored 500us) baseline
         // Sustained loaded fsync with a flat backlog: never sheds, and the baseline
         // climbs toward 9ms so the knee rises above the loaded operating point.
         for _ in 0..60 {
             assert_eq!(
-                g.step(9_000.0, true, false, 0.0, false),
+                g.step(9_000.0, true, false, 0.0, false, BUSY),
                 0,
                 "non-causal loaded fsync must never shed while it learns the baseline"
             );
         }
         // The learned baseline now puts the knee above 9ms: even a causal 9ms sample
         // is at/under the knee, so no spurious attack from the old idle-seeded knee.
-        let p = g.step(9_000.0, true, false, 0.0, true);
+        let p = g.step(9_000.0, true, false, 0.0, true, BUSY);
         assert_eq!(
             p, 0,
             "after learning the loaded floor the knee no longer trips at 9ms"
@@ -2375,14 +2400,72 @@ mod tests {
         // above band and rising (a genuine create-driven write-path saturation), the
         // guard still attacks.
         let g = tight_guard();
-        g.step(700.0, true, false, 0.0, true); // baseline
-        let p1 = g.step(3_000.0, true, false, 0.0, true); // knee crossed, gate open
-        let p2 = g.step(3_000.0, true, false, 0.0, true);
+        g.step(700.0, true, false, 0.0, true, BUSY); // baseline
+        let p1 = g.step(3_000.0, true, false, 0.0, true, BUSY); // knee crossed, gate open
+        let p2 = g.step(3_000.0, true, false, 0.0, true, BUSY);
         assert!(
             p1 > 0 && p2 > p1,
             "a backing-up write path must still be shed: {p1} -> {p2}"
         );
     }
+
+    /// #5282: a nearly idle node whose disk went from 0.3 to 4 ms per fsync, with
+    /// instances that wait for a job. Every second a few fsyncs, hardly any time
+    /// spent in them, a backlog above the band and growth of 0. Nothing may be shed,
+    /// in recovery or out of it.
+    #[test]
+    fn tier1_never_sheds_on_a_slow_disk_that_is_hardly_used() {
+        for recovering in [false, true] {
+            let g = GlobalGuard::new(Tier1Config::default());
+            g.step(300.0, true, false, 0.0, true, 0.001); // healthy baseline
+            for second in 0..60 {
+                let causal = g.latency_causal(40.0, 0.0, 0.0);
+                assert!(causal, "the backlog alone cannot tell");
+                let busy = 10.0 * 4_000.0 / 1e6; // 10 fsyncs of 4 ms in a second
+                let shed = g.step(4_000.0, true, recovering, 0.0, causal, busy);
+                assert_eq!(shed, 0, "second {second}, recovering {recovering}");
+            }
+        }
+    }
+
+    /// #5282: a long idle stretch on a slow disk, with or without a backlog, must
+    /// not teach the guard that slow is healthy: an overload at the same fsync
+    /// latency is still shed.
+    #[test]
+    fn tier1_sheds_an_overload_after_a_long_idle_time_on_a_slow_disk() {
+        for causal in [false, true] {
+            let g = GlobalGuard::new(Tier1Config::default());
+            g.step(300.0, true, false, 0.0, causal, 0.001); // healthy baseline
+            for _ in 0..600 {
+                assert_eq!(g.step(4_000.0, true, false, 0.0, causal, 0.04), 0);
+            }
+            let mut shed = 0;
+            for _ in 0..10 {
+                shed = g.step(4_000.0, true, false, 0.0, true, BUSY);
+            }
+            assert!(shed > 500, "causal while idle {causal}: {shed}");
+        }
+    }
+
+    /// Once the shed has taken the load off the write path it ends, although the
+    /// few fsyncs left are still slow.
+    #[test]
+    fn tier1_releases_when_the_write_path_is_no_longer_busy() {
+        let g = tight_guard();
+        g.step(700.0, true, false, 0.0, true, BUSY);
+        for _ in 0..10 {
+            g.step(5_000.0, true, false, 0.0, true, BUSY);
+        }
+        assert!(g.should_shed());
+        let mut shed = 1000;
+        for _ in 0..20 {
+            shed = g.step(5_000.0, true, false, 0.0, true, 0.01);
+        }
+        assert_eq!(shed, 0);
+    }
+
+    /// The fsyncs take all the time there is.
+    const BUSY: f64 = 1.0;
 
     fn tight_guard_cfg() -> Tier1Config {
         Tier1Config {
@@ -2399,6 +2482,7 @@ mod tests {
             exporter_knee: 0.8,
             w_target_s: 1.0,
             deadband_frac: 0.1,
+            min_busy: 0.5,
         }
     }
 
@@ -2441,7 +2525,7 @@ mod tests {
             panic!("poison published");
         }));
 
-        let _ = g.step(1000.0, true, false, 0.0, false);
+        let _ = g.step(1000.0, true, false, 0.0, false, BUSY);
         let _ = g.should_shed();
     }
 }

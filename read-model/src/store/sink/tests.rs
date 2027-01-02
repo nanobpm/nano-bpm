@@ -183,7 +183,10 @@ fn an_instance_deleted_in_the_entry_that_ended_it_is_only_deleted() {
 
 /// A message of this partition that correlates to an instance of another one.
 pub(super) fn correlated() -> Vec<Event> {
-    let other = compose_key(2, 8);
+    correlated_to(compose_key(2, 8))
+}
+
+fn correlated_to(other: Key) -> Vec<Event> {
     vec![
         Event::MessageSubscriptionCreated {
             subscription_key: key(20),
@@ -262,6 +265,49 @@ fn every_voter_has_the_same_records_however_it_batches_the_log() {
         export(&voter, &log[cut..]);
         assert_eq!(lines(&voter), lines(&whole), "cut at {cut}");
     }
+}
+
+/// S1: each voter learns the process of a correlation at its own pace (#4692),
+/// so a record says nothing of it.
+#[test]
+fn a_voter_that_attributed_a_correlation_has_the_same_records() {
+    let (slow, fast) = (stream(), stream());
+    for store in [&slow, &fast] {
+        export(store, &[created(key(1), None), entry(1)]);
+        let mut log = correlated_to(key(1));
+        log.push(entry(2));
+        export(store, &log);
+    }
+    let unattributed = fast.unattributed_correlations(None, 10).unwrap();
+    let definition = crate::store::CorrelationDefinition {
+        process_id: "p".to_string(),
+        key: key(9),
+        version: 1,
+    };
+    let filled = fast
+        .attribute_correlations(&[(unattributed[0], definition)])
+        .unwrap();
+    assert_eq!(filled, 1);
+    for store in [&slow, &fast] {
+        export(store, &[completed(key(1)), entry(3)]);
+    }
+    let lines = |s: &ReadStore| s.history_outbox(Cursor::START, ALL).unwrap().unwrap().lines;
+    assert!(!lines(&slow).is_empty());
+    assert_eq!(lines(&fast), lines(&slow));
+}
+
+/// What two live nodes leave out of their comparison differs between voters, so
+/// no record may hold it either.
+#[cfg(feature = "native")]
+#[test]
+fn every_column_live_nodes_do_not_compare_stays_out_of_the_stream() {
+    use crate::history_tracker::{NODE_LOCAL_COLUMNS, UNSENT_COLUMNS};
+    let local = NODE_LOCAL_COLUMNS.iter().map(|(_, t, c)| (*t, *c));
+    let missing: Vec<_> = local
+        .chain(UNSENT_COLUMNS.iter().copied())
+        .filter(|column| !super::outbox::NODE_LOCAL.contains(column))
+        .collect();
+    assert_eq!(missing, []);
 }
 
 /// S2: a rebuild of the read model neither loses nor repeats a record.

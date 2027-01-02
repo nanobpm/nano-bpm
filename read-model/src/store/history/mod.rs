@@ -465,6 +465,19 @@ pub trait HistoryStore: Send + Sync {
     /// batch released.
     fn apply_removals(&self, own: &Ownership, id: u64) -> Result<(), HistoryError>;
 
+    /// Records the definitions of the correlations in `attributed` that segment
+    /// `id` holds without one (#4692), all or none; how many it filled.
+    /// `before_commit` is told which ones before a reader can see them.
+    fn attribute(
+        &self,
+        id: u64,
+        attributed: &[(
+            crate::store::UnattributedCorrelation,
+            crate::store::CorrelationDefinition,
+        )],
+        before_commit: &mut dyn FnMut(&[crate::store::UnattributedCorrelation]),
+    ) -> Result<usize, HistoryError>;
+
     /// The segments that exist, listed or not.
     fn existing_segments(&self) -> Result<Vec<u64>, HistoryError>;
 

@@ -319,6 +319,28 @@ pub const INDEXES: &[IndexDecl] = &[
             "element_instance_key DESC",
         ],
     ),
+    // The same key sorts ascending (#4208). The plain column indexes cannot
+    // serve the unsigned order, so a page sorted its whole tie group.
+    index(
+        "qx_correlated_message_subscriptions_message_key_order",
+        HIST,
+        &["(message_key < 0)", "message_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_subscription_order",
+        HIST,
+        &["(subscription_key < 0)", "subscription_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_instance_order",
+        HIST,
+        &["(instance_key < 0)", "instance_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_instance_order",
+        HIST,
+        &["(element_instance_key < 0)", "element_instance_key"],
+    ),
     index(
         "qx_correlated_message_subscriptions_element_id_desc",
         HIST,
@@ -756,11 +778,15 @@ pub fn correlations(
 /// The SQL condition admitting a correlation row whose attributed process id
 /// (#4136) is one of a JSON array bound as its single parameter. The process
 /// id is resolved in the same query, exactly as the search attributes it
-/// (#2045): the consumption-time definition snapshot's `process_id` when the
-/// snapshot and its definition are known, else the owning instance's current
-/// `process_definition_id`. A row whose instance is not projected on this
-/// shard resolves to no process and is hidden: only a caller that may read
-/// every process (who passes no visibility) sees it. Bound by
+/// (#2045): the row's own `process_definition_id` once it is recorded (#4692),
+/// else the consumption-time definition snapshot's `process_id` when the
+/// snapshot and its definition are known, else the owning instance's
+/// `process_definition_id` if it still runs the snapshot's definition. Without
+/// a snapshot the instance's process proves nothing: it may have migrated since
+/// (#4692 review). Such a row, and one without a recorded process whose
+/// instance is not projected on this shard, resolves to no process and is
+/// hidden: only a caller that may read every process (who passes no
+/// visibility) sees it. Bound by
 /// [`correlations_visible`] and [`correlations_in_order_visible`], so hidden
 /// rows are never read and never count against a candidate or group budget.
 ///
@@ -770,6 +796,7 @@ pub fn correlations(
 /// a low ten-digit half so no intermediate overflows) rather than `CAST`, which
 /// saturates to `i64::MAX` and would miss the definition.
 pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
+     correlated_message_subscriptions.process_definition_id, \
      (SELECT d.process_id FROM message_correlation_definitions s \
       JOIN process_definitions d ON d.key = (CASE \
         WHEN length(s.process_definition_key) = 20 \
@@ -781,10 +808,15 @@ pub const CORRELATION_VISIBLE_SQL: &str = "COALESCE(\
         ELSE CAST(s.process_definition_key AS INTEGER) END) \
       WHERE s.message_key = correlated_message_subscriptions.message_key \
         AND s.subscription_key = correlated_message_subscriptions.subscription_key \
+        AND s.instance_key = correlated_message_subscriptions.instance_key \
         AND EXISTS (SELECT 1 FROM process_instances i \
                     WHERE i.key = correlated_message_subscriptions.instance_key)), \
-     (SELECT i.process_definition_id FROM process_instances i \
-      WHERE i.key = correlated_message_subscriptions.instance_key)) \
+     (SELECT i.process_definition_id FROM message_correlation_definitions s \
+      JOIN process_instances i ON i.key = s.instance_key \
+        AND i.process_definition_key = s.process_definition_key \
+      WHERE s.message_key = correlated_message_subscriptions.message_key \
+        AND s.subscription_key = correlated_message_subscriptions.subscription_key \
+        AND s.instance_key = correlated_message_subscriptions.instance_key)) \
      IN (SELECT value FROM json_each(?))";
 
 /// The JSON array parameter of [`CORRELATION_VISIBLE_SQL`].
@@ -1095,8 +1127,12 @@ pub fn correlations_in_order_visible(
     visible: Option<&[String]>,
     split: &mut Allowance,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let mut where_ =
-        crate::query::predicate_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates)?;
+    // Bound besides the filter: the visibility, the cursor and the `LIMIT`.
+    let reserved = order
+        .seek_params()
+        .saturating_add(1)
+        .saturating_add(usize::from(visible.is_some()));
+    let mut where_ = bounded_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates, reserved)?;
     if let Some(p) = where_.residual.first() {
         return Err(ReadModelError::InvalidValue {
             field: p.field.clone(),
@@ -1188,6 +1224,75 @@ pub fn correlations_in_order_visible(
                 "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {table}{where_sql} \
                  ORDER BY {} LIMIT ?",
                 order_by.join(", ")
+            );
+            read_rows(
+                conn,
+                &sql,
+                &params,
+                map_correlated_message_subscription,
+                cost,
+            )
+        },
+        split,
+    )
+}
+
+/// At most `limit` correlations matching `predicates` after the row at `from`,
+/// in the stored order of the primary key `(message_key, subscription_key)`:
+/// both signed, so no order a search returns. Unlike
+/// [`correlations_in_order_visible`] it reads no group of equal keys whole, so
+/// one message may have any number of rows (#4692). `visible` and `split` are
+/// as there.
+pub fn correlations_by_row(
+    conn: &Connection,
+    predicates: &[Predicate],
+    from: Option<&CorrelationPos>,
+    limit: usize,
+    visible: Option<&[String]>,
+    split: &mut Allowance,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let reserved = 1usize.saturating_add(usize::from(visible.is_some()));
+    let mut where_ = bounded_clauses(&CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates, reserved)?;
+    if let Some(p) = where_.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "correlation reads by row push every predicate into SQL",
+        });
+    }
+    let mut stores = Stores::Each;
+    if let Some(ids) = visible {
+        where_.clauses.push(CORRELATION_VISIBLE_SQL.to_owned());
+        where_.params.push(visible_param(ids)?);
+        stores = Stores::AsOne;
+    }
+    if let Some(p) = from {
+        // Not bound: a filter list may have taken every parameter but these.
+        where_.clauses.push(format!(
+            "(message_key, subscription_key) > ({}, {})",
+            p.message_key as i64, p.subscription_key as i64
+        ));
+    }
+    let where_sql = if where_.clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", where_.clauses.join(" AND "))
+    };
+    let mut params = where_.params;
+    params.push(Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let key =
+        |r: &CorrelatedMessageSubscriptionRow| (r.message_key as i64, r.subscription_key as i64);
+    first_of_all_stores(
+        conn,
+        stores,
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        predicates,
+        ("message_key", false, limit),
+        |_| None,
+        |a, b| key(a).cmp(&key(b)),
+        |conn, table, cost| {
+            let sql = format!(
+                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM {table}{where_sql} \
+                 ORDER BY message_key, subscription_key LIMIT ?"
             );
             read_rows(
                 conn,
@@ -1635,7 +1740,7 @@ fn first_of_all_stores<T>(
     split: &mut Allowance,
 ) -> Result<Vec<T>, ReadModelError> {
     if sources::placed(conn, resource).is_none() {
-        return read(conn, resource.table, &mut QueryStats::default());
+        return split.pay_unsplit(|cost| read(conn, resource.table, cost));
     }
     let merged = std::cell::RefCell::new(Vec::new());
     over_stores(
@@ -1692,7 +1797,7 @@ fn over_stores<T>(
     split: &mut Allowance,
 ) -> Result<(), ReadModelError> {
     let Some(request) = sources::placed(conn, resource) else {
-        each(read(conn, resource.table, &mut QueryStats::default())?);
+        each(split.pay_unsplit(|cost| read(conn, resource.table, cost))?);
         return Ok(());
     };
     if stores == Stores::AsOne {
@@ -2190,22 +2295,27 @@ pub fn process_instances_by_keys(
 }
 
 /// The consumption-time definition snapshots (#2045) of the correlations
-/// `(message_key, subscription_key)` in `pairs` held on this shard, read by
-/// primary key in chunks. A pair without a snapshot is absent.
+/// `(instance_key, message_key, subscription_key)` in `correlations` held on
+/// this shard, by `(message_key, subscription_key)`, read by primary key in
+/// chunks. A correlation without a snapshot is absent, and so is one whose
+/// snapshot is of another instance: a recovery can use the pair again while
+/// this shard still holds the snapshot from before it (#4692 review).
 pub fn correlation_definitions(
     conn: &Connection,
-    pairs: &[(u64, u64)],
+    correlations: &[(u64, u64, u64)],
 ) -> Result<std::collections::HashMap<(u64, u64), String>, ReadModelError> {
-    let mut out = std::collections::HashMap::with_capacity(pairs.len());
-    for chunk in pairs.chunks(FETCH_CHUNK / 2) {
-        let marks = vec!["(message_key = ? AND subscription_key = ?)"; chunk.len()].join(" OR ");
+    let mut out = std::collections::HashMap::with_capacity(correlations.len());
+    for chunk in correlations.chunks(FETCH_CHUNK / 3) {
+        let marks =
+            vec!["(message_key = ? AND subscription_key = ? AND instance_key = ?)"; chunk.len()]
+                .join(" OR ");
         let mut stmt = conn.prepare(&format!(
             "SELECT message_key, subscription_key, process_definition_key \
              FROM message_correlation_definitions WHERE {marks}"
         ))?;
         let params: Vec<i64> = chunk
             .iter()
-            .flat_map(|&(m, s)| [m as i64, s as i64])
+            .flat_map(|&(i, m, s)| [m as i64, s as i64, i as i64])
             .collect();
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
             Ok((
@@ -2412,7 +2522,8 @@ pub const ADMITTED: &[(&str, &[crate::query::testing::QueryShape])] = &[
 ///
 /// #3995 lowered `messageSubscriptions` from 78 to 46 with
 /// [`OPEN_ADMITTED_SHAPES`]; the rest are instance-key and `correlationKey`
-/// filters (few rows each) and text sorts under a filter.
+/// filters (few rows each) and text sorts under a filter. #4208 lowered
+/// `correlatedMessageSubscriptions` from 89 to 85 with its ascending key sorts.
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "messageSubscriptions",
@@ -2421,39 +2532,14 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "correlatedMessageSubscriptions",
-        89,
+        85,
         "https://github.com/nanobpm/nano-bpm/issues/3996",
     ),
 ];
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort messageKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort subscriptionKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort processInstanceKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "correlatedMessageSubscriptions",
-        shape: "sort elementInstanceKey asc",
-        reason: "the index cannot order a tie group: a page sorts the whole growing group",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).

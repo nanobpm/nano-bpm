@@ -56,6 +56,9 @@ pub(super) const NODE_LOCAL: &[(&str, &str)] = &[
     ("sequence_flow_ids_taken", "event_position"),
     ("sequence_flow_ids_taken", "origin_position"),
     (codec::CORRELATIONS, "rowid"),
+    // Copied at each node's own pace from the shard that owns the instance,
+    // which sends its `message_correlation_definitions` itself (#4692).
+    ("message_correlation_definitions", "event_position"),
 ];
 
 /// The table a record names for rows of `table`.

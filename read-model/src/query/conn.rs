@@ -39,6 +39,7 @@
 use std::cell::RefCell;
 use std::panic::Location;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use rusqlite::Connection;
@@ -89,28 +90,74 @@ thread_local! {
 #[derive(Default)]
 pub struct Pins {
     _held: Vec<Pin>,
+    _unattributed: Vec<AttributionHold>,
+}
+
+/// Keeps the attribution of correlations (#4692) off a store without a second
+/// connection: the one background write that would change which rows a
+/// restricted caller sees between a page and its total.
+struct AttributionHold(Arc<AtomicUsize>);
+
+impl AttributionHold {
+    fn of(store: &ReadStore) -> Self {
+        let holds = Arc::clone(&store.attribution_holds);
+        holds.fetch_add(1, Ordering::SeqCst);
+        // An attribution that did not see the hold has the connection.
+        drop(store.conn.lock().unwrap_or_else(|e| e.into_inner()));
+        Self(holds)
+    }
+}
+
+impl Drop for AttributionHold {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Pins {
     /// Pins each of `stores` for point and index-bounded reads.
     #[track_caller]
     pub fn over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
-        Self::each(stores, false)
+        Self::each(stores, false, false)
     }
 
     /// Pins each of `stores` for a request that may read a whole table.
     #[track_caller]
     pub fn scan_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
-        Self::each(stores, true)
+        Self::each(stores, true, false)
+    }
+
+    /// [`Self::over`] that also pins each store that is not split (see
+    /// [`Self::scan_snapshot_over`]).
+    #[track_caller]
+    pub fn snapshot_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
+        Self::each(stores, false, true)
+    }
+
+    /// [`Self::scan_over`] that also pins each store that is not split, for a
+    /// request that joins rows of several stores and must not lose one to a
+    /// removal in between. Every snapshot is taken now. An in-memory store has
+    /// no second connection and so no snapshot: only the attribution of its
+    /// correlations waits until this is dropped.
+    #[track_caller]
+    pub fn scan_snapshot_over<'a>(stores: impl IntoIterator<Item = &'a ReadStore>) -> Self {
+        Self::each(stores, true, true)
     }
 
     #[track_caller]
-    fn each<'a>(stores: impl IntoIterator<Item = &'a ReadStore>, scan: bool) -> Self {
-        let mut held = Vec::new();
+    fn each<'a>(
+        stores: impl IntoIterator<Item = &'a ReadStore>,
+        scan: bool,
+        unsplit: bool,
+    ) -> Self {
+        let mut pins = Self::default();
         for store in stores {
-            held.extend(Pin::of(store, scan));
+            if unsplit && store.read_pool.is_none() {
+                pins._unattributed.push(AttributionHold::of(store));
+            }
+            pins._held.extend(Pin::of(store, scan, unsplit));
         }
-        Self { _held: held }
+        pins
     }
 }
 
@@ -123,17 +170,22 @@ struct Pin {
 }
 
 impl Pin {
-    /// `None` where there is nothing to do: one file, or pinned already.
+    /// `None` where there is nothing to do: one file unless `unsplit`, or
+    /// pinned already.
     #[track_caller]
-    fn of(store: &ReadStore, scan: bool) -> Option<Self> {
+    fn of(store: &ReadStore, scan: bool, unsplit: bool) -> Option<Self> {
         let pool = store.read_pool.as_ref()?;
-        if pool.history.is_none() || store.pinned_conn().is_some() {
+        if (pool.history.is_none() && !unsplit) || store.pinned_conn().is_some() {
             return None;
         }
         let from = |pool: &Arc<ReadPool>| -> rusqlite::Result<_> {
             let mut c = pool.acquire()?;
             let conn = c.conn.clone().ok_or(rusqlite::Error::InvalidQuery)?;
             c.request = pool.begin(&conn)?;
+            if pool.history.is_none() {
+                // `BEGIN` alone takes no snapshot; the first read does.
+                conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |_| Ok(()))?;
+            }
             Ok((conn, c))
         };
         // As in [`ReadStore::scan_conn`], a scan borrows a reader when it must.

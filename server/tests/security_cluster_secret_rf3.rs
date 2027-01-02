@@ -189,15 +189,77 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u
     Some((status, body))
 }
 
+/// A wait that takes longer than this is named in the test output. A healthy
+/// cluster needs 1-2 s for its slowest step.
+const SLOW: Duration = Duration::from_secs(5);
+
+/// A step that took at least this long is listed when it ends.
+const NOTABLE: Duration = Duration::from_millis(500);
+
+/// Names a slow step while it is still waiting: nextest kills a test that runs
+/// too long, and then only what was already printed tells which step it was in
+/// (#5282).
+struct StepWatch<'a> {
+    what: &'a str,
+    started: Instant,
+    /// How long the step has run when it is named next.
+    report_at: Duration,
+}
+
+impl<'a> StepWatch<'a> {
+    fn new(what: &'a str) -> Self {
+        Self {
+            what,
+            started: Instant::now(),
+            report_at: SLOW,
+        }
+    }
+
+    /// The line to print after `elapsed`, if one is due.
+    fn report(&mut self, elapsed: Duration) -> Option<String> {
+        (elapsed >= self.report_at).then(|| {
+            self.report_at = elapsed + SLOW;
+            format!("SLOW STEP: {elapsed:.1?} so far waiting for {}", self.what)
+        })
+    }
+
+    fn still_waiting(&mut self) {
+        if let Some(line) = self.report(self.started.elapsed()) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+impl Drop for StepWatch<'_> {
+    fn drop(&mut self) {
+        let took = self.started.elapsed();
+        if took >= NOTABLE {
+            eprintln!("{took:.1?} {}", self.what);
+        }
+    }
+}
+
 fn wait_for(what: &str, limit: Duration, mut f: impl FnMut() -> bool) {
+    let mut watch = StepWatch::new(what);
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if f() {
             return;
         }
+        watch.still_waiting();
         std::thread::sleep(Duration::from_millis(100));
     }
     panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn a_slow_step_is_named_while_it_still_waits() {
+    let mut watch = StepWatch::new("node 1 to lead");
+    assert_eq!(watch.report(SLOW / 2), None);
+    let line = watch.report(SLOW).expect("named once it is slow");
+    assert!(line.contains("node 1 to lead"), "{line}");
+    assert_eq!(watch.report(SLOW + SLOW / 2), None, "not on every poll");
+    assert!(watch.report(SLOW * 2).is_some(), "named again");
 }
 
 /// Whether `/cluster` on node `port` admits a peer presenting `secret`: a full
@@ -341,18 +403,21 @@ fn try_create(c: &Cluster, via: usize) -> Result<String, String> {
 const TIER1_SHED: &str = "Admission control (ADR-0020 Tier-1)";
 
 fn create_without_drop(c: &Cluster, via: usize, what: &str) -> String {
+    let what = format!("{what} through node {via}");
+    let mut watch = StepWatch::new(&what);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        watch.still_waiting();
         match try_create(c, via) {
             Ok(key) => return key,
             Err(got) if got.starts_with("503 ") && got.contains(TIER1_SHED) => {
                 assert!(
                     Instant::now() < deadline,
-                    "{what} through node {via}: backpressure never cleared: {got}"
+                    "{what}: backpressure never cleared: {got}"
                 );
                 std::thread::sleep(Duration::from_millis(200));
             }
-            Err(got) => panic!("{what} through node {via} was dropped: {got}"),
+            Err(got) => panic!("{what} was dropped: {got}"),
         }
     }
 }
@@ -438,6 +503,8 @@ fn assert_outbound_presents(c: &mut Cluster, id: usize, expected: &str, step: &s
     // may still carry the previous `current`; a broken outbound hot-reload
     // never gets to `expected` and times out here instead.
     let mut last: Option<String> = None;
+    let what = format!("{step}: node {id} to dial with its new secret");
+    let mut watch = StepWatch::new(&what);
     let deadline = Instant::now() + Duration::from_secs(60);
     while last.as_deref() != Some(expected) {
         assert!(
@@ -452,6 +519,7 @@ fn assert_outbound_presents(c: &mut Cluster, id: usize, expected: &str, step: &s
                 "other"
             })
         );
+        watch.still_waiting();
         let Ok((mut s, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -474,6 +542,7 @@ fn assert_outbound_presents(c: &mut Cluster, id: usize, expected: &str, step: &s
             last = Some(v);
         }
     }
+    drop(watch);
     drop(listener);
     for &o in &others {
         c.start(o);

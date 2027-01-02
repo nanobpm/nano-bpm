@@ -798,14 +798,18 @@ fn merged_shard_pages_deduplicate_replicated_rows() {
     assert!(got.has_more);
 }
 
-/// SQLite `GLOB` stops at an embedded NUL, so `$like` is never pushed down:
-/// `a\0b` must not match `a`, and must match `a?b`.
+/// SQLite `GLOB` stops at an embedded NUL, so `$like` is pushed down as plain
+/// comparisons: `a\0b` must not match `a`, and must match `a?b`.
 #[test]
 fn like_is_nul_safe() {
     let store = ReadStore::open(None).unwrap();
     let rows = vec![row(1, "a\u{0}b", None), row(2, "a", None)];
     setup(&store, &rows);
-    for (pat, want) in [("a", vec![2]), ("a?b", vec![1]), ("a*", vec![1, 2])] {
+    for (pat, want, residual) in [
+        ("a", vec![2], 0),
+        ("a?b", vec![1], 1),
+        ("a*", vec![1, 2], 0),
+    ] {
         let spec = QuerySpec {
             predicates: vec![Predicate::new(
                 "name",
@@ -823,7 +827,107 @@ fn like_is_nul_safe() {
         assert_eq!(reference, want, "{pat}");
         check(&store, &rows, &spec);
         let q = compile(&QT, &spec, None, 2).unwrap();
-        assert_eq!(q.residual.len(), 1, "like must stay residual");
+        assert_eq!(q.residual.len(), residual, "{pat}");
+    }
+}
+
+/// `$like` seeks its literal prefix (#4208): every pattern selects what
+/// [`like_matches`] does, over escapes, case, NUL, the surrogate gap and the
+/// last code point, and only a pattern with more than `*` after its prefix is
+/// left to the matcher.
+#[test]
+fn like_prefix_seeks_match_the_reference() {
+    let store = ReadStore::open(None).unwrap();
+    let names = [
+        "",
+        "a",
+        "A",
+        "ab",
+        "abc",
+        "aB",
+        "ac",
+        "b",
+        "a*",
+        "a*x",
+        "a?",
+        "a\\",
+        "a\\x",
+        "*",
+        "a\u{0}",
+        "a\u{0}b",
+        "a\u{D7FF}",
+        "a\u{D7FF}x",
+        "a\u{E000}",
+        "a\u{10FFFF}",
+        "a\u{10FFFF}z",
+        "\u{10FFFF}",
+        "\u{10FFFF}a",
+    ];
+    let rows: Vec<Row> = (1..).zip(names).map(|(k, n)| row(k, n, None)).collect();
+    setup(&store, &rows);
+    for (pattern, exact) in [
+        ("", true),
+        ("*", true),
+        ("**", true),
+        ("a", true),
+        ("a*", true),
+        ("ab**", true),
+        ("a\\*", true),
+        ("a\\**", true),
+        ("a\\?", true),
+        ("a\\", true),
+        ("a\\\\*", true),
+        ("a\u{0}*", true),
+        ("a\u{D7FF}*", true),
+        ("a\u{10FFFF}*", true),
+        ("\u{10FFFF}*", true),
+        ("\u{10FFFF}", true),
+        ("?", false),
+        ("a?", false),
+        ("a?*", false),
+        ("a*c", false),
+        ("*b", false),
+        ("\u{10FFFF}?", false),
+    ] {
+        for limit in [1, 50] {
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "name",
+                    Op::Like,
+                    vec![Value::Text(pattern.into())],
+                )],
+                limit,
+                ..QuerySpec::default()
+            };
+            check(&store, &rows, &spec);
+            let q = compile(&QT, &spec, None, 2).unwrap();
+            assert_eq!(q.residual.is_empty(), exact, "{pattern:?}");
+        }
+    }
+}
+
+/// A `$like` literal prefix stops at the first wildcard and unescapes `\`;
+/// its upper bound is the least string above every extension.
+#[test]
+fn like_prefix_and_its_upper_bound() {
+    for (pattern, prefix) in [
+        ("abc", "abc"),
+        ("ab*c", "ab"),
+        ("a?c", "a"),
+        ("*x", ""),
+        ("a\\?b*", "a?b"),
+        ("a\\", "a\\"),
+    ] {
+        assert_eq!(like_prefix(pattern), prefix, "{pattern}");
+    }
+    for (prefix, upper) in [
+        ("ab", Some("ac")),
+        ("a\u{D7FF}", Some("a\u{E000}")),
+        ("a\u{10FFFF}", Some("b")),
+        ("\u{10FFFF}", None),
+        ("", None),
+    ] {
+        assert_eq!(prefix_upper_bound(prefix).as_deref(), upper, "{prefix:?}");
     }
 }
 
