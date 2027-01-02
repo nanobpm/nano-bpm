@@ -20,6 +20,8 @@ struct Cluster {
     roots: [tempfile::TempDir; 3],
     /// Every acknowledged instance of partition 0.
     keys: Vec<u64>,
+    /// The partition 0 rebuild lock of a node, from [`Cluster::keep_rebuilding`].
+    rebuilding: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Cluster {
@@ -44,6 +46,7 @@ impl Cluster {
             handles,
             roots,
             keys,
+            rebuilding: None,
         };
         c.catch_up(0, &[1, 2]).await;
         c
@@ -63,7 +66,25 @@ impl Cluster {
         }
     }
 
-    /// Ticks until `followers` hold and applied all that `leader` has.
+    /// Node `n` is busy with an announcement: until the next `catch_up` has seen
+    /// all entries arrive, its ticks cannot look at whom it follows.
+    async fn keep_rebuilding(&mut self, n: usize) {
+        let lock = self.nodes[n].partition_rebuild_lock(0);
+        self.rebuilding = Some(lock.lock_owned().await);
+    }
+
+    /// Why node `n` does not lead partition 0, if it says so.
+    fn reason(&self, n: usize) -> Option<String> {
+        let status = self.nodes[n].held_lineage_debug();
+        let mut lines = status.lines();
+        lines
+            .find(|l| l.contains("partition=0 "))
+            .map(str::to_string)
+    }
+
+    /// Ticks until `followers` hold and applied all that `leader` has, and none
+    /// of them says any more why it does not lead. Only a tick withdraws that,
+    /// and the entries can arrive without one that did (#5273).
     async fn catch_up(&mut self, leader: usize, followers: &[usize]) {
         let mut all = followers.to_vec();
         all.push(leader);
@@ -78,7 +99,10 @@ impl Cluster {
                     && self.caught_up(n).await;
             }
             if whole {
-                return;
+                self.rebuilding = None;
+                if all.iter().all(|&n| self.reason(n).is_none()) {
+                    return;
+                }
             }
             tokio::time::sleep(WAIT).await;
         }
@@ -87,7 +111,8 @@ impl Cluster {
             let node = &self.nodes[n];
             let whole = holds_all(node, &self.keys).await;
             let report = node.replica_lineage_report(None).await;
-            each.push((n, progress(node), whole, report["partitions"]["0"].clone()));
+            let report = report["partitions"]["0"].clone();
+            each.push((n, progress(node), whole, report, self.reason(n)));
         }
         panic!("nodes {followers:?} did not catch up with node {leader}: {each:?}");
     }
@@ -240,11 +265,7 @@ async fn leader_lost_during_the_first_copy() -> (Cluster, u64) {
             assert!(!leads(&c.nodes[n], n as u64), "partial node {n} leads");
         }
     }
-    let status = c.nodes[1].held_lineage_debug();
-    let line = status
-        .lines()
-        .find(|l| l.contains("partition=0 "))
-        .expect("node 1 says why");
+    let line = c.reason(1).expect("node 1 says why");
     for said in [
         format!("({part} of {all} log entries)"),
         "node 0, which may".to_string(),
@@ -286,15 +307,32 @@ async fn a_restarted_follower_reports_the_lineage_it_follows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_partition_waits_for_the_leader_it_lost_during_the_first_copy() {
+    the_lost_leader_returns(false).await;
+}
+
+/// #5273: the same while node 1 is busy with an announcement. It receives all
+/// entries before a tick of its own could see that its leader is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_busy_follower_stops_waiting_for_the_leader_that_returned() {
+    the_lost_leader_returns(true).await;
+}
+
+async fn the_lost_leader_returns(busy_follower: bool) {
     let (mut c, _) = leader_lost_during_the_first_copy().await;
+    if busy_follower {
+        c.keep_rebuilding(1).await;
+    }
     c.start_again(0).await;
     c.cut(1, None);
     c.cut(2, None);
     c.wait_leads(0, &[0, 1, 2]).await;
     assert!(holds_all(&c.nodes[0], &c.keys).await, "work is lost");
     c.write(0, 1).await;
+    if busy_follower {
+        assert!(c.reason(1).is_some(), "no tick could withdraw it yet");
+    }
     c.catch_up(0, &[1, 2]).await;
-    assert!(!c.nodes[1].held_lineage_debug().contains("partition=0 "));
+    assert_eq!(c.reason(1), None, "it follows node 0 again");
     c.end().await;
 }
 
@@ -421,8 +459,7 @@ async fn a_follower_that_caught_up_once_takes_over_at_once() {
     c.cut(2, None);
     for _ in 0..500 {
         c.tick(&[1]).await;
-        let status = c.nodes[1].held_lineage_debug();
-        assert!(!status.contains("partition=0 "), "it waited: {status}");
+        assert_eq!(c.reason(1), None, "it waited");
         if leads(&c.nodes[1], 1) {
             break;
         }
