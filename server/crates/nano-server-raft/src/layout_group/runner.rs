@@ -252,6 +252,12 @@ impl LayoutGroup {
                     "member {id} has another NANOBPMN_READ_MODEL_REPLICAS"
                 )));
             }
+            // As a leader, it would not go on with the history stream.
+            if offer.history_sink != self.settings.history_sink {
+                return Err(Waiting::operator(format!(
+                    "only one of this member and member {id} has NANOBPMN_HISTORY_SINK_ENDPOINT"
+                )));
+            }
             if let Some(other) = hello.draft.as_ref().filter(|d| **d != draft) {
                 return Err(Waiting::operator(format!(
                     "member {id} has other settings: {}",

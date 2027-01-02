@@ -26,13 +26,21 @@ pub(super) fn advance_raft_cursor(conn: &Connection, index: u64) -> rusqlite::Re
     .map(|_| ())
 }
 
+/// The last Raft entry the store behind `conn` holds.
+pub(super) fn raft_cursor(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    let index: Option<i64> = conn
+        .query_row("SELECT v FROM meta WHERE k = ?1", [RAFT_CURSOR_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(index.and_then(|v| u64::try_from(v).ok()))
+}
+
 impl ReadStore {
     /// The last Raft entry this store holds, `None` before the first one. It
     /// moves in the transaction that projects the entry.
     pub fn raft_cursor(&self) -> rusqlite::Result<Option<u64>> {
-        Ok(self
-            .voter_meta(RAFT_CURSOR_KEY)?
-            .and_then(|v| u64::try_from(v).ok()))
+        raft_cursor(&self.conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Records that the store also covers every entry up to `index`, because

@@ -20,6 +20,9 @@ pub use record::{Body, RECORD_VERSION, Record, RecordError, Removed, Rows};
 pub use replicas::{Replica, ReplicaGate, ReplicaSettings, ReplicaVerdict};
 pub use sqlite::SqliteTarget;
 
+/// What the calls of a store's history stream return.
+pub type StreamResult<T> = rusqlite::Result<T>;
+
 #[cfg(test)]
 mod receiver_tests;
 #[cfg(test)]

@@ -319,6 +319,61 @@ fn open_epoch(
     Ok(at)
 }
 
+/// A record that no target confirmed.
+struct Unsent {
+    at: Cursor,
+    instance: Option<i64>,
+    body: Body,
+}
+
+/// Takes every record out of the outbox, except the starts of epochs.
+fn take_unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
+    let rows: Vec<(Option<i64>, String)> = conn
+        .prepare_cached(
+            "SELECT instance, record FROM sink_outbox ORDER BY epoch, position, ordinal",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    conn.execute("DELETE FROM sink_outbox", [])?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (instance, line) in rows {
+        let record = Record::parse(&line).map_err(invalid)?;
+        if !matches!(record.body, Body::Epoch { .. } | Body::Gap { .. }) {
+            out.push(Unsent {
+                at: record.cursor,
+                instance,
+                body: record.body,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Puts `unsent` back in the epoch of `after`, behind it. Records of the epoch
+/// `last` is in keep their place in the log; older ones have none there and
+/// follow `after` directly.
+fn put_unsent(
+    conn: &Connection,
+    partition: u64,
+    after: Cursor,
+    last: Cursor,
+    unsent: Vec<Unsent>,
+) -> rusqlite::Result<()> {
+    let mut end = after;
+    for u in unsent {
+        let place = Cursor::new(after.epoch, u.at.position, u.at.ordinal);
+        end = if u.at.epoch == last.epoch && place > end {
+            place
+        } else {
+            Cursor::new(end.epoch, end.position, end.ordinal.saturating_add(1))
+        };
+        append(conn, partition, end, u.instance, u.body)?;
+    }
+    // What was projected stays projected: its replay renders nothing.
+    let projected = Cursor::new(after.epoch, last.position, last.ordinal);
+    set_cursor(conn, "last", end.max(projected))
+}
+
 /// Turns the rows a deletion removed into one record, which also names the
 /// descendants that were here.
 fn note_deletion(conn: &Connection, key: Key) -> rusqlite::Result<()> {
@@ -536,10 +591,94 @@ impl ReadStore {
     pub fn open_history_stream(&self, partition: u64, sweeps: bool) -> rusqlite::Result<()> {
         self.with_sink(|conn| {
             conn.execute_batch(DDL)?;
+            if control(conn, "partition")?.is_none() {
+                // What was projected before has no records: the backfill
+                // brings it.
+                let entry = crate::store::entry_instant::raft_cursor(conn)?;
+                let before = match entry {
+                    Some(index) => index,
+                    None => Self::exported_position_on(conn) as u64,
+                };
+                if before > 0 {
+                    let floor = Cursor::new(1, before, u32::MAX);
+                    set_cursor(conn, "last", floor)?;
+                    set_cursor(conn, "acked", floor)?;
+                }
+                set(conn, "raft", i64::from(entry.is_some()))?;
+            }
             set(conn, "partition", partition as i64)?;
             set(conn, "sweeps", i64::from(sweeps))?;
             ensure_triggers(conn)
         })
+    }
+
+    /// Goes on after `accepted`, in a target whose stream this store's does not
+    /// continue: another log, or a store that lost its stream. A higher epoch
+    /// starts, at least `lowest`. It says that there is a gap, so the target
+    /// counts it and takes the backfill again, and holds every unsent record.
+    pub fn rejoin_history_stream(
+        &self,
+        accepted: Cursor,
+        lowest: u64,
+        reason: &str,
+    ) -> rusqlite::Result<Cursor> {
+        self.with_sink(|conn| {
+            let partition =
+                control(conn, "partition")?.ok_or(rusqlite::Error::QueryReturnedNoRows)? as u64;
+            let last = cursor(conn, "last")?;
+            let epoch = lowest.max(accepted.epoch + 1).max(last.epoch + 1);
+            let unsent = take_unsent(conn)?;
+            open_epoch(conn, partition, epoch, accepted)?;
+            let gap = Body::Gap {
+                from: accepted,
+                reason: reason.to_string(),
+            };
+            let end = Cursor::new(epoch, 0, 2);
+            append(conn, partition, end, None, gap)?;
+            put_unsent(conn, partition, end, last, unsent)?;
+            set_cursor(conn, "acked", accepted)?;
+            set(conn, "backfilled", super::BACKFILL_START)?;
+            set(conn, "backfill_complete", 0)?;
+            cursor(conn, "last")
+        })
+    }
+
+    /// Takes over the epoch another voter of the same log started, of which
+    /// the target has the records up to `acked`. Changes nothing unless the
+    /// epoch is higher than this stream's.
+    pub fn follow_history_epoch(&self, acked: Cursor) -> rusqlite::Result<bool> {
+        self.with_sink(|conn| {
+            let partition =
+                control(conn, "partition")?.ok_or(rusqlite::Error::QueryReturnedNoRows)? as u64;
+            let last = cursor(conn, "last")?;
+            // A cluster's first entry still raises the epoch here.
+            let raft = control(conn, "raft")?.unwrap_or(0) == 1;
+            if !raft || acked.epoch <= last.epoch {
+                return Ok(false);
+            }
+            let unsent = take_unsent(conn)?
+                .into_iter()
+                .filter(|u| (u.at.position, u.at.ordinal) > (acked.position, acked.ordinal))
+                .collect();
+            put_unsent(conn, partition, acked, last, unsent)?;
+            set_cursor(conn, "acked", acked)?;
+            Ok(true)
+        })
+    }
+
+    /// Whether a target ever confirmed a part of this stream.
+    pub fn history_was_confirmed(&self) -> rusqlite::Result<bool> {
+        self.with_sink(|conn| Ok(control(conn, "confirmed")?.unwrap_or(0) == 1))
+    }
+
+    /// The promotion this stream began a new epoch for, if any.
+    pub fn history_promotion(&self) -> rusqlite::Result<Option<u64>> {
+        self.with_sink(|conn| Ok(control(conn, "promotion")?.map(|v| v as u64)))
+    }
+
+    /// See [`Self::history_promotion`].
+    pub fn set_history_promotion(&self, promotion: u64) -> rusqlite::Result<()> {
+        self.with_sink(|conn| set(conn, "promotion", promotion as i64))
     }
 
     /// The last record of the stream.
@@ -649,6 +788,9 @@ impl ReadStore {
         self.with_sink(|conn| {
             if acked > cursor(conn, "last")? {
                 return Ok(false);
+            }
+            if acked > Cursor::START {
+                set(conn, "confirmed", 1)?;
             }
             if acked > cursor(conn, "acked")? {
                 set_cursor(conn, "acked", acked)?;

@@ -25,6 +25,7 @@ fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
         blocked: Arc::new(|| None),
         growing: false,
         searchable: true,
+        history_sink: false,
         resources: Arc::new(|| Ok(Resources::default())),
     }
 }

@@ -97,6 +97,7 @@ mod handed_over_log;
 mod handoff_requester;
 mod handoff_reservation;
 mod handoff_teardown_guard;
+mod history_sink;
 use engine_forbidden::{correlate_rejection, engine_problem, forwarded_problem};
 use handoff_requester::discard_member_dir;
 mod error_parity;
@@ -2218,6 +2219,8 @@ pub struct ServerImpl {
     raft_replicas: Arc<std::sync::Mutex<std::collections::HashMap<u64, DeepthiHandle>>>,
     /// The read models this node keeps as a voter (#4603), when enabled.
     pub(crate) voter_reads: Option<Arc<voter_read::VoterReads>>,
+    /// Where the partitions' history is sent, if anywhere (#4595).
+    history_sink: Option<Arc<history_sink::HistorySink>>,
     /// Set on the clone that answers reads from `voter_reads` (#4603): every
     /// partition's rows are in its `store`, so a read never leaves the node.
     pub(crate) local_reads: bool,
@@ -3215,6 +3218,7 @@ impl ServerImpl {
         // command latency — a representative single sample of engine load that
         // sizes the create-admission watermark applied across all partitions.
         let voter_reads = voter_read::VoterReads::from_env(&store, &topology);
+        let history_sink = history_sink::HistorySink::from_env(&store, &topology);
         let owned_count = journals.len();
         let handles: Vec<DeepthiHandle> = journals
             .into_iter()
@@ -3326,6 +3330,7 @@ impl ServerImpl {
             raft_configured: raft_enabled(),
             raft_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             voter_reads,
+            history_sink,
             local_reads: false,
             spill_config,
             gc_recovery_incomplete: Arc::new(AtomicBool::new(false)),
@@ -29370,6 +29375,7 @@ async fn metrics_body(server: &ServerImpl) -> String {
     let mut body = metrics::gather();
     body.push_str(&metrics::active_backlog_text(server.active_backlog()));
     body.push_str(&server.voter_read_metrics());
+    body.push_str(&server.history_sink_metrics());
     body.push_str(&server.awaiting_projection_metrics().await);
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
     // heap). A large resident−allocated gap = allocator-retained dirty pages
@@ -33224,6 +33230,7 @@ async fn async_main() {
     #[cfg(feature = "console")]
     let peer_reads = peer_reads.merge(gen_console_router.clone());
     voter_route::start(peer_reads, &voter_server);
+    voter_server.start_history_sink();
     // Document uploads may exceed axum's default 2 MiB body limit (#2905).
     app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Offset paging past the maximum result window is a 400 on every search

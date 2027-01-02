@@ -418,6 +418,8 @@ pub struct LayoutSettings {
     pub growing: bool,
     /// Whether this member keeps a searchable copy of what it votes in.
     pub searchable: bool,
+    /// Whether this member sends its history to an external target (#4595).
+    pub history_sink: bool,
     /// Asked while the cluster can still grow (S1).
     pub resources: AskResources,
 }
@@ -540,6 +542,7 @@ impl LayoutSettings {
                 .collect(),
             grow: (self.growing && layout.is_none_or(ClusterLayout::can_grow)).then(|| GrowOffer {
                 searchable: self.searchable,
+                history_sink: self.history_sink,
                 resources: Resources::unmeasured("nobody asked for it"),
             }),
         }
@@ -608,6 +611,9 @@ impl LayoutSettings {
 pub struct GrowOffer {
     /// See [`LayoutSettings::searchable`].
     pub searchable: bool,
+    /// See [`LayoutSettings::history_sink`].
+    #[serde(default)]
+    pub history_sink: bool,
     pub resources: Resources,
 }
 

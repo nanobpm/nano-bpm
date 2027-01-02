@@ -449,3 +449,75 @@ fn a_log_that_lost_events_goes_on_in_a_higher_epoch() {
     assert_eq!(store.history_stream_end().unwrap(), Cursor::new(2, 0, 1));
     assert!(!store.history_log_ends_at(1).unwrap());
 }
+
+/// What was there before the stream has no records, so no record may seem to
+/// continue a stream that ended before it.
+#[test]
+fn a_stream_begins_where_the_store_is() {
+    let store = ReadStore::open(None).unwrap();
+    export(&store, &[created(key(1), None), completed(key(1))]);
+    store.open_history_stream(1, true).unwrap();
+    let floor = Cursor::new(1, 2, u32::MAX);
+    assert_eq!(store.history_stream_end().unwrap(), floor);
+    assert_eq!(store.history_stream_acked().unwrap(), floor);
+    assert!(!store.history_was_confirmed().unwrap());
+    export(&store, &[created(key(2), None), completed(key(2))]);
+    assert_eq!(kinds(&store), [at("1.4.1", "instance")]);
+}
+
+#[test]
+fn a_store_that_rejoins_a_target_keeps_every_unsent_record() {
+    let store = stream();
+    for n in 1..=2 {
+        export(
+            &store,
+            &[created(key(n), None), completed(key(n)), entry(n + 4)],
+        );
+    }
+    let accepted = Cursor::new(7, 90, 1);
+    store.rejoin_history_stream(accepted, 0, "other log").unwrap();
+    assert_eq!(
+        kinds(&store),
+        [
+            at("8.0.1", "epoch"),
+            at("8.0.2", "gap"),
+            at("8.5.1", "instance"),
+            at("8.6.1", "instance"),
+        ]
+    );
+    assert_eq!(records(&store)[0].body, Body::Epoch { continues: accepted });
+    assert!(!store.history_backfill_complete().unwrap());
+    // A later entry goes on in the epoch.
+    export(
+        &store,
+        &[created(key(3), None), completed(key(3)), entry(7)],
+    );
+    assert_eq!(store.history_stream_end().unwrap(), Cursor::new(8, 7, 1));
+}
+
+#[test]
+fn a_rejoin_starts_no_epoch_below_the_lowest() {
+    let store = stream();
+    let end = store
+        .rejoin_history_stream(Cursor::new(3, 1, 1), 1 << 32, "promoted")
+        .unwrap();
+    assert_eq!(end, Cursor::new(1 << 32, 0, 2));
+}
+
+#[test]
+fn a_follower_takes_over_the_epoch_and_drops_only_what_the_target_has() {
+    let store = stream();
+    for n in 1..=3 {
+        export(
+            &store,
+            &[created(key(n), None), completed(key(n)), entry(n + 4)],
+        );
+    }
+    assert!(store.follow_history_epoch(Cursor::new(2, 5, 1)).unwrap());
+    assert_eq!(
+        kinds(&store),
+        [at("2.6.1", "instance"), at("2.7.1", "instance")]
+    );
+    assert_eq!(store.history_stream_end().unwrap(), Cursor::new(2, 7, 1));
+    assert!(!store.follow_history_epoch(Cursor::new(2, 6, 1)).unwrap());
+}

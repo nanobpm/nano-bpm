@@ -237,6 +237,20 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Read-model history retention (#1781): `off` never deletes history, `archive` archives evicted instances before pruning, `drop` deletes them without an archive (opt-in).",
     ),
     (
+        "NANOBPMN_HISTORY_STORE",
+        "Exporter & read model",
+        "History store",
+        "sqlite",
+        "The store that searches read (#4595). Only `sqlite`, the embedded one, is built in; any other value stops startup.",
+    ),
+    (
+        "NANOBPMN_HISTORY_SINK_ENDPOINT",
+        "Exporter & read model",
+        "History sink endpoint",
+        "(unset)",
+        "Base URL of a nano-exporter with NANO_EXPORTER_HISTORY_DIR, to which each partition's leader sends its history (#4595), authenticated with NANOBPMN_EXPORTER_SECRET. Retention keeps what it has not confirmed. A cluster also needs NANOBPMN_READ_MODEL_REPLICAS=voters. Set it on every node.",
+    ),
+    (
         "NANOBPMN_HISTORY_ARCHIVE_DIR",
         "Exporter & read model",
         "History archive directory",

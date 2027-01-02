@@ -566,6 +566,7 @@ pub(crate) fn check_data_dirs(
             blocked: Arc::new(move || promoted_observer(&marker_root)),
             growing: resolved.growing,
             searchable: crate::voter_read::replicas_from_env()?,
+            history_sink: crate::history_sink::is_configured()?,
             resources: Arc::new(move || resources(&data_dirs)),
         },
     }))
