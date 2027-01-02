@@ -185,6 +185,29 @@ fn check_request_size(request: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Sends a read-model request to `node` if it advertises `feature`.
+pub(crate) async fn ask_peer(
+    peers: &peer::PeerSet,
+    node: u32,
+    feature: &str,
+    request: serde_json::Value,
+    timeout: Duration,
+) -> Result<(u16, Option<serde_json::Value>), String> {
+    check_request_size(&request)?;
+    let link = crate::store_read::within(timeout, peers.link(node))
+        .await
+        .map_err(|_| format!("node {node} did not answer the connection"))?
+        .map_err(|e| format!("node {node} is unreachable: {e}"))?;
+    if !link.supports(feature) {
+        return Err(format!("node {node} runs a release without {feature}"));
+    }
+    let answer = link
+        .read_model_peer(request, timeout)
+        .await
+        .map_err(|e| format!("node {node} did not answer: {e}"))?;
+    Ok((answer.status, answer.body))
+}
+
 fn read_chunk(path: &Path, offset: u64) -> std::io::Result<(Vec<u8>, bool)> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -254,21 +277,7 @@ impl ServerImpl {
         request: serde_json::Value,
         timeout: Duration,
     ) -> Result<(u16, Option<serde_json::Value>), String> {
-        check_request_size(&request)?;
-        let link = crate::store_read::within(timeout, self.peers.link(node))
-            .await
-            .map_err(|_| format!("node {node} did not answer the connection"))?
-            .map_err(|e| format!("node {node} is unreachable: {e}"))?;
-        if !link.supports(FEATURE_READ_MODEL_PEER) {
-            return Err(format!(
-                "node {node} runs a release without voter read models"
-            ));
-        }
-        let answer = link
-            .read_model_peer(request, timeout)
-            .await
-            .map_err(|e| format!("node {node} did not answer: {e}"))?;
-        Ok((answer.status, answer.body))
+        ask_peer(&self.peers, node, FEATURE_READ_MODEL_PEER, request, timeout).await
     }
 
     /// Writes a copy of a complete voter's store of `p` to `dst`.

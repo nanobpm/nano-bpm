@@ -1951,8 +1951,10 @@ pub enum ClientFrame {
         deadline_ms: u64,
     },
     /// **Intra-cluster only.** A request about partition read models (#4603):
-    /// a chunk of a copy of a complete read model, or a client read this node
-    /// cannot answer. Local-only: the peer never forwards it. Answered by a
+    /// a chunk of a copy of a complete read model, a client read this node
+    /// cannot answer, or what correlations were consumed under (#5302, only to
+    /// peers advertising [`cluster_join::FEATURE_CORRELATION_DEFINITIONS`]).
+    /// Local-only: the peer never forwards it. Answered by a
     /// `CommandResult`; the gateway defines both bodies. Sent only to peers
     /// advertising [`cluster_join::FEATURE_READ_MODEL_PEER`].
     #[serde(rename_all = "camelCase")]

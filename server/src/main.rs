@@ -127,6 +127,7 @@ use promoted_projection::{
     PromotedGauge, PromotedProjections, acknowledge_projected_entry, apply_inflight,
     last_raft_entry, retire_terminal_keys,
 };
+mod correlation_peers;
 #[cfg(feature = "console")]
 mod provisioning;
 mod publication_gate;
@@ -5309,6 +5310,8 @@ fn build_server(
             .voter_reads
             .as_ref()
             .map(|v| Arc::downgrade(v.view())),
+        &server.peers,
+        server.engine.topology(),
         &server.maintenance,
     );
     if split_history::enabled() {
