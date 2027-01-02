@@ -3242,7 +3242,64 @@ fn registers_of(node: &ServerImpl) -> Vec<Option<(u64, u64)>> {
     (0..3u64).map(|p| map.get(&p).copied()).collect()
 }
 
-/// Waits until `node`'s member of every partition applied `leader`'s log.
+/// Whether `node`'s member applied the whole log of `leader`'s, which must lead.
+/// An equal `last_applied` is not enough (#5101): a new leader has already
+/// appended the blank entry of its term, and on a starved host it applies that
+/// one late. Until then both stand at the end of the previous term, and a test
+/// that cuts the link there leaves `node` without the leader's last entry.
+fn applied_whole_log(
+    node: &openraft::RaftMetrics<crate::raft::RaftConfig>,
+    leader: &openraft::RaftMetrics<crate::raft::RaftConfig>,
+) -> bool {
+    let applied = leader.last_applied.as_ref();
+    applied.is_some()
+        && applied.map(|l| l.index) == leader.last_log_index
+        && node.last_applied.as_ref() == applied
+}
+
+/// [`applied_whole_log`] of two running members.
+fn member_applied_whole_log(
+    node: &crate::raft::RaftPartition,
+    leader: &crate::raft::RaftPartition,
+) -> bool {
+    let node = node.raft.metrics().borrow_watched().clone();
+    let leader = leader.raft.metrics().borrow_watched().clone();
+    applied_whole_log(&node, &leader)
+}
+
+/// #5101: the leader's blank entry of its own term is part of its log before
+/// it is applied. Red before the fix: only the applied entries were compared.
+#[test]
+fn a_replica_lacks_the_entry_its_new_leader_has_not_applied() {
+    let log_id = |term: u64, node: u64, index: u64| {
+        openraft::LogId::new(crate::oraft::leader_id(term, node), index)
+    };
+    let at = |id: u64, last: Option<u64>, applied: Option<crate::oraft::LogId>| {
+        let mut m = openraft::RaftMetrics::new_initial(id);
+        m.last_log_index = last;
+        m.last_applied = applied;
+        m
+    };
+    let handed_back = Some(log_id(1, 3, 5));
+    let blank = Some(log_id(2, 0, 6));
+    let replica = at(4, Some(5), handed_back);
+    assert!(!applied_whole_log(&replica, &at(0, Some(6), handed_back)));
+    assert!(!applied_whole_log(&replica, &at(0, Some(6), blank)));
+    assert!(applied_whole_log(
+        &at(4, Some(6), blank),
+        &at(0, Some(6), blank)
+    ));
+    // Equal indexes of two logs are not one log.
+    let other = Some(log_id(1, 3, 6));
+    assert!(!applied_whole_log(
+        &at(4, Some(6), other),
+        &at(0, Some(6), blank)
+    ));
+    assert!(!applied_whole_log(&at(4, None, None), &at(0, None, None)));
+}
+
+/// Waits until `node`'s member of every partition applied `leader`'s log
+/// ([`applied_whole_log`]).
 async fn applies_every_log(node: &ServerImpl, leader: &ServerImpl) -> bool {
     eventually(|| {
         (0..3u64).all(|p| {
@@ -3250,9 +3307,7 @@ async fn applies_every_log(node: &ServerImpl, leader: &ServerImpl) -> bool {
             else {
                 return false;
             };
-            let applied = n.raft.metrics().borrow_watched().last_applied;
-            let last = l.raft.metrics().borrow_watched().last_applied;
-            last.is_some() && applied == last
+            member_applied_whole_log(&n, &l)
         })
     })
     .await
@@ -3553,19 +3608,7 @@ async fn a_bystander_waits_for_the_hand_back_to_commit() {
         }
     });
     let followed = eventually(|| {
-        let last = p0_part(&nodes[0])
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_applied;
-        p0(&nodes[2]) == moved
-            && last.is_some()
-            && p0_part(&nodes[2])
-                .raft
-                .metrics()
-                .borrow_watched()
-                .last_applied
-                == last
+        p0(&nodes[2]) == moved && member_applied_whole_log(&p0_part(&nodes[2]), &p0_part(&nodes[0]))
     })
     .await;
     recovery.abort();
@@ -3654,15 +3697,8 @@ async fn a_self_promotion_racing_a_hand_back_forms_a_distinct_lineage() {
     let loops = spawn_scheduled_reconcile(&nodes[..1], mode);
     assert!(
         eventually(|| {
-            let last = p0_part(&nodes[0])
-                .raft
-                .metrics()
-                .borrow_watched()
-                .last_applied;
             let part = p0_part(&nodes[2]);
-            !Arc::ptr_eq(&bystander, &part)
-                && last.is_some()
-                && part.raft.metrics().borrow_watched().last_applied == last
+            !Arc::ptr_eq(&bystander, &part) && member_applied_whole_log(&part, &p0_part(&nodes[0]))
         })
         .await,
         "voter 2 rebuilds as a receiver of voter 0's fresh log: voter 0 {:?}, voter 2 {:?}",
@@ -3744,7 +3780,9 @@ async fn an_uncommitted_learner_change_does_not_hide_a_committed_hand_back() {
                     && m.last_applied == Some(last)
             })
             .await,
-            "B holds the learner change of partition {p} uncommitted"
+            "B holds the learner change of partition {p} uncommitted: last {last:?}\nB {:?}\nvoter {:?}",
+            part.raft.metrics().borrow_watched().clone(),
+            leader.raft.metrics().borrow_watched().clone(),
         );
     }
 
