@@ -31,13 +31,18 @@ impl MarkOrigin {
             term: self.term,
             leader: self.leader,
             lineage: Some(self.lineage),
+            continues: None,
         }
     }
 
     /// The index `mark` covers on this log; `None` for a mark of another log,
     /// or one that does not name its lineage.
     pub(crate) fn covered_index(self, mark: nano_falcon_protocol::ProjectedThrough) -> Option<u64> {
-        (self.mark(mark.index) == mark).then_some(mark.index)
+        let named = nano_falcon_protocol::ProjectedThrough {
+            continues: None,
+            ..mark
+        };
+        (self.mark(mark.index) == named).then_some(mark.index)
     }
 }
 

@@ -3205,7 +3205,7 @@ async fn kill_every_voter(nodes: &[ServerImpl]) {
     }
 }
 
-fn set_promotion_root(node: &ServerImpl, root: &std::path::Path) {
+pub(super) fn set_promotion_root(node: &ServerImpl, root: &std::path::Path) {
     *node
         .rebuild_depth_probe
         .promotion_data_root
@@ -5426,7 +5426,7 @@ fn followed_partition(node: &ServerImpl) -> u64 {
 /// depends on whether the original leader's replication reached the
 /// receiver before the core shut down, so the outcome races (#4474).
 /// Returns the staging path; remove it to make writes succeed again.
-fn block_record_writes(root: &std::path::Path) -> std::path::PathBuf {
+pub(super) fn block_record_writes(root: &std::path::Path) -> std::path::PathBuf {
     let staging =
         crate::promoted_lineage::atomic_staging_path(&crate::adopted_lineage::record_path(root));
     std::fs::create_dir_all(&staging).expect("block record writes");

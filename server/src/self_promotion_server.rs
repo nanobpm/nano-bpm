@@ -51,6 +51,9 @@ pub(crate) struct LineageState {
     followed: Mutex<HashMap<u64, u64>>,
     /// Whose lineage each receiver holds, as first reported for that member.
     received_from: Mutex<HashMap<u64, ReceivedFrom>>,
+    /// The epoch at which a hand-off gave this node each partition's log, and
+    /// the lineage that log continues (#4734).
+    pub(crate) handed_over: Mutex<HashMap<u64, (u64, nano_falcon_protocol::PromotionLineage)>>,
     /// What the lineage gave up that this node's receiver was built for: a
     /// promotion of this node continues it.
     followed_gave_up: Mutex<HashMap<u64, FollowedLoss>>,
@@ -2785,6 +2788,7 @@ impl ServerImpl {
         let me = u64::from(self.engine.topology().node_id);
         // Read before the register's lock, which is a leaf.
         let from_observer = self.takes_vote_from_observer(p);
+        self.note_handed_over_log(p, epoch);
         let mut register = locked(&self.promotion_epoch);
         let (seen, leader) = register
             .get(&p)

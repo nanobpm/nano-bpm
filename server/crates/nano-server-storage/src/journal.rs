@@ -5195,25 +5195,26 @@ impl Journal {
     /// The ended instances this engine holds, for a member that starts keeping
     /// them.
     fn shells_to_keep(&self) -> KeptShells {
+        KeptShells::carried_over(self.ended_residents(), &self.engine.state().ended_elements)
+    }
+
+    /// The ended instances the engine holds.
+    fn ended_residents(&self) -> Vec<Key> {
         let cold = self.cold.as_ref().map(|c| &c.index);
-        KeptShells::carried_over(
-            self.engine
-                .reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k))),
-            &self.engine.state().ended_elements,
-        )
+        self.engine
+            .reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k)))
+            .collect()
     }
 
     /// The projection ledger (#4517), seeded at applied index `index` from the
     /// ended instances the engine holds if it has none yet.
     fn projection_ledger_at(&mut self, index: u64) -> &mut ProjectionLedger {
-        let cold = self.cold.as_ref().map(|c| &c.index);
-        let engine = &self.engine;
-        self.projection_ledger.get_or_insert_with(|| {
-            ProjectionLedger::seeded(
-                index,
-                engine.reapable_instances_with(&|k| cold.is_some_and(|i| i.contains(k))),
-            )
-        })
+        let seed = match self.projection_ledger {
+            Some(_) => Vec::new(),
+            None => self.ended_residents(),
+        };
+        self.projection_ledger
+            .get_or_insert_with(|| ProjectionLedger::seeded(index, seed))
     }
 
     /// Drops ledger entries of instances that left the engine by another route.
@@ -5250,6 +5251,23 @@ impl Journal {
         self.projection_ledger_at(applied)
             .projected_through(applied)
             .map(|instances| instances.min(elements))
+    }
+
+    /// How many ended instances this member keeps until they are projected
+    /// (#4734); `None` before it applied a Raft entry.
+    ///
+    /// A replaced engine has no ledger until the next entry or mark (see
+    /// [`reset_projection_tracking`](Self::reset_projection_tracking)), and none
+    /// may come while the projecting member is down. What a ledger would be
+    /// seeded with is then counted, not recorded: an instance recorded before a
+    /// completed sweep evicts it would hold back
+    /// [`projected_through`](Self::projected_through).
+    pub fn awaiting_projection(&self) -> Option<usize> {
+        if let Some(ledger) = &self.projection_ledger {
+            return Some(ledger.pending());
+        }
+        self.engine.raft_applied()?;
+        Some(self.ended_residents().len())
     }
 
     /// Replica-side reaping for the projecting member's retirement mark (#4517):
@@ -22415,6 +22433,43 @@ mod tests {
         assert_eq!(replica.retire_projected(Some(3), low_water, 100), 0);
         assert!(replica.instance(key).is_some(), "its end is at or below 4");
         assert_eq!(replica.retire_projected(Some(4), low_water, 100), 1);
+    }
+
+    /// #4734: a replaced engine has no ledger until the next entry or mark. The
+    /// ended instances it holds are counted all the same, and counting them does
+    /// not record them: a later completed sweep would leave them in the ledger,
+    /// where they hold back the projected mark.
+    #[test]
+    fn a_replaced_engine_counts_its_ended_instances_before_the_next_entry() {
+        let mut leader = Journal::in_memory();
+        assert_eq!(leader.awaiting_projection(), None, "applied nothing");
+        let key = ended_at_entry_three(&mut leader);
+        assert_eq!(leader.awaiting_projection(), Some(1));
+        let members = || {
+            let mut adopted = Journal::in_memory();
+            adopted
+                .restore_engine_from_snapshot(leader.engine_snapshot())
+                .expect("adopts");
+            let mut rebuilt = Journal::in_memory();
+            rebuilt.replace_engine(Engine::from_snapshot(leader.engine_snapshot()));
+            [("adopted", adopted), ("rebuilt", rebuilt)]
+        };
+        for (case, mut replica) in members() {
+            assert_eq!(replica.awaiting_projection(), Some(1), "{case}");
+            assert_eq!(replica.retire_projected(Some(4), 0, 100), 1, "{case}");
+            assert!(replica.instance(key).is_none(), "{case}");
+            assert_eq!(replica.awaiting_projection(), Some(0), "{case}");
+        }
+        for (case, mut member) in members() {
+            assert_eq!(member.awaiting_projection(), Some(1), "{case}");
+            assert_eq!(member.evict_completed(), 1, "{case}");
+            assert_eq!(member.awaiting_projection(), Some(0), "{case}");
+            assert_eq!(member.projected_through(), Some(4), "{case}: held back");
+        }
+        for (case, mut member) in members() {
+            member.acknowledge_backfill();
+            assert_eq!(member.awaiting_projection(), Some(0), "{case}: projected");
+        }
     }
 
     /// #1908: a cold-spilled instance is dormant, not terminal — the owner's
