@@ -61,6 +61,7 @@ pub use audit::{AuditLogRow, fetch_audit_logs};
 pub use capture_worker::{CAPTURE_IDLE, CaptureObserver, CaptureWorker};
 #[cfg(test)]
 mod shared_wait_tests;
+pub mod sink;
 pub use open_waits::{
     OPEN_WAITS_COUNT_CAP, OPEN_WAITS_ROW_BUDGET, OpenWait, OpenWaitElement, OpenWaitKinds,
     OpenWaitQuery, OpenWaitSource, merge_open_wait_pages,
