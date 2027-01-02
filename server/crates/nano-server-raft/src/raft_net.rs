@@ -822,6 +822,15 @@ impl PartitionNetwork {
         }
     }
 
+    /// For questions to the voters that openraft does not ask itself (#5282).
+    pub(crate) fn voter_probe(&self) -> VoterProbe {
+        VoterProbe {
+            transport: self.transport.clone(),
+            partition: self.partition,
+            outbound_open: self.outbound_open.clone(),
+        }
+    }
+
     /// Falls silent as a leader once `log` has hung for `limit`.
     pub(crate) fn silent_when_log_hangs(
         mut self,
@@ -866,6 +875,37 @@ enum SendFailure {
     Transport(TransportError),
     /// The outbound gate stayed held past the RPC's ttl.
     Parked(TransportError),
+}
+
+/// Asks the voters of a partition on behalf of the member, outside openraft
+/// (#5282). It goes through the same outbound gate as the member's own RPCs.
+pub(crate) struct VoterProbe {
+    transport: Arc<dyn RaftTransport>,
+    partition: u64,
+    outbound_open: Arc<AtomicBool>,
+}
+
+impl VoterProbe {
+    pub(crate) fn partition(&self) -> u64 {
+        self.partition
+    }
+
+    /// The answer of `voter` to a pre-vote. `None`: it gave none, cannot decode
+    /// the question, or the member may not send yet.
+    pub(crate) async fn ask(&self, voter: NodeId, req: RaftRpcRequest) -> Option<RaftRpcResponse> {
+        let open = || self.outbound_open.load(Ordering::SeqCst);
+        if !open()
+            || self
+                .transport
+                .peer_lacks(voter, FEATURE_RAFT_PRE_VOTE)
+                .await
+        {
+            return None;
+        }
+        let reply = self.transport.send(voter, self.partition, req).await.ok();
+        // Held since: a suspended member must not count the answer (#4312).
+        reply.filter(|_| open())
+    }
 }
 
 /// A connection to one target replica of one partition.

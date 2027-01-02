@@ -109,6 +109,14 @@ Env: `NANOBPMN_TIER1` (default on) + `NANOBPMN_TIER1_{RATIO,ATTACK,ATTACK_GAIN,
 RELEASE,EWMA,CREEP,FLOOR_US}`. Published as `nanobpm_tier1_pressure` (per-mille,
 node-level gauge).
 
+**A slow disk is not a saturated one (#5282).** The knee and the backlog gate
+could both trip on a nearly idle node: instances that wait for a job are a backlog
+above the band at λ = 0, and the shed keeps it from growing or shrinking. When the
+fsync then went from 0.3 to 4 ms, creates were refused for tens of seconds. So the
+fsync term also needs the raft-log fsyncs to take at least
+`NANOBPMN_TIER1_MIN_BUSY` (default 0.5) of the time, summed over the node's raft
+logs. Below that it releases, and learns the slower fsync as its baseline.
+
 **Recovery relaxation — defer the soft knee to the recovery throttle (2026-07-18).**
 A GCP bounce soak exposed a failure mode where Tier-1 and the recovery admission
 throttle (`recovery_throttle.rs`) *stack* destructively on a returning owner. Both

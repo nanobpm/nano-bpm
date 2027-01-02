@@ -48,6 +48,16 @@ impl ElectionTrigger {
     /// Asks the core to campaign, without waiting for it. `false`: the previous
     /// trigger is still queued, so this one adds nothing.
     pub(super) fn trigger(&self) -> bool {
+        self.campaign(false)
+    }
+
+    /// [`trigger`](Self::trigger), but the core asks with a pre-vote first and
+    /// leaves its term alone unless a quorum would elect it.
+    pub(super) fn trigger_pre_vote(&self) -> bool {
+        self.campaign(true)
+    }
+
+    fn campaign(&self, pre_vote: bool) -> bool {
         if self.queued.swap(true, Ordering::SeqCst) {
             return false;
         }
@@ -57,7 +67,7 @@ impl ElectionTrigger {
             let _handled = handled;
             let elect = async {
                 if !raft.with_raft_state(sole_voter_election_runs).await? {
-                    raft.trigger().elect(false).await?;
+                    raft.trigger().elect(pre_vote).await?;
                     // Answered once the core has run the election command.
                     raft.with_raft_state(|_| ()).await?;
                 }

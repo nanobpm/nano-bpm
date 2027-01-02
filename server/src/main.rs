@@ -34026,6 +34026,7 @@ async fn async_main() {
                             recovering,
                             exporter_fill,
                             latency_causal,
+                            if dt > 0.0 { d_sum / dt } else { 0.0 },
                         );
                         crate::metrics::set_tier1_pressure(tier1_permille as i64);
                         let cap = recovery_throttle.observe(fsync_avg_us, recovering);
