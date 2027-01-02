@@ -25,8 +25,9 @@ use crate::{ServerImpl, cluster, peer, voter_copy};
 /// Pages read per store per pass. Fewer than the pass over this node's own
 /// stores reads: each page can take a request.
 const MAX_PAGES: usize = 16;
-/// Bound on connecting to the node, and on its answer.
-const ASK: Duration = Duration::from_secs(5);
+/// Bound on connecting to the node, and on its answer. The node that answers
+/// stops waiting for its store after the same time.
+pub(crate) const ASK: Duration = Duration::from_secs(5);
 /// How soon a thread that waits for an answer sees that the server is gone.
 const STOP_CHECK: Duration = Duration::from_millis(100);
 /// The size of an answer as JSON. Half of the smallest frame a peer may be
@@ -79,13 +80,16 @@ impl ServerImpl {
             return Err(format!("partition {partition} has no read model here"));
         }
         let store = Arc::clone(&self.store);
-        crate::store_read::read(move || {
+        let read = crate::store_read::read(move || {
             let asked = BTreeMap::from([(partition, asked.correlations)]);
             let known = consumed_under(&[&*store], &asked);
             answer_within(ANSWER_BYTES, asked.values().flatten(), known)
-        })
-        .await
-        .map_err(|()| "the read model could not be read".to_string())
+        });
+        // The node that asked has given up by then, and will ask again.
+        crate::store_read::within(ASK, read)
+            .await
+            .map_err(|_| "the read model did not answer in time".to_string())?
+            .map_err(|()| "the read model could not be read".to_string())
     }
 }
 

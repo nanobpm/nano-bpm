@@ -261,3 +261,33 @@ async fn an_unreachable_node_delays_only_its_own_correlations() {
     n0.peers.heal_node(1).await;
     eventually("node 1 fills its rows", async || filled(10_000) == rows).await;
 }
+
+/// The asking node gives up after [`ASK`](crate::correlation_peers::ASK), and
+/// asks again at its next interval. An answer that waits for a stalled store
+/// ends then too, so the abandoned ones do not pile up.
+#[tokio::test]
+async fn an_answer_that_waits_for_a_stalled_store_ends_with_the_request() {
+    use futures_util::FutureExt as _;
+
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let (partition, shard) = server.store.shards()[0].clone();
+    let request = serde_json::json!({ "correlationDefinitions": {
+        "partition": partition,
+        "correlations": [[compose_key(partition, 100), 1, 5]],
+    }});
+    crate::store_read::tests::while_held(&shard, async {
+        tokio::time::pause();
+        let mut answer = std::pin::pin!(server.answer_read_model_peer(request.clone()));
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "the store is held"
+        );
+        tokio::time::advance(crate::correlation_peers::ASK * 2).await;
+        let ended = answer.as_mut().now_or_never();
+        assert_eq!(ended.map(|(status, _)| status), Some(503));
+        tokio::time::resume();
+    })
+    .await;
+    let (status, body) = server.answer_read_model_peer(request).await;
+    assert_eq!(status, 200, "{body}");
+}
