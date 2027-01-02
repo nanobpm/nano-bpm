@@ -1200,6 +1200,12 @@ pub struct ProjectedThrough {
     /// not name a log. A mark without it covers nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<PromotionLineage>,
+    /// The name `lineage`'s log had before a leadership hand-off gave it to
+    /// its promoter (#4734). A replica that took no part in the hand-off still
+    /// knows the log by it. Additive: absent without a hand-off, and from an
+    /// older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<PromotionLineage>,
 }
 
 /// The leader-durable promotion a partition's Raft log belongs to: the

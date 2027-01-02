@@ -199,6 +199,7 @@ impl ServerImpl {
         let me = u64::from(self.engine.topology().node_id);
         // Read before the register's lock, which is a leaf.
         let source_observes = self.takes_vote_from_observer(p);
+        self.note_handed_over_log(p, epoch);
         let from_observer = {
             let mut map = self
                 .promotion_epoch
