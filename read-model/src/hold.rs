@@ -129,9 +129,11 @@ impl Drop for UnderDeadline {
 pub(crate) fn assert_may_block(what: &str) {
     debug_assert!(
         !UNDER_DEADLINE.with(Cell::get),
-        "read-model {what} taken inside a future with a deadline, which cannot fire while \
+        // Not `{what}`: Kani drops a capture from a message without arguments (#5279).
+        "read-model {} taken inside a future with a deadline, which cannot fire while \
          this blocks: run the read on a blocking worker \
-         (https://github.com/nanobpm/nano-bpm/issues/4791)"
+         (https://github.com/nanobpm/nano-bpm/issues/4791)",
+        what
     );
 }
 
