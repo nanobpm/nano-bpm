@@ -27,7 +27,7 @@ use nano_server_storage::basecopy::history_digest::CopyTableDigest;
 use nanobpmn_read_model::ReadStore;
 use nanobpmn_read_model::digest::{HistoryDigest, SchemaInfo, open_for_digest, schema_info};
 use nanobpmn_read_model::history_tracker::{
-    self, Evictable, HistoryHold, HistoryTracker, live_plan,
+    self, Evictable, HistoryHold, HistoryTracker, live_plan, live_schema,
 };
 
 use super::handover::{
@@ -92,7 +92,7 @@ impl Schema {
     fn of(store: &ReadStore) -> Result<Self, String> {
         let path = store.path().ok_or("the read model is in memory")?;
         let conn = open_for_digest(path).map_err(|e| e.to_string())?;
-        Ok(schema_info(&conn).map_err(|e| e.to_string())?.into())
+        Ok(live_schema(schema_info(&conn).map_err(|e| e.to_string())?).into())
     }
 
     fn info(self) -> SchemaInfo {

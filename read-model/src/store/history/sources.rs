@@ -7,6 +7,10 @@
 //! put back. Nothing the snapshot needs is removed before the request ends,
 //! because [`Sources::readers_before`] holds the removal back.
 //!
+//! The attribution of correlations (#4692) changes rows of a segment in place,
+//! outside the hot store's commits. [`Fills`] says which requests see it, so
+//! that a segment opened twice shows one request the same rows.
+//!
 //! A request is found by the handle of its connection, on its own thread, so
 //! the virtual tables ([`super::shadow`]) and the query layer use the same one.
 
@@ -23,7 +27,9 @@ use super::shadow::Statements;
 use super::{HistoryError, HistoryStore, Purge, Segment, UnitId, codec, hot, sqlite};
 use crate::query::step_budget::{self, settle, with_step_budget};
 use crate::query::{Allowance, Predicate, QueryStats, ReadModelError, ResourceDecl};
-use crate::store::PROCESS_INSTANCE_HISTORY_TABLES;
+use crate::store::{
+    CORRELATION_DEFINITION_COLS, PROCESS_INSTANCE_HISTORY_TABLES, UnattributedCorrelation,
+};
 
 /// Segments the requests of one thread keep open together: a search over many
 /// shards holds a request on each. It reads any number, one after another.
@@ -44,6 +50,28 @@ pub(crate) struct Sources {
     readers: Mutex<Readers>,
     /// Per segment, the ranges as of a `last_seq`.
     ranges: Mutex<BTreeMap<u64, (u64, Arc<Ranges>)>>,
+    fills: Mutex<Fills>,
+}
+
+/// The attributions written to segments while a request runs that must not see
+/// them. Kept in memory: a request does not outlive the process either.
+#[derive(Default)]
+struct Fills {
+    /// The newest one that is committed. A request sees those up to the one it
+    /// began with.
+    done: u64,
+    /// Per running request, by its token, what `done` was when it began.
+    seen: BTreeMap<u64, u64>,
+    /// By number and segment, the rows one fills. Entered before the commit.
+    rows: Vec<(u64, u64, Vec<UnattributedCorrelation>)>,
+}
+
+impl Fills {
+    /// Forgets what every running request sees, and every later one will.
+    fn forget(&mut self) {
+        let oldest = self.seen.values().copied().min().unwrap_or(self.done);
+        self.rows.retain(|(n, _, _)| *n > oldest);
+    }
 }
 
 /// The running requests and the removal version each one's snapshot has.
@@ -64,7 +92,47 @@ impl Sources {
             idle: Mutex::default(),
             readers: Mutex::default(),
             ranges: Mutex::default(),
+            fills: Mutex::default(),
         }
+    }
+
+    /// Runs `write`, which fills rows of segment `id` and names them to its
+    /// argument before it commits. Requests that run already do not see them.
+    /// The caller holds the mover lock, so there is one at a time.
+    pub(super) fn fill<T>(
+        &self,
+        id: u64,
+        write: impl FnOnce(&mut dyn FnMut(&[UnattributedCorrelation])) -> T,
+    ) -> T {
+        let result = write(&mut |rows| {
+            let mut fills = lock(&self.fills);
+            let n = fills.done.saturating_add(1);
+            if !rows.is_empty() {
+                fills.rows.push((n, id, rows.to_vec()));
+            }
+        });
+        // Also after a failed commit: its rows are without a value either way.
+        let mut fills = lock(&self.fills);
+        fills.done = fills.done.saturating_add(1);
+        fills.forget();
+        result
+    }
+
+    /// The rows of segment `id` that were filled after request `token` began.
+    fn unseen_fills(&self, id: u64, token: u64) -> Vec<UnattributedCorrelation> {
+        let fills = lock(&self.fills);
+        let seen = fills.seen.get(&token).copied().unwrap_or(0);
+        fills
+            .rows
+            .iter()
+            .filter(|(n, segment, _)| *n > seen && *segment == id)
+            .flat_map(|(_, _, rows)| rows.iter().copied())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept_fills(&self) -> usize {
+        lock(&self.fills).rows.len()
     }
 
     /// Whether a running request may still need what version `version` removes.
@@ -192,6 +260,11 @@ pub(crate) fn attach(conn: &Connection, shared: &Arc<Sources>) -> rusqlite::Resu
         readers.versions.insert(token, 0);
         token
     };
+    {
+        let mut fills = lock(&shared.fills);
+        let done = fills.done;
+        fills.seen.insert(token, done);
+    }
     let mut request = Request {
         shared: Arc::clone(shared),
         token,
@@ -260,6 +333,36 @@ fn hot_name(table: &str) -> Option<&'static str> {
 impl Request {
     fn snapshot(&self) -> Result<&Snapshot, HistoryError> {
         self.snapshot.as_ref().ok_or(HistoryError::Rebuilding)
+    }
+
+    /// The newest batch this request sees.
+    pub(crate) fn committed_seq(&self) -> Result<u64, HistoryError> {
+        Ok(self.snapshot()?.committed_seq)
+    }
+
+    /// The segments that took a batch after batch `seq`, newest first.
+    pub(crate) fn segments_since(&self, seq: u64) -> Result<Vec<u64>, HistoryError> {
+        let segments = self.snapshot()?.segments.iter().rev();
+        Ok(segments
+            .filter(|(s, _)| s.last_seq > seq)
+            .map(|(s, _)| s.id)
+            .collect())
+    }
+
+    /// Runs `read` on segment `id`. `main.<table>` is all the file holds there,
+    /// void copies too, with its indexes.
+    pub(crate) fn on_segment<T>(
+        &self,
+        id: u64,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let snapshot = self.snapshot()?;
+        let (segment, _) = snapshot
+            .segments
+            .iter()
+            .find(|(s, _)| s.id == id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        read(&self.source(segment)?.conn)
     }
 
     /// Calls `each` with the hot store and then, newest first, with every
@@ -427,7 +530,10 @@ impl Request {
         if sqlite::removed_version(&source.conn)? > snapshot.version {
             return Err(HistoryError::Stale);
         }
-        source.overlaid = overlay(&source.conn, snapshot, s)?;
+        // After the first read, which fixed what of the file is seen: a fill in
+        // it is listed by now.
+        let unseen = self.shared.unseen_fills(s.id, self.token);
+        source.overlaid = overlay(&source.conn, snapshot, s, &unseen)?;
         Ok(source)
     }
 }
@@ -438,12 +544,20 @@ impl Drop for Request {
             self.release(id, source);
         }
         lock(&self.shared.readers).versions.remove(&self.token);
+        let mut fills = lock(&self.shared.fills);
+        fills.seen.remove(&self.token);
+        fills.forget();
     }
 }
 
 /// Puts views over the history tables of `conn` when its rows are not those
-/// `snapshot` sees; whether it did.
-fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, HistoryError> {
+/// `snapshot` sees, and `unseen` are attributed too late for it; whether it did.
+fn overlay(
+    conn: &Connection,
+    snapshot: &Snapshot,
+    s: &Segment,
+    unseen: &[UnattributedCorrelation],
+) -> Result<bool, HistoryError> {
     let mut void: BTreeSet<(UnitId, i64)> = BTreeSet::new();
     for p in &snapshot.purges {
         let (kind, key, sub) = p.id.parts();
@@ -488,7 +602,7 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
             .filter(|copy| !void.contains(copy))
             .map(|(id, _)| id),
     );
-    if hidden.is_empty() {
+    if hidden.is_empty() && unseen.is_empty() {
         return Ok(false);
     }
     // The newest replaced copy that counts, where the one in the tables does not.
@@ -512,8 +626,21 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
     conn.pragma_update(None, "query_only", false)?;
     conn.execute_batch(
         "CREATE TEMP TABLE split_hidden (kind INTEGER, key INTEGER, sub INTEGER, \
-         PRIMARY KEY (kind, key, sub)) WITHOUT ROWID;",
+         PRIMARY KEY (kind, key, sub)) WITHOUT ROWID; \
+         CREATE TEMP TABLE split_unfilled (message_key INTEGER, subscription_key INTEGER, \
+         instance_key INTEGER, PRIMARY KEY (message_key, subscription_key, instance_key)) \
+         WITHOUT ROWID;",
     )?;
+    let mut unfill =
+        conn.prepare("INSERT OR IGNORE INTO temp.split_unfilled VALUES (?1, ?2, ?3)")?;
+    for row in unseen {
+        unfill.execute(params![
+            row.message_key as i64,
+            row.subscription_key as i64,
+            row.instance_key as i64
+        ])?;
+        settle(&unfill)?;
+    }
     let mut hide = conn.prepare("INSERT INTO temp.split_hidden VALUES (?1, ?2, ?3)")?;
     for id in &hidden {
         let (kind, key, sub) = id.parts();
@@ -533,6 +660,10 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
         conn.execute_batch(&format!(
             "CREATE TEMP TABLE split_old_{t} AS SELECT * FROM main.{t} WHERE 0;"
         ))?;
+        let unfilled = *t == codec::CORRELATIONS && !unseen.is_empty();
+        if unfilled {
+            put_back_unfilled(conn, t, &mut seen)?;
+        }
         let rowid = if has_rowid(conn, t) {
             "rowid AS rowid, "
         } else {
@@ -546,6 +677,20 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
         for rows in old.iter().filter(|r| r.table == *t) {
             codec::write_rows_to(conn, &format!("temp.split_old_{t}"), rows)?;
         }
+        if unfilled {
+            // Also in a replaced copy, which was made after the attribution.
+            let nulls: Vec<String> = CORRELATION_DEFINITION_COLS
+                .iter()
+                .map(|c| format!("{c} = NULL"))
+                .collect();
+            let mut clear = conn.prepare(&format!(
+                "UPDATE temp.split_old_{t} SET {} WHERE (message_key, subscription_key, \
+                 instance_key) IN (SELECT * FROM temp.split_unfilled)",
+                nulls.join(", ")
+            ))?;
+            clear.execute([])?;
+            settle(&clear)?;
+        }
         conn.execute_batch(&format!(
             "CREATE TEMP VIEW {t} AS SELECT {rowid}* FROM main.{t} WHERE {seen} \
              UNION ALL SELECT {old_rowid}* FROM temp.split_old_{t};"
@@ -553,6 +698,38 @@ fn overlay(conn: &Connection, snapshot: &Snapshot, s: &Segment) -> Result<bool, 
     }
     conn.pragma_update(None, "query_only", true)?;
     Ok(true)
+}
+
+/// Copies the rows of `table` in `temp.split_unfilled` that meet `seen` to the
+/// old ones, each with its rowid, and takes them out of `seen`.
+fn put_back_unfilled(
+    conn: &Connection,
+    table: &str,
+    seen: &mut String,
+) -> Result<(), HistoryError> {
+    let columns: Vec<String> = conn
+        .prepare(&format!("PRAGMA main.table_info({table})"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    let columns = columns.join(", ");
+    // From the few filled rows into the table, by its primary key.
+    let mut copy = conn.prepare(&format!(
+        "INSERT INTO temp.split_old_{table} (rowid, {columns}) \
+         SELECT rowid, {columns} FROM main.{table} WHERE {seen} \
+         AND (message_key, subscription_key) IN \
+         (SELECT message_key, subscription_key FROM temp.split_unfilled) \
+         AND (message_key, subscription_key, instance_key) IN \
+         (SELECT * FROM temp.split_unfilled)"
+    ))?;
+    copy.execute([])?;
+    settle(&copy)?;
+    seen.push_str(
+        " AND NOT EXISTS (SELECT 1 FROM temp.split_unfilled f \
+         WHERE f.message_key = correlated_message_subscriptions.message_key \
+         AND f.subscription_key = correlated_message_subscriptions.subscription_key \
+         AND f.instance_key = correlated_message_subscriptions.instance_key)",
+    );
+    Ok(())
 }
 
 /// The column of `table` that is its rowid: an `INTEGER` that is the whole
