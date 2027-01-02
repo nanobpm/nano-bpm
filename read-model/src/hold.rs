@@ -391,10 +391,12 @@ impl<T> HeldMutex<T> {
     ) -> LockResult<HeldGuard<'a, T>> {
         let locked = self.inner.lock();
         self.set_holder(Some(at));
+        let since = Timer::start();
         let guard = |inner| HeldGuard {
             owner: self,
             at,
-            since: Timer::start(),
+            since,
+            _counted: CountedHold::start(since),
             inner,
             _turn: turn,
         };
@@ -516,11 +518,47 @@ impl<T> HeldMutex<T> {
     }
 }
 
+thread_local! {
+    /// Guards this thread has now, since when it has any, and how long it had
+    /// some before that.
+    static HELD: Cell<(usize, Option<Timer>, Duration)> =
+        const { Cell::new((0, None, Duration::ZERO)) };
+}
+
+/// How long this thread has held one or more [`HeldMutex`]es in total. Time
+/// with two of them counts once. Complete while it holds none.
+pub(crate) fn held_by_this_thread() -> Duration {
+    HELD.get().2
+}
+
+/// Counts a guard from its creation to its drop, see [`held_by_this_thread`].
+/// It stays on its thread: so does the `MutexGuard` beside it.
+struct CountedHold;
+
+impl CountedHold {
+    fn start(since: Timer) -> Self {
+        let (guards, outer, total) = HELD.get();
+        HELD.set((guards + 1, outer.or(Some(since)), total));
+        Self
+    }
+}
+
+impl Drop for CountedHold {
+    fn drop(&mut self) {
+        let (guards, since, total) = HELD.get();
+        HELD.set(match since {
+            Some(since) if guards <= 1 => (0, None, total + since.elapsed()),
+            _ => (guards.saturating_sub(1), since, total),
+        });
+    }
+}
+
 /// The guard of a [`HeldMutex`].
 pub struct HeldGuard<'a, T> {
     owner: &'a HeldMutex<T>,
     at: &'static Location<'static>,
     since: Timer,
+    _counted: CountedHold,
     // Dropped in this order: the turn is passed on once `inner` is free.
     inner: MutexGuard<'a, T>,
     _turn: Turn<'a>,
@@ -567,6 +605,29 @@ mod tests {
         );
         assert!(line.contains("route=searchElementInstances"), "{line}");
         assert!(line.contains("held_ms=28318"), "{line}");
+    }
+
+    /// Two locks at a time count once, and a wait does not count.
+    #[test]
+    fn a_thread_knows_how_long_it_held_any_lock() {
+        let (a, b) = (HeldMutex::new("a", ()), HeldMutex::new("b", ()));
+        let before = held_by_this_thread();
+        let started = std::time::Instant::now();
+        let outer = a.lock().unwrap();
+        let inner = b.lock().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // Not in the order they were taken.
+        drop(outer);
+        assert_eq!(held_by_this_thread(), before, "still holds one");
+        drop(inner);
+        let (held, most) = (held_by_this_thread() - before, started.elapsed());
+        assert!(
+            held >= Duration::from_millis(20) && held <= most,
+            "{held:?}"
+        );
+        std::thread::spawn(|| assert_eq!(held_by_this_thread(), Duration::ZERO))
+            .join()
+            .unwrap();
     }
 
     /// A blocked caller's recorder gets the wait and the holder's location;

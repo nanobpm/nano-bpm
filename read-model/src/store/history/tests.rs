@@ -19,6 +19,7 @@ use crate::store::ReadStore;
 mod age_limit;
 mod failure_cases;
 mod reads;
+mod watch;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
