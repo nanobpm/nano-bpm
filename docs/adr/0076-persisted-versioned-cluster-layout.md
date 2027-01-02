@@ -655,7 +655,7 @@ An existing cluster upgrades one node at a time, and no partition moves.
 - **G1 needs a restart** of the single node. It converts its data under the data directory lock before it serves.
 - **The steps are not stored as a list.** The layout stores what is finished, and `next_grow_step` or
   `next_cancel_step` (`nano-server-runtime/src/layout_change.rs`) derives the next step from it. An exhaustive test
-  covers both for two members and two partitions.
+  covers both for two members and two partitions, and Kani proves both for up to three of each (`formal/kani/README.md`).
 - **A start record names the record it replaces.** Without that, a runner that was stopped could store an old start
   record over the one of a newer runner or of a cancel, and then send a late request. The TLA+ model found this.
 - **A runner reads only the committed membership entry.** openraft's effective one may still be lost with its leader, and
