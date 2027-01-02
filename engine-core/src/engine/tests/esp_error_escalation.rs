@@ -622,7 +622,8 @@ fn catch_all_esp_inside_a_multi_instance_child_beats_an_exact_escalation_boundar
 
 /// A multi-instance body hosts no event sub-process of its own: an error
 /// re-thrown by the child's running handler goes to the body's boundary, not
-/// back to the same event sub-process on the body.
+/// back to the same event sub-process on the body (which would win the tie with
+/// the boundary if the body offered it).
 #[test]
 fn error_rethrown_by_a_multi_instance_childs_handler_reaches_the_body_boundary() {
     let mut engine = Engine::new();
@@ -631,7 +632,7 @@ fn error_rethrown_by_a_multi_instance_childs_handler_reaches_the_body_boundary()
         .error_boundary_event("bnd", "sub", "E1")
         .end_event("bnd_end")
         .connect("bnd", "bnd_end");
-    let def = with_esp(b, "esp", err(None), true, Some("sub"))
+    let def = with_esp(b, "esp", err(Some("E1")), true, Some("sub"))
         .build()
         .unwrap();
     let (inst, _) = create_with_items(&mut engine, def);
