@@ -584,6 +584,41 @@ wipes the read model archives them first. If it cannot, the rebuild stops,
 except when an incompatible old schema makes them unreadable: then it continues
 and logs how many were not archived.
 
+The engine drops a completed instance once the read model has it, so a journal
+snapshot does not contain it. Each periodic snapshot (and each checkpoint of a
+standby) therefore waits until the terminal archive has every completed instance
+that the read model still holds, also when the archive file was replaced by an
+older one. It also waits for deletions and message correlation history that an
+earlier export could not write to the archive. Then the history survives the loss of the read model's file, even when
+the journal was compacted. An archive can be replaced at any time, so each round
+checks it several times:
+
+- **Before the snapshot is captured, before it is written, and once it is
+  complete but has not yet replaced the previous one.** If a check fails, the
+  snapshot is skipped: recovery still starts from the previous snapshot, and the
+  journal is not compacted.
+- **Before the journal is compacted.** If this check fails, only the compaction
+  is skipped: the new snapshot stays and is used, and the journal is kept.
+  What the read model projects after this check has begun stays in the journal
+  until a later round, because it may not have reached the archive.
+
+A check fails when the archive is missing or cannot be written. In a periodic
+round it also fails when the archive does not catch up in time: 5 minutes before
+the snapshot is captured, and 10 seconds for each later check. Both kinds of skip
+are failures in snapshot health, whose reason says which one it was ("journal
+compaction failed" for the second). The journal grows until a round succeeds; the
+next round goes on from there. A missing archive file is created again, and filled
+from the read model, when the server restarts.
+
+These checks do not cover losing both copies. If an archive is replaced by an
+older one after the new snapshot has passed its last check, and the read model's
+file is also lost before the next round has filled that archive again, then the
+completed instances that neither the archive nor the snapshot has are lost, also
+when the journal was kept: recovery starts from the new snapshot and does not
+rebuild them from older records. Nor do they cover instances that were already
+evicted, as described above. So restore the archive only together with its read
+model.
+
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the capture is deferred and best-effort, so
 the pruner keeps live any terminal instance the archive still does not hold (or

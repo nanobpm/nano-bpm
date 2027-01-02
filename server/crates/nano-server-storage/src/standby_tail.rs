@@ -399,17 +399,26 @@ pub fn append_records(seg: &mut ActiveSegment, records: &[Record]) -> io::Result
 /// It fails when a segment that the snapshot and the read model both cover is
 /// still in the journal, for example because the disk is too full to archive
 /// it: a go-live would replay it inside the write pause.
+///
+/// The snapshot lacks the completed instances that the engine dropped, so
+/// `archived` must return only once the read model's terminal archive has them
+/// (#4520). It runs before the snapshot is written, again before that replaces
+/// the previous one, and again before the journal is compacted, because the
+/// archive can be replaced in between. Its error ends the checkpoint.
 pub fn checkpoint(
     seg: &mut ActiveSegment,
     engine: &nanobpmn_engine_core::Engine,
     projected: u64,
+    mut archived: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
+    archived()?;
     let position = seg.seal()?.end;
     let shared = Arc::clone(seg.shared());
     if crate::basecopy::latest_snapshot_covered(&shared.dir)? < position {
-        seglog::write_snapshot(&shared.dir, engine.snapshot(), position)?;
+        seglog::write_snapshot_admitted(&shared.dir, engine.snapshot(), position, &mut archived)?;
     }
     let watermark = position.min(projected);
+    archived()?;
     seglog::compact(&shared, watermark);
     // The files, not the count: compaction goes on when one cannot be deleted.
     // They tile the journal up to `position`, and go oldest first.

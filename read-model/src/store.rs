@@ -56,6 +56,7 @@ mod projection_work_tests;
 mod recapture;
 #[cfg(test)]
 mod statement_cache_tests;
+mod surviving_correlations;
 pub use audit::{AuditLogRow, fetch_audit_logs};
 #[cfg(feature = "native")]
 pub use capture_worker::{CAPTURE_IDLE, CaptureObserver, CaptureWorker};
@@ -1958,30 +1959,63 @@ const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlat
      message_key INTEGER NOT NULL, subscription_key INTEGER NOT NULL, position INTEGER NOT NULL, \
      PRIMARY KEY (message_key, subscription_key))";
 
-/// Writes the correlation history rows projected since the last call through
-/// to the durable archive (`INSERT OR REPLACE`: the main store's row wins,
-/// see [`copy_correlations_to_archive`]) and clears the pending set (#2147). With no archive the set is
-/// only cleared. Best-effort like terminal capture; on failure the set is kept
-/// so the next export retries.
-fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
+/// Writes at most `max_rows` of the correlation history rows queued for the
+/// durable archive through to it (the main store's row wins, see
+/// [`copy_correlations_to_archive`]) and takes them off the queue (#2147).
+/// Returns whether the queue is now empty. With no archive it is only cleared.
+/// On failure it is kept: the next export retries, and a snapshot waits for it
+/// (#4520 review).
+fn archive_pending_correlations(
+    conn: &Connection,
+    archive: Option<&Path>,
+    max_rows: usize,
+) -> rusqlite::Result<bool> {
     conn.execute_batch(CORRELATION_PENDING_DDL)?;
-    let pending: i64 =
-        conn.query_row("SELECT COUNT(*) FROM temp._correlation_pending", [], |r| {
-            r.get(0)
-        })?;
-    if pending == 0 {
-        return Ok(());
+    let is_empty = || {
+        conn.prepare_cached("SELECT 1 FROM temp._correlation_pending LIMIT 1")?
+            .exists([])
+            .map(|queued| !queued)
+    };
+    if is_empty()? {
+        return Ok(true);
     }
-    if let Some(archive) = archive {
-        copy_correlations_to_archive(conn, archive, true)?;
-    }
-    conn.execute_batch("DELETE FROM temp._correlation_pending")
+    let Some(archive) = archive else {
+        conn.execute_batch("DELETE FROM temp._correlation_pending")?;
+        return Ok(true);
+    };
+    copy_correlations_to_archive(conn, archive, Some(max_rows))?;
+    conn.execute(
+        "DELETE FROM temp._correlation_pending WHERE rowid IN \
+         (SELECT rowid FROM temp._correlation_pending ORDER BY rowid LIMIT ?1)",
+        [max_rows as i64],
+    )?;
+    is_empty()
+}
+
+/// The next `?1` queued correlation history rows, in the order they were queued:
+/// that of their projection, which the archive keeps across pages.
+const CORRELATION_PENDING_PAGE: &str = "SELECT message_key, subscription_key, position \
+     FROM temp._correlation_pending ORDER BY rowid LIMIT ?1";
+
+/// Queues every correlation history row for [`archive_pending_correlations`]:
+/// after a reconcile that failed or had to wait, nothing else names the rows it
+/// left out (#4520 review). Those from after the last rebuild get a position
+/// that says so ([`past_correlation_replay`]).
+fn queue_all_correlations(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(CORRELATION_PENDING_DDL)?;
+    conn.execute_batch(&format!(
+        "INSERT OR IGNORE INTO temp._correlation_pending (message_key, subscription_key, position) \
+         SELECT message_key, subscription_key, CASE WHEN rowid >= \
+         (SELECT v FROM main.meta WHERE k = '{CORRELATION_NEW_ROWS_KEY}') THEN 1 + \
+         (SELECT v FROM main.meta WHERE k = '{CORRELATION_REPLAY_END_KEY}') ELSE 0 END \
+         FROM main.correlated_message_subscriptions ORDER BY rowid"
+    ))
 }
 
 /// Copies correlation history rows from the main store into the archive
 /// (`INSERT OR REPLACE`: the main store's row wins over an archived row with
 /// the same key, so a replay after an authoritative [`ReadStore::reset`] that
-/// reuses a key overwrites the stale row from the discarded history). With `pending_only`, only the rows
+/// reuses a key overwrites the stale row from the discarded history). With `pending`, only that many rows
 /// keyed in `temp._correlation_pending`; the join is driven from that small
 /// table (`CROSS JOIN` fixes the order) and probes the history table's
 /// primary key, so export cost scales with the batch, not the history.
@@ -1992,7 +2026,7 @@ fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> ru
 fn copy_correlations_to_archive(
     conn: &Connection,
     archive: &Path,
-    pending_only: bool,
+    pending: Option<usize>,
 ) -> rusqlite::Result<()> {
     attach_archive(conn, archive)?;
     let copy = (|| -> rusqlite::Result<()> {
@@ -2007,24 +2041,26 @@ fn copy_correlations_to_archive(
             .map(|c| format!("c.{c}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let source = if pending_only {
-            "temp._correlation_pending p CROSS JOIN main.correlated_message_subscriptions c \
+        let page = format!(
+            "({CORRELATION_PENDING_PAGE}) p CROSS JOIN main.correlated_message_subscriptions c \
              ON c.message_key = p.message_key AND c.subscription_key = p.subscription_key"
-        } else {
-            "main.correlated_message_subscriptions c"
+        );
+        let source = match pending {
+            Some(_) => page.as_str(),
+            None => "main.correlated_message_subscriptions c",
         };
-        let moved = if pending_only {
-            format!(
-                "temp._correlation_pending WHERE {}",
+        let moved = match pending {
+            Some(_) => format!(
+                "({CORRELATION_PENDING_PAGE}) WHERE {}",
                 past_correlation_replay("position")
-            )
-        } else {
-            format!(
+            ),
+            None => format!(
                 "main.correlated_message_subscriptions WHERE rowid >= \
                  (SELECT v FROM main.meta WHERE k = '{CORRELATION_NEW_ROWS_KEY}')"
-            )
+            ),
         };
-        // In the order they were projected, not that of the pending keys.
+        let page_rows = || rusqlite::params_from_iter(pending.map(|rows| rows as i64));
+        // In the order they were projected, not that of their keys.
         let sql = archive_correlation_upsert_in_order(&cols, &select, source, "ORDER BY c.rowid");
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = conn
@@ -2034,9 +2070,9 @@ fn copy_correlations_to_archive(
                      WHERE (message_key, subscription_key) IN \
                      (SELECT message_key, subscription_key FROM {moved})"
                 ),
-                [],
+                page_rows(),
             )
-            .and_then(|_| conn.execute(&sql, []))
+            .and_then(|_| conn.execute(&sql, page_rows()))
             .map(|_| ());
         commit_or_rollback(conn, body)
     })();
@@ -2183,13 +2219,48 @@ mod commit_or_rollback_tests {
     }
 }
 
+/// The file SQLite opens for `archive`, which a `file:` URI only names (#4520
+/// review).
+fn archive_file(archive: &Path) -> std::borrow::Cow<'_, Path> {
+    let text = archive.to_string_lossy();
+    let Some(uri) = text.strip_prefix("file:") else {
+        return archive.into();
+    };
+    let uri = uri.split(['?', '#']).next().unwrap_or_default();
+    // An authority is empty or `localhost`; SQLite refuses any other.
+    let name = match uri.strip_prefix("//") {
+        Some(rest) => rest.find('/').and_then(|at| rest.get(at..)).unwrap_or(""),
+        None => uri,
+    };
+    let hex = |digit: Option<&u8>| digit.and_then(|d| char::from(*d).to_digit(16));
+    let name = name.as_bytes();
+    let mut file = Vec::with_capacity(name.len());
+    let mut at = 0;
+    while let Some(&byte) = name.get(at) {
+        let escaped = match (byte, hex(name.get(at + 1)), hex(name.get(at + 2))) {
+            (b'%', Some(high), Some(low)) => u8::try_from(high * 16 + low).ok(),
+            _ => None,
+        };
+        file.push(escaped.unwrap_or(byte));
+        at += if escaped.is_some() { 3 } else { 1 };
+    }
+    let file = String::from_utf8_lossy(&file).into_owned();
+    // `/C:/dir` is `C:/dir`.
+    #[cfg(windows)]
+    let file = match file.strip_prefix('/') {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => file,
+    };
+    PathBuf::from(file).into()
+}
+
 /// Whether the terminal archive file at `archive` exists (#2478 review),
 /// failing closed: a metadata error (e.g. `EACCES` on its directory) is an
 /// error, never "no archive". `Path::exists()` folds such errors into
 /// `false`, which would let a deletion path skip the archive and later
 /// replay resurrect deleted history.
 fn archive_present(archive: &Path) -> rusqlite::Result<bool> {
-    archive.try_exists().map_err(|e| {
+    archive_file(archive).try_exists().map_err(|e| {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
             Some(format!(
@@ -2198,6 +2269,21 @@ fn archive_present(archive: &Path) -> rusqlite::Result<bool> {
             )),
         )
     })
+}
+
+/// Fails if the archive file is missing. For a caller that needs everything
+/// archived: attaching would create an empty file and hide the loss.
+fn require_archive(archive: &Path) -> rusqlite::Result<()> {
+    if archive_present(archive)? {
+        return Ok(());
+    }
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+        Some(format!(
+            "terminal archive {} is missing; completed instances cannot be archived",
+            archive.display()
+        )),
+    ))
 }
 
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
@@ -6279,17 +6365,18 @@ struct CaptureHold {
 fn capture_terminal_hold(
     conn: &Connection,
     archive: &Path,
+    only: Option<&[i64]>,
     max_rows: usize,
 ) -> rusqlite::Result<CaptureHold> {
     if !table_exists(conn, "terminal_capture")? {
         return Ok(CaptureHold::default());
     }
     // Cheap exit (index probes): nothing to copy, nothing to attach.
-    if !terminal_captures_pending(conn)? {
+    if only.is_none() && !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
     attach_archive(conn, archive)?;
-    let held = capture_attached_hold(conn, None, max_rows);
+    let held = capture_attached_hold(conn, None, only, max_rows);
     detach_archive(conn);
     held
 }
@@ -6303,12 +6390,24 @@ fn capture_terminal_hold(
 /// SQLite drop a connection's whole page cache, so committing it on `conn`
 /// made the projection re-read its working set after every hold (#4571). It is
 /// locked only for that commit, so the copy itself blocks none of its readers.
+///
+/// With `only`, the hold captures those of these instances that have work left,
+/// in that order, and no other, so a backlog cannot keep them waiting (#4520).
+/// It then also compares the archive with the saved captures
+/// ([`sync_capture_epoch`]) when nothing is pending, which an ordinary hold
+/// does not: an empty `only` does just that.
 fn capture_attached_hold(
     conn: &Connection,
     shared: Option<&HeldMutex<Connection>>,
+    only: Option<&[i64]>,
     max_rows: usize,
 ) -> rusqlite::Result<CaptureHold> {
-    if !table_exists(conn, "terminal_capture")? || !terminal_captures_pending(conn)? {
+    if !table_exists(conn, "terminal_capture")? {
+        return Ok(CaptureHold::default());
+    }
+    if only.is_some() {
+        sync_capture_epoch(conn)?;
+    } else if !terminal_captures_pending(conn)? {
         return Ok(CaptureHold::default());
     }
     let (cleared, retractions_done) = apply_history_retractions_before_capture(conn, max_rows)?;
@@ -6348,6 +6447,29 @@ fn capture_attached_hold(
         let pending: Vec<(i64, i64, Option<i64>, bool)> = {
             let limit = TERMINAL_CAPTURE_HOLD_INSTANCES;
             let mut out = Vec::new();
+            let start = |r: &rusqlite::Row<'_>| {
+                let made_in = r.get::<_, i64>(3)?;
+                let of_staged = made_in == recapture::progress_epoch(epoch);
+                Ok(if made_in == epoch || of_staged {
+                    (r.get(0)?, r.get(1)?, r.get(2)?, of_staged)
+                } else {
+                    // Progress of another epoch: start over.
+                    (r.get(0)?, 0, None, false)
+                })
+            };
+            let sqls = if let Some(keys) = only {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT key, stage, cursor, epoch FROM main.terminal_capture \
+                     WHERE key = ?2 AND ({} OR epoch <> ?1)",
+                    terminal_capture_pending_predicate()
+                ))?;
+                for key in keys.iter().take(limit) {
+                    out.extend(stmt.query_row(params![epoch, key], start).optional()?);
+                }
+                Vec::new()
+            } else {
+                rotated_pending_capture_sqls().to_vec()
+            };
             // #4467 review: unfinished captures are visited round-robin from
             // after the last key a hold visited, so one large instance whose
             // capture keeps restarting cannot take every hold.
@@ -6359,19 +6481,10 @@ fn capture_attached_hold(
                 )
                 .optional()?
                 .unwrap_or(i64::MIN);
-            for sql in rotated_pending_capture_sqls() {
+            for sql in sqls {
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let left = limit.saturating_sub(out.len());
-                let rows = stmt.query_map(params![epoch, left as i64, rotor], |r| {
-                    let made_in = r.get::<_, i64>(3)?;
-                    let of_staged = made_in == recapture::progress_epoch(epoch);
-                    Ok(if made_in == epoch || of_staged {
-                        (r.get(0)?, r.get(1)?, r.get(2)?, of_staged)
-                    } else {
-                        // Progress of another epoch: start over.
-                        (r.get(0)?, 0, None, false)
-                    })
-                })?;
+                let rows = stmt.query_map(params![epoch, left as i64, rotor], start)?;
                 for row in rows {
                     out.push(row?);
                 }
@@ -6712,14 +6825,12 @@ fn capture_attached_hold(
                     .execute(params![format!("{ARCHIVE_PARENT_RETRACTION_PREFIX}{key}")])?;
             }
             if let Some(&(last, ..)) = progress.last() {
-                set_capture_meta(
-                    progress_conn,
-                    "main",
-                    &[
-                        (TERMINAL_CAPTURE_ROTOR_KEY, last),
-                        (TERMINAL_CAPTURE_COMMIT_KEY, commit),
-                    ],
-                )?;
+                let mut entries = vec![(TERMINAL_CAPTURE_COMMIT_KEY, commit)];
+                if only.is_none() {
+                    // A hold for chosen instances takes no one's turn.
+                    entries.push((TERMINAL_CAPTURE_ROTOR_KEY, last));
+                }
+                set_capture_meta(progress_conn, "main", &entries)?;
             }
             Ok(())
         })();
@@ -7069,6 +7180,68 @@ fn terminal_captures_pending(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+/// The keys of every capture with work left in `epoch`, read in one statement
+/// and so from one state of the store: an instance queued afterwards, whatever
+/// its key, is not among them (#4520). The indexes alone supply them.
+#[cfg(feature = "native")]
+fn queued_capture_keys(conn: &Connection, epoch: i64) -> rusqlite::Result<Vec<i64>> {
+    let [unfinished, older, newer] =
+        pending_capture_key_sqls().map(|sql| sql.replace(" ORDER BY key", ""));
+    let mut stmt = conn.prepare(&format!("{unfinished} UNION ALL {older} UNION ALL {newer}"))?;
+    let rows = stmt.query_map(params![epoch], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Those of `keys` whose capture has work left in `epoch`.
+#[cfg(feature = "native")]
+fn unfinished_captures(conn: &Connection, epoch: i64, keys: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT 1 FROM main.terminal_capture WHERE key = ?2 AND ({} OR epoch <> ?1)",
+        terminal_capture_pending_predicate()
+    ))?;
+    let mut left = Vec::new();
+    for &key in keys {
+        if stmt.exists(params![epoch, key])? {
+            left.push(key);
+        }
+    }
+    Ok(left)
+}
+
+/// The `meta` key holding the capture epoch in which the evictable instances up
+/// to [`TERMINAL_CAPTURE_TRACKED_TO_KEY`] were found to have a capture row
+/// ([`ReadStore::queue_untracked_captures`]). The triggers keep it so until the
+/// epoch changes: when tracking was off, the epoch is forgotten
+/// ([`ensure_terminal_capture`]).
+#[cfg(feature = "native")]
+const TERMINAL_CAPTURE_TRACKED_KEY: &str = "terminal_capture_tracked";
+
+/// The `meta` key holding the instance key up to which that was checked:
+/// `i64::MAX` once it was for all of them.
+#[cfg(feature = "native")]
+const TERMINAL_CAPTURE_TRACKED_TO_KEY: &str = "terminal_capture_tracked_to";
+
+/// Most instances one step of [`ReadStore::queue_untracked_captures`] visits.
+#[cfg(feature = "native")]
+const TRACK_CAPTURES_PAGE: usize = 1024;
+
+#[cfg(all(test, feature = "native"))]
+thread_local! {
+    /// Runs once, when [`ReadStore::archive_pending_captures`] has archived
+    /// what it waits for and has yet to compare the archive again.
+    static AFTER_CAPTURES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The error of a bounded wait for the archive whose time is up (#4520).
+#[cfg(feature = "native")]
+fn captures_out_of_time() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some("the terminal archive is still behind when the time is up".to_string()),
+    )
+}
+
 /// How many captures have work left, counted up to `limit` (#4534): at most
 /// that many index entries are visited. Stepped rather than cut by a bound
 /// `LIMIT ?`, which SQLite re-prepares on every run (#4515).
@@ -7242,16 +7415,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
     if !queued {
         return Ok(());
     }
-    if !archive_present(archive)? {
-        // Attaching would create an empty file and hide the loss.
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-            Some(format!(
-                "terminal archive {} is missing; completed instances cannot be archived",
-                archive.display()
-            )),
-        ));
-    }
+    require_archive(archive)?;
     attach_archive(conn, archive)?;
     let drained = (|| -> rusqlite::Result<()> {
         // A replaced archive file holds none of the finished captures either,
@@ -7260,7 +7424,7 @@ fn archive_queued_captures(conn: &Connection, archive: &Path) -> rusqlite::Resul
             invalidate_terminal_captures(conn)?;
         }
         while drain_terminal_captures_with(archive, TERMINAL_CAPTURE_EXPORT_HOLDS, || {
-            capture_attached_hold(conn, None, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_attached_hold(conn, None, None, TERMINAL_CAPTURE_HOLD_ROWS)
         })? {}
         Ok(())
     })();
@@ -9391,7 +9555,7 @@ fn prune_oldest_terminal_gated(
             let _write = write_lock
                 .lock_yielding()
                 .unwrap_or_else(|e| e.into_inner());
-            capture_terminal_hold(conn, archive, TERMINAL_CAPTURE_HOLD_ROWS)
+            capture_terminal_hold(conn, archive, None, TERMINAL_CAPTURE_HOLD_ROWS)
         }) {
             tracing::warn!(
                 error = %e,
@@ -10042,14 +10206,28 @@ impl ReadStore {
     }
 
     /// The terminal archive file of the read model at `base`.
+    ///
+    /// The suffix goes into the file name of a `file:` URI, never into its query
+    /// or fragment: SQLite would then open the live database itself (#4520
+    /// review).
     fn archive_beside(base: &Path) -> PathBuf {
+        let text = base.to_string_lossy();
+        let (file, options) = match text.find(['?', '#']) {
+            Some(at) if text.starts_with("file:") => text.split_at(at),
+            _ => ("", ""),
+        };
+        let base = if options.is_empty() {
+            base
+        } else {
+            Path::new(file)
+        };
         let stem = base
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "read-model".into());
         let name = match base.extension() {
-            Some(ext) => format!("{stem}.terminal-archive.{}", ext.to_string_lossy()),
-            None => format!("{stem}.terminal-archive"),
+            Some(ext) => format!("{stem}.terminal-archive.{}{options}", ext.to_string_lossy()),
+            None => format!("{stem}.terminal-archive{options}"),
         };
         base.with_file_name(name)
     }
@@ -10254,16 +10432,21 @@ impl ReadStore {
             // #2147: the write-through queue is TEMP, so a crash between the
             // projection commit and the archive copy drops it; reconcile.
             // #4534 review: a retraction still queued would later delete the
-            // rows copied here, so leave them to the next open.
-            if drained.is_ok()
-                && let Some(archive) = store.archive_path.as_deref()
-                && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
-            {
-                tracing::warn!(
-                    error = %e,
-                    "failed to reconcile correlation history into the durable \
-                     audit archive at open (#2147)"
-                );
+            // rows copied here, so leave them to the next export or snapshot,
+            // which drain it first (#4520 review).
+            if let Some(archive) = store.archive_path.as_deref() {
+                let reconciled = drained.and_then(|()| {
+                    copy_correlations_to_archive(&conn, archive, None).inspect_err(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to reconcile correlation history into the durable \
+                             audit archive at open (#2147); queued for retry"
+                        );
+                    })
+                });
+                if reconciled.is_err() {
+                    queue_all_correlations(&conn)?;
+                }
             }
             drop(conn);
             if let Some(archive) = store.archive_path.as_deref() {
@@ -10417,7 +10600,7 @@ impl ReadStore {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             // #4534 review: a queued retraction must not delete these copies.
             drain_archive_retractions(&conn, Some(archive))?;
-            copy_correlations_to_archive(&conn, archive, false)?;
+            copy_correlations_to_archive(&conn, archive, None)?;
             // Deliveries still in flight (and open subscriptions) at the
             // boundary may be acknowledged later, creating a first row above a
             // floor derived from archived rows alone: protect their owners too.
@@ -11718,7 +11901,7 @@ impl ReadStore {
             // the bulk copy below writes a corrected replacement, or replay
             // would apply the old retraction to the replacement. Fail closed.
             drain_archive_retractions(&conn, Some(archive))?;
-            copy_correlations_to_archive(&conn, archive, false)?;
+            copy_correlations_to_archive(&conn, archive, None)?;
             // #2291 review: a terminal instance whose best-effort capture
             // failed lives only here; archive it before the wipe, so the
             // correlation GC's archive-absence proof stays sound.
@@ -11747,6 +11930,12 @@ impl ReadStore {
     /// before each hold. Returns whether capture work is left. A no-op without
     /// an archive.
     pub fn drain_terminal_captures(&self, max_holds: usize) -> rusqlite::Result<bool> {
+        self.run_capture_holds(max_holds, None)
+    }
+
+    /// [`Self::drain_terminal_captures`], or holds for the instances `only`
+    /// ([`capture_attached_hold`]).
+    fn run_capture_holds(&self, max_holds: usize, only: Option<&[i64]>) -> rusqlite::Result<bool> {
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(false);
         };
@@ -11763,7 +11952,7 @@ impl ReadStore {
             let Some(path) = own_path else {
                 let _write = lock_for_capture(&self.write_lock);
                 let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                return capture_terminal_hold(&conn, archive, TERMINAL_CAPTURE_HOLD_ROWS);
+                return capture_terminal_hold(&conn, archive, only, TERMINAL_CAPTURE_HOLD_ROWS);
             };
             // Opening the archive's first connection reads its whole WAL to
             // rebuild the WAL index: never under the write lock (#4532).
@@ -11784,8 +11973,12 @@ impl ReadStore {
             // `None` if, during the wait for the lock, another pass discarded
             // the connection or the archive was replaced: open it again.
             let Some(capture) = current else { continue };
-            let held =
-                capture_attached_hold(&capture.conn, Some(&self.conn), TERMINAL_CAPTURE_HOLD_ROWS);
+            let held = capture_attached_hold(
+                &capture.conn,
+                Some(&self.conn),
+                only,
+                TERMINAL_CAPTURE_HOLD_ROWS,
+            );
             // Keep the connection only while it is known good: after an error
             // the next hold starts from a fresh one.
             if held.is_ok() {
@@ -11795,10 +11988,213 @@ impl ReadStore {
         };
         drain_terminal_captures_with(archive, max_holds, || {
             let held = hold()?;
-            self.batches_since_capture
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            if only.is_none() {
+                self.batches_since_capture
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(held)
         })
+    }
+
+    /// Returns once the archive durably has every terminal instance the live
+    /// store had when this was called (#4520), and the deletions and correlation
+    /// history queued for it ([`Self::settle_archive_queues`]). Until then the live store has the
+    /// only copy of an instance that the engine dropped after its export, so a
+    /// journal snapshot without that instance must wait for this.
+    ///
+    /// It compares the archive with the saved captures first, also when none is
+    /// pending, and again at the end: an archive that was replaced (#4507) gets
+    /// every retained instance again, and the wait starts over. Which instances
+    /// it waits for is settled once per archive, so a steady load cannot keep it
+    /// going, and the steps and holds are bounded.
+    ///
+    /// An error means that some may be missing. With `within`, one is that the
+    /// time is up: no step starts after that, but one that has started, or
+    /// waits for a lock, is not cut short. What was archived stays, so a later
+    /// call goes on from there. Takes and releases the locks like
+    /// [`Self::drain_terminal_captures`], and may run next to a capture worker.
+    #[cfg(feature = "native")]
+    pub fn archive_pending_captures(
+        &self,
+        within: Option<std::time::Duration>,
+    ) -> rusqlite::Result<()> {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(());
+        };
+        let started = crate::hold::Timer::start();
+        let in_time = || match within {
+            Some(within) if started.elapsed() >= within => Err(captures_out_of_time()),
+            _ => Ok(()),
+        };
+        // The epoch in which everything waited for was archived.
+        let mut archived_in = None;
+        loop {
+            in_time()?;
+            // Also with no capture row left: an instance evicted since takes
+            // its row with it, and then only the archive has it.
+            require_archive(archive)?;
+            self.run_capture_holds(1, Some(&[]))?;
+            let epoch = live_capture_epoch(&lock_for_capture(&self.conn))?;
+            let Some(epoch) = epoch else {
+                // A reset dropped the queue and an idle store exports nothing
+                // that would bring it back, or the epoch was forgotten again
+                // since the hold. Start over, with the queue in place.
+                let _write = lock_for_capture(&self.write_lock);
+                ensure_terminal_capture(&lock_for_capture(&self.conn))?;
+                continue;
+            };
+            if !self.queue_untracked_captures(epoch, &in_time)? {
+                continue;
+            }
+            self.settle_archive_queues(archive, &in_time)?;
+            if archived_in == Some(epoch) {
+                return Ok(());
+            }
+            in_time()?;
+            let queued = self.queued_captures(epoch)?;
+            if queued.is_empty() {
+                return Ok(());
+            }
+            if self.archive_captures(epoch, &queued, &in_time)? {
+                archived_in = Some(epoch);
+            }
+            #[cfg(test)]
+            if let Some(hook) = AFTER_CAPTURES.with(|hook| hook.borrow_mut().take()) {
+                hook();
+            }
+        }
+    }
+
+    /// Carries out what exports queued for the archive and could not write to it,
+    /// in bounded steps (#4520 review): the deletions first, then the correlation
+    /// history, as an export does. An idle store has no later export to retry
+    /// them, and once the journal is compacted, losing the read model's file
+    /// would undo the deletions and lose the history. The correlation queue is a
+    /// TEMP table, so this runs on the projection's connection.
+    #[cfg(feature = "native")]
+    fn settle_archive_queues(
+        &self,
+        archive: &Path,
+        in_time: &dyn Fn() -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<()> {
+        loop {
+            in_time()?;
+            let _write = lock_for_capture(&self.write_lock);
+            let conn = lock_for_capture(&self.conn);
+            let drained = drain_archive_retractions_up_to(
+                &conn,
+                Some(archive),
+                TERMINAL_CAPTURE_HOLD_ROWS,
+                TERMINAL_CAPTURE_HOLD_INSTANCES,
+            )?;
+            if drained
+                && archive_pending_correlations(&conn, Some(archive), TERMINAL_CAPTURE_HOLD_ROWS)?
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Queues a capture for every evictable instance that has no capture row,
+    /// for example one an older build restored from the archive (#4520).
+    /// Nothing would notice that the archive lost such an instance. Each step
+    /// saves how far it got in `epoch`, so a call whose time is up is not
+    /// repeated from the start, and a finished one not at all. `false` if the
+    /// capture epoch is no longer `epoch`: all of them must be checked again.
+    #[cfg(feature = "native")]
+    fn queue_untracked_captures(
+        &self,
+        epoch: i64,
+        in_time: &dyn Fn() -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<bool> {
+        loop {
+            in_time()?;
+            let _write = lock_for_capture(&self.write_lock);
+            let conn = lock_for_capture(&self.conn);
+            ensure_terminal_capture(&conn)?;
+            if live_capture_epoch(&conn)? != Some(epoch) {
+                return Ok(false);
+            }
+            let saved = |key| capture_meta_in(&conn, "main", key);
+            let after = if saved(TERMINAL_CAPTURE_TRACKED_KEY)? == Some(epoch) {
+                saved(TERMINAL_CAPTURE_TRACKED_TO_KEY)?.unwrap_or(i64::MIN)
+            } else {
+                i64::MIN
+            };
+            if after == i64::MAX {
+                return Ok(true);
+            }
+            let page = rowids_page(
+                &conn,
+                &evictable_sql("key", "key > ?1 ORDER BY key"),
+                params![after],
+                TRACK_CAPTURES_PAGE,
+            )?;
+            if let Some(&last) = page.last() {
+                conn.prepare_cached(&format!(
+                    "INSERT INTO main.terminal_capture (key, stage, cursor) {}",
+                    evictable_sql(
+                        "key, 0, NULL",
+                        "key > ?1 AND key <= ?2 \
+                         AND key NOT IN (SELECT c.key FROM main.terminal_capture c)"
+                    )
+                ))?
+                .execute(params![after, last])?;
+            }
+            // After the rows: a crash in between only repeats this step.
+            let to = page.last().copied().unwrap_or(i64::MAX);
+            set_capture_meta(
+                &conn,
+                "main",
+                &[
+                    (TERMINAL_CAPTURE_TRACKED_KEY, epoch),
+                    (TERMINAL_CAPTURE_TRACKED_TO_KEY, to),
+                ],
+            )?;
+        }
+    }
+
+    /// [`queued_capture_keys`] on a connection of its own where the store has a
+    /// file, so a deep queue does not keep the projection waiting.
+    #[cfg(feature = "native")]
+    fn queued_captures(&self, epoch: i64) -> rusqlite::Result<Vec<i64>> {
+        match &self.search_file {
+            Some(file) => {
+                let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+                queued_capture_keys(&Connection::open_with_flags(file, read_only)?, epoch)
+            }
+            None => queued_capture_keys(&lock_for_capture(&self.conn), epoch),
+        }
+    }
+
+    /// Runs holds until the captures of `keys` are finished. `false` if the
+    /// capture epoch is no longer `epoch`: the archive was replaced, so what
+    /// was finished is not in it.
+    #[cfg(feature = "native")]
+    fn archive_captures(
+        &self,
+        epoch: i64,
+        keys: &[i64],
+        in_time: &dyn Fn() -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<bool> {
+        for page in keys.chunks(TERMINAL_CAPTURE_HOLD_INSTANCES) {
+            loop {
+                in_time()?;
+                let left = {
+                    let conn = lock_for_capture(&self.conn);
+                    if live_capture_epoch(&conn)? != Some(epoch) {
+                        return Ok(false);
+                    }
+                    unfinished_captures(&conn, epoch, page)?
+                };
+                if left.is_empty() {
+                    break;
+                }
+                in_time()?;
+                self.run_capture_holds(1, Some(&left))?;
+            }
+        }
+        Ok(true)
     }
 
     /// Where the last projected batch spent its time (#4571).
@@ -12074,7 +12470,12 @@ impl ReadStore {
         // review: not while a retraction is queued, which would later delete
         // the rows a replay wrote again; the pending set is kept instead.
         if matches!(drained, Ok(true))
-            && let Err(e) = archive_pending_correlations(&conn, self.archive_path.as_deref())
+            && let Err(e) = archive_pending_correlations(
+                &conn,
+                self.archive_path.as_deref(),
+                // As many as this batch can add, and part of a backlog.
+                TERMINAL_CAPTURE_HOLD_ROWS.saturating_add(events.len()),
+            )
         {
             tracing::warn!(
                 error = %e,
@@ -12427,6 +12828,32 @@ impl ReadStore {
         commit_or_rollback(&conn, body)
     }
 
+    /// Restores the correlation history of `events`, a surviving journal tail
+    /// that the cursor is planted past without exporting it (#4520 review).
+    /// `floor` is the journal position before the first of them, and `state` the
+    /// engine state after the last. The state has no correlation history, and the
+    /// archive may lack what was not yet exported when the read model was lost.
+    /// An archived row of the same instance wins, so call this after
+    /// [`Self::replay_terminal_archive`] and before
+    /// [`Self::retract_deleted_history`]. What the instances ran is for
+    /// [`Self::restore_surviving_definitions`]. Idempotent.
+    pub fn restore_surviving_correlations(
+        &self,
+        state: &nanobpmn_engine_core::State,
+        floor: u64,
+        events: &[&Event],
+    ) -> rusqlite::Result<()> {
+        let Some(replayed) = surviving_correlations::replay(self, state, floor, events)? else {
+            return Ok(());
+        };
+        let source = replayed.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        surviving_correlations::copy(&source, &tx)?;
+        tx.commit()
+    }
+
     /// Records the consumption-time definitions of the surviving `events`, as
     /// far as they and `state`, the engine state after the last of them, show
     /// them ([`consumed_definitions`]). For a rebuild that does not project them,
@@ -12618,11 +13045,23 @@ impl ReadStore {
         // #1948: never restore history whose deletion is still queued for the
         // archive — drain first, and fail closed if that is impossible.
         drain_archive_retractions(&conn, Some(archive))?;
-        // #4467: rows restored FROM the archive need no capture; the triggers
-        // are reinstalled below, and eviction queues a capture for a restored
-        // instance that has none before it deletes it.
-        drop_terminal_capture_triggers(&conn)?;
+        // Settles whether the saved captures can be trusted while the triggers
+        // are still as the last projection left them.
+        ensure_terminal_capture(&conn)?;
         attach_archive(&conn, archive)?;
+        // #4520: a restored instance counts as captured in this archive, so it
+        // is captured again if another file replaces the archive.
+        let epoch = match sync_capture_epoch(&conn) {
+            Ok((epoch, _)) => Some(epoch),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "the restored instances will be archived again: the archive's capture \
+                     epoch could not be recorded (#4520)"
+                );
+                None
+            }
+        };
         // #3871: the copy and the key minting commit together, so a failure
         // never leaves restored decision rows without their key.
         // #4494: restore one version of each instance, or nothing.
@@ -12633,6 +13072,25 @@ impl ReadStore {
             return Err(e);
         }
         let restored = (|| -> rusqlite::Result<usize> {
+            // #4467: rows restored FROM the archive need no capture. In the
+            // savepoint, so a failure leaves the triggers installed.
+            drop_terminal_capture_triggers(&conn)?;
+            // Without an epoch they are queued instead.
+            let stage = if epoch.is_some() {
+                TERMINAL_CAPTURE_DONE
+            } else {
+                0
+            };
+            conn.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO main.terminal_capture (key, stage, cursor, epoch) \
+                     SELECT a.key, ?1, NULL, ?2 \
+                     FROM terminal_archive.process_instances a WHERE {} \
+                     AND a.key NOT IN (SELECT p.key FROM main.process_instances p)",
+                    terminal_state_predicate("a.state")
+                ),
+                params![stage, epoch.unwrap_or(0)],
+            )?;
             let pi_cols =
                 shared_column_list(&conn, "terminal_archive", "main", "process_instances")?;
             let n = conn.execute(
@@ -12665,6 +13123,11 @@ impl ReadStore {
                 restore_archived_rows(&conn, table, "")?;
             }
             assign_decision_instance_keys(&conn)?;
+            // #4467 review: the boot repair that follows may reopen a restored
+            // instance before any export, and that must be tracked.
+            for trigger in terminal_capture_trigger_sql() {
+                conn.execute_batch(&trigger.ddl)?;
+            }
             Ok(n)
         })();
         let restored = match restored {
@@ -12675,15 +13138,6 @@ impl ReadStore {
             }
         };
         detach_archive(&conn);
-        // #4467 review: the boot repair that follows may reopen a restored
-        // instance before any export, and that must be tracked.
-        if let Err(e) = ensure_terminal_capture(&conn) {
-            tracing::warn!(
-                error = %e,
-                "failed to reinstall the terminal-capture triggers after the archive \
-                 replay (#4467); retried before the next repair or export"
-            );
-        }
         restored
     }
 
@@ -35935,6 +36389,51 @@ mod decision_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4520 review: a deletion that could not be carried out in the archive is,
+    /// before a snapshot, also when no later export comes. Otherwise the loss of
+    /// the read model's file brings the deleted history back. Likewise when the
+    /// store was opened with a `file:` URI.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn a_snapshot_waits_for_deletions_queued_for_the_archive() {
+        for uri in [false, true] {
+            let dir = temp_dir("snapshot-failed-drain");
+            let file = dir.join("read-model.sqlite");
+            let path = match uri {
+                true => format!("file:{}?mode=rwc", file.display()).into(),
+                false => file.clone(),
+            };
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 2), &completed])
+                .unwrap();
+            store.archive_pending_captures(None).unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            let refused = store.archive_pending_captures(None);
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            assert!(refused.is_err(), "uri={uri}: still archived");
+            store.archive_pending_captures(None).unwrap();
+            drop(store);
+
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+            }
+            let rebuilt = ReadStore::open(Some(&file)).unwrap();
+            assert_eq!(rebuilt.replay_terminal_archive().unwrap(), 1);
+            let evaluations = rebuilt.try_decision_instances_by_evaluation_key(100);
+            assert!(evaluations.unwrap().is_empty(), "uri={uri}: it came back");
+            drop(rebuilt);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// #2478 review: after a FAILED drain of a resolved legacy deletion (queued
     /// by activation identity `(5, 60)`, not by its definition-keyed
     /// evaluation key), neither archive-aware lookup returns the deleted row.
@@ -41145,6 +41644,85 @@ mod element_instance_tests {
             assert_eq!(after.len(), 1, "reopen={reopen}: the correlation survives");
             assert_eq!(after[0].message_key, 43);
             drop(shard_b);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// #4520 review: a backlog of correlation history is written to the archive in
+    /// bounded steps, which keep the order the correlations happened in. That holds
+    /// too if their keys go down, or if the archive has an older row of one.
+    #[test]
+    fn queued_correlation_history_is_archived_in_bounded_steps() {
+        let base = temp_base("4520-correlation-steps");
+        let store = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let archive = store.archive_path.clone().unwrap();
+        store.record_correlation_replay_end(0).unwrap();
+        for message in [45, 44, 43] {
+            let events = remote_correlation_events(7_000_002, message);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&archive).unwrap();
+        let sql = "DELETE FROM correlated_message_subscriptions WHERE message_key <> 43";
+        assert_eq!(conn.execute(sql, []).unwrap(), 2);
+        super::queue_all_correlations(&store.conn.lock().unwrap()).unwrap();
+        for (archived, done) in [
+            ([43, 45, 44], false),
+            ([45, 44, 43], true),
+            ([45, 44, 43], true),
+        ] {
+            let step = super::archive_pending_correlations(
+                &store.conn.lock().unwrap(),
+                Some(archive.as_path()),
+                2,
+            );
+            assert_eq!(step.unwrap(), done);
+            let rows = store.archived_correlated_message_subscriptions().unwrap();
+            let messages: Vec<Key> = rows.iter().map(|r| r.message_key).collect();
+            assert_eq!(messages, archived);
+        }
+        drop((conn, store));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #4520 review: correlation history that could not be written to the archive,
+    /// at an export or at open, reaches it before a snapshot, also when no later
+    /// export comes. So it survives the loss of the read model's file.
+    #[test]
+    fn a_snapshot_waits_for_correlation_history_that_was_not_archived() {
+        for at_open in [false, true] {
+            let base = temp_base("4520-correlation");
+            let path = base.join("b.sqlite");
+            let mut store = ReadStore::open(Some(&path)).unwrap();
+            let archive = store.archive_path.clone().unwrap();
+            let on_archive = |sql: &str| {
+                let conn = rusqlite::Connection::open(&archive).unwrap();
+                conn.execute_batch(sql).unwrap();
+            };
+            let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON correlated_message_subscriptions \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END";
+            on_archive(refuse);
+            let events = remote_correlation_events(7_000_002, 43);
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            if at_open {
+                // The queue is a TEMP table: gone with the process.
+                drop(store);
+                store = ReadStore::open(Some(&path)).unwrap();
+            }
+            assert!(archived_sub_keys(&store).is_empty(), "at_open={at_open}");
+            let refused = store.archive_pending_captures(None);
+            assert!(refused.is_err(), "at_open={at_open}: not archived yet");
+            on_archive("DROP TRIGGER refuse");
+            store.archive_pending_captures(None).unwrap();
+            drop(store);
+
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+            let rebuilt = ReadStore::open(Some(&path)).unwrap();
+            rebuilt.replay_terminal_archive().unwrap();
+            let history = rebuilt.correlated_message_subscriptions();
+            assert_eq!(history.len(), 1, "at_open={at_open}: history lost");
+            drop(rebuilt);
             let _ = std::fs::remove_dir_all(&base);
         }
     }
@@ -53267,7 +53845,13 @@ mod terminal_capture_tests {
 
     fn hold(store: &ReadStore) -> CaptureHold {
         let conn = store.conn.lock().unwrap();
-        capture_terminal_hold(&conn, store.archive_path.as_deref().unwrap(), HOLD_ROWS).unwrap()
+        capture_terminal_hold(
+            &conn,
+            store.archive_path.as_deref().unwrap(),
+            None,
+            HOLD_ROWS,
+        )
+        .unwrap()
     }
 
     fn stage(store: &ReadStore, key: i64) -> Option<i64> {
@@ -53316,6 +53900,109 @@ mod terminal_capture_tests {
             }
             assert!(holds < 1000, "capture does not converge");
         }
+    }
+
+    /// #4520: a snapshot without an exported instance may be written only once
+    /// the archive has the instance, however many holds that takes.
+    #[test]
+    fn waiting_for_pending_captures_archives_them_completely() {
+        let d = dir("await-captures");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        store
+            .export(&[
+                &created(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        assert_eq!(stage(&store, 10), Some(0), "queued, not started");
+
+        store.archive_pending_captures(None).unwrap();
+        assert_eq!(archived_parent(&store), 1);
+        assert_eq!(archived_vars(&store), VARS);
+        assert_eq!(stage(&store, 11), Some(TERMINAL_CAPTURE_DONE));
+        // Nothing left to wait for.
+        store.archive_pending_captures(None).unwrap();
+    }
+
+    /// #4520: an archive that cannot be written is an error, never success.
+    #[test]
+    fn waiting_for_pending_captures_fails_without_a_usable_archive() {
+        let d = dir("await-captures-fail");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        let archive = store.archive_path.clone().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        std::fs::create_dir(&archive).unwrap();
+        assert!(store.archive_pending_captures(None).is_err());
+        std::fs::remove_dir(&archive).unwrap();
+    }
+
+    /// #4520: a rejection must not take its instance from rows that a capture
+    /// copied before its history was discarded, neither when it is recorded
+    /// nor in a later backfill.
+    #[test]
+    fn a_rejection_ignores_the_owner_rows_of_an_unpublished_capture() {
+        use nanobpmn_engine_core::{CallerClaims, Command};
+
+        const TASK: u64 = 77;
+        let d = dir("audit-unpublished");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        hold(&store);
+        assert_eq!(archived_parent(&store), 0, "the capture is unfinished");
+        let archive = rusqlite::Connection::open(store.archive_path.as_ref().unwrap()).unwrap();
+        let task_row = |instance: i64| {
+            // Fills whatever else the table requires.
+            let required: Vec<String> = archive
+                .prepare(
+                    "SELECT name FROM pragma_table_info('user_tasks') \
+                     WHERE \"notnull\" = 1 AND dflt_value IS NULL \
+                     AND name NOT IN ('key', 'instance_key', 'element_instance_key')",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let names: String = required.iter().map(|n| format!(", {n}")).collect();
+            archive
+                .execute(
+                    &format!(
+                        "INSERT OR REPLACE INTO user_tasks \
+                         (key, instance_key, element_instance_key{names}) \
+                         VALUES (?1, ?2, 5{})",
+                        ", 1".repeat(required.len())
+                    ),
+                    [TASK as i64, instance],
+                )
+                .unwrap();
+        };
+        task_row(10);
+        let reject = || {
+            let cmd = Command::complete_user_task(TASK);
+            assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), None, 9));
+        };
+        let owners = || -> Vec<(Option<u64>, Option<u64>)> {
+            store
+                .audit_logs()
+                .iter()
+                .filter(|r| r.result == "FAIL")
+                .map(|r| (r.facts.process_instance_key, r.facts.element_instance_key))
+                .collect()
+        };
+        reject();
+        assert_eq!(owners(), [(None, None)]);
+
+        // Published, the same row is the task's owner.
+        finish(&store);
+        task_row(10);
+        reject();
+        assert!(owners().contains(&(Some(10), Some(5))), "{:?}", owners());
     }
 
     /// Prunes with keep-1 and a second, small completed instance, so 10 is
@@ -56006,6 +56693,375 @@ mod terminal_capture_tests {
         finish(&store);
         assert_eq!(archived_of_version(&store, 2), 1);
         assert!(!prune_keeps_10(&store));
+    }
+
+    /// #4520: with every capture finished, an archive replaced by an older
+    /// backup while the store is open is still found, and gets what it lacks.
+    #[test]
+    fn waiting_for_captures_with_none_queued_notices_a_restored_archive() {
+        let d = dir("await-restored");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        let backup = back_up_archive(&store, &d);
+        store.export(&[&vars(1, 2)]).unwrap();
+        finish(&store);
+        restore_archive(&path, &backup);
+        assert_eq!(archived_of_version(&store, 2), 0);
+
+        store.archive_pending_captures(None).unwrap();
+        assert_eq!(archived_of_version(&store, 2), 1);
+    }
+
+    /// #4520: instances restored from the archive have no other live source
+    /// once the journal is compacted, so they are waited for too when an older
+    /// backup replaces that archive. Likewise when an older build restored them
+    /// and left them without a capture entry.
+    #[test]
+    fn waiting_for_captures_covers_instances_restored_from_the_archive() {
+        for older_build in [false, true] {
+            let d = dir("await-restored-rows");
+            let path = d.0.join("read-model.sqlite");
+            let _no_auto = NoAutoHolds::new();
+            let store = archived_large(&path);
+            let backup = back_up_archive(&store, &d);
+            store.export(&[&vars(1, 2)]).unwrap();
+            finish(&store);
+            store.reset_for_reseed().unwrap();
+            assert_eq!(store.replay_terminal_archive().unwrap(), 1);
+            if older_build {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("DELETE FROM terminal_capture").unwrap();
+            }
+            restore_archive(&path, &backup);
+            assert_eq!(archived_of_version(&store, 2), 0);
+
+            store.archive_pending_captures(None).unwrap();
+            assert_eq!(archived_of_version(&store, 2), 1, "{older_build}");
+        }
+    }
+
+    /// #4520 review: a reset drops the capture queue, and with no events left to
+    /// replay no export brings it back. A wait then still ends.
+    #[test]
+    fn waiting_for_captures_ends_after_a_reset_with_nothing_to_replay() {
+        for reseed in [false, true] {
+            let d = dir("await-reset");
+            let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+            store
+                .export(&completes(1).iter().collect::<Vec<_>>())
+                .unwrap();
+            match reseed {
+                true => store.reset_for_reseed().unwrap(),
+                false => store.reset().unwrap(),
+            }
+            let limit = Some(std::time::Duration::from_secs(10));
+            store.archive_pending_captures(limit).unwrap();
+        }
+    }
+
+    /// #4520: the search for instances without a capture row goes on where the
+    /// last one ran out of time, so it ends however short each one is. In a new
+    /// epoch it checks all of them again.
+    #[test]
+    fn the_search_for_untracked_instances_goes_on_after_a_timeout() {
+        let d = dir("await-sweep");
+        let _no_auto = NoAutoHolds::new();
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        let count = 2 * super::TRACK_CAPTURES_PAGE as i64 + 10;
+        let events: Vec<Event> = (1..=count as u64).flat_map(completes).collect();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let untrack = || {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("DELETE FROM terminal_capture").unwrap();
+        };
+        let tracked = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            let sql = "SELECT COUNT(*) FROM terminal_capture";
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let current_epoch = || {
+            store.run_capture_holds(1, Some(&[])).unwrap();
+            super::live_capture_epoch(&store.conn.lock().unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        // Each search has time for a single step.
+        let search = |epoch| {
+            let steps = std::cell::Cell::new(0);
+            store.queue_untracked_captures(epoch, &|| {
+                steps.set(steps.get() + 1);
+                if steps.get() > 1 {
+                    return Err(super::captures_out_of_time());
+                }
+                Ok(())
+            })
+        };
+        untrack();
+        let first = current_epoch();
+        for _ in 0..4 {
+            assert!(search(first).is_err());
+        }
+        assert!(search(first).unwrap(), "it starts over every time");
+        assert_eq!(tracked(), count);
+
+        untrack();
+        assert!(search(first).unwrap(), "not repeated in the same epoch");
+        assert_eq!(tracked(), 0);
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        assert!(!search(first).unwrap());
+        let second = current_epoch();
+        assert_ne!(second, first);
+        assert!(!search(first).unwrap(), "the epoch is another one");
+        store.queue_untracked_captures(second, &|| Ok(())).unwrap();
+        assert_eq!(tracked(), count);
+    }
+
+    /// #4520: likewise a missing archive, which must not be created empty.
+    #[test]
+    fn waiting_for_captures_with_none_queued_notices_a_missing_archive() {
+        let d = dir("await-missing");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        let archive = store.archive_path.clone().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        let error = store.archive_pending_captures(None).unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert!(!archive.exists());
+    }
+
+    /// #4520 review: the archive of a store opened with a `file:` URI is found
+    /// where SQLite puts it, and noticed when it is missing.
+    #[cfg(unix)]
+    #[test]
+    fn the_archive_of_a_uri_path_is_found() {
+        for (scheme, name, query) in [
+            ("file:", "read-model", "?mode=rwc"),
+            ("file://", "read%20model", ""),
+            ("file://localhost", "read-model", "?mode=rwc#x"),
+            ("file:", "read-model", "?mode=rwc#rev.1"),
+            ("file:", "read-model", "?mode=rwc&note=a/b.c"),
+        ] {
+            let d = dir("await-uri");
+            let uri = format!("{scheme}{}/{name}.sqlite{query}", d.0.display());
+            let store = ReadStore::open(Some(Path::new(&uri))).unwrap();
+            store
+                .export(&completes(10).iter().collect::<Vec<_>>())
+                .unwrap();
+            store.archive_pending_captures(None).unwrap();
+            let name = name.replace("%20", " ");
+            let archive = d.0.join(format!("{name}.terminal-archive.sqlite"));
+            std::fs::remove_file(&archive).unwrap();
+            let error = store.archive_pending_captures(None).unwrap_err();
+            assert!(error.to_string().contains("is missing"), "{uri}: {error}");
+        }
+    }
+
+    /// #4520: also once the last instance was evicted, and its capture row with
+    /// it. The archive is then the only copy outside the journal.
+    #[test]
+    fn a_missing_archive_is_noticed_after_the_last_instance_was_evicted() {
+        let d = dir("await-evicted");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let archive = store.archive_path.as_deref();
+            let evicted = super::evict_locked(&mut conn, &[10], None, archive, None).unwrap();
+            assert_eq!(evicted.count, 1);
+        }
+        assert_eq!(stage(&store, 10), None);
+        store.archive_pending_captures(None).unwrap();
+        let archive = store.archive_path.clone().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        let error = store.archive_pending_captures(None).unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert!(!archive.exists());
+    }
+
+    /// #4520: after an epoch reset, a hold for chosen instances captures the
+    /// finished one among them first, however many unfinished ones wait. An
+    /// ordinary hold is filled by those.
+    #[test]
+    fn a_backlog_does_not_delay_the_captures_a_snapshot_waits_for() {
+        let d = dir("await-backlog");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        let backlog: Vec<Event> = (1000..1300).flat_map(completes).collect();
+        store.export(&backlog.iter().collect::<Vec<_>>()).unwrap();
+        let current = || {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM terminal_capture WHERE key = 10 AND stage = ?1 \
+                 AND epoch = (SELECT v FROM meta WHERE k = 'terminal_capture_epoch')",
+                [TERMINAL_CAPTURE_DONE],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        hold(&store);
+        assert_eq!(current(), 0);
+        for _ in 0..4 {
+            store.run_capture_holds(1, Some(&[10])).unwrap();
+        }
+        assert_eq!(current(), 1);
+        let waiting = {
+            let conn = store.conn.lock().unwrap();
+            super::count_pending_captures(&conn, usize::MAX).unwrap()
+        };
+        assert!(waiting > 200, "the others keep waiting: {waiting}");
+    }
+
+    /// #4520: the instances a wait covers are settled when it begins. One that
+    /// completes later is not among them, also with a lower key, and a replaced
+    /// archive ends the walk instead of admitting more.
+    #[test]
+    fn a_wait_covers_only_the_captures_queued_before_it() {
+        let d = dir("await-frozen");
+        let _no_auto = NoAutoHolds::new();
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        let export = |events: Vec<Event>| {
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        };
+        let in_time = || Ok(());
+        let epoch = || super::live_capture_epoch(&store.conn.lock().unwrap()).unwrap();
+        // 1 to 50 run on and complete later, below the keys waited for.
+        export((1..51).map(created).collect());
+        export((100..400).flat_map(completes).collect());
+        store.run_capture_holds(1, Some(&[])).unwrap();
+        let first = epoch().unwrap();
+        let queued = store.queued_captures(first).unwrap();
+        assert_eq!(queued.len(), 300);
+        let complete = |instance_key| Event::ProcessInstanceCompleted { instance_key };
+        export((1..51).map(complete).collect());
+        export((1000..1050).flat_map(completes).collect());
+        assert!(store.archive_captures(first, &queued, &in_time).unwrap());
+        let pending = {
+            let conn = store.conn.lock().unwrap();
+            super::count_pending_captures(&conn, usize::MAX).unwrap()
+        };
+        assert_eq!(pending, 100, "exactly the later ones are left");
+
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        store.run_capture_holds(1, Some(&[])).unwrap();
+        assert_ne!(epoch(), Some(first));
+        assert!(!store.archive_captures(first, &queued, &in_time).unwrap());
+        store.archive_pending_captures(None).unwrap();
+        for key in [1, 50, 100, 399, 1049] {
+            assert_eq!(stage(&store, key), Some(TERMINAL_CAPTURE_DONE), "{key}");
+        }
+    }
+
+    /// #4520: the keys waited for come from the indexes alone.
+    #[test]
+    fn the_captures_waited_for_are_read_from_the_indexes() {
+        let d = dir("await-plan");
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        let conn = store.conn.lock().unwrap();
+        for sql in super::pending_capture_key_sqls() {
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.replace(" ORDER BY key", ""));
+            let plan: String = conn.query_row(&sql, [0], |r| r.get(3)).unwrap();
+            assert!(plan.contains("idx_terminal_capture_"), "{plan}");
+        }
+    }
+
+    /// #4520: an older archive that replaces the file while the last captures
+    /// run is found before the wait ends.
+    #[test]
+    fn an_archive_replaced_during_the_wait_is_noticed() {
+        let d = dir("await-replaced");
+        let path = d.0.join("read-model.sqlite");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&path);
+        let backup = back_up_archive(&store, &d);
+        store.export(&[&vars(1, 2)]).unwrap();
+        finish(&store);
+        complete_30(&store);
+        // Replaced once 30, the only capture waited for, is done.
+        super::AFTER_CAPTURES.with(|hook| {
+            let (path, backup) = (path.clone(), backup.clone());
+            *hook.borrow_mut() = Some(Box::new(move || restore_archive(&path, &backup)));
+        });
+        store.archive_pending_captures(None).unwrap();
+        let replaced = super::AFTER_CAPTURES.with(|hook| hook.borrow().is_none());
+        assert!(replaced, "the archive was replaced");
+        assert_eq!(archived_of_version(&store, 2), 1);
+        assert_eq!(
+            archived(
+                &store,
+                "SELECT COUNT(*) FROM process_instances WHERE key = 30"
+            ),
+            1
+        );
+    }
+
+    /// #4520: restoring from the archive does not make its instances be
+    /// archived again while it is the same archive.
+    #[test]
+    fn restored_instances_count_as_captured_in_their_archive() {
+        let d = dir("restored-captured");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        store.reset_for_reseed().unwrap();
+        assert_eq!(store.replay_terminal_archive().unwrap(), 1);
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(super::count_pending_captures(&conn, usize::MAX).unwrap(), 0);
+        drop(conn);
+        assert_eq!(stage(&store, 10), Some(TERMINAL_CAPTURE_DONE));
+        // Still tracked: a later change is captured.
+        store.export(&[&vars(1, 2)]).unwrap();
+        store.archive_pending_captures(None).unwrap();
+        assert_eq!(archived_of_version(&store, 2), 1);
+    }
+
+    /// #4520: if the archive's epoch cannot be recorded, the restored instances
+    /// are queued, so nothing counts them as archived.
+    #[test]
+    fn restored_instances_are_queued_without_an_archive_epoch() {
+        let d = dir("restored-queued");
+        let _no_auto = NoAutoHolds::new();
+        let path = d.0.join("read-model.sqlite");
+        let store = archived_large(&path);
+        store.reset_for_reseed().unwrap();
+        let archive = rusqlite::Connection::open(ReadStore::terminal_archive_path(&path)).unwrap();
+        archive
+            .execute_batch(
+                "CREATE TRIGGER no_meta BEFORE INSERT ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .unwrap();
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        assert_eq!(store.replay_terminal_archive().unwrap(), 1);
+        assert_eq!(stage(&store, 10), Some(0));
+        archive.execute_batch("DROP TRIGGER no_meta").unwrap();
+        store.archive_pending_captures(None).unwrap();
+        assert_eq!(stage(&store, 10), Some(TERMINAL_CAPTURE_DONE));
+    }
+
+    /// #4520: a bounded wait starts nothing once its time is up. Without time
+    /// it does not even wait for a store that is busy.
+    #[test]
+    fn waiting_for_pending_captures_ends_when_its_time_is_up() {
+        let d = dir("await-timeout");
+        let _no_auto = NoAutoHolds::new();
+        let store = completed_large(&d.0.join("read-model.sqlite"));
+        let none = Some(std::time::Duration::ZERO);
+        let busy = store.write_lock.lock().unwrap();
+        let error = store.archive_pending_captures(none).unwrap_err();
+        drop(busy);
+        assert!(error.to_string().contains("time is up"), "{error}");
+        assert_eq!(archived_parent(&store), 0);
+        store.archive_pending_captures(None).unwrap();
+        assert_eq!(archived_parent(&store), 1);
     }
 
     /// #4507: a capture does not go on from progress whose rows the restored

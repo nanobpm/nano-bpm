@@ -8680,6 +8680,7 @@ impl Journal {
             &cold_keys,
             stores,
             false,
+            &mut || Ok(()),
         )
     }
 
@@ -17229,8 +17230,13 @@ mod tests {
             let ups: Vec<(Key, &BTreeMap<String, Value>)> =
                 upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
             varstore.checkpoint(0, covered, &ups, &forgets).unwrap();
-            crate::seglog::write_multi_snapshot_lean(&dir, vec![(0, covered, snap)], &varstore)
-                .unwrap();
+            crate::seglog::write_multi_snapshot_lean(
+                &dir,
+                vec![(0, covered, snap)],
+                &varstore,
+                &mut || Ok(()),
+            )
+            .unwrap();
 
             // Apply a Raft entry that increments the counter, and spill the
             // instance mid-apply (as the per-command cap / pressure sweep does).
@@ -18747,7 +18753,15 @@ mod tests {
         let (capture, cold_keys, stores) = journal.streaming_snapshot_parts().unwrap();
         let out = path.with_file_name("raft-snap.stream");
         let result = crate::snapstream::write_streaming_snapshot_from_stores(
-            &out, "{}", 0, None, capture, &cold_keys, stores, false,
+            &out,
+            "{}",
+            0,
+            None,
+            capture,
+            &cold_keys,
+            stores,
+            false,
+            &mut || Ok(()),
         );
         assert!(result.is_err(), "fails closed");
         assert!(journal.orphan_backlog().is_empty(), "not yet absorbed");

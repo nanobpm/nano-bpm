@@ -749,6 +749,8 @@ pub struct ReadModel {
     /// its replica engines' deployments ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
+    /// See [`Self::archive_turn`].
+    archive_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One immutable snapshot of a [`ReadModel`]'s shard set.
@@ -895,6 +897,7 @@ impl ReadModel {
             boot_deferred_entries: std::sync::Mutex::default(),
             boot_phases: std::sync::Mutex::new(BTreeMap::new()),
             definition_mirror: std::sync::RwLock::new(None),
+            archive_turn: Arc::default(),
         }
     }
 
@@ -954,6 +957,7 @@ impl ReadModel {
             boot_deferred_entries: std::sync::Mutex::default(),
             boot_phases: std::sync::Mutex::default(),
             definition_mirror: std::sync::RwLock::new(mirror),
+            archive_turn: Arc::clone(&self.archive_turn),
         }
     }
 
@@ -3477,6 +3481,46 @@ impl ReadModel {
             }
         }
         Ok(v)
+    }
+
+    /// How far each owned partition is projected now, indexed like
+    /// [`Self::sync_compaction_watermarks`], which a later call never undercuts.
+    /// Waits for a busy shard, so call it on the blocking pool.
+    pub fn projected_positions(&self, num_partitions: usize) -> Vec<u64> {
+        let topo = self.topo();
+        let mut v = vec![0u64; num_partitions];
+        for (&pid, &idx) in &topo.slot_by_partition {
+            if let (Some(slot), Some(shard)) = (v.get_mut(pid as usize), topo.shards.get(idx)) {
+                *slot = shard.exported_position() as u64;
+            }
+        }
+        v
+    }
+
+    /// The turn to run [`Self::archive_pending_captures`] on the blocking pool.
+    /// Whoever runs it there keeps the turn until it returns, also when its
+    /// caller no longer waits: a busy shard then keeps one thread waiting, not
+    /// one more per attempt (#4520 review).
+    pub async fn archive_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.archive_turn).lock_owned().await
+    }
+
+    /// [`ReadStore::archive_pending_captures`] of every owned partition
+    /// (#4520), all together `within` that time if there is one: a shard is not
+    /// even started once it is up. On an error the caller must not write a
+    /// journal snapshot. Blocking file I/O: call it on the blocking pool.
+    pub fn archive_pending_captures(
+        &self,
+        within: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        let started = std::time::Instant::now();
+        let topo = self.topo();
+        for &idx in topo.slot_by_partition.values() {
+            topo.shards[idx]
+                .archive_pending_captures(within.map(|w| w.saturating_sub(started.elapsed())))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
     }
 
     /// Each owned partition's current projected position, indexed by global

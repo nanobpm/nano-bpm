@@ -2676,6 +2676,7 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
             &cold_keys,
             stores,
             false,
+            &mut || Ok(()),
         )
         .expect("write leader snapshot body");
     }

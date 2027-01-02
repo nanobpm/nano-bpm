@@ -1559,6 +1559,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
                 // resolve every spilled placeholder so a follower installs every
                 // variable with no dependency on any store.
                 false,
+                &mut || Ok(()),
             )
         })
         .await

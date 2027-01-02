@@ -30350,8 +30350,9 @@ async fn storage_usage_sampler_tick(
     thresholds: &snapshot_health::HealthThresholds,
 ) {
     sample_storage_usage(health, shared, None, thresholds);
-    let (quarantined, _) = journal_quarantine_state(handles).await;
-    health.set_quarantined_orphans(quarantined);
+    if let Some((quarantined, _)) = journal_quarantine_state(handles).await {
+        health.set_quarantined_orphans(quarantined);
+    }
 }
 
 /// The sampler loop over an arbitrary tick source. One
@@ -30429,28 +30430,36 @@ fn spawn_storage_usage_sampler(shared: Arc<seglog::SegShared>, handles: Vec<Deep
 
 /// Sums quarantined off-heap orphans and collects (sorted, deduped) snapshot
 /// blockers across `handles`. The single source for both the storage sampler
-/// and the snapshot tick (#1385).
+/// and the snapshot tick (#1385). `None` unless every engine answers within
+/// [`HEALTH_QUERY_WAIT`]: a part of the sum would look like a recovery. They are
+/// asked all at once, in the diagnostic lane, which withdraws a question that was
+/// not answered in time: a stalled engine does not collect one per tick (#4520
+/// review).
 async fn journal_quarantine_state(
     handles: &[DeepthiHandle],
-) -> (u64, Vec<nanobpmn_engine_core::Key>) {
+) -> Option<(u64, Vec<nanobpmn_engine_core::Key>)> {
+    let asked = handles.iter().map(|handle| {
+        handle.try_diagnostic_within(HEALTH_QUERY_WAIT, |journal| {
+            (
+                journal.quarantined_orphans().len() as u64,
+                journal.snapshot_blockers(),
+            )
+        })
+    });
     let mut quarantined = 0u64;
     let mut blockers = Vec::new();
-    for handle in handles {
-        let (q, b) = handle
-            .with(|journal| {
-                (
-                    journal.quarantined_orphans().len() as u64,
-                    journal.snapshot_blockers(),
-                )
-            })
-            .await;
+    for answer in futures_util::future::join_all(asked).await {
+        let (q, b) = answer?;
         quarantined += q;
         blockers.extend(b);
     }
     blockers.sort_unstable();
     blockers.dedup();
-    (quarantined, blockers)
+    Some((quarantined, blockers))
 }
+
+/// How long [`journal_quarantine_state`] waits for the engine actors.
+const HEALTH_QUERY_WAIT: Duration = Duration::from_secs(10);
 
 /// Feeds one snapshot-maintenance tick's outcome into the snapshot-health
 /// tracker (#1385) and does the tick's logging: a failure is logged only when
@@ -30459,14 +30468,23 @@ async fn journal_quarantine_state(
 /// reminder), a recovery once, and each degraded cause once on entry/exit.
 /// Shared by the single- and multi-partition snapshot loops so both report
 /// identically.
+///
+/// It gives back the tick's checkpoint `permit` first, if it has one: the query
+/// below waits for the engine actor, which may wait for a busy store, and a Raft
+/// snapshot adoption needs the permit. For the same reason the query gets
+/// [`HEALTH_QUERY_WAIT`] only: after that the outcome is recorded without the
+/// blocking keys, and with the last known orphan count (#4520 review).
 async fn record_snapshot_health_tick(
     health: &snapshot_health::SnapshotHealth,
     handles: &[DeepthiHandle],
     shared: &seglog::SegShared,
+    permit: Option<seglog::CheckpointPermit>,
     outcome: Result<(), String>,
 ) {
+    drop(permit);
     let now = std::time::Instant::now();
-    let (quarantined, blockers) = journal_quarantine_state(handles).await;
+    let (quarantined, blockers) = journal_quarantine_state(handles).await.unzip();
+    let blockers = blockers.unwrap_or_default();
     let (segments, bytes) = shared.uncompacted_usage();
     let disk = disk_space_bytes(&shared.dir);
     apply_snapshot_health_tick(
@@ -30486,13 +30504,15 @@ async fn record_snapshot_health_tick(
 fn apply_snapshot_health_tick(
     health: &snapshot_health::SnapshotHealth,
     now: std::time::Instant,
-    quarantined: u64,
+    quarantined: Option<u64>,
     (segments, bytes): (u64, u64),
     disk: Option<(u64, u64)>,
     outcome: Result<(), (String, Vec<nanobpmn_engine_core::Key>)>,
     thresholds: &snapshot_health::HealthThresholds,
 ) {
-    health.set_quarantined_orphans(quarantined);
+    if let Some(quarantined) = quarantined {
+        health.set_quarantined_orphans(quarantined);
+    }
     health.set_journal_usage(segments, bytes);
     health.set_disk(disk);
     match outcome {
@@ -32358,10 +32378,25 @@ async fn async_main() {
                     let mut prev_covered: u64 = 0;
                     loop {
                         ticker.tick().await;
+                        // Most of the wait for the terminal archive (#4520), before
+                        // the permit and the capture.
+                        if let Err(reason) =
+                            journal_compaction::archive_before_capture(&store).await
+                        {
+                            record_snapshot_health_tick(
+                                health,
+                                std::slice::from_ref(&handle),
+                                &shared,
+                                None,
+                                Err(reason),
+                            )
+                            .await;
+                            continue;
+                        }
                         // Serialize this capture -> publish cycle with a Raft
                         // snapshot adoption's base checkpoint (#1405): taken off
-                        // the engine actor, held until the tick ends.
-                        let _permit = shared.checkpoint_permit().await;
+                        // the engine actor, held until the tick reports its outcome.
+                        let permit = shared.checkpoint_permit().await;
                         // Capture the streaming halves + seal on the engine
                         // thread (a consistent read), then stream to disk OFF it
                         // so the whole cold/spilled set is never resident at once
@@ -32374,28 +32409,26 @@ async fn async_main() {
                                 health,
                                 std::slice::from_ref(&handle),
                                 &shared,
+                                Some(permit),
                                 Err(SNAPSHOT_CAPTURE_ABORTED.to_string()),
                             )
                             .await;
                             continue;
                         };
                         let write_dir = shared.dir.clone();
-                        let write_result = tokio::task::spawn_blocking(move || {
-                            seglog::write_snapshot_streaming(
-                                &write_dir, capture, &cold_keys, stores, covered,
-                            )
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(std::io::Error::other(format!(
-                                "snapshot writer task panicked: {e}"
-                            )))
-                        });
+                        let write_result =
+                            journal_compaction::write_snapshot(&store, move |admit| {
+                                seglog::write_snapshot_streaming(
+                                    &write_dir, capture, &cold_keys, stores, covered, admit,
+                                )
+                            })
+                            .await;
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
                                 std::slice::from_ref(&handle),
                                 &shared,
+                                Some(permit),
                                 Err(format!("journal snapshot write failed: {e}")),
                             )
                             .await;
@@ -32414,22 +32447,27 @@ async fn async_main() {
                         // So does the sync that makes the read model's position
                         // durable first (#4694).
                         let compact_shared = Arc::clone(&shared);
-                        let compact_store = store.clone();
-                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed =
-                                journal_compaction::compact(&compact_shared, &compact_store, bound);
-                            // Prune the cold archive one generation back now that
-                            // a fresh in-format snapshot is durable. Bounded disk:
-                            // net cold size ≈ one generation.
-                            let pruned =
-                                seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
-                            (removed, pruned)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::error!("journal compaction task panicked: {e}");
-                            (0, 0)
-                        });
+                        let compacted = journal_compaction::compact_archived(
+                            &store,
+                            1,
+                            move |store, archived| {
+                                let removed = journal_compaction::compact(
+                                    &compact_shared,
+                                    store,
+                                    archived,
+                                    bound,
+                                )?;
+                                // Prune the cold archive one generation back now that
+                                // a fresh in-format snapshot is durable. Bounded disk:
+                                // net cold size ≈ one generation.
+                                let pruned =
+                                    seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
+                                Ok((removed, pruned))
+                            },
+                        )
+                        .await;
+                        // An error is this tick's outcome: the journal grows.
+                        let (removed, pruned) = *compacted.as_ref().unwrap_or(&(0, 0));
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (covered {covered})"
@@ -32445,7 +32483,8 @@ async fn async_main() {
                             health,
                             std::slice::from_ref(&handle),
                             &shared,
-                            Ok(()),
+                            Some(permit),
+                            compacted.map(drop),
                         )
                         .await;
                     }
@@ -32465,6 +32504,13 @@ async fn async_main() {
                 spawn_storage_usage_sampler(shared, server.engine.all().to_vec());
             }
 
+            // Apart from the snapshot loop below, which may wait, fail or be
+            // switched off (#4520).
+            journal_compaction::spawn_variable_wal_truncation(
+                varstore.as_ref(),
+                varstore::wal_checkpoint_interval(),
+            );
+
             // Bounded-disk maintenance for the single-node multi-partition
             // segmented path: each tick snapshots EVERY owned partition (sealing
             // the shared active segment at each snapshot boundary), writes one
@@ -32483,12 +32529,6 @@ async fn async_main() {
                     let mut ticker = tokio::time::interval(interval);
                     // Skip the immediate first tick.
                     ticker.tick().await;
-                    // Periodic truncating WAL checkpoint of the durable var-store:
-                    // SQLite's auto-checkpoint never shrinks the `-wal` file, so a
-                    // sustained write load grows it unbounded (~843 MB observed).
-                    // Truncate it off this maintenance thread on its own cadence.
-                    let wal_interval = varstore::wal_checkpoint_interval();
-                    let mut last_wal_truncate = std::time::Instant::now();
                     // Previous tick's global compaction floor (min covered across
                     // partitions). The shared cold journal archive is pruned one
                     // generation back to it after each fresh combined snapshot,
@@ -32510,10 +32550,25 @@ async fn async_main() {
                                 }
                             } => Some(reply),
                         };
+                        // Most of the wait for the terminal archive (#4520), before
+                        // the permit and the capture.
+                        if let Err(reason) =
+                            journal_compaction::archive_before_capture(&store).await
+                        {
+                            record_snapshot_health_tick(
+                                health,
+                                &handles,
+                                &shared,
+                                None,
+                                Err(reason),
+                            )
+                            .await;
+                            continue;
+                        }
                         // Serialize this capture -> publish cycle with a Raft
                         // snapshot adoption's base checkpoint (#1405): taken off
-                        // the engine actor, held until the tick ends.
-                        let _permit = shared.checkpoint_permit().await;
+                        // the engine actor, held until the tick reports its outcome.
+                        let permit = shared.checkpoint_permit().await;
                         // Snapshot each owned partition; a `None` (writer gone)
                         // aborts this tick so compaction never runs on a partial
                         // watermark set. The non-lean path captures the STREAMING
@@ -32609,8 +32664,14 @@ async fn async_main() {
                             }
                         }
                         if let Some(reason) = failure {
-                            record_snapshot_health_tick(health, &handles, &shared, Err(reason))
-                                .await;
+                            record_snapshot_health_tick(
+                                health,
+                                &handles,
+                                &shared,
+                                Some(permit),
+                                Err(reason),
+                            )
+                            .await;
                             continue;
                         }
                         // The covered watermarks for the partitions THIS node owns
@@ -32627,30 +32688,35 @@ async fn async_main() {
                             stream_entries.iter().map(|e| (e.0, e.1)).collect()
                         };
                         let owned_covered: Vec<u64> = owned_pairs.iter().map(|e| e.1).collect();
-                        // Lean path: control-only snapshots written inline (the
-                        // authoritative var store holds the payloads, so a spilled
-                        // placeholder is serialized as-is). Non-lean path (#1463):
-                        // stream the combined snapshot off the engine thread so no
-                        // partition's cold set is held in RAM.
-                        let write_result = if let Some(vs) = &varstore {
-                            seglog::write_multi_snapshot_lean(&shared.dir, entries, vs)
-                        } else {
-                            let write_dir = shared.dir.clone();
-                            tokio::task::spawn_blocking(move || {
-                                seglog::write_multi_snapshot_streaming(&write_dir, stream_entries)
+                        // Lean path: control-only snapshots (the authoritative
+                        // var store holds the payloads, so a spilled placeholder is
+                        // serialized as-is). Non-lean path (#1463): stream the
+                        // combined snapshot, so no partition's cold set is held in
+                        // RAM. Both off the async runtime: they wait for the
+                        // terminal archive first (#4520).
+                        let write_dir = shared.dir.clone();
+                        let write_vars = varstore.clone();
+                        let write_result =
+                            journal_compaction::write_snapshot(&store, move |admit| {
+                                if let Some(vs) = &write_vars {
+                                    seglog::write_multi_snapshot_lean(
+                                        &write_dir, entries, vs, admit,
+                                    )
+                                } else {
+                                    seglog::write_multi_snapshot_streaming(
+                                        &write_dir,
+                                        stream_entries,
+                                        admit,
+                                    )
+                                }
                             })
-                            .await
-                            .unwrap_or_else(|e| {
-                                Err(std::io::Error::other(format!(
-                                    "multi snapshot writer task panicked: {e}"
-                                )))
-                            })
-                        };
+                            .await;
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
                                 &handles,
                                 &shared,
+                                Some(permit),
                                 Err(format!("multi-partition snapshot write failed: {e}")),
                             )
                             .await;
@@ -32670,25 +32736,25 @@ async fn async_main() {
                         // Both are blocking file I/O (archiving deflates whole
                         // segments), so they run on the blocking pool (#3270).
                         let compact_shared = Arc::clone(&shared);
-                        let compact_store = store.clone();
-                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
-                            let removed = journal_compaction::compact_multi(
-                                &compact_shared,
-                                &compact_store,
-                                &covered,
-                                &var_position,
-                            );
-                            let pruned =
-                                seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
-                            (removed, pruned)
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::error!(
-                                "multi-partition journal compaction task panicked: {e}"
-                            );
-                            (0, 0)
-                        });
+                        let compacted = journal_compaction::compact_archived(
+                            &store,
+                            covered.len(),
+                            move |store, archived| {
+                                let removed = journal_compaction::compact_multi(
+                                    &compact_shared,
+                                    store,
+                                    archived,
+                                    &covered,
+                                    &var_position,
+                                )?;
+                                let pruned =
+                                    seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
+                                Ok((removed, pruned))
+                            },
+                        )
+                        .await;
+                        // An error is this tick's outcome: the journal grows.
+                        let (removed, pruned) = *compacted.as_ref().unwrap_or(&(0, 0));
                         if removed > 0 {
                             tracing::debug!(
                                 "multi-partition journal compaction removed {removed} sealed segment(s)"
@@ -32700,7 +32766,14 @@ async fn async_main() {
                             );
                         }
                         prev_floor = seglog::cold_prune_floor(&owned_covered);
-                        record_snapshot_health_tick(health, &handles, &shared, Ok(())).await;
+                        record_snapshot_health_tick(
+                            health,
+                            &handles,
+                            &shared,
+                            Some(permit),
+                            compacted.map(drop),
+                        )
+                        .await;
                         for &(pid, covered_p) in &owned_pairs {
                             tracing::info!(
                                 partition = pid,
@@ -32711,19 +32784,6 @@ async fn async_main() {
                         }
                         if let Some(reply) = reply {
                             let _ = reply.send(owned_pairs);
-                        }
-
-                        // Bound the durable var-store WAL: truncate it back to zero
-                        // on its own cadence so a sustained write load can't grow it
-                        // without limit. A `SQLITE_BUSY` from a concurrent reader is
-                        // harmless — the next tick retries.
-                        if let (Some(vs), Some(wal_every)) = (&varstore, wal_interval)
-                            && last_wal_truncate.elapsed() >= wal_every
-                        {
-                            if let Err(e) = vs.checkpoint_wal() {
-                                tracing::debug!("var-store WAL checkpoint(TRUNCATE) skipped: {e}");
-                            }
-                            last_wal_truncate = std::time::Instant::now();
                         }
                     }
                 });

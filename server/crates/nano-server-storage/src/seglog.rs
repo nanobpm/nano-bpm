@@ -3334,6 +3334,17 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
 /// [`write_snapshot_streaming`], which additionally never materializes the
 /// whole cold set in the first place.
 pub fn write_snapshot(dir: &Path, snap: EngineSnapshot, covered_events: u64) -> io::Result<()> {
+    write_snapshot_admitted(dir, snap, covered_events, &mut || Ok(()))
+}
+
+/// [`write_snapshot`], published only if `admit`
+/// ([`Admit`](crate::snapstream::Admit)) agrees.
+pub fn write_snapshot_admitted(
+    dir: &Path,
+    snap: EngineSnapshot,
+    covered_events: u64,
+    admit: crate::snapstream::Admit<'_>,
+) -> io::Result<()> {
     let capture = crate::snapstream::StreamingCapture::deferred(snap);
     write_snapshot_parts(
         dir,
@@ -3341,6 +3352,7 @@ pub fn write_snapshot(dir: &Path, snap: EngineSnapshot, covered_events: u64) -> 
         &[],
         crate::snapstream::SpillStores::default(),
         covered_events,
+        admit,
     )
 }
 
@@ -3351,15 +3363,17 @@ pub fn write_snapshot(dir: &Path, snap: EngineSnapshot, covered_events: u64) -> 
 /// lazily from `stores` so the whole cold/spilled set is never held in RAM.
 /// Atomically promoted (tmp + fsync + rename) and fail-closed — an unreadable
 /// cold/spilled row aborts the write and removes the partial file, exactly like
-/// the folding capture returning `None`. Then removes any older snapshot files.
+/// the folding capture returning `None`. So does `admit`
+/// ([`Admit`](crate::snapstream::Admit)). Then removes any older snapshot files.
 pub fn write_snapshot_streaming(
     dir: &Path,
     capture: crate::snapstream::StreamingCapture,
     cold_keys: &[nanobpmn_engine_core::Key],
     stores: crate::snapstream::SpillStores,
     covered_events: u64,
+    admit: crate::snapstream::Admit<'_>,
 ) -> io::Result<()> {
-    write_snapshot_parts(dir, capture, cold_keys, stores, covered_events)
+    write_snapshot_parts(dir, capture, cold_keys, stores, covered_events, admit)
 }
 
 /// Shared streaming write + supersede for [`write_snapshot`] and
@@ -3370,6 +3384,7 @@ fn write_snapshot_parts(
     cold_keys: &[nanobpmn_engine_core::Key],
     stores: crate::snapstream::SpillStores,
     covered_events: u64,
+    admit: crate::snapstream::Admit<'_>,
 ) -> io::Result<()> {
     confirm_pending_checkpoint(dir)?;
     let final_path = dir.join(format!("{SNAP_PREFIX}{covered_events:020}{SNAP_SUFFIX}"));
@@ -3385,6 +3400,7 @@ fn write_snapshot_parts(
         cold_keys,
         stores,
         false,
+        admit,
     )?;
 
     // The new checkpoint is durable. What stays behind must go before the next
@@ -4585,7 +4601,7 @@ pub fn write_multi_snapshot(
     dir: &Path,
     entries: Vec<(u64, u64, EngineSnapshot)>,
 ) -> io::Result<()> {
-    write_multi_snapshot_with_mode(dir, entries, false)
+    write_multi_snapshot_with_mode(dir, entries, false, &mut || Ok(()))
 }
 
 /// The lean-checkpoint counterpart of [`write_multi_snapshot`] (#1463 review):
@@ -4597,13 +4613,15 @@ pub fn write_multi_snapshot(
 ///
 /// Refuses to publish a snapshot past the position `varstore` has durably
 /// committed for its partition ([`VarStore::checkpoint`]): a power loss could
-/// then leave the snapshot without the variables it omits (#4561).
+/// then leave the snapshot without the variables it omits (#4561). Nor does it
+/// publish one that `admit` ([`Admit`](crate::snapstream::Admit)) refuses.
 ///
 /// [`VarStore::checkpoint`]: crate::varstore::VarStore::checkpoint
 pub fn write_multi_snapshot_lean(
     dir: &Path,
     entries: Vec<(u64, u64, EngineSnapshot)>,
     varstore: &crate::varstore::VarStore,
+    admit: crate::snapstream::Admit<'_>,
 ) -> io::Result<()> {
     for (partition, covered, _) in &entries {
         let position = varstore.position(*partition).map_err(io::Error::other)?;
@@ -4614,7 +4632,7 @@ pub fn write_multi_snapshot_lean(
             )));
         }
     }
-    write_multi_snapshot_with_mode(dir, entries, true)
+    write_multi_snapshot_with_mode(dir, entries, true, admit)
 }
 
 /// Shared value-taking combined write behind [`write_multi_snapshot`] and
@@ -4623,8 +4641,9 @@ fn write_multi_snapshot_with_mode(
     dir: &Path,
     entries: Vec<(u64, u64, EngineSnapshot)>,
     control_only: bool,
+    admit: crate::snapstream::Admit<'_>,
 ) -> io::Result<()> {
-    write_multi_snapshot_streaming(dir, decompose_multi_entries(entries, control_only))
+    write_multi_snapshot_streaming(dir, decompose_multi_entries(entries, control_only), admit)
 }
 
 /// Decomposes value-taking `(partition, covered, snapshot)` entries into the
@@ -4667,7 +4686,8 @@ fn decompose_multi_entries(
 /// `entries` is `(global_partition_id, covered_count, capture, cold_keys,
 /// stores, control_only)` per owned partition. `control_only` marks a lean
 /// checkpoint (a variable-spilled placeholder is serialized as-is, never
-/// resolved — the authoritative var store holds the payload).
+/// resolved — the authoritative var store holds the payload). `admit`
+/// ([`Admit`](crate::snapstream::Admit)) has the last word before publication.
 ///
 /// **Failed post-rename directory sync (#4066).** If the directory fsync after
 /// the `msnapshot.bin` rename fails, the new fsynced checkpoint stays in place
@@ -4688,9 +4708,16 @@ pub fn write_multi_snapshot_streaming(
         crate::snapstream::SpillStores,
         bool,
     )>,
+    admit: crate::snapstream::Admit<'_>,
 ) -> io::Result<()> {
     let marks = fresh_marks(dir, &entries)?;
-    write_multi_snapshot_streaming_based(dir, entries, &marks, crate::snapstream::sync_rename_dir)
+    write_multi_snapshot_streaming_based(
+        dir,
+        entries,
+        &marks,
+        admit,
+        crate::snapstream::sync_rename_dir,
+    )
 }
 
 /// The marks of entries captured now: each is stamped from the current floor
@@ -4727,7 +4754,7 @@ fn write_multi_snapshot_with_barrier(
 ) -> io::Result<()> {
     let entries = decompose_multi_entries(entries, false);
     let marks = fresh_marks(dir, &entries)?;
-    write_multi_snapshot_streaming_based(dir, entries, &marks, dir_barrier)
+    write_multi_snapshot_streaming_based(dir, entries, &marks, &mut || Ok(()), dir_barrier)
 }
 
 /// [`write_multi_snapshot_streaming`] with explicit per-partition marks.
@@ -4743,6 +4770,7 @@ fn write_multi_snapshot_streaming_based(
         bool,
     )>,
     marks: &crate::snapstream::MultiMarks,
+    admit: crate::snapstream::Admit<'_>,
     dir_barrier: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
@@ -4754,6 +4782,7 @@ fn write_multi_snapshot_streaming_based(
         &header_line,
         entries,
         marks,
+        admit,
         dir_barrier,
     )
 }
@@ -4796,6 +4825,7 @@ pub fn upsert_multi_snapshot_entry(
         dir,
         decompose_multi_entries(entries, true),
         &marks,
+        &mut || Ok(()),
         crate::snapstream::sync_rename_dir,
     )
 }
@@ -6516,8 +6546,13 @@ pub fn restore_pending_reseeds_before_tail(
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
             let (skipped, _) = surviving.split_at(span(floor, to)?);
-            restore_terminal_archive_below_floor(shard, at_end, skipped)
-                .map_err(io::Error::other)?;
+            restore_terminal_archive_below_floor(
+                shard,
+                at_end,
+                Some((&marker.state, floor)),
+                skipped,
+            )
+            .map_err(io::Error::other)?;
         }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
@@ -6635,9 +6670,14 @@ fn span(floor: u64, to: u64) -> io::Result<usize> {
 /// and are dropped instead (#4554). A failure to drop them is returned, before
 /// the caller moves the cursor: a later capture only upserts, so rows of lost
 /// events left behind would return on the next rebuild.
+///
+/// `after_skipped` is the engine state after the last event in `skipped`, and the
+/// position before the first. The message correlations of those events may have
+/// reached neither the archive nor, ever, an engine state (#4520).
 fn restore_terminal_archive_below_floor(
     shard: &crate::readstore::ReadStore,
     end: Option<(&nanobpmn_engine_core::State, u64)>,
+    after_skipped: Option<(&nanobpmn_engine_core::State, u64)>,
     skipped: &[&Event],
 ) -> rusqlite::Result<()> {
     if let Some((state, position)) = end {
@@ -6658,6 +6698,9 @@ fn restore_terminal_archive_below_floor(
             "could not replay the durable terminal-audit archive during below-floor \
              recovery (issue #831); live instances are still recovered"
         ),
+    }
+    if let Some((state, floor)) = after_skipped {
+        shard.restore_surviving_correlations(state, floor, skipped)?;
     }
     shard.retract_deleted_history(skipped.iter().copied())
 }
@@ -6801,7 +6844,12 @@ fn reseed_from_engine_state(
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
     // #4554: `state` alone says what the instances it runs look like.
-    restore_terminal_archive_below_floor(shard, Some((state, total)), surviving)?;
+    restore_terminal_archive_below_floor(
+        shard,
+        Some((state, total)),
+        Some((state, floor)),
+        surviving,
+    )?;
     // #3430: the reset wiped the recorded exporting phase and hold. Restore
     // the phase from the authoritative engine state, so the exporter's gate
     // starts in it (a paused engine stays paused), holding compaction at the
@@ -6966,7 +7014,7 @@ fn rebuild_from_surviving_tail(
         // in the archive. Restored before the cursor is planted, so a crash
         // in between rebuilds again; the tail exported below then applies its
         // own deletions to them.
-        restore_terminal_archive_below_floor(shard, None, &[])?;
+        restore_terminal_archive_below_floor(shard, None, None, &[])?;
         shard.advance_exported(floor as usize)?;
     }
     // #4692 review: the wipe took the mark that the tail crosses an adoption.
@@ -7529,7 +7577,7 @@ pub(crate) mod tests {
             4,
             "cold instances stayed off-heap through the streaming capture"
         );
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
             .expect("write streaming snapshot");
 
         // The sealed snapshot is the chunked sidecar framing at the current
@@ -7618,7 +7666,8 @@ pub(crate) mod tests {
             .streaming_snapshot_and_rotate()
             .expect("first capture");
         assert!(
-            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err(),
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
+                .is_err(),
             "the writer must not seal a snapshot missing a referenced row"
         );
 
@@ -7631,7 +7680,7 @@ pub(crate) mod tests {
             cold_keys.is_empty(),
             "the proven-absent cold key is excluded from the write"
         );
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
             .expect("the write succeeds without the lost row");
 
         // The loss was journaled as a VariablesLost incident before the seal.
@@ -7678,7 +7727,7 @@ pub(crate) mod tests {
             let (capture, cold_keys, stores, covered) = journal
                 .streaming_snapshot_and_rotate()
                 .expect("streaming snapshot+rotate");
-            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
                 .expect("write streaming snapshot");
             journal.offheap_validation_reads() - before
         };
@@ -7735,7 +7784,8 @@ pub(crate) mod tests {
         let (capture, cold_keys, stores, covered) = journal
             .streaming_snapshot_and_rotate()
             .expect("first capture");
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("first write");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
+            .expect("first write");
 
         // Lose a validated row out from under the journal.
         store.forget(&[keys[0]]).expect("delete the cold row");
@@ -7745,7 +7795,8 @@ pub(crate) mod tests {
             .streaming_snapshot_and_rotate()
             .expect("second capture");
         assert!(
-            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err(),
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
+                .is_err(),
             "the writer must not seal a snapshot missing a referenced row"
         );
 
@@ -7756,7 +7807,7 @@ pub(crate) mod tests {
             .expect("third capture must quarantine, not abort");
         assert!(!cold_keys.contains(&keys[0]), "lost key excluded");
         assert!(cold_keys.contains(&keys[1]), "surviving key kept");
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered, &mut || Ok(()))
             .expect("the write succeeds without the lost row");
         assert!(journal.quarantined_orphans().contains(&keys[0]));
 
@@ -8177,6 +8228,7 @@ pub(crate) mod tests {
                     (0, covered0, cap0, cold0, stores0, false),
                     (1, covered1, cap1, cold1, stores1, false),
                 ],
+                &mut || Ok(()),
             )
             .expect("write combined streaming snapshot");
 
@@ -9507,7 +9559,8 @@ pub(crate) mod tests {
                 varstore.checkpoint(pid, covered, &ups, &forgets).unwrap();
                 entries.push((pid, covered, snap));
             }
-            write_multi_snapshot_lean(&dir, entries, &varstore).expect("write lean snapshot");
+            write_multi_snapshot_lean(&dir, entries, &varstore, &mut || Ok(()))
+                .expect("write lean snapshot");
 
             // Post-checkpoint variable merge: lands in the fresh active tail (NOT
             // covered by the snapshot, NOT yet in the store's checkpoint) — the
@@ -9623,7 +9676,8 @@ pub(crate) mod tests {
                 varstore.checkpoint(pid, covered, &ups, &forgets).unwrap();
                 entries.push((pid, covered, snap));
             }
-            write_multi_snapshot_lean(&dir, entries, &varstore).expect("write lean snapshot");
+            write_multi_snapshot_lean(&dir, entries, &varstore, &mut || Ok(()))
+                .expect("write lean snapshot");
 
             // Post-checkpoint spills on BOTH partitions: each lands as a pending
             // row — partition 1's models the healthy sibling's LIVE spill. (The
@@ -9779,7 +9833,7 @@ pub(crate) mod tests {
             }
             // The lean snapshot retains the spilled placeholder; the write must
             // succeed (control-only serialization), not fail resolving it.
-            write_multi_snapshot_lean(&dir, entries, &varstore)
+            write_multi_snapshot_lean(&dir, entries, &varstore, &mut || Ok(()))
                 .expect("write lean snapshot with a spilled instance");
 
             key
@@ -14439,6 +14493,107 @@ pub(crate) mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    /// #4520 review: when only the read model is lost, the message correlations of
+    /// the surviving tail come back, wherever the compaction floor is relative to
+    /// the instance and its wait. The archive does not have them.
+    #[test]
+    fn a_lost_read_model_gets_the_correlations_of_the_surviving_tail_back() {
+        use nanobpmn_engine_core::{Command, Engine, ProcessBuilder};
+
+        use crate::readstore::ReadStore;
+
+        let mut engine = Engine::new();
+        let process = ProcessBuilder::new("p")
+            .start_event("s")
+            .message_intermediate_catch_event("catch", "paid", "=order")
+            .service_task("t", "work")
+            .end_event("e")
+            .connect("s", "catch")
+            .connect("catch", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let variables = [(
+            "order".to_string(),
+            nanobpmn_engine_core::Value::Str("o-1".into()),
+        )];
+        let mut events = Vec::new();
+        for command in [
+            Command::DeployProcess(process),
+            Command::create_instance_full(
+                "p",
+                variables.into_iter().collect(),
+                Vec::new(),
+                Some("b-1".into()),
+            ),
+            Command::correlate_message("paid", "o-1"),
+        ] {
+            events.extend(engine.apply_command(command).unwrap());
+        }
+        let correlated = events
+            .iter()
+            .position(|event| matches!(event, Event::MessageCorrelated { .. }))
+            .expect("the message correlates");
+        let history = |store: &ReadStore| {
+            let rows = store.correlated_message_subscriptions().into_iter();
+            // The commands carry no instant to date the rows with.
+            let rows = rows.map(|mut row| {
+                row.correlation_time_ms = 0;
+                format!(
+                    "{} {} {} {} {} {} {} {} {:?} {:?}",
+                    row.message_key,
+                    row.subscription_key,
+                    row.instance_key,
+                    row.element_instance_key,
+                    row.element_id,
+                    row.message_name,
+                    row.correlation_key,
+                    row.partition_id,
+                    row.business_id,
+                    row.subscription_business_id,
+                )
+            });
+            (
+                rows.collect::<Vec<_>>(),
+                store.message_correlation_definitions(),
+            )
+        };
+        let all: Vec<&Event> = events.iter().collect();
+        let exported = ReadStore::open(None).unwrap();
+        exported.export(&all).unwrap();
+        let expected = history(&exported);
+        assert_eq!(expected.0.len(), 1);
+
+        for floor in 1..=correlated {
+            let lost = ReadStore::open(None).unwrap();
+            let state = Some(engine.state());
+            catch_up_shard(&lost, floor as u64, &all[floor..], state, TailRoute::Local).unwrap();
+            assert_eq!(history(&lost), expected, "floor {floor}");
+        }
+
+        // The archive has a correlation the journal lost, whose keys this one got.
+        let dir = temp_dir("4520-reused-correlation");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("o.sqlite");
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.export(&all).unwrap();
+        drop(store);
+        let archive = rusqlite::Connection::open(dir.join("o.terminal-archive.sqlite")).unwrap();
+        let stale =
+            "UPDATE correlated_message_subscriptions SET instance_key = 99, business_id = 'x'";
+        assert_eq!(archive.execute(stale, []).unwrap(), 1);
+        drop(archive);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(dir.join(format!("o.sqlite{suffix}")));
+        }
+        let lost = ReadStore::open(Some(&path)).unwrap();
+        let state = Some(engine.state());
+        catch_up_shard(&lost, 1, &all[1..], state, TailRoute::Local).unwrap();
+        assert_eq!(history(&lost), expected, "reused keys");
+        drop(lost);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #1948 review: a history deletion committed to the journal but never
@@ -20345,7 +20500,7 @@ pub(crate) mod tests {
             journal.requeue_lean_delta(&upserts, &forgets);
             return false;
         }
-        write_multi_snapshot_lean(dir, vec![(0, covered, snap)], varstore).unwrap();
+        write_multi_snapshot_lean(dir, vec![(0, covered, snap)], varstore, &mut || Ok(())).unwrap();
         true
     }
 
@@ -20488,13 +20643,14 @@ pub(crate) mod tests {
             create_with(j, "v");
             let (snap, covered, upserts, forgets) = j.snapshot_and_rotate_lean().unwrap();
             let entry = || vec![(0, covered, snap.clone())];
-            write_multi_snapshot_lean(&dir, entry(), vs).expect_err("not committed yet");
+            write_multi_snapshot_lean(&dir, entry(), vs, &mut || Ok(()))
+                .expect_err("not committed yet");
             assert!(!dir.join(MULTI_SNAP_NAME).exists());
 
             let ups: Vec<_> = upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
             vs.checkpoint(0, covered, &ups, &forgets).unwrap();
             assert_eq!(vs.commit_synchronous(), [2], "synchronous=FULL");
-            write_multi_snapshot_lean(&dir, entry(), vs).unwrap();
+            write_multi_snapshot_lean(&dir, entry(), vs, &mut || Ok(())).unwrap();
         });
         let _ = fs::remove_dir_all(&dir);
     }
@@ -20537,7 +20693,7 @@ pub(crate) mod tests {
             let (_, marks) = load_multi_snapshot_marked(&dir).unwrap().unwrap();
             marks.control_only.get(&0).copied()
         };
-        write_multi_snapshot_lean(&dir, vec![(0, 0, empty())], &vs).unwrap();
+        write_multi_snapshot_lean(&dir, vec![(0, 0, empty())], &vs, &mut || Ok(())).unwrap();
         upsert_multi_snapshot_entry(&dir, 1, 0, empty(), false).unwrap();
         assert_eq!(mode(), Some(true));
         strip_control_only(&dir);

@@ -344,6 +344,11 @@ where
     pub control_only: bool,
 }
 
+/// The last check before a complete, staged snapshot replaces the recovery base
+/// (#4520): an error drops the staged file and leaves the base as it was. Writing
+/// takes long, so what was checked before it may no longer hold.
+pub type Admit<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
+
 /// Streams a self-contained snapshot to `path` without ever holding the whole
 /// cold set in memory.
 ///
@@ -390,6 +395,19 @@ where
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
     RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
 {
+    write_streaming_snapshot_admitted(req, &mut || Ok(()))
+}
+
+/// [`write_streaming_snapshot_retaining`], promoted only if `admit` agrees.
+fn write_streaming_snapshot_admitted<I, RC, RS>(
+    req: StreamWrite<'_, I, RC, RS>,
+    admit: Admit<'_>,
+) -> std::io::Result<File>
+where
+    I: IntoIterator<Item = InstanceSnapshot>,
+    RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
+    RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
+{
     let StreamWrite {
         path,
         header_line,
@@ -416,7 +434,7 @@ where
         control_only,
     );
     match outcome {
-        Ok(f) => promote_snapshot(f, &staging, path),
+        Ok(f) => promote_snapshot_with(f, &staging, path, admit, sync_rename_dir),
         Err(e) => {
             // Never leave a partial snapshot behind to be mistaken for a complete
             // one on recovery.
@@ -472,16 +490,9 @@ impl Staging {
 /// read-only one), rename, then fsync the containing directory so the rename
 /// itself is durable. Every failure propagates, so a caller never compacts or
 /// publishes a pointer to a body whose directory entry may not survive a crash.
-fn promote_snapshot(f: File, staging: &Staging, path: &Path) -> std::io::Result<File> {
-    promote_snapshot_with(f, staging, path, sync_rename_dir)
-}
-
-/// The post-rename directory barrier: fsync the directory holding `path`.
-pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
-    crate::seglog::fsync_dir(sync_dir_of(path))
-}
-
-/// [`promote_snapshot`] with an injectable directory barrier (for tests).
+///
+/// `admit` ([`Admit`]) runs once the content is durable, right before anything
+/// at `path` changes. `dir_barrier` is [`sync_rename_dir`], or a test's.
 ///
 /// A barrier failure AFTER the rename always KEEPS the fsynced file at `path`
 /// — whether it replaced an older checkpoint or landed at a previously unused
@@ -510,6 +521,7 @@ fn promote_snapshot_with(
     f: File,
     staging: &Staging,
     path: &Path,
+    admit: Admit<'_>,
     mut dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<File> {
     let Staging {
@@ -519,6 +531,7 @@ fn promote_snapshot_with(
     let identity = *identity;
     let staged = (|| {
         crate::seglog::sync_file(&f)?;
+        admit()?;
         ensure_path_names_handle(tmp, identity)?;
         let prev = preserve_previous_checkpoint(path, &mut dir_barrier)?;
         std::fs::rename(tmp, path)?;
@@ -544,6 +557,11 @@ fn promote_snapshot_with(
         let _ = std::fs::remove_file(prev);
     }
     Ok(f)
+}
+
+/// The post-rename directory barrier: fsync the directory holding `path`.
+pub(crate) fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+    crate::seglog::fsync_dir(sync_dir_of(path))
 }
 
 /// The suffix of a preserved checkpoint's name.
@@ -785,7 +803,7 @@ pub struct SpillStores {
 ///
 /// Purely synchronous and owning only `Arc` store handles — safe to call from a
 /// blocking task off the engine actor. Fail-closed: any unreadable/absent row
-/// aborts the write and removes the partial file.
+/// aborts the write and removes the partial file. So does `admit` ([`Admit`]).
 #[allow(clippy::too_many_arguments)]
 pub fn write_streaming_snapshot_from_stores(
     path: &Path,
@@ -796,6 +814,7 @@ pub fn write_streaming_snapshot_from_stores(
     cold_keys: &[Key],
     stores: SpillStores,
     control_only: bool,
+    admit: Admit<'_>,
 ) -> std::io::Result<()> {
     let SpillStores {
         cold: cold_store,
@@ -811,7 +830,7 @@ pub fn write_streaming_snapshot_from_stores(
     let pins = Arc::new(pins);
     // Off the engine actor: decompose a deferred capture here (#3218).
     let (control, resident) = capture.into_parts();
-    write_streaming_snapshot(StreamWrite {
+    let req = StreamWrite {
         path,
         header_line,
         covered_events,
@@ -842,7 +861,8 @@ pub fn write_streaming_snapshot_from_stores(
             .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
         },
         control_only,
-    })
+    };
+    write_streaming_snapshot_admitted(req, admit).map(drop)
 }
 
 /// Reads a streaming snapshot back, invoking `restore_control` with the control
@@ -1272,7 +1292,14 @@ pub fn write_multi_streaming_snapshot(
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     marks: &MultiMarks,
 ) -> std::io::Result<()> {
-    write_multi_streaming_snapshot_with(path, header_line, entries, marks, sync_rename_dir)
+    write_multi_streaming_snapshot_with(
+        path,
+        header_line,
+        entries,
+        marks,
+        &mut || Ok(()),
+        sync_rename_dir,
+    )
 }
 
 /// [`write_multi_streaming_snapshot`] with an injectable directory barrier
@@ -1295,12 +1322,13 @@ pub(crate) fn write_multi_streaming_snapshot_with(
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     marks: &MultiMarks,
+    admit: Admit<'_>,
     dir_barrier: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let (staging, file) = Staging::create(&path.with_extension("tmp"))?;
     let outcome = write_multi_streaming_snapshot_inner(file, header_line, entries, marks);
     match outcome {
-        Ok(f) => promote_snapshot_with(f, &staging, path, dir_barrier).map(drop),
+        Ok(f) => promote_snapshot_with(f, &staging, path, admit, dir_barrier).map(drop),
         Err(e) => {
             staging.discard();
             Err(e)
@@ -1682,7 +1710,7 @@ mod tests {
         dir_barrier: impl FnMut(&std::path::Path) -> std::io::Result<()>,
     ) -> std::io::Result<std::fs::File> {
         let staging = staged(&f, tmp);
-        super::promote_snapshot_with(f, &staging, path, dir_barrier)
+        super::promote_snapshot_with(f, &staging, path, &mut || Ok(()), dir_barrier)
     }
 
     /// The [`super::Staging`] of a file `f` a test wrote at `tmp`.
@@ -1724,7 +1752,9 @@ mod tests {
         let impostor = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
         let mtime = held.metadata().unwrap().modified().unwrap();
         impostor.set_modified(mtime).unwrap();
-        assert!(super::promote_snapshot_with(held, &staging, &fin, |_| Ok(())).is_err());
+        assert!(
+            super::promote_snapshot_with(held, &staging, &fin, &mut || Ok(()), |_| Ok(())).is_err()
+        );
         assert!(!fin.exists(), "a swapped staging file must not be promoted");
         // It is not the writer's file, so the writer does not delete it either.
         assert_eq!(std::fs::read(&tmp).unwrap(), b"impostor");
@@ -1741,9 +1771,31 @@ mod tests {
         let f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
         let staging = staged(&f, &tmp);
         let fail = |_: &std::path::Path| Err(std::io::Error::other("sync"));
-        assert!(super::promote_snapshot_with(f, &staging, &fin, fail).is_err());
+        assert!(super::promote_snapshot_with(f, &staging, &fin, &mut || Ok(()), fail).is_err());
         assert_eq!(std::fs::read(&fin).unwrap(), b"old");
         assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #4520: a snapshot that is not admitted once it is staged leaves the
+    /// previous checkpoint, and nothing else. It is complete by then.
+    #[test]
+    fn a_snapshot_that_is_not_admitted_keeps_the_previous_one() {
+        let d = tmp_path("promote-admit").parent().unwrap().to_path_buf();
+        let (tmp, fin) = (d.join("s.tmp"), d.join("msnapshot.bin"));
+        std::fs::write(&fin, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        let staging = staged(&f, &tmp);
+        let mut refuse = || {
+            assert_eq!(std::fs::read(&tmp)?, b"new");
+            Err(std::io::Error::other("behind"))
+        };
+        let refused = super::promote_snapshot_with(f, &staging, &fin, &mut refuse, |_| Ok(()));
+        assert_eq!(refused.unwrap_err().to_string(), "behind");
+        assert_eq!(std::fs::read(&fin).unwrap(), b"old");
+        assert!(!tmp.exists());
+        assert!(!super::previous_checkpoint_path(&fin).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2968,6 +3020,7 @@ mod tests {
                 revalidate: None,
             },
             false,
+            &mut || Ok(()),
         );
         assert!(
             result.is_err(),
@@ -3025,6 +3078,7 @@ mod tests {
                 revalidate: None,
             },
             false,
+            &mut || Ok(()),
         );
         assert!(
             result.is_err(),
@@ -3112,6 +3166,7 @@ mod tests {
                 revalidate: None,
             },
             false,
+            &mut || Ok(()),
         )
         .expect("streaming write");
 
@@ -3212,6 +3267,7 @@ mod tests {
                 revalidate: None,
             },
             false,
+            &mut || Ok(()),
         )
         .expect("streaming write");
 

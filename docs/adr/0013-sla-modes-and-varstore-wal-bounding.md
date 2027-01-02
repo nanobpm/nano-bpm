@@ -44,10 +44,10 @@ Two follow-ups were left open after ADR 0012:
 ### 1. Periodic truncating WAL checkpoint
 
 Add `VarStore::checkpoint_wal()` running `PRAGMA wal_checkpoint(TRUNCATE)`, driven
-from the segmented multi-partition maintenance loop on its own cadence
+next to the segmented multi-partition maintenance loop on its own cadence
 (`NANOBPMN_VARSTORE_WAL_CHECKPOINT_SECS`, default 30 s, `0`/`off` disables). It
-runs **off the hot engine thread** (on the maintenance task, alongside snapshot +
-compaction), so it never competes with command application. A `SQLITE_BUSY` from a
+runs **off the hot engine thread** (in a task of its own, so a snapshot that
+waits or fails cannot stop it), so it never competes with command application. A `SQLITE_BUSY` from a
 concurrent reader is non-fatal — the next tick retries — so the call site
 logs-and-continues. This bounds the `-wal` file to roughly one interval's worth of
 writes instead of growing without limit.
