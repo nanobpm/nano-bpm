@@ -68,6 +68,11 @@ pub(crate) fn parse_replicas(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// [`parse_replicas`] of this process's environment.
+pub(crate) fn replicas_from_env() -> Result<bool, String> {
+    parse_replicas(std::env::var(REPLICAS_ENV).ok().as_deref())
+}
+
 /// What voter read models need from the rest of the configuration.
 #[derive(Clone, Copy, Debug)]
 struct Requirements {
@@ -346,12 +351,20 @@ pub(crate) struct VoterReads {
 /// The file of partition `p`'s voter store, generation `g`. A copy from a
 /// peer becomes the next generation.
 fn generation_path(dir: &Path, p: u64, g: u64) -> PathBuf {
-    dir.join(format!("read-model.voter.p{p}.g{g}.sqlite"))
+    dir.join(format!("{VOTER_PREFIX}p{p}.g{g}.sqlite"))
+}
+
+/// The start of the name of every voter store's files.
+const VOTER_PREFIX: &str = "read-model.voter.";
+
+/// Whether `name` is a file of a voter store. Only a member of a cluster has them.
+pub(crate) fn is_voter_store(name: &str) -> bool {
+    name.starts_with(VOTER_PREFIX)
 }
 
 /// The newest generation of `p`'s voter store in `dir`.
 fn newest_generation(dir: &Path, p: u64) -> Option<u64> {
-    let prefix = format!("read-model.voter.p{p}.g");
+    let prefix = format!("{VOTER_PREFIX}p{p}.g");
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| {
@@ -420,32 +433,35 @@ fn misses_history(p: u64, store: &ReadStore, accept_loss: bool) -> bool {
     true
 }
 
+/// Whether this node keeps voter read models: [`REPLICAS_ENV`] asks for them and
+/// it is a voter of a cluster. An `Err` is a setting that does not allow them. It
+/// only reads settings, so a start can ask before it changes any data.
+pub(crate) fn wanted(topology: &cluster::Topology) -> Result<bool, String> {
+    // Observers and single nodes keep the read model they have.
+    if !replicas_from_env()? || topology.is_single_node() || topology.is_local_observer() {
+        return Ok(false);
+    }
+    Requirements {
+        on_disk: crate::data_paths_from_env().1.is_some(),
+        split_off: !nano_server_storage::split_history::enabled(),
+        quorum: raft_enabled() && replication_mode_from_env() == ReplicationMode::Quorum,
+        every_node_holds_every_partition: topology.every_node_hosts_every_partition(),
+        retention_off: retention_from_env(0) == RetentionCfg::Off,
+        local_exporter: matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Sqlite),
+    }
+    .check()
+    .map(|()| true)
+}
+
 impl VoterReads {
     /// `None` unless [`REPLICAS_ENV`] asks for voter read models and this
     /// node is a voter of a cluster.
     pub(crate) fn from_env(owned: &ReadModel, topology: &cluster::Topology) -> Option<Arc<Self>> {
-        match parse_replicas(std::env::var(REPLICAS_ENV).ok().as_deref()) {
-            Ok(true) => {}
-            Ok(false) => return None,
+        match wanted(topology) {
+            Ok(true) => Some(Self::new(owned, resolve_data_paths().1)),
+            Ok(false) => None,
             Err(e) => refuse_to_start(&e),
         }
-        // Observers and single nodes keep the read model they have.
-        if topology.is_single_node() || topology.is_local_observer() {
-            return None;
-        }
-        let db = resolve_data_paths().1;
-        let requirements = Requirements {
-            on_disk: db.is_some(),
-            split_off: !nano_server_storage::split_history::enabled(),
-            quorum: raft_enabled() && replication_mode_from_env() == ReplicationMode::Quorum,
-            every_node_holds_every_partition: topology.replication_factor >= topology.num_nodes(),
-            retention_off: retention_from_env(0) == RetentionCfg::Off,
-            local_exporter: matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Sqlite),
-        };
-        if let Err(e) = requirements.check() {
-            refuse_to_start(&e);
-        }
-        Some(Self::new(owned, db))
     }
 
     pub(crate) fn new(owned: &ReadModel, db: Option<PathBuf>) -> Arc<Self> {
@@ -472,7 +488,7 @@ impl VoterReads {
             // Copies a previous run was writing or receiving.
             remove_files(&dir, |name| {
                 name.starts_with(voter_copy::COPY_PREFIX)
-                    || (name.starts_with("read-model.voter.") && name.contains(".incoming"))
+                    || (is_voter_store(name) && name.contains(".incoming"))
             });
         }
         voter
@@ -555,7 +571,7 @@ impl VoterReads {
         let dir = self
             .dir()
             .ok_or("this node keeps its read models in memory")?;
-        let incoming = dir.join(format!("read-model.voter.p{p}.incoming"));
+        let incoming = dir.join(format!("{VOTER_PREFIX}p{p}.incoming"));
         // A failed attempt's write-ahead log must not apply to the new file.
         ReadStore::delete_files(&incoming);
         let node = running
@@ -1371,7 +1387,7 @@ mod tests {
             .collect();
         let read = voter.view().shards();
         for (p, projector) in [1, 2].into_iter().zip(&mut projectors) {
-            let incoming = dir.path().join(format!("read-model.voter.p{p}.incoming"));
+            let incoming = dir.path().join(format!("{VOTER_PREFIX}p{p}.incoming"));
             assert!(source.copy_to(&incoming).expect("copies"));
             voter
                 .adopt_copy(p, missing, projector, dir.path(), &incoming)

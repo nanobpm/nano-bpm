@@ -23,6 +23,8 @@ mod lost_vote;
 /// #4603: a voter's projection across a restart of the whole group.
 mod voter_restart;
 
+/// #4337: a membership change that arrives after a newer membership entry.
+mod late_membership_change;
 mod promotion_crash;
 /// #4891: a leader that campaigns again while its membership changes.
 mod reelect_membership;

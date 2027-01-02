@@ -129,13 +129,18 @@ const cfgFor = (spec) => [
   ...(spec.properties.length ? ['PROPERTIES', ...spec.properties.map((c) => `    ${c}`)] : [])
 ].join('\n') + '\n'
 
+const verdictExits = /^TLC_VERDICT_EXITS="(.*)"$/m.exec(fs.readFileSync(path.join(tlaDir, 'check.sh'), 'utf8'))[1].split(' ').map(Number)
+
+/** Whether TLC ended with a verdict, not with a failure of its own (check.sh is the source). */
+export const isVerdictExit = (exitCode) => verdictExits.includes(exitCode)
+
 /** Parse a TLC log into a verdict: 'pass', 'violates:<sorted,props>' or 'error'. */
 export function verdictFromLog (log, properties, exitCode) {
   const violated = new Set()
   for (const m of log.matchAll(/Invariant ([A-Za-z0-9_]+) is violated/g)) violated.add(m[1])
   if (/Temporal properties were violated/.test(log)) violated.add(properties[0])
   if (/Deadlock reached/.test(log)) violated.add('Deadlock')
-  if (/^Warning/m.test(log)) return 'error'
+  if (/^Warning/m.test(log) || !isVerdictExit(exitCode)) return 'error'
   if (violated.size > 0) return /\b0 states left on queue/.test(log) ? `violates:${[...violated].sort().join(',')}` : 'error'
   if (exitCode === 0 && /Model checking completed\. No error has been found\./.test(log)) return 'pass'
   return 'error'

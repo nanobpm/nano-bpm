@@ -9793,6 +9793,11 @@ impl ReadStore {
     /// Co-located durable terminal-audit archive path for a read-model file:
     /// `read-model.sqlite` -> `read-model.terminal-archive.sqlite` (issue #831).
     pub fn terminal_archive_path(base: &Path) -> PathBuf {
+        Self::archive_beside(base)
+    }
+
+    /// The terminal archive file of the read model at `base`.
+    fn archive_beside(base: &Path) -> PathBuf {
         let stem = base
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -9802,6 +9807,43 @@ impl ReadStore {
             None => format!("{stem}.terminal-archive"),
         };
         base.with_file_name(name)
+    }
+
+    /// The database files that hold the read model at `from`, each with its path
+    /// when that read model is moved to `to`: the archive, the files of the history
+    /// split, and `from` itself last. Only the files that exist.
+    #[cfg(feature = "native")]
+    pub fn files_to_move(from: &Path, to: &Path) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+        use history::copy::{SplitFile, split_file};
+        let mut files = Vec::new();
+        let archive = Self::archive_beside(from);
+        if archive.try_exists()? {
+            files.push((archive, Self::archive_beside(to)));
+        }
+        let dir = match from.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(dir) => dir,
+            None => Path::new("."),
+        };
+        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+        if let (Some(old), Some(new)) = (stem(from), stem(to))
+            && dir.try_exists()?
+        {
+            for entry in std::fs::read_dir(dir)? {
+                let name = entry?.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if let Some(SplitFile::Segment(_) | SplitFile::Other) = split_file(from, name)
+                    && let Some(rest) = name.strip_prefix(&old)
+                {
+                    let moved = to.with_file_name(format!("{new}{rest}"));
+                    files.push((from.with_file_name(name), moved));
+                }
+            }
+        }
+        files.sort();
+        if from.try_exists()? {
+            files.push((from.to_path_buf(), to.to_path_buf()));
+        }
+        Ok(files)
     }
 
     /// Deletes the store at `path`: its file and its history archive, each

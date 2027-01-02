@@ -5,6 +5,7 @@ use nano_server_runtime::cluster::ClusterSettings;
 use super::*;
 
 mod formation_model;
+mod grow;
 
 fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
     LayoutSettings {
@@ -22,6 +23,9 @@ fn settings(nodes: u32, observers: &[u32], member: u32) -> LayoutSettings {
         }),
         differences: Vec::new(),
         blocked: Arc::new(|| None),
+        growing: false,
+        searchable: true,
+        resources: Arc::new(|| Ok(Resources::default())),
     }
 }
 
@@ -56,9 +60,9 @@ impl LayoutTransport for From {
         target: u32,
         request: Value,
         timeout: Duration,
-    ) -> BoxFuture<'_, Result<Value, String>> {
+    ) -> BoxFuture<'_, Result<Value, AskError>> {
         let group = self.0.0.lock().unwrap().get(&target).cloned();
-        Box::pin(async move {
+        let send = async move {
             let group = group.ok_or("down")?;
             let fits = |message: &Value| message.to_string().len() < MIN_CLUSTER_WS_MESSAGE_BYTES;
             if !fits(&request) {
@@ -76,7 +80,8 @@ impl LayoutTransport for From {
                     .then_some(a)
                     .ok_or("the answer is too large".into())
             })
-        })
+        };
+        Box::pin(async move { send.await.map_err(AskError::Failed) })
     }
 }
 
@@ -118,16 +123,24 @@ impl Cluster {
 
     /// A member that answers requests, but takes no step of its own.
     fn open(&self, settings: LayoutSettings) -> Arc<LayoutGroup> {
+        self.open_with(settings, None)
+    }
+
+    fn open_with(
+        &self,
+        settings: LayoutSettings,
+        partitions: Option<Arc<dyn PartitionMembers>>,
+    ) -> Arc<LayoutGroup> {
         let member = settings.topology.node_id;
         let dir = self.root.path().join(member.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         LayoutStore::create(&dir, &settings.directory_id).unwrap();
         let store = LayoutStore::open(&dir).unwrap().unwrap();
-        let group = Arc::new(LayoutGroup::new(
-            settings,
-            store,
-            Arc::new(From(self.wire.clone())),
-        ));
+        let mut group = LayoutGroup::new(settings, store, Arc::new(From(self.wire.clone())));
+        if let Some(partitions) = partitions {
+            group = group.with_partitions(partitions);
+        }
+        let group = Arc::new(group);
         self.wire.0.lock().unwrap().insert(member, group.clone());
         group
     }
@@ -140,6 +153,7 @@ impl Cluster {
         if let Some(raft) = group.raft.get() {
             raft.shutdown().await.unwrap();
         }
+        group.store.end_writes();
     }
 
     fn empty(&self, member: u32) {
@@ -180,12 +194,27 @@ impl Cluster {
                 .is_some_and(|ms| ms < 3000)
     }
 
+    /// The newest layout version any member stored.
+    fn newest_version(&self) -> u64 {
+        let all = self.wire.0.lock().unwrap();
+        let versions = all.values().filter_map(|g| Some(g.store.layout()?.version));
+        versions.max().unwrap_or(0)
+    }
+
+    /// Fails after 30 s without a new layout version. A limit on the whole wait
+    /// would measure the disk instead: a grow syncs about 30 versions, one after
+    /// the other, while other clusters of the same test sync theirs.
     async fn wait(&self, what: &str, done: impl Fn(&Self) -> bool) {
-        for _ in 0..600 {
+        let mut newest = self.newest_version();
+        let mut idle = 0;
+        while idle < 600 {
             if done(self) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = self.newest_version();
+            idle = if now > newest { 0 } else { idle + 1 };
+            newest = newest.max(now);
         }
         let all: Vec<_> = self.wire.0.lock().unwrap().values().cloned().collect();
         let all: Vec<_> = all.iter().map(|g| g.status()).collect();
@@ -205,6 +234,22 @@ impl Cluster {
                 .is_some_and(|s| s.layout().is_some())
         })
     }
+}
+
+/// A member that is started again must not meet a write of its former self.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_member_writes_no_more() {
+    let mut c = Cluster::new(1, &[]);
+    let store = c.open(settings(1, &[], 0)).store.clone();
+    let (turn, waits) = std::sync::mpsc::channel();
+    let write = tokio::spawn(async move { store.slow_write(waits).await });
+    c.stop(0).await;
+    turn.send(()).unwrap();
+    write.await.unwrap();
+    let again = LayoutStore::open(&c.root.path().join("0"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.check_owner(Some("dir-0")), Ok(()));
 }
 
 #[test]
@@ -298,7 +343,7 @@ impl LayoutTransport for Accepts {
         _target: u32,
         request: Value,
         _timeout: Duration,
-    ) -> BoxFuture<'_, Result<Value, String>> {
+    ) -> BoxFuture<'_, Result<Value, AskError>> {
         assert!(request.to_string().len() < MIN_CLUSTER_WS_MESSAGE_BYTES);
         let LayoutRequest::Raft { message, .. } = serde_json::from_value(request).unwrap() else {
             panic!("no Raft message");
@@ -307,7 +352,9 @@ impl LayoutTransport for Accepts {
             panic!("no append");
         };
         self.0.lock().unwrap().push(rpc.entries.len());
-        Box::pin(async { to_wire(&AppendEntriesResponse::<LayoutConfig>::Success) })
+        Box::pin(async {
+            to_wire(&AppendEntriesResponse::<LayoutConfig>::Success).map_err(AskError::Failed)
+        })
     }
 }
 
@@ -750,4 +797,14 @@ fn every_choice_of_first_voters_is_accepted() {
         assert_eq!(settings(8, &[1], 6).objection(&r), None, "{mask:b}");
     }
     assert!(made > 0);
+}
+
+/// #4337: a finished step answers `null`, which the peer link carries as a frame
+/// without a body. That is a success.
+#[test]
+fn an_answer_without_a_body_is_a_success() {
+    let answer = |status, body| read_answer(1, PeerResult { status, body });
+    assert_eq!(answer(200, None), Ok(Value::Null));
+    assert_eq!(answer(200, Some(json!(1))), Ok(json!(1)));
+    assert!(answer(503, None).is_err());
 }

@@ -48,12 +48,14 @@ test('a violation with states still queued is a verdict only when TLC stops at t
   // With -continue (stopsAtFirst = false) the same log is an ERROR: TLC kept
   // exploring past the violation, so the partial invariant set says nothing.
   const log = 'Invariant TypeOK is violated.\n42 states left on queue.';
-  assert.equal(verdict(log, ['Spec'], 1, true), 'violates:TypeOK');
-  assert.equal(verdict(log, ['Spec'], 1, false), 'error');
+  assert.equal(verdict(log, ['Spec'], 12, true), 'violates:TypeOK');
+  assert.equal(verdict(log, ['Spec'], 0, false), 'error');
   // A drained queue is a complete exploration: the violation set is the
   // verdict either way.
   const drained = 'Invariant TypeOK is violated.\n0 states left on queue.';
-  assert.equal(verdict(drained, ['Spec'], 1, false), 'violates:TypeOK');
+  assert.equal(verdict(drained, ['Spec'], 0, false), 'violates:TypeOK');
+  // A fatal exit is no verdict, whatever the log lists.
+  for (const stopsAtFirst of [true, false]) assert.equal(verdict(drained, ['Spec'], 255, stopsAtFirst), 'error');
 });
 
 test('an unmatched --only filter is a defect, not an empty success', () => {

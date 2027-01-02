@@ -38,6 +38,49 @@ fn each_backend(check: impl Fn(&DocumentStore)) {
     check(&local_store(dir.path()));
 }
 
+fn marks(store: &DocumentStore) -> DirectoryMarks {
+    store.directory_marks().unwrap().unwrap()
+}
+
+/// Each store of one directory finds the mark of the other. That of a copied
+/// directory finds the mark of the first one, but is not found there.
+#[test]
+fn a_copied_directory_is_not_taken_for_a_shared_one() {
+    assert!(mem_store().directory_marks().unwrap().is_none());
+    let (shared, copy) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (first, second) = (local_store(shared.path()), local_store(shared.path()));
+    marks(&first);
+    let of_second = marks(&second);
+    let of_first = marks(&first);
+    assert!(of_first.found.contains(&of_second.own));
+    assert!(of_second.found.contains(&of_first.own));
+
+    for entry in std::fs::read_dir(shared.path()).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+    }
+    let of_other = marks(&local_store(copy.path()));
+    assert!(of_other.found.contains(&of_first.own));
+    assert!(!marks(&first).found.contains(&of_other.own));
+}
+
+#[test]
+fn the_mark_of_an_ended_process_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ended, live) = (local_store(dir.path()), local_store(dir.path()));
+    let old = marks(&ended).own;
+    assert!(marks(&live).found.contains(&old));
+    let path = dir.path().join(format!("{MARK_PREFIX}{old}"));
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let long_ago = std::time::SystemTime::now() - MARK_LIFETIME * 2;
+    file.set_modified(long_ago).unwrap();
+    drop(file);
+    assert!(!marks(&live).found.contains(&old));
+    assert!(!path.exists());
+    // A process that still runs writes its mark again.
+    assert!(marks(&ended).found.contains(&old));
+}
+
 #[test]
 fn create_get_delete_round_trip() {
     each_backend(|s| {

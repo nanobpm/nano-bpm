@@ -1458,7 +1458,7 @@ fn decode_counts(s: &str) -> Option<Vec<u64>> {
 
 /// Writes a sealed segment's per-partition START counts sidecar
 /// ([`write_boundary`]).
-fn write_pp_meta(path: &Path, per_partition_start: &[u64]) -> io::Result<()> {
+pub(crate) fn write_pp_meta(path: &Path, per_partition_start: &[u64]) -> io::Result<()> {
     write_boundary(path, &encode_counts(per_partition_start))
 }
 
@@ -1473,7 +1473,7 @@ pub(crate) fn read_pp_meta(path: &Path) -> io::Result<Option<Vec<u64>>> {
 
 /// Writes the active segment's per-partition start counts ([`write_boundary`]),
 /// so `base_p` is recoverable when every sealed segment has been compacted.
-fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<()> {
+pub(crate) fn write_pphead(path: &Path, per_partition_active_start: &[u64]) -> io::Result<()> {
     write_boundary(path, &encode_counts(per_partition_active_start))
 }
 
@@ -1957,6 +1957,48 @@ pub fn raise_backfill_floor(dir: &Path, partition: Option<u64>, global: u64) -> 
     fsync_dir(dir)
 }
 
+/// The floors of the single-partition layout, each with its place in the
+/// multi-partition one, where partition 0 has the same event counts.
+fn floors_to_carry(dir: &Path) -> [(PathBuf, PathBuf); 2] {
+    [rebase_floor_path, backfill_floor_path].map(|path| (path(dir, None), path(dir, Some(0))))
+}
+
+/// Whether `dir` has a floor of the single-partition layout.
+pub(crate) fn has_single_floors(dir: &Path) -> io::Result<bool> {
+    for (single, _) in floors_to_carry(dir) {
+        if single.try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Durably gives partition 0 the floors of the single-partition layout, byte for
+/// byte: the identity stays, and a malformed floor still fails closed.
+pub(crate) fn carry_single_floors(dir: &Path) -> io::Result<()> {
+    for (single, multi) in floors_to_carry(dir) {
+        let floor = match fs::read(&single) {
+            Ok(floor) => floor,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let tmp = unique_tmp_path(&multi);
+        let mut f = File::create(&tmp)?;
+        f.write_all(&floor)?;
+        sync_file(&f)?;
+        fs::rename(&tmp, &multi)?;
+    }
+    fsync_dir(dir)
+}
+
+/// Removes the floors that [`carry_single_floors`] copied.
+pub(crate) fn remove_single_floors(dir: &Path) -> io::Result<()> {
+    for (single, _) in floors_to_carry(dir) {
+        remove_if_present(&single)?;
+    }
+    fsync_dir(dir)
+}
+
 /// Reads the rebase floor, if any. An unreadable or malformed floor is an error
 /// (fail closed): it means a base was adopted and we cannot tell how far.
 fn read_rebase_floor(dir: &Path, partition: Option<u64>) -> io::Result<Option<RebaseFloor>> {
@@ -2413,6 +2455,11 @@ pub(crate) fn is_seg_file(name: &str) -> Option<u64> {
     rest.parse::<u64>().ok()
 }
 
+/// Whether `name` is a part of the segmented journal that has events.
+pub fn is_journal(name: &str) -> bool {
+    name == ACTIVE_NAME || is_seg_file(name).is_some()
+}
+
 pub(crate) fn is_snap_file(name: &str) -> Option<u64> {
     let rest = name.strip_prefix(SNAP_PREFIX)?.strip_suffix(SNAP_SUFFIX)?;
     rest.parse::<u64>().ok()
@@ -2496,6 +2543,33 @@ pub fn read_segment_events(path: &Path) -> io::Result<Vec<Event>> {
 /// damaged final record fails closed ([`TailPolicy::Strict`]).
 fn read_sealed_segment_events(path: &Path) -> io::Result<Vec<Event>> {
     read_segment_with(path, TailPolicy::Strict, decode_journal_event).map(|(events, _)| events)
+}
+
+/// The fewest partitions that can have written what is in `dir`: by the saved
+/// per-partition counts (which name all of them), and by the partitions of the
+/// events (one without events is not seen). 0 where there is nothing.
+pub(crate) fn fewest_partitions(dir: &Path) -> io::Result<(usize, u64)> {
+    let sealed = list_sealed(dir)?;
+    let mut counts = read_pphead(&dir.join(PPHEAD_NAME))?.map_or(0, |c| c.len());
+    let mut segments = vec![(dir.join(ACTIVE_NAME), TailPolicy::DropTorn)];
+    for (start, path) in sealed {
+        let saved = read_pp_meta(&dir.join(pp_meta_name(start)))?;
+        counts = counts.max(saved.map_or(0, |c| c.len()));
+        segments.push((path, TailPolicy::Strict));
+    }
+    let mut events = 0;
+    for (path, tail) in segments {
+        let (partitions, _) = read_segment_with(&path, tail, |line| {
+            let tag = line.split_once('\t').and_then(|(tag, _)| tag.parse().ok());
+            match tag {
+                Some(tag) => Ok(tag),
+                None => decode_journal_event(line).map(|e| e.owning_partition()),
+            }
+        })?;
+        let highest = partitions.into_iter().max();
+        events = events.max(highest.map_or(0, |p: u64| p.saturating_add(1)));
+    }
+    Ok((counts, events))
 }
 
 /// Reads a segment/log file written by the shared multi-partition writer, where
@@ -2639,18 +2713,18 @@ fn load_latest_snapshot_based(
 }
 
 /// A single-partition checkpoint file.
-struct CheckpointFile {
+pub(crate) struct CheckpointFile {
     covered: u64,
     /// Whether this is the copy of a replaced checkpoint
     /// ([`previous_checkpoint_path`](crate::snapstream::previous_checkpoint_path)).
     preserved: bool,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 /// The single-partition checkpoint files in `dir`, newest first, each before
 /// the copy of the one it replaced. A directory entry that cannot be read is an
 /// error: skipping it could hide a checkpoint.
-fn list_checkpoints(dir: &Path) -> io::Result<Vec<CheckpointFile>> {
+pub(crate) fn list_checkpoints(dir: &Path) -> io::Result<Vec<CheckpointFile>> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

@@ -105,6 +105,7 @@ mod falcon;
 mod falcon_rest_field_guard;
 #[cfg(test)]
 mod free_text_input_tests;
+mod grow;
 mod mark_origin;
 mod mcp;
 mod node_identity;
@@ -1872,6 +1873,7 @@ pub struct ServerImpl {
     /// Ends the read model's maintenance threads with the last clone (#5177).
     maintenance: read_model_maintenance::Running,
     pub(crate) layout_group: layout_group::Slot,
+    pub(crate) origin_watch: layout_group::WatchSlot,
     /// The engine enforcement setting and whether it is in force here (#4092).
     pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
     /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
@@ -3254,7 +3256,8 @@ impl ServerImpl {
         let server = Self {
             maintenance: read_model_maintenance::Running::default(),
             engine,
-            layout_group: Arc::default(),
+            layout_group: layout_group::Slot::default(),
+            origin_watch: layout_group::WatchSlot::default(),
             engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,
@@ -4386,6 +4389,11 @@ impl ServerImpl {
                     (400u16, format!("malformed raft rpc: {e}"))
                 }
             }))?;
+        // M3 (#4337): an emptied member of a grown cluster must not vote.
+        let sender = crate::raft_net::sender_of(&req).and_then(|from| u32::try_from(from).ok());
+        if !self.admits_partitions(sender) {
+            return Err((503, "this member is not in the cluster layout yet".into()));
+        }
         // #4706 review: before anything queues on the core, and until it answers.
         let _slot = part.admit_inbound(&req).map_err(|e| (503u16, e))?;
         // #1661: lenient state can reach this node over the wire, and a later
@@ -4677,18 +4685,7 @@ fn open_sharded_read_model(
     single: bool,
     log: impl Fn(u64) -> Option<split_history::LogRange>,
 ) -> (Arc<ReadModel>, Vec<(u64, Arc<ReadStore>)>) {
-    if split_history::enabled()
-        && matches!(ReadExporterCfg::from_env(), ReadExporterCfg::Remote { .. })
-    {
-        refuse_to_start(&format!(
-            "{} needs the local read model, but NANOBPMN_READ_EXPORTER=remote turns it off",
-            split_history::ENV_SPLIT
-        ));
-    }
-    // Before anything is written.
-    if let Err(e) = split_history::max_age_ms() {
-        refuse_to_start(&e);
-    }
+    split_history_tasks::check_exporter().unwrap_or_else(|e| refuse_to_start(&e));
     // The history files grow only while this much of the disk stays free.
     let reserve = if split_history::enabled() {
         history_reserve_bytes(&history_disk_inputs(0, 0))
@@ -6333,9 +6330,7 @@ fn archive_epoch_path(shard: Option<&std::path::Path>) -> std::io::Result<std::p
     let shard = shard.ok_or_else(|| {
         std::io::Error::other("an in-memory read model has no durable archive epoch")
     })?;
-    let mut p = shard.as_os_str().to_owned();
-    p.push(".archive-epoch");
-    Ok(p.into())
+    Ok(nano_server_storage::readstore::archive_epoch_path(shard))
 }
 
 /// Whether node `me` is the current raft leader of partition `p` in
@@ -30812,8 +30807,9 @@ fn voters_without_observers(
 /// The cluster this node starts in: from its stored layout, or from the settings
 /// when it has none. Refuses to start on settings that are invalid or that must
 /// match the layout, and on observers without Raft: an observer is a Raft
-/// learner, so without Raft it would receive nothing. Also refuses a node that
-/// would hold no partition.
+/// learner, so without Raft it would receive nothing. Also refuses a cluster that
+/// grows without Raft, a node that would hold no partition, and voter read models
+/// that the other settings do not allow.
 fn cluster_or_refuse() -> layout_group::Resolved {
     let resolved = layout_group::resolve_from_env().unwrap_or_else(|e| refuse_to_start(&e));
     for difference in &resolved.differences {
@@ -30824,7 +30820,11 @@ fn cluster_or_refuse() -> layout_group::Resolved {
             &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
         );
     }
-    if let Err(e) = resolved.topology.check_holds_a_partition(raft_enabled()) {
+    let can_start = resolved
+        .check_raft(raft_enabled())
+        .and_then(|()| resolved.topology.check_holds_a_partition(raft_enabled()))
+        .and_then(|()| voter_read::wanted(&resolved.topology));
+    if let Err(e) = can_start {
         refuse_to_start(&e);
     }
     resolved
@@ -31715,22 +31715,13 @@ async fn async_main() {
     install_panic_hook();
     // Document store (#2905): an invalid NANOBPM_DOCUMENT_* config refuses to start.
     if let Err(e) = documents::install_from_env() {
-        tracing::error!("{e}");
-        eprintln!("nanobpm: refusing to start: {e}");
-        std::process::exit(2);
+        refuse_to_start(&e);
     }
     // Security config file (epic #2533): `--config <file.toml>` or
     // NANOBPM_CONFIG; absent = today's env-only behaviour. Installs the
     // cluster secret set and TLS paths before anything reads them.
-    let security_config =
-        match crate::config_file::boot(&std::env::args().skip(1).collect::<Vec<_>>()) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("{e}");
-                eprintln!("nanobpm: refusing to start: {e}");
-                std::process::exit(2);
-            }
-        };
+    let security_config = crate::config_file::boot(&std::env::args().skip(1).collect::<Vec<_>>())
+        .unwrap_or_else(|e| refuse_to_start(&e));
     // Runtime observability config (ADR 0035): resolves whether the Prometheus
     // `/metrics` endpoint is served, from CLI flag > config file > env var >
     // default. Resolved once here; used when assembling the router below.
@@ -31799,30 +31790,78 @@ async fn async_main() {
     // Another member's directory (ADR 0076), the read model's included, is
     // refused before anything below opens or changes a file in it.
     let cluster = cluster_or_refuse();
+    // Everything that refuses a start for its settings alone comes before the
+    // first write below: a single node that is to grow (#4337) is recorded and
+    // converted there, and cannot go back.
+    if journal_path.is_some()
+        && let Err(e) = check_raft_journal_mode(raft_enabled(), seglog::segmented_enabled())
+    {
+        refuse_to_start(&e);
+    }
+    // A standby source (#4330) opens the internal listener on a single node.
+    let standby_source =
+        standby::source_plan_or_exit(cluster.topology.is_single_node(), journal_path.as_deref());
+    let topology = &cluster.topology;
+    let cluster_secret = nano_falcon_protocol::cluster_secrets();
+    let internal_addr = falcon::internal_addr_from_env().unwrap_or_else(|e| refuse_to_start(&e));
+    // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
+    // auto (secret-derived CA, the default with peers), files, off or plaintext.
+    let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
+    let cluster_tls = cluster_transport
+        .server_config()
+        .unwrap_or_else(|e| refuse_to_start(&e));
+    let advertised_port = topology
+        .peer_addr(topology.node_id)
+        .and_then(nano_server_net::cluster_addr::advertised_port);
+    let cluster_mount = falcon::plan_cluster_channel(falcon::ChannelInputs {
+        single_node: topology.is_single_node(),
+        has_secret: cluster_secret.is_some(),
+        advertised_port,
+        configured_internal_port: internal_addr.map(|a| a.port()),
+    })
+    .unwrap_or_else(|e| refuse_to_start(&falcon::cluster_channel_error_message(e)));
+    // Who may reach this node (#2299, #2533): the address, the gate, strict mode.
+    let listen_ip = listen_ip_or_exit();
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let addr = SocketAddr::new(listen_ip, port);
+    let internal_addr = falcon::internal_listener_addr(cluster_mount, internal_addr, addr)
+        .unwrap_or_else(|e| refuse_to_start(&e));
+    let gate = build_security_gate_or_exit(&security_config, listen_ip);
+    let enforcement_file = &security_config.file.security.engine_enforcement;
+    let enforcement = engine_enforcement::resolve_setting(
+        enforcement_file.enabled,
+        std::env::var(engine_enforcement::ENV).ok().as_deref(),
+        enforcement_file.strict,
+        std::env::var(engine_enforcement::STRICT_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .unwrap_or_else(|e| refuse_to_start(&e));
+    if let Err(e) = split_history::max_age_ms().and_then(|_| split_history_tasks::check_exporter())
+    {
+        refuse_to_start(&e);
+    }
+    // Here ends what needs only the settings.
     let mut layout_start = None;
-    if let Some(root) = journal_path.as_deref().and_then(Path::parent) {
-        let mode = replication_mode_from_env();
-        layout_start = layout_group::check_data_dirs(root, &data_dirs, &cluster, mode)
+    if let Some(journal) = journal_path.as_deref()
+        && let Some(root) = journal.parent()
+    {
+        let (db, mode) = (db_path.as_deref(), replication_mode_from_env());
+        layout_start = layout_group::check_data_dirs(journal, db, &data_dirs, &cluster, mode)
             .unwrap_or_else(|e| refuse_to_start(&e));
+        grow::convert_single_node(root, db, &cluster).unwrap_or_else(|e| refuse_to_start(&e));
     }
     let topology = cluster.topology;
     // Not before those checks: they refuse a node whose documents are gone.
     if let Err(e) = documents::store().create_dir() {
-        tracing::error!("{e}");
-        eprintln!("nanobpm: refusing to start: {e}");
-        std::process::exit(2);
+        refuse_to_start(&e);
     }
-    // A standby source (#4330) opens the internal listener on a single node.
-    let standby_source =
-        standby::source_plan_or_exit(topology.is_single_node(), journal_path.as_deref());
 
     let server = match journal_path {
         Some(journal_path) => {
-            if let Err(e) = check_raft_journal_mode(raft_enabled(), seglog::segmented_enabled()) {
-                tracing::error!("{e}");
-                eprintln!("nanobpm: refusing to start: {e}");
-                std::process::exit(2);
-            }
             // Persistent run: the read model is a per-partition sharded projection
             // of the journal(s), so reconcile every shard against the log before
             // serving. Each branch opens its shards (file-backed under `db_path`)
@@ -32822,56 +32861,16 @@ async fn async_main() {
     // transport, kept off the public client `/falcon` channel. Served either on
     // a dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`, for true network
     // isolation) or merged into the public app behind the shared secret.
-    let cluster_secret = nano_falcon_protocol::cluster_secrets();
-    let internal_addr = match falcon::internal_addr_from_env() {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
-    };
-    // Peer TLS (#2302 item 4, #2575): the installed cluster transport —
-    // auto (secret-derived CA, the default with peers), files, off or plaintext.
-    let cluster_transport = nano_server_net::cluster_tls::ClusterTls::effective();
-    let cluster_tls = match cluster_transport.server_config() {
-        Ok(config) => config,
-        Err(e) => {
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
-    };
     let topology = server.engine.topology();
     // Kept owned for the loopback-bind warning after the listener binds.
     let cluster_peers: Vec<String> = topology.peers.clone();
     let self_node_index = topology.node_id as usize;
-    let advertised_port = topology
-        .peer_addr(topology.node_id)
-        .and_then(nano_server_net::cluster_addr::advertised_port);
-    let cluster_mount = match falcon::plan_cluster_channel(falcon::ChannelInputs {
-        single_node: topology.is_single_node(),
-        has_secret: cluster_secret.is_some(),
-        advertised_port,
-        configured_internal_port: internal_addr.map(|a| a.port()),
-    }) {
-        Ok(mount) => mount,
-        Err(e) => {
-            let e = falcon::cluster_channel_error_message(e);
-            tracing::error!("{e}");
-            eprintln!("nanobpm: refusing to start: {e}");
-            std::process::exit(2);
-        }
-    };
     // The cluster router lives on the dedicated internal listener, or nowhere
     // (single node). Never on the public listener (#2674, ADR 0070).
-    let internal_cluster = match cluster_mount {
-        falcon::ClusterMount::None => None,
-        falcon::ClusterMount::Internal { port } => Some((
-            port,
-            falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone()),
-        )),
-    };
+    let internal_cluster = internal_addr.map(|addr| {
+        let router = falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+        (addr, router)
+    });
     // Clustered partition-0 owner: push the seeded/recovered deployment
     // definitions to every peer so the whole cluster can instantiate them,
     // retrying until each peer (which may still be booting) acknowledges.
@@ -32925,37 +32924,20 @@ async fn async_main() {
     server.spawn_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
-    match engine_enforcement::resolve_setting(
-        security_config.file.security.engine_enforcement.enabled,
-        std::env::var(engine_enforcement::ENV).ok().as_deref(),
-        security_config.file.security.engine_enforcement.strict,
-        std::env::var(engine_enforcement::STRICT_ENV)
-            .ok()
-            .as_deref(),
-    ) {
-        Ok(setting) => {
-            server.engine_enforcement.configure(setting);
-            if let Some(desired) = setting.desired {
-                server.spawn_engine_enforcement(desired);
-            }
-            if setting.strict {
-                tracing::warn!(
-                    "engine authorization enforcement strict mode: client writes are \
-                     refused until the policy is in force on this node"
-                );
-            }
-            // #3519: always watch, strict or not and whichever node set the
-            // policy: the gateway keeps its command checks until this watch
-            // sees enforcement in force on every partition.
-            server.spawn_engine_enforcement_watch();
-        }
-        Err(e) => {
-            // A malformed opt-in is a configuration error: refuse to start
-            // rather than run with a setting other than the one meant.
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
+    server.engine_enforcement.configure(enforcement);
+    if let Some(desired) = enforcement.desired {
+        server.spawn_engine_enforcement(desired);
     }
+    if enforcement.strict {
+        tracing::warn!(
+            "engine authorization enforcement strict mode: client writes are \
+             refused until the policy is in force on this node"
+        );
+    }
+    // #3519: always watch, strict or not and whichever node set the
+    // policy: the gateway keeps its command checks until this watch
+    // sees enforcement in force on every partition.
+    server.spawn_engine_enforcement_watch();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
             Ok(m) => {
@@ -33416,9 +33398,7 @@ async fn async_main() {
     // Inside CORS (added below, so outer) so a browser preflight still gets
     // its CORS answer; outside every route, so no current or future route is
     // reachable from the network unauthenticated.
-    let listen_ip = listen_ip_or_exit();
     let console_login = {
-        let gate = build_security_gate_or_exit(&security_config, listen_ip);
         gate.attach_engine_enforcement(std::sync::Arc::clone(&engine_enforcement_status));
         crate::security_gate::install(gate.clone());
         // Console login (#2706): the sign-in routes (exempt in the gate) and,
@@ -34307,11 +34287,6 @@ async fn async_main() {
         });
     }
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-    let addr = SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
@@ -34338,9 +34313,7 @@ async fn async_main() {
     // returns, like the primary's.
     let shutdown_rx = shutdown::subscribe();
     let mut drain_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
-    if let Some((internal_port, internal_cluster_router)) = internal_cluster {
-        let internal_addr =
-            internal_addr.unwrap_or_else(|| SocketAddr::new(listen_ip, internal_port));
+    if let Some((internal_addr, internal_cluster_router)) = internal_cluster {
         let internal_listener = match tokio::net::TcpListener::bind(internal_addr).await {
             Ok(l) => l,
             Err(e) => {
@@ -35160,7 +35133,9 @@ fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool
     if leader_durable {
         out.extend(topology.replicas_of(p));
     }
-    out.extend(topology.learners_of(p));
+    // Not every learner of the placement: a member that is about to vote is
+    // added by the layout change alone (#4337).
+    out.extend(topology.observers.iter().copied());
     out.retain(|&n| n != topology.node_id);
     out
 }

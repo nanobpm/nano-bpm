@@ -7,9 +7,8 @@
 //! - [`genesis_placement`]: the placement that was computed before there was a
 //!   layout becomes version 1 of generation 1. Nothing moves: an exhaustive test
 //!   ties it to the old formula over every small cluster.
-//! - [`may_start_on_layout`]: a node runs only on version 1 of the first
-//!   generation without an excluded member (ADR 0076 section 7). This refusal
-//!   must ship one release before the first layout change is possible.
+//! - [`may_start_on_layout`]: a node runs only on the first generation without an
+//!   excluded member (ADR 0076 section 7).
 //! - [`first_layout_voters`]: who votes first in the Raft group that stores the
 //!   layout (#4714, `nano-server-raft::layout_group`).
 //!
@@ -254,28 +253,20 @@ pub fn first_layout_voters(stances: &[LayoutStance]) -> Option<FirstVoters> {
 /// Whether this release may run on a stored layout (ADR 0076 section 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartDecision {
-    /// Version 1 of the first generation, no exclusion: run.
+    /// The first generation, no exclusion: run.
     Run,
     /// A forced recovery started a later generation.
     RefuseGeneration,
-    /// The layout changed after version 1.
-    RefuseChangedLayout,
     /// A member is excluded, which this release cannot enforce.
     RefuseExclusion,
 }
 
-/// The start check of slice 1: this release knows only version 1 of the first
-/// generation without an excluded member, so it refuses any other layout
-/// rather than compute a placement that may disagree with it. Pure and total.
-pub fn may_start_on_layout(
-    generation: u64,
-    version: u64,
-    excluded_members: usize,
-) -> StartDecision {
+/// The start check: this release runs on every version of the first generation
+/// without an excluded member (#4337). It cannot enforce the other layouts, so it
+/// refuses them. The release before it runs only on version 1. Pure and total.
+pub fn may_start_on_layout(generation: u64, excluded_members: usize) -> StartDecision {
     if generation != FIRST_GENERATION {
         StartDecision::RefuseGeneration
-    } else if version != GENESIS_VERSION {
-        StartDecision::RefuseChangedLayout
     } else if excluded_members != 0 {
         StartDecision::RefuseExclusion
     } else {
@@ -284,6 +275,27 @@ pub fn may_start_on_layout(
 }
 
 impl Layout {
+    /// Where the partitions are, with each joining member (#4337) as a learner of
+    /// every partition it does not vote in: it hosts a member of each, so that a
+    /// later step of the change opens nothing new on it.
+    pub fn hosted_placement(&self) -> Vec<PartitionPlacement> {
+        let mut partitions = self.partitions.clone();
+        let joining = || {
+            self.members
+                .iter()
+                .filter(|m| m.state == MemberState::Joining)
+        };
+        for place in &mut partitions {
+            for m in joining() {
+                if !place.voters.contains(&m.id) && !place.learners.contains(&m.id) {
+                    place.learners.push(m.id);
+                }
+            }
+            place.learners.sort_unstable();
+        }
+        partitions
+    }
+
     /// Gathers the inputs of [`may_start_on_layout`] from this layout.
     pub fn start_decision(&self) -> StartDecision {
         let excluded = self
@@ -291,7 +303,7 @@ impl Layout {
             .iter()
             .filter(|m| m.state == MemberState::Excluded)
             .count();
-        may_start_on_layout(self.generation, self.version, excluded)
+        may_start_on_layout(self.generation, excluded)
     }
 }
 
@@ -453,25 +465,13 @@ mod tests {
     #[test]
     fn may_start_on_layout_is_exact() {
         for generation in 0u64..=3 {
-            for version in 0u64..=3 {
-                for excluded in 0usize..=2 {
-                    let d = may_start_on_layout(generation, version, excluded);
-                    assert_eq!(
-                        d == StartDecision::Run,
-                        generation == 1 && version == 1 && excluded == 0
-                    );
-                }
+            for excluded in 0usize..=2 {
+                let d = may_start_on_layout(generation, excluded);
+                assert_eq!(d == StartDecision::Run, generation == 1 && excluded == 0);
             }
         }
-        assert_eq!(
-            may_start_on_layout(2, 1, 0),
-            StartDecision::RefuseGeneration
-        );
-        assert_eq!(
-            may_start_on_layout(1, 2, 0),
-            StartDecision::RefuseChangedLayout
-        );
-        assert_eq!(may_start_on_layout(1, 1, 1), StartDecision::RefuseExclusion);
+        assert_eq!(may_start_on_layout(2, 0), StartDecision::RefuseGeneration);
+        assert_eq!(may_start_on_layout(1, 1), StartDecision::RefuseExclusion);
     }
 
     #[test]
@@ -579,15 +579,14 @@ mod proofs {
         }
     }
 
-    /// `may_start_on_layout` runs exactly on version 1 of the first generation
-    /// with no excluded member.
+    /// `may_start_on_layout` runs exactly on the first generation with no
+    /// excluded member.
     #[kani::proof]
-    fn may_start_on_layout_runs_only_on_genesis() {
+    fn may_start_on_layout_runs_only_on_the_first_generation() {
         let g: u64 = kani::any();
-        let v: u64 = kani::any();
         let x: usize = kani::any();
-        let d = may_start_on_layout(g, v, x);
-        assert!((d == StartDecision::Run) == (g == 1 && v == 1 && x == 0));
+        let d = may_start_on_layout(g, x);
+        assert!((d == StartDecision::Run) == (g == 1 && x == 0));
         kani::cover!(d == StartDecision::Run);
         kani::cover!(d == StartDecision::RefuseExclusion);
     }

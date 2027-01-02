@@ -331,7 +331,8 @@ mod leader_log_retry_tests {
     #[test]
     fn classifies_only_uncommitted_leader_log() {
         assert!(is_uncommitted_leader_log(&uncommitted()));
-        let fwd = RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+        let fwd = ClientWriteError::ForwardToLeader(ForwardToLeader::empty());
+        let fwd = RaftError::<RaftConfig, _>::APIError(fwd);
         assert!(!is_uncommitted_leader_log(&fwd));
     }
 
@@ -353,7 +354,7 @@ mod leader_log_retry_tests {
     #[tokio::test]
     async fn does_not_retry_other_errors() {
         let calls = AtomicU32::new(0);
-        let r: Result<(), _> = retry_while_leader_log_uncommitted(|| {
+        let r = retry_while_leader_log_uncommitted::<RaftConfig, (), _, _>(|| {
             calls.fetch_add(1, Ordering::SeqCst);
             async {
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(
