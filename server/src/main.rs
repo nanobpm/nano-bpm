@@ -32344,12 +32344,13 @@ async fn async_main() {
                             continue;
                         };
                         let write_dir = shared.dir.clone();
-                        let write_result = journal_compaction::write_snapshot(&store, move || {
-                            seglog::write_snapshot_streaming(
-                                &write_dir, capture, &cold_keys, stores, covered,
-                            )
-                        })
-                        .await;
+                        let write_result =
+                            journal_compaction::write_snapshot(&store, move |admit| {
+                                seglog::write_snapshot_streaming(
+                                    &write_dir, capture, &cold_keys, stores, covered, admit,
+                                )
+                            })
+                            .await;
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
@@ -32373,18 +32374,20 @@ async fn async_main() {
                         // So does the sync that makes the read model's position
                         // durable first (#4694).
                         let compact_shared = Arc::clone(&shared);
-                        let (removed, pruned) =
+                        let compacted =
                             journal_compaction::compact_archived(&store, move |store| {
                                 let removed =
-                                    journal_compaction::compact(&compact_shared, store, bound);
+                                    journal_compaction::compact(&compact_shared, store, bound)?;
                                 // Prune the cold archive one generation back now that
                                 // a fresh in-format snapshot is durable. Bounded disk:
                                 // net cold size ≈ one generation.
                                 let pruned =
                                     seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
-                                (removed, pruned)
+                                Ok((removed, pruned))
                             })
                             .await;
+                        // An error is this tick's outcome: the journal grows.
+                        let (removed, pruned) = *compacted.as_ref().unwrap_or(&(0, 0));
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (covered {covered})"
@@ -32400,7 +32403,7 @@ async fn async_main() {
                             health,
                             std::slice::from_ref(&handle),
                             &shared,
-                            Ok(()),
+                            compacted.map(drop),
                         )
                         .await;
                     }
@@ -32601,14 +32604,21 @@ async fn async_main() {
                         // terminal archive first (#4520).
                         let write_dir = shared.dir.clone();
                         let write_vars = varstore.clone();
-                        let write_result = journal_compaction::write_snapshot(&store, move || {
-                            if let Some(vs) = &write_vars {
-                                seglog::write_multi_snapshot_lean(&write_dir, entries, vs)
-                            } else {
-                                seglog::write_multi_snapshot_streaming(&write_dir, stream_entries)
-                            }
-                        })
-                        .await;
+                        let write_result =
+                            journal_compaction::write_snapshot(&store, move |admit| {
+                                if let Some(vs) = &write_vars {
+                                    seglog::write_multi_snapshot_lean(
+                                        &write_dir, entries, vs, admit,
+                                    )
+                                } else {
+                                    seglog::write_multi_snapshot_streaming(
+                                        &write_dir,
+                                        stream_entries,
+                                        admit,
+                                    )
+                                }
+                            })
+                            .await;
                         if let Err(e) = write_result {
                             record_snapshot_health_tick(
                                 health,
@@ -32633,19 +32643,21 @@ async fn async_main() {
                         // Both are blocking file I/O (archiving deflates whole
                         // segments), so they run on the blocking pool (#3270).
                         let compact_shared = Arc::clone(&shared);
-                        let (removed, pruned) =
+                        let compacted =
                             journal_compaction::compact_archived(&store, move |store| {
                                 let removed = journal_compaction::compact_multi(
                                     &compact_shared,
                                     store,
                                     &covered,
                                     &var_position,
-                                );
+                                )?;
                                 let pruned =
                                     seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
-                                (removed, pruned)
+                                Ok((removed, pruned))
                             })
                             .await;
+                        // An error is this tick's outcome: the journal grows.
+                        let (removed, pruned) = *compacted.as_ref().unwrap_or(&(0, 0));
                         if removed > 0 {
                             tracing::debug!(
                                 "multi-partition journal compaction removed {removed} sealed segment(s)"
@@ -32657,7 +32669,8 @@ async fn async_main() {
                             );
                         }
                         prev_floor = seglog::cold_prune_floor(&owned_covered);
-                        record_snapshot_health_tick(health, &handles, &shared, Ok(())).await;
+                        record_snapshot_health_tick(health, &handles, &shared, compacted.map(drop))
+                            .await;
                         for &(pid, covered_p) in &owned_pairs {
                             tracing::info!(
                                 partition = pid,

@@ -301,9 +301,9 @@ fn a_checkpoint_leaves_only_the_later_records_to_replay() {
     };
     follow(&mut engine, &mut seg, &before);
     let position = before.len() as u64;
-    // #4520: no snapshot while the terminal archive is behind, and no
-    // compaction if it is found to be behind once the snapshot is written.
-    for fails_at in [1, 2] {
+    // #4520: no snapshot while the terminal archive is behind, also when that
+    // is found only once it is staged, and no compaction if it is found later.
+    for fails_at in [1, 2, 3] {
         let mut checks = 0;
         let refused = checkpoint(&mut seg, &engine, position, || {
             checks += 1;
@@ -314,7 +314,7 @@ fn a_checkpoint_leaves_only_the_later_records_to_replay() {
         });
         assert!(refused.is_err());
         let snapshot = crate::basecopy::latest_snapshot_covered(&dir).unwrap();
-        assert_eq!(snapshot == position, fails_at == 2);
+        assert_eq!(snapshot == position, fails_at == 3);
         assert_eq!(seglog::recover(&dir).unwrap().1.first_index, 0, "kept");
     }
     // Events the read model has not projected stay in the hot journal.

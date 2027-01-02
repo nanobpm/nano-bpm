@@ -586,13 +586,23 @@ snapshot does not contain it. Each periodic snapshot (and each checkpoint of a
 standby) therefore waits until the terminal archive has every completed instance
 that the read model still holds, also when the archive file was replaced by an
 older one. Then the history survives the loss of the read model's file, even when
-the journal was compacted. The archive is checked again after the snapshot is
-written, before the journal is compacted. If the archive cannot be written, no snapshot is
-written and the journal is not compacted. The journal then grows, and snapshot
-health reports the failure. A periodic snapshot is also skipped when the archive
-does not catch up in time (5 minutes before the snapshot is captured, 10 seconds
-after), and compaction when it does not within 10 seconds after the snapshot is
-written; the next round goes on from there.
+the journal was compacted. An archive can be replaced at any time, so each round
+checks it several times:
+
+- **Before the snapshot is captured, before it is written, and once it is
+  complete but has not yet replaced the previous one.** If a check fails, the
+  snapshot is skipped: recovery still starts from the previous snapshot, and the
+  journal is not compacted.
+- **Before the journal is compacted.** If this check fails, only the compaction
+  is skipped: the new snapshot stays and is used, and the journal is kept.
+
+A check fails when the archive is missing or cannot be written. In a periodic
+round it also fails when the archive does not catch up in time: 5 minutes before
+the snapshot is captured, and 10 seconds for each later check. Both kinds of skip
+are failures in snapshot health, whose reason says which one it was ("journal
+compaction failed" for the second). The journal grows until a round succeeds; the
+next round goes on from there. A missing archive file is created again, and filled
+from the read model, when the server restarts.
 
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the capture is deferred and best-effort, so

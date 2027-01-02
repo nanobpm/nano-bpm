@@ -11357,10 +11357,10 @@ impl ReadStore {
         // The epoch in which everything waited for was archived.
         let mut archived_in = None;
         loop {
-            if !self.queue_untracked_captures(&in_time)? {
-                return Ok(());
-            }
+            self.queue_untracked_captures(&in_time)?;
             in_time()?;
+            // Also with no capture row left: an instance evicted since takes
+            // its row with it, and then only the archive has it.
             require_archive(archive)?;
             self.run_capture_holds(1, Some(&[]))?;
             let epoch = {
@@ -11397,13 +11397,12 @@ impl ReadStore {
     /// Queues a capture for every evictable instance that has no capture row,
     /// for example one an older build restored from the archive (#4520).
     /// Nothing would notice that the archive lost such an instance. Once done,
-    /// it is not repeated in the same capture epoch. Returns whether the store
-    /// has any capture row.
+    /// it is not repeated in the same capture epoch.
     #[cfg(feature = "native")]
     fn queue_untracked_captures(
         &self,
         in_time: &dyn Fn() -> rusqlite::Result<()>,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<()> {
         let mut after = i64::MIN;
         loop {
             in_time()?;
@@ -11423,9 +11422,7 @@ impl ReadStore {
                 )?
             };
             let Some(&last) = page.last() else {
-                return conn
-                    .prepare_cached("SELECT 1 FROM main.terminal_capture")?
-                    .exists([]);
+                return Ok(());
             };
             conn.prepare_cached(&format!(
                 "INSERT INTO main.terminal_capture (key, stage, cursor) {}",
@@ -54763,6 +54760,32 @@ mod terminal_capture_tests {
         let d = dir("await-missing");
         let _no_auto = NoAutoHolds::new();
         let store = archived_large(&d.0.join("read-model.sqlite"));
+        let archive = store.archive_path.clone().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = archive.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        let error = store.archive_pending_captures(None).unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error}");
+        assert!(!archive.exists());
+    }
+
+    /// #4520: also once the last instance was evicted, and its capture row with
+    /// it. The archive is then the only copy outside the journal.
+    #[test]
+    fn a_missing_archive_is_noticed_after_the_last_instance_was_evicted() {
+        let d = dir("await-evicted");
+        let _no_auto = NoAutoHolds::new();
+        let store = archived_large(&d.0.join("read-model.sqlite"));
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let archive = store.archive_path.as_deref();
+            let evicted = super::evict_locked(&mut conn, &[10], None, archive, None).unwrap();
+            assert_eq!(evicted.count, 1);
+        }
+        assert_eq!(stage(&store, 10), None);
+        store.archive_pending_captures(None).unwrap();
         let archive = store.archive_path.clone().unwrap();
         for suffix in ["", "-wal", "-shm"] {
             let mut file = archive.clone().into_os_string();

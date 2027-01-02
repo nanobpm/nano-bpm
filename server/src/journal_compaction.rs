@@ -5,7 +5,9 @@
 //! snapshot lacks it. If the read model's file is lost, only its terminal
 //! archive can bring the instance back, and the archive gets it later than the
 //! read model. [`write_snapshot`] is the loops' only way to publish a snapshot:
-//! it waits for the archive first, and when that fails it writes nothing.
+//! it waits for the archive first, and when that fails it writes nothing. The
+//! archive can be replaced while it writes, so it checks again before the new
+//! snapshot replaces the previous one.
 //!
 //! The read model commits without a sync, so a power loss can rewind it.
 //! [`compact`] and [`compact_multi`] are the loops' only way to compact: they
@@ -15,34 +17,43 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::readstore::ReadModel;
 use crate::seglog::{self, SegShared};
+use crate::snapstream::Admit;
 use crate::varstore::VarStore;
 
 /// How long [`archive_before_capture`] may take. What it archived stays when the
 /// time is up, so the next tick goes on from there.
 const BEFORE_CAPTURE: Duration = Duration::from_secs(300);
 
-/// How long [`write_snapshot`] may wait for the archive. Its caller holds the
-/// checkpoint permit, which a Raft snapshot adoption needs.
+/// How long each wait for the archive in [`write_snapshot`] and
+/// [`compact_archived`] may take. Their caller holds the checkpoint permit, which
+/// a Raft snapshot adoption needs.
 const UNDER_PERMIT: Duration = Duration::from_secs(10);
 
 /// Waits until the terminal archives have every completed instance the read
-/// model has now, at most `within`. The wait is over by then even if the work
-/// is stuck behind a busy store: it goes on alone on the blocking pool until its
-/// next step, which finds that the time is up.
+/// model has now, at most `within`. That includes the time the work is queued on
+/// the blocking pool: it never starts late. The wait is over by then even if the
+/// work is stuck behind a busy store: it goes on alone until its next step, which
+/// finds that the time is up.
 async fn archive_completed(store: &Arc<ReadModel>, within: Duration) -> io::Result<()> {
     let store = Arc::clone(store);
-    let archiving =
-        tokio::task::spawn_blocking(move || store.archive_pending_captures(Some(within)));
-    match tokio::time::timeout(within, archiving).await {
+    let started = Instant::now();
+    let mut archiving = tokio::task::spawn_blocking(move || {
+        store.archive_pending_captures(Some(within.saturating_sub(started.elapsed())))
+    });
+    match tokio::time::timeout(within, &mut archiving).await {
         Ok(done) => done.unwrap_or_else(|e| Err(io::Error::other(e))),
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the terminal archive is still behind when the time is up",
-        )),
+        Err(_) => {
+            // Takes it off the queue. Once it runs, this does nothing.
+            archiving.abort();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the terminal archive is still behind when the time is up",
+            ))
+        }
     }
     .map_err(|e| {
         io::Error::new(
@@ -62,11 +73,15 @@ pub(crate) async fn archive_before_capture(store: &Arc<ReadModel>) -> Result<(),
 }
 
 /// Runs `write`, which publishes a snapshot captured before this call, on the
-/// blocking pool once the archives have the instances it may lack. If they do
-/// not within [`UNDER_PERMIT`], it is an error and nothing is written.
+/// blocking pool once the archives have the instances it may lack. `write` must
+/// pass the [`Admit`] it gets to the snapshot writer, which calls it when the
+/// snapshot is staged: it is the same check, as an archive can be replaced while
+/// the snapshot is written (#4520). If the archives do not have them within
+/// [`UNDER_PERMIT`], either time, it is an error, and the previous snapshot stays
+/// the one to recover from.
 pub(crate) async fn write_snapshot(
     store: &Arc<ReadModel>,
-    write: impl FnOnce() -> io::Result<()> + Send + 'static,
+    write: impl FnOnce(Admit<'_>) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     write_snapshot_within(store, UNDER_PERMIT, write).await
 }
@@ -74,35 +89,39 @@ pub(crate) async fn write_snapshot(
 async fn write_snapshot_within(
     store: &Arc<ReadModel>,
     within: Duration,
-    write: impl FnOnce() -> io::Result<()> + Send + 'static,
+    write: impl FnOnce(Admit<'_>) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     archive_completed(store, within).await?;
-    tokio::task::spawn_blocking(write)
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(format!("snapshot writer panicked: {e}"))))
+    let store = Arc::clone(store);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        write(&mut || runtime.block_on(archive_completed(&store, within)))
+    })
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(format!("snapshot writer panicked: {e}"))))
 }
 
 /// Runs `compact`, which deletes the journal a published snapshot covers, on the
-/// blocking pool. An archive can be replaced while the snapshot is written, and
+/// blocking pool. An archive can be replaced after the snapshot was admitted, and
 /// until the journal is deleted it can still make up for that: so the archives
 /// are compared once more first (#4520). If they are behind for longer than
 /// [`UNDER_PERMIT`], nothing is deleted until a later round. `compact` returns
-/// how many segments and cold files it removed.
+/// how many segments and cold files it removed. An error is the reason why the
+/// journal was not compacted: it grows, so the caller must report it.
 pub(crate) async fn compact_archived(
     store: &Arc<ReadModel>,
-    compact: impl FnOnce(&ReadModel) -> (usize, usize) + Send + 'static,
-) -> (usize, usize) {
-    if let Err(e) = archive_completed(store, UNDER_PERMIT).await {
-        tracing::warn!("journal compaction skipped: {e}");
-        return (0, 0);
-    }
-    let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || compact(&store))
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!("journal compaction task panicked: {e}");
-            (0, 0)
-        })
+    compact: impl FnOnce(&ReadModel) -> io::Result<(usize, usize)> + Send + 'static,
+) -> Result<(usize, usize), String> {
+    let compacted = match archive_completed(store, UNDER_PERMIT).await {
+        Ok(()) => {
+            let store = Arc::clone(store);
+            tokio::task::spawn_blocking(move || compact(&store))
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(format!("it panicked: {e}"))))
+        }
+        Err(e) => Err(e),
+    };
+    compacted.map_err(|e| format!("journal compaction failed: {e}"))
 }
 
 /// Truncates the variable store's WAL `every` so often, for ever. SQLite's
@@ -128,8 +147,9 @@ pub(crate) async fn truncate_variable_wal(vars: Arc<VarStore>, every: Duration) 
 }
 
 /// Compacts a single-partition journal up to `bound`, but never past what the
-/// read model has durably projected. Returns the number of segments removed.
-pub(crate) fn compact(shared: &SegShared, store: &ReadModel, bound: u64) -> usize {
+/// read model has durably projected. Returns the number of segments removed, or
+/// why it kept the whole journal.
+pub(crate) fn compact(shared: &SegShared, store: &ReadModel, bound: u64) -> io::Result<usize> {
     when_synced(store, 1, |exported| {
         let exported = exported.first().copied().unwrap_or(0);
         seglog::compact(shared, bound.min(exported))
@@ -140,13 +160,14 @@ pub(crate) fn compact(shared: &SegShared, store: &ReadModel, bound: u64) -> usiz
 /// partition's snapshot covers it (`covered`), every partition has durably
 /// projected it AND, in lean mode, its variables are durable in the var store
 /// (`var_position`). Hence the per-partition min of the last two. All slices
-/// are indexed by global partition id. Returns the number of segments removed.
+/// are indexed by global partition id. Returns the number of segments removed,
+/// or why it kept the whole journal.
 pub(crate) fn compact_multi(
     shared: &SegShared,
     store: &ReadModel,
     covered: &[u64],
     var_position: &[u64],
-) -> usize {
+) -> io::Result<usize> {
     when_synced(store, var_position.len(), |exported| {
         let gate: Vec<u64> = exported
             .iter()
@@ -163,15 +184,13 @@ fn when_synced(
     store: &ReadModel,
     partitions: usize,
     compact: impl FnOnce(&[u64]) -> usize,
-) -> usize {
+) -> io::Result<usize> {
     match store.sync_compaction_watermarks(partitions) {
-        Ok(exported) => compact(&exported),
-        Err(e) => {
-            tracing::warn!(
-                "journal compaction skipped: syncing the read model's exported position failed: {e}"
-            );
-            0
-        }
+        Ok(exported) => Ok(compact(&exported)),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("syncing the read model's exported position failed: {e}"),
+        )),
     }
 }
 
@@ -214,10 +233,14 @@ mod tests {
         let aside = dir.path().join("aside");
         std::fs::rename(&archive, &aside).unwrap();
         std::fs::create_dir(&archive).unwrap();
-        let refused = write_snapshot(&store, || panic!("written without the archive")).await;
-        assert!(refused.is_err());
-        let kept = compact_archived(&store, |_| panic!("compacted without the archive"));
-        assert_eq!(kept.await, (0, 0));
+        // Both would succeed if they ran.
+        let refused = write_snapshot(&store, |_| Ok(())).await.unwrap_err();
+        assert!(refused.to_string().contains("archiving"), "{refused}");
+        let kept = compact_archived(&store, |_| Ok((1, 2))).await.unwrap_err();
+        assert!(
+            kept.starts_with("journal compaction failed: archiving"),
+            "{kept}"
+        );
         let skipped = archive_before_capture(&store).await.unwrap_err();
         assert!(
             skipped.starts_with("journal snapshot skipped: "),
@@ -227,13 +250,16 @@ mod tests {
         std::fs::rename(&aside, &archive).unwrap();
 
         // Nor when the archive takes too long: the permit is given back.
-        let late = write_snapshot_within(&store, Duration::ZERO, || panic!("written too early"));
+        let late = write_snapshot_within(&store, Duration::ZERO, |_| Ok(()));
         let late = late.await;
         assert!(late.unwrap_err().to_string().contains("time is up"));
 
         archive_before_capture(&store).await.unwrap();
-        write_snapshot(&store, || Ok(())).await.unwrap();
-        assert_eq!(compact_archived(&store, |_| (1, 2)).await, (1, 2));
+        write_snapshot(&store, |admit| admit()).await.unwrap();
+        let compacted = compact_archived(&store, |_| Ok((1, 2))).await;
+        assert_eq!(compacted, Ok((1, 2)));
+        let failed = compact_archived(&store, |_| Err(io::Error::other("no sync"))).await;
+        assert_eq!(failed.unwrap_err(), "journal compaction failed: no sync");
 
         // The engine dropped the instance, and the journal is compacted.
         assert!(engine.evict_instance(key));
@@ -266,12 +292,149 @@ mod tests {
         });
         is_held.await.unwrap();
         let within = Duration::from_millis(50);
-        let waiting = write_snapshot_within(&store, within, || panic!("written too late"));
+        let waiting = write_snapshot_within(&store, within, |_| Ok(()));
         let late = tokio::time::timeout(Duration::from_secs(30), waiting).await;
         release.send(()).unwrap();
         holder.join().unwrap();
         let error = late.expect("still waiting").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// #4520: work still queued behind a full blocking pool when the time is up
+    /// is taken off the queue, and work that leaves the queue late has only the
+    /// time that is left.
+    #[test]
+    fn the_time_in_the_queue_counts() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("p0.sqlite");
+            let shard = Arc::new(ReadStore::open(Some(&path)).unwrap());
+            let store = Arc::new(ReadModel::from_shards(vec![(0, shard)]));
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let full = tokio::task::spawn_blocking(move || released.recv());
+            let late = archive_completed(&store, Duration::from_millis(20)).await;
+            assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            // Dropped with the task, not when the task has run.
+            tokio::task::yield_now().await;
+            assert_eq!(Arc::strong_count(&store), 1, "still queued");
+            release.send(()).unwrap();
+            full.await.unwrap().unwrap();
+            archive_completed(&store, Duration::from_secs(30))
+                .await
+                .unwrap();
+        });
+    }
+
+    /// #4520: an archive replaced by an older one while the snapshot is written.
+    /// If the check before publication fails, the previous snapshot stays the
+    /// recovery base, so a restart without the read model's file still gets the
+    /// instance from the journal, although that was compacted before.
+    #[tokio::test]
+    async fn a_snapshot_refused_when_staged_loses_no_history() {
+        use nanobpmn_engine_core::{Command, Engine, Event, ProcessBuilder};
+
+        use crate::seglog::ActiveSegment;
+        use crate::standby_tail::{Record, append_records, open_durable};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        std::fs::create_dir(&journal).unwrap();
+        let path = dir.path().join("p0.sqlite");
+        let archive = path.with_extension("terminal-archive.sqlite");
+        let (mut engine, recovery) = seglog::recover(&journal).unwrap();
+        let shared = Arc::clone(&recovery.shared);
+        let mut seg = open_durable(Arc::clone(&shared)).unwrap();
+        let shard = Arc::new(ReadStore::open(Some(&path)).unwrap());
+        let store = Arc::new(ReadModel::from_shards(vec![(0, Arc::clone(&shard))]));
+        let record = |seg: &mut ActiveSegment, events: &[Event]| {
+            let records: Vec<Record> = events
+                .iter()
+                .cloned()
+                .map(|event| Record {
+                    event,
+                    operation_reference: None,
+                })
+                .collect();
+            append_records(seg, &records).unwrap();
+            shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            events.len() as u64
+        };
+        let process = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let mut run = |engine: &mut Engine, command| engine.apply_command(command).unwrap();
+        let deployed = run(&mut engine, Command::DeployProcess(process));
+        let first = run(&mut engine, Command::create_instance("p"));
+        let mut end = record(&mut seg, &deployed) + record(&mut seg, &first);
+        engine.evict_completed();
+        seg.seal().unwrap();
+        let (to, snap, at) = (journal.clone(), engine.snapshot(), end);
+        write_snapshot(&store, move |admit| {
+            seglog::write_snapshot_admitted(&to, snap, at, admit)
+        })
+        .await
+        .unwrap();
+        assert!(compact(&shared, &store, end).unwrap() > 0);
+
+        // Nothing else uses the archive now, so its files can be copied.
+        let backup = dir.path().join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().contains("terminal-archive") {
+                std::fs::copy(entry.path(), backup.join(name)).unwrap();
+            }
+        }
+        let second = run(&mut engine, Command::create_instance("p"));
+        let key = second.iter().find_map(|e| e.instance_key()).unwrap();
+        end += record(&mut seg, &second);
+        engine.evict_completed();
+        seg.seal().unwrap();
+        let (to, snap, at) = (journal.clone(), engine.snapshot(), end);
+        let broken = archive.clone();
+        let refused = write_snapshot(&store, move |admit| {
+            std::fs::remove_file(&broken)?;
+            std::fs::create_dir(&broken)?;
+            seglog::write_snapshot_admitted(&to, snap, at, admit)
+        });
+        assert!(refused.await.is_err());
+
+        // The older archive takes its place, and the read model's file is lost.
+        drop((store, shard, seg, shared, recovery));
+        std::fs::remove_dir(&archive).unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        for entry in std::fs::read_dir(&backup).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+        }
+        let (engine, recovery) = seglog::recover(&journal).unwrap();
+        assert!(recovery.first_index > 0, "compacted before");
+        let rebuilt = ReadStore::open(Some(&path)).unwrap();
+        let tail: Vec<&Event> = recovery.events.iter().collect();
+        let route = seglog::TailRoute::Local;
+        seglog::catch_up_shard(
+            &rebuilt,
+            recovery.first_index,
+            &tail,
+            Some(engine.state()),
+            route,
+        )
+        .unwrap();
+        assert!(rebuilt.process_instance(key).is_some(), "history lost");
     }
 
     /// #4520: the variable store's WAL is truncated with no snapshot loop
@@ -312,12 +475,11 @@ mod tests {
             assert_eq!(exported, [5, 6]);
             3
         });
-        assert_eq!(removed, 3);
+        assert_eq!(removed.unwrap(), 3);
 
         let mut wal = path(1).into_os_string();
         wal.push("-wal");
         std::fs::remove_file(wal).unwrap();
-        let removed = when_synced(&store, 2, |_| panic!("compacted after a failed sync"));
-        assert_eq!(removed, 0);
+        assert!(when_synced(&store, 2, |_| 3).is_err());
     }
 }

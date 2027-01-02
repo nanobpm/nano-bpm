@@ -17211,8 +17211,13 @@ mod tests {
             let ups: Vec<(Key, &BTreeMap<String, Value>)> =
                 upserts.iter().map(|(k, v)| (*k, v.as_ref())).collect();
             varstore.checkpoint(0, covered, &ups, &forgets).unwrap();
-            crate::seglog::write_multi_snapshot_lean(&dir, vec![(0, covered, snap)], &varstore)
-                .unwrap();
+            crate::seglog::write_multi_snapshot_lean(
+                &dir,
+                vec![(0, covered, snap)],
+                &varstore,
+                &mut || Ok(()),
+            )
+            .unwrap();
 
             // Apply a Raft entry that increments the counter, and spill the
             // instance mid-apply (as the per-command cap / pressure sweep does).

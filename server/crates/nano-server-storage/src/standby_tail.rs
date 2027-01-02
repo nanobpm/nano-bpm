@@ -402,9 +402,9 @@ pub fn append_records(seg: &mut ActiveSegment, records: &[Record]) -> io::Result
 ///
 /// The snapshot lacks the completed instances that the engine dropped, so
 /// `archived` must return only once the read model's terminal archive has them
-/// (#4520). It runs before the snapshot is written and again before the journal
-/// is compacted, because the archive can be replaced in between. Its error ends
-/// the checkpoint.
+/// (#4520). It runs before the snapshot is written, again before that replaces
+/// the previous one, and again before the journal is compacted, because the
+/// archive can be replaced in between. Its error ends the checkpoint.
 pub fn checkpoint(
     seg: &mut ActiveSegment,
     engine: &nanobpmn_engine_core::Engine,
@@ -415,7 +415,7 @@ pub fn checkpoint(
     let position = seg.seal()?.end;
     let shared = Arc::clone(seg.shared());
     if crate::basecopy::latest_snapshot_covered(&shared.dir)? < position {
-        seglog::write_snapshot(&shared.dir, engine.snapshot(), position)?;
+        seglog::write_snapshot_admitted(&shared.dir, engine.snapshot(), position, &mut archived)?;
     }
     let watermark = position.min(projected);
     archived()?;
