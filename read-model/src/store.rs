@@ -179,13 +179,6 @@ const FLOW_EVENT_POSITION_SCHEMA_VERSION: i64 = 61;
 /// definition of a consumption the journal lost never answers for another one
 /// under the same keys. Migrated rows are stamped as in v61.
 const CORRELATION_DEFINITION_POSITION_SCHEMA_VERSION: i64 = 62;
-/// `meta` key of a store upgraded to v62 in place and not rebuilt since: an
-/// ended instance's rows here may then tell what it ran when it consumed a
-/// message before the definitions were recorded (v23, #4692). A rebuild and
-/// [`ReadStore::set_history_incomplete`] drop it, because after a loss the rows
-/// of an instance may miss a migration. A store with a record of its own about
-/// its history had a loss before the upgrade, so it never gets this key.
-pub(crate) const CORRELATION_LEGACY_ROWS_KEY: &str = "correlation_legacy_rows";
 /// `meta` key flagging that the `priority` of migrated jobs awaits an engine-state
 /// backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const JOB_PRIORITY_BACKFILL_KEY: &str = "job_priority_backfill_pending";
@@ -10305,11 +10298,6 @@ impl ReadStore {
             "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
             params![HISTORY_INCOMPLETE, i64::from(incomplete)],
         )?;
-        // An operator who accepts the loss does not undo it.
-        conn.execute(
-            "DELETE FROM meta WHERE k = ?1",
-            params![CORRELATION_LEGACY_ROWS_KEY],
-        )?;
         Ok(())
     }
 
@@ -10787,11 +10775,6 @@ impl ReadStore {
                  COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
                  WHERE event_position = 0",
                 [],
-            )?;
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (k, v) SELECT ?1, 1 \
-                 WHERE NOT EXISTS (SELECT 1 FROM meta WHERE k = ?2)",
-                params![CORRELATION_LEGACY_ROWS_KEY, HISTORY_INCOMPLETE],
             )?;
         }
         if stored_version.is_none_or(|v| v < DECISION_INSTANCE_KEY_SCHEMA_VERSION) {

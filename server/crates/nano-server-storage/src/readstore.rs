@@ -481,14 +481,11 @@ const WAITING_CORRELATIONS: usize = 4096;
 /// the message after the row is projected, so the definition cannot be known
 /// at the insert. It is copied from the owning partition's consumption-time
 /// snapshot, never from the instance's current definition, which a migration
-/// may have changed since. A consumption from before snapshots existed has none:
-/// its row is filled once the instance has ended, if the owner's rows prove that
-/// it never migrated ([`unmigrated_definitions`]).
+/// may have changed since.
 ///
-/// [`unmigrated_definitions`]: nanobpmn_read_model::query::resources::message_subscriptions::unmigrated_definitions
-///
-/// A row whose snapshot or definition is not known here (the owner lags or is
-/// not hosted on this node) stays without one. However many such rows a store holds, they do
+/// A row whose snapshot or definition is not known here (the owner lags, is
+/// not hosted on this node, or projected the consumption before snapshots
+/// existed) stays without one. However many such rows a store holds, they do
 /// not delay new ones: each pass first reads the rows projected since the
 /// last pass, then retries a bounded number of recent rows, and only then
 /// continues its sweep over every row left. The sweep goes from the newest row
@@ -634,7 +631,7 @@ fn attribute_page(
     filled: &mut usize,
 ) -> AttributionResult<Vec<UnattributedCorrelation>> {
     use nanobpmn_read_model::query::resources::message_subscriptions::{
-        correlation_definitions, process_definitions_by_keys, unmigrated_definitions,
+        correlation_definitions, process_definitions_by_keys,
     };
     let mut by_owner: BTreeMap<u64, Vec<(Key, Key, Key)>> = BTreeMap::new();
     for row in page {
@@ -649,25 +646,7 @@ fn attribute_page(
             .iter()
             .filter_map(|m| m.shard_for_partition(partition))
         {
-            let whole = owner.history_incomplete().is_ok_and(|lost| !lost);
-            let found = match owner.with_read_conn(|c| {
-                let mut found = correlation_definitions(c, &ids)?;
-                if !whole {
-                    return Ok(found);
-                }
-                // Consumed before definitions were recorded: see the callee.
-                let rest: Vec<_> = ids
-                    .iter()
-                    .filter(|(_, m, s)| !found.contains_key(&(*m, *s)))
-                    .collect();
-                let instances: Vec<Key> = rest.iter().map(|(i, _, _)| *i).collect();
-                let ran = unmigrated_definitions(c, &instances)?;
-                found.extend(
-                    rest.iter()
-                        .filter_map(|(i, m, s)| Some(((*m, *s), ran.get(i)?.clone()))),
-                );
-                Ok(found)
-            }) {
+            let found = match owner.with_read_conn(|c| correlation_definitions(c, &ids)) {
                 Ok(found) => found,
                 // Its rows are left for later; the other owners' are filled.
                 Err(e) => {
@@ -4972,224 +4951,83 @@ mod tests {
         assert_eq!(recorded(), attributed);
     }
 
-    /// #4692: after an upgrade, a correlation from before the snapshots existed
-    /// is filled once its instance has ended, if that never migrated. Anything
-    /// that leaves the process open keeps the row unattributed.
+    /// #4692 (accepted limit): after an upgrade, a correlation stored before
+    /// consumption-time definitions were recorded (schema 23) stays hidden from a
+    /// caller limited to certain processes, on either partition, also once its
+    /// instance has ended and every row left names one definition. Those rows do
+    /// not prove that the instance consumed the message.
     #[test]
-    fn a_legacy_correlation_of_an_unmigrated_instance_is_attributed() {
+    fn a_correlation_from_before_the_snapshots_stays_hidden_after_an_upgrade() {
         use nanobpmn_engine_core::compose_key;
-        let path = |n: &str| {
-            std::env::temp_dir().join(format!("nano-4692-legacy-{}-{n}.db", std::process::id()))
-        };
-        let remove = |p: &std::path::Path| {
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+        use nanobpmn_read_model::query::resources::message_subscriptions::correlations_visible;
+        let dir = std::env::temp_dir().join(format!("nano-4692-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| Arc::new(ReadStore::open(Some(&dir.join(name))).unwrap());
+        let instance = compose_key(1, 100);
+        for (name, message) in [("msg", 1_i64), ("owner", 2)] {
+            let store = open(name);
+            if name == "owner" {
+                store.export(&[&created(instance)]).unwrap();
             }
-        };
-        // (case, instance state, its elements (type, definition), filled)
-        type Case = (
-            &'static str,
-            i64,
-            &'static [(&'static str, &'static str)],
-            bool,
-        );
-        let cases: [Case; 9] = [
-            (
-                "completed",
-                1,
-                &[("START_EVENT", "21"), ("RECEIVE_TASK", "21")],
-                true,
-            ),
-            (
-                "terminated",
-                2,
-                &[("START_EVENT", "21"), ("RECEIVE_TASK", "21")],
-                true,
-            ),
-            (
-                "running",
-                0,
-                &[("START_EVENT", "21"), ("RECEIVE_TASK", "21")],
-                false,
-            ),
-            (
-                "migrated",
-                1,
-                &[("START_EVENT", "22"), ("RECEIVE_TASK", "21")],
-                false,
-            ),
-            (
-                "migrated and back",
-                1,
-                &[
-                    ("START_EVENT", "21"),
-                    ("RECEIVE_TASK", "22"),
-                    ("END_EVENT", "21"),
-                ],
-                false,
-            ),
-            // A seed from engine state has no finished elements.
-            ("seeded", 1, &[("RECEIVE_TASK", "21")], false),
-            (
-                "worked on",
-                1,
-                &[("START_EVENT", "21"), ("SERVICE_TASK", "21")],
-                true,
-            ),
-            // Something held the consuming element, so a migration back could
-            // have taken it along.
-            (
-                "listened to",
-                1,
-                &[("START_EVENT", "21"), ("RECEIVE_TASK", "21")],
-                false,
-            ),
-            (
-                "failed",
-                1,
-                &[("START_EVENT", "21"), ("RECEIVE_TASK", "21")],
-                false,
-            ),
-        ];
-        let (msg_path, owner_path) = (path("msg"), path("owner"));
-        remove(&msg_path);
-        remove(&owner_path);
-        let open = |p: &std::path::Path| Arc::new(ReadStore::open(Some(p)).unwrap());
-        // Read connections to a file cannot write.
-        let edit = |p: &std::path::Path,
-                    f: &dyn Fn(&rusqlite::Connection) -> rusqlite::Result<()>| {
-            f(&rusqlite::Connection::open(p).unwrap()).unwrap();
-        };
-        let fill = |msg: &Arc<ReadStore>, owner: &Arc<ReadStore>| {
-            let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
-            CorrelationAttribution::default().pass(&[&model], 10, 8)
-        };
-        {
-            let (msg, owner) = (open(&msg_path), open(&owner_path));
-            edit(&owner_path, &|c| {
-                c.execute_batch(
-                    "INSERT INTO process_definitions (process_id, key, version, xml) \
-                         VALUES ('p', 21, 3, ''), ('q', 22, 1, '');",
-                )?;
-                Ok(())
-            });
-            for (n, (case, state, elements, _)) in (0u64..).zip(&cases) {
-                let instance = compose_key(1, 100 * (n + 1));
-                owner.export(&[&created(instance)]).unwrap();
-                edit(&owner_path, &|c| {
-                    c.execute(
-                        "UPDATE process_instances SET state = ?2, \
-                             process_definition_key = '21' WHERE key = ?1",
-                        [instance as i64, *state],
-                    )?;
-                    for (at, (kind, definition)) in (1i64..).zip(*elements) {
-                        c.execute(
-                            &format!(
-                                "INSERT INTO element_instances (element_instance_key, \
-                                     instance_key, process_definition_id, \
-                                     process_definition_key, element_id, element_type, state, \
-                                     start_date_ms) \
-                                     VALUES (?1, ?2, 'x', '{definition}', 'e', '{kind}', 1, 0)"
-                            ),
-                            [instance as i64 + at, instance as i64],
-                        )?;
-                    }
-                    let (table, columns, values) = match *case {
-                        "worked on" | "listened to" => (
-                            "jobs",
-                            "job_type, state, retries, created_at_ms",
-                            "'t', 1, 1, 0",
-                        ),
-                        "failed" => (
-                            "incidents",
-                            "kind, state, reason, created_at_ms",
-                            "1, 1, '', 0",
-                        ),
-                        _ => return Ok(()),
-                    };
-                    c.execute(
-                        &format!(
-                            "INSERT INTO {table} (key, instance_key, \
-                                 element_instance_key, element_id, process_definition_id, \
-                                 process_definition_key, {columns}) \
-                                 VALUES (?1, ?2, ?3, 'e', 'x', '21', {values})"
-                        ),
-                        [instance as i64 + 50, instance as i64, instance as i64 + 2],
-                    )?;
-                    Ok(())
-                });
-                edit(&msg_path, &|c| {
-                    c.execute(
-                        "INSERT INTO correlated_message_subscriptions (message_key, \
-                         subscription_key, instance_key, element_instance_key, element_id, \
-                         message_name, correlation_key, correlation_time_ms, partition_id) \
-                         VALUES (?1, 5, ?2, ?3, 'e', 'm', 'k', 0, 1)",
-                        [n as i64 + 1, instance as i64, instance as i64 + 2],
-                    )?;
-                    Ok(())
-                });
-            }
-            // Only an upgraded store vouches for rows from before it.
-            assert_eq!(fill(&msg, &owner), 0);
-            edit(&owner_path, &|c| {
-                c.execute("UPDATE meta SET v = 61 WHERE k = 'schema_version'", [])?;
-                Ok(())
-            });
-        }
-        let (msg, owner) = (open(&msg_path), open(&owner_path));
-        assert_eq!(fill(&msg, &owner), 3);
-        for (row, (case, .., filled)) in msg.correlated_message_subscriptions().iter().zip(&cases) {
-            let want = filled.then_some(("p", 21, 3));
-            let got = row.definition.as_ref();
-            let got = got.map(|d| (d.process_id.as_str(), d.key, d.version));
-            assert_eq!(got, want, "{case}");
-        }
-        // The running one is filled by a later pass, after it has ended.
-        let ended = compose_key(1, 300);
-        owner
-            .export(&[&Event::ProcessInstanceCompleted {
-                instance_key: ended,
-            }])
+            drop(store);
+            // Read connections to a file cannot write.
+            let c = rusqlite::Connection::open(dir.join(name)).unwrap();
+            c.execute(
+                "INSERT INTO correlated_message_subscriptions (message_key, \
+                   subscription_key, instance_key, element_instance_key, element_id, \
+                   message_name, correlation_key, correlation_time_ms, partition_id) \
+                 VALUES (?1, 5, ?2, ?2 + 2, 'e', 'm', 'k', 0, 1)",
+                [message, instance as i64],
+            )
             .unwrap();
-        // A rebuild may follow a loss: its rows vouch for nothing.
-        let vouched = |store: &ReadStore| {
-            use nanobpmn_read_model::query::resources::message_subscriptions::unmigrated_definitions;
-            store
-                .with_read_conn(|c| unmigrated_definitions(c, &[ended]))
-                .unwrap()
-                .len()
-        };
-        assert_eq!(vouched(&owner), 1);
-        assert_eq!(fill(&msg, &owner), 1);
-        owner.set_history_incomplete(false).unwrap();
-        assert_eq!(vouched(&owner), 0, "an accepted loss");
-        // Upgrades the owner's store once more, after `sql`.
-        let upgrade = |sql: &str| {
-            edit(&owner_path, &|c| {
+            if name == "owner" {
                 c.execute_batch(&format!(
-                    "UPDATE meta SET v = 61 WHERE k = 'schema_version'; {sql}"
+                    "INSERT INTO process_definitions (process_id, key, version, xml) \
+                       VALUES ('p', 21, 3, ''); \
+                     UPDATE process_instances SET process_definition_key = '21'; \
+                     INSERT INTO element_instances (element_instance_key, instance_key, \
+                       process_definition_id, process_definition_key, element_id, \
+                       element_type, state, start_date_ms) \
+                     VALUES ({instance} + 1, {instance}, 'p', '21', 's', 'START_EVENT', 1, 0), \
+                            ({instance} + 2, {instance}, 'p', '21', 'e', 'RECEIVE_TASK', 1, 0);"
                 ))
-            });
-            open(&owner_path)
-        };
-        drop(owner);
-        let owner = upgrade("");
-        assert_eq!(vouched(&owner), 0, "a loss accepted before the upgrade");
-        drop(owner);
-        let owner = upgrade("DELETE FROM meta WHERE k = 'history_incomplete'");
-        assert_eq!(vouched(&owner), 1);
-        owner.reset_for_replay([]).unwrap();
-        let left = owner.with_read_conn(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM meta WHERE k = 'correlation_legacy_rows'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?)
-        });
-        assert_eq!(left.unwrap(), 0);
-        drop((msg, owner));
-        remove(&msg_path);
-        remove(&owner_path);
+                .unwrap();
+            }
+            // As a release before the snapshots left it.
+            c.execute_batch(
+                "DROP TABLE message_correlation_definitions; \
+                 UPDATE meta SET v = 22 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let (msg, owner) = (open("msg"), open("owner"));
+        let process = owner.process_instance(instance).unwrap();
+        let visible = [process.process_definition_id];
+        let model = ReadModel::from_shards(vec![(0, msg.clone()), (1, owner.clone())]);
+        for ended in [false, true] {
+            if ended {
+                owner
+                    .export(&[&Event::ProcessInstanceCompleted {
+                        instance_key: instance,
+                    }])
+                    .unwrap();
+            }
+            let filled = CorrelationAttribution::default().pass(&[&model], 10, 8);
+            assert_eq!(filled, 0, "ended: {ended}");
+            for store in [&msg, &owner] {
+                let seen = |to: Option<&[String]>| {
+                    store
+                        .with_read_conn(|c| correlations_visible(c, vec![], 10, false, to))
+                        .unwrap()
+                        .len()
+                };
+                assert_eq!(seen(Some(&visible)), 0, "ended: {ended}");
+                assert_eq!(seen(None), 1, "ended: {ended}");
+            }
+        }
+        drop((model, msg, owner));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #4692: the pass also fills a row a split store moved to its history

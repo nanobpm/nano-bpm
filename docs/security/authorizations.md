@@ -326,24 +326,23 @@ process-instance search still loads every instance before filtering
   (https://github.com/nanobpm/nano-bpm/issues/4692). A row held on another
   partition than its instance gets that process, with the key and version of
   its definition, from the instance's partition in the background, every `NANOBPMN_CORRELATION_ATTRIBUTION_INTERVAL_SECS`
-  seconds (default `5`, `0` disables), including the rows from before an
-  upgrade, and in the read models a node keeps as a voter. Rows that cannot be
+  seconds (default `5`, `0` disables), and in the read models a node keeps as a
+  voter. Rows from before an upgrade are included if their process was recorded
+  at the time. Rows that cannot be
   filled yet do not delay newer ones. Until then, a caller limited to certain processes does not see the
   row and it is not counted. It stays that way while the answering node does
   not host the instance's partition, and, on whichever partition the row is
-  held, for a correlation whose process was never recorded (consumed before read
-  models recorded it, or not known after a recovery) or whose process definition
+  held, for a correlation whose process was never recorded (stored before read-model
+  schema 23, or not known after a recovery) or whose process definition
   was deleted before the row was filled, unless the instance still runs it, or if the instance's
   partition lost the end of its journal and nothing shows that the recorded
-  process is from before the loss. A correlation consumed before read models
-  recorded its process is filled after the upgrade, once its instance has
-  ended, if the rows of the instance's partition prove that it ran one process
-  definition only. They do not if a listener or an incident held an element that
-  can consume a message, if the instance used an ad-hoc sub-process, if it was
-  started or activated other than at a start event, if its rows were deleted or
-  moved to split history files first, or if that read model was rebuilt or lost
-  history. A filled row keeps
+  process is from before the loss. A filled row keeps
   its process when the definition is deleted later, also in the archive.
+  **Accepted limit:** a correlation stored before read-model schema 23 has no
+  recorded process, so after an upgrade it stays hidden for good from a caller
+  limited to certain processes, also once its instance has ended. The process is
+  not inferred from the instance's other rows, because they do not prove that the
+  instance consumed the message. Callers who may read every process still see it.
 - **Message wait states across partitions (accepted limit).** The wait-state
   search and statistics take the process and element of a message wait from the
   partition that holds its instance. If that partition holds no such element
