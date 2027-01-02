@@ -1051,6 +1051,49 @@ fn a_count_with_few_steps_left_does_not_probe() {
     assert_eq!((n, complete, stats.planning_steps), (0, true, 0));
 }
 
+/// A filter that repeats its values past SQLite's variable limit is counted in
+/// a split store too, with a part SQL cannot express or without (#5173).
+#[test]
+fn a_split_count_takes_repeated_values_past_the_variable_limit() {
+    let mut rig = narrow();
+    for k in [1_000, 2_000] {
+        rig.push(rich(k));
+        rig.drain();
+    }
+    let conn = rig.store().read_conn();
+    let count = |copies: usize| {
+        let states = (0..3).flat_map(|s| vec![Sql::Int(s); copies]).collect();
+        let mut predicates = vec![Predicate::new("state", Op::In, states)];
+        let (n, capped, _) = count_matching_capped_within(
+            &conn,
+            &ELEMENT_INSTANCES,
+            &predicates,
+            100,
+            &mut left(1_000_000, 1_000_000),
+        )
+        .unwrap();
+        assert!(!capped);
+        predicates.push(Predicate::new("matcher", Op::Eq, vec![Sql::Int(1)]));
+        let spec = QuerySpec {
+            predicates,
+            ..QuerySpec::default()
+        };
+        let (matched, complete, _) =
+            crate::query::resources::element_instances::count_matched_capped(
+                &conn,
+                &spec,
+                100,
+                &mut left(1_000_000, 1_000_000),
+                &mut |_| true,
+            )
+            .unwrap();
+        assert!(complete);
+        (n, matched)
+    };
+    assert_eq!(count(1), (2, 2));
+    assert_eq!(count(20_000), (2, 2));
+}
+
 /// Q3: a full page is no reason to stop.
 #[test]
 fn overlapping_segments_are_all_read_for_a_full_page() {
@@ -2016,6 +2059,29 @@ fn the_row_allowance_is_shared_by_the_counts_of_two_stores() {
     assert_eq!(count(&a), (8, false));
     let (n, more) = count(&b);
     assert!(n <= 3 && more, "{n} {more}");
+}
+
+/// The rows of a first trial that was given up are read again by the plan that
+/// serves the count, so they are charged once: an allowance for exactly the
+/// matches of two counts covers both (#5173).
+#[test]
+fn a_count_given_up_on_trial_charges_its_rows_once() {
+    let rig = jobs_in_two_files(300, "job_type = 'x', last_update_ms = 1, deadline_ms = 1");
+    let conn = rig.store().read_conn();
+    let of_type = Predicate::new("type", Op::Eq, vec![Sql::Text("x".into())]);
+    let not = Predicate::new("elementId", Op::Neq, vec![Sql::Text("none".into())]);
+    for rest in [vec![not], floors(&["lastUpdateTime", "deadline"])] {
+        let p = [vec![of_type.clone()], rest].concat();
+        let mut split = Allowance::for_rows(1_200);
+        for rows_left in [600, 0] {
+            let (n, capped, stats) =
+                count_matching_capped_within(&conn, &JOBS, &p, 10_000, &mut split).unwrap();
+            assert!(stats.planning_steps > 0, "no trial was given up: {stats:?}");
+            assert_eq!((n, capped), (600, false), "{p:?} {stats:?}");
+            assert_eq!(stats.rows_scanned, 600, "{p:?} {stats:?}");
+            assert_eq!(split.rows(), rows_left, "{p:?}");
+        }
+    }
 }
 
 /// Q4: what opening a segment reads is paid from the allowance of the request:

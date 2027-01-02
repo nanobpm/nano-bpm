@@ -27,8 +27,11 @@
 //!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks at the [`candidates`]: it reads at most
-//! [`SPARSE_ROWS`] entries of the ranges. Negations are always probed, before
-//! the read spends anything. A floor usually matches nearly every row, so a
+//! [`SPARSE_ROWS`] entries of the ranges. When an index seeks another filter
+//! ([`narrowed`]), a page with a negation, and a count with either, first tries
+//! the ordinary plan for [`FIRST_TRIAL`] steps: if that filter leaves it few
+//! rows, it ends before a probe would (#5173).
+//! Then negations are always probed. A floor usually matches nearly every row, so a
 //! page first tries the ordinary plan within [`trial_steps`], which is enough
 //! whenever that plan seeks its rows or finds them densely, and probes its
 //! floors only when that runs out.
@@ -452,6 +455,35 @@ pub(crate) fn candidates(
         .collect()
 }
 
+/// Whether an index leads with the column of a filter that is no negation and
+/// no presence floor. Only then can the ordinary plan have few rows to read, so
+/// that a probe costs more than the read (#5173).
+pub(crate) fn narrowed(resource: &ResourceDecl, predicates: &[Predicate]) -> bool {
+    predicates.iter().any(|p| {
+        matches!(p.op, Op::Eq | Op::In | Op::Gt | Op::Gte | Op::Lt | Op::Lte)
+            && resource.field(&p.field).is_some_and(|f| {
+                f.ops.contains(&p.op)
+                    && !is_presence_floor(f, p)
+                    && indexes_on(resource.table).any(|idx| {
+                        idx.columns
+                            .first()
+                            .is_some_and(|c| c.strip_suffix(" DESC").unwrap_or(c) == f.column)
+                    })
+            })
+    })
+}
+
+/// The VM instructions the ordinary plan may take before the first probe: less
+/// than a probe that finds too many matches takes (about 5,000), yet enough for
+/// about 200 rows. A read that goes on to the probe has lost only this.
+const FIRST_TRIAL: u64 = 2 * STEP_GRANULARITY;
+
+/// [`FIRST_TRIAL`], or `None` when it is more than an eighth of the `steps` left
+/// for planning.
+pub(crate) fn first_trial(steps: u64) -> Option<u64> {
+    (FIRST_TRIAL <= steps / 8).then_some(FIRST_TRIAL)
+}
+
 /// How much wider each probe of a floor is than the last one, which it passed.
 const WIDEN: u64 = 4;
 
@@ -491,11 +523,12 @@ pub(crate) fn can_probe(planning: u64) -> bool {
     probe_steps(planning, SPARSE_ROWS) >= STEP_GRANULARITY
 }
 
-/// Which presence floors [`choose`] probes. Negations are always probed.
+/// Which presence floors [`choose`] probes. It always probes negations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Floors {
     /// All, and one with at most this many matches can drive. Admitted as
-    /// conservatively as a negation: no trial of the ordinary plan ran first.
+    /// conservatively as a negation: at most the first trial of the ordinary
+    /// plan ran before.
     UpTo(u64),
     /// Like [`Floors::UpTo`], after a trial of the ordinary plan ran out. As
     /// that plan already failed, a floor alone is admitted on fewer steps.
@@ -619,7 +652,9 @@ mod tests {
     use crate::ReadStore;
     use crate::query::compiler::{Cursor, Sort, compile, compile_driven, sought_behind_equality};
     use crate::query::field::FieldDecl;
-    use crate::query::read::{exact_where, explain};
+    use crate::query::read::{
+        Allowance, count_matching_stats, cursor_sort_values, exact_where, explain,
+    };
     use crate::query::resources::FAMILIES;
     use crate::query::resources::agent_wait::AGENT_INSTANCES;
     use crate::query::resources::decisions::DECISION_INSTANCES;
@@ -1754,8 +1789,8 @@ mod tests {
     }
 
     /// Only a floor probed after a trial of the ordinary plan ran out is
-    /// admitted on the relaxed per-row steps: a count, which trials nothing,
-    /// keeps the conservative admission, so it does not trade a selective
+    /// admitted on the relaxed per-row steps: a count, which has only the short
+    /// first trial, keeps the conservative admission, so it does not trade a selective
     /// equality seek for a broad floor driver.
     #[test]
     fn only_a_floor_after_a_trial_is_admitted_on_relaxed_steps() {
@@ -2183,6 +2218,185 @@ mod tests {
                     let counted = count_matching_capped_steps(c, &JOBS, &p, 10_000, u64::MAX)?;
                     assert_eq!((counted.0, counted.1), (n, false), "{what:?}");
                 }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A filter that repeats its values up to SQLite's variable limit stays
+    /// readable by the plans that no driver shares the bindings of: a first
+    /// trial, and the ordinary plan after it (#5173).
+    #[test]
+    fn repeated_values_leave_the_variable_limit_alone() {
+        let text = |v: &str| Value::Text(v.into());
+        // Through the one match, and, where there are many, by the ordinary plan.
+        for jobs in [1, 4_000] {
+            for copies in [32_765, 40_000] {
+                let store = ReadStore::open(None).unwrap();
+                store
+                    .with_read_conn(|c| {
+                        seed(c, jobs, |_| ("x".into(), 4));
+                        let p = vec![
+                            Predicate::new("type", Op::In, vec![text("x"); copies]),
+                            Predicate::new("elementId", Op::Neq, vec![text("none")]),
+                        ];
+                        let all = u64::try_from(jobs).unwrap();
+                        let (n, capped, stats) = count_matching_capped_stats(c, &JOBS, &p, 10_000)?;
+                        assert_eq!((n, capped), (all, false));
+                        assert!(stats.planning_steps > 0, "{stats:?}");
+                        assert_eq!(count_matching(c, &JOBS, &p)?, all);
+
+                        let mut s = QuerySpec {
+                            predicates: p.clone(),
+                            limit: 10,
+                            ..QuerySpec::default()
+                        };
+                        let want: Vec<i64> = (1..=jobs.min(10)).collect();
+                        assert_eq!(page(c, &s).0, want);
+                        assert_eq!(candidate_keys(c, &JOBS, &s)?.0, want);
+
+                        let mut split = Allowance::for_rows(1_000);
+                        let at = cursor_sort_values(c, &JOBS, &p, 1, &[], &mut split)?;
+                        assert_eq!(at, Some(vec![Value::Int(1)]));
+                        s.cursor = Some(Cursor {
+                            sort_values: Vec::new(),
+                            key: 1,
+                        });
+                        let next: Vec<i64> = (2..=jobs.min(11)).collect();
+                        assert_eq!(page(c, &s).0, next);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    /// 4,000 jobs with times: few of type `rare`, many of `half`.
+    fn narrowed_jobs(c: &Connection) {
+        seed(c, 4_000, |k| {
+            let ty = match k {
+                k if k % 100 == 0 => "rare",
+                k if k % 2 == 1 => "half",
+                _ => "common",
+            };
+            (ty.into(), 4)
+        });
+        c.execute("UPDATE jobs SET last_update_ms = 1, deadline_ms = 1", [])
+            .unwrap();
+    }
+
+    fn of_type(job_type: &str, rest: &[Predicate]) -> Vec<Predicate> {
+        let mut p = vec![Predicate::new(
+            "type",
+            Op::Eq,
+            vec![Value::Text(job_type.into())],
+        )];
+        p.extend_from_slice(rest);
+        p
+    }
+
+    fn broad_filters() -> [Vec<Predicate>; 3] {
+        let not = Predicate::new("elementId", Op::Neq, vec![Value::Text("none".into())]);
+        let floor = |f: &str| Predicate::new(f, Op::Gte, vec![Value::Int(0)]);
+        [
+            vec![not.clone()],
+            vec![floor("lastUpdateTime"), floor("deadline")],
+            vec![not, floor("deadline")],
+        ]
+    }
+
+    /// Where another filter leaves a read few jobs, no probe runs beside it: it
+    /// costs what the ordinary plan costs (#5173).
+    #[test]
+    fn a_narrow_read_is_not_probed() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                narrowed_jobs(c);
+                for rest in broad_filters() {
+                    let p = of_type("rare", &rest);
+                    let (n, _, stats) = count_matching_capped_stats(c, &JOBS, &p, 10_000)?;
+                    let (all, uncapped) = count_matching_stats(c, &JOBS, &p)?;
+                    assert_eq!(n, all, "{p:?}");
+                    for s in [stats, uncapped] {
+                        assert_eq!(s.planning_steps, 0, "{p:?} {s:?}");
+                        assert!(s.vm_steps < FIRST_TRIAL, "{p:?} {s:?}");
+                    }
+                    let q = QuerySpec {
+                        predicates: p,
+                        limit: 20,
+                        ..QuerySpec::default()
+                    };
+                    let (_, s) = page(c, &q);
+                    assert_eq!(s.planning_steps, 0, "{q:?} {s:?}");
+                    assert!(s.vm_steps < FIRST_TRIAL, "{q:?} {s:?}");
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Where the other filter leaves many jobs, the first trial is given up, a
+    /// sparse negation still drives the read, and results stay the same (#5173).
+    #[test]
+    fn a_broad_read_is_probed_after_its_first_trial() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                narrowed_jobs(c);
+                c.execute(
+                    "UPDATE jobs SET element_id = 'x' WHERE key IN (3997, 3999)",
+                    [],
+                )?;
+                let not = Predicate::new("elementId", Op::Neq, vec![Value::Text("e".into())]);
+                let p = of_type("half", &[not]);
+                let (n, capped, stats) = count_matching_capped_stats(c, &JOBS, &p, 10_000)?;
+                assert_eq!((n, capped), (2, false));
+                assert!(stats.planning_steps >= FIRST_TRIAL, "{stats:?}");
+                assert!(stats.vm_steps < 2 * FIRST_TRIAL, "{stats:?}");
+                assert_eq!(count_matching(c, &JOBS, &p)?, 2);
+                let q = QuerySpec {
+                    predicates: p,
+                    limit: 20,
+                    ..QuerySpec::default()
+                };
+                let (keys, stats) = page(c, &q);
+                assert_eq!(keys, [3997, 3999]);
+                assert!(stats.vm_steps < 2 * FIRST_TRIAL, "{stats:?}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Only an index that seeks another filter earns a first trial: a negation or
+    /// a floor alone is probed at once.
+    #[test]
+    fn only_a_sought_filter_narrows() {
+        let [not, floors, both] = broad_filters();
+        for p in [&not, &floors, &both] {
+            assert!(!narrowed(&JOBS, p), "{p:?}");
+            assert!(narrowed(&JOBS, &of_type("rare", p)), "{p:?}");
+        }
+        let since = Predicate::new("creationTime", Op::Gt, vec![Value::Int(5)]);
+        assert!(narrowed(&JOBS, &[not[0].clone(), since]));
+    }
+
+    /// The reported spend covers a probe that runs past a tiny budget (#5173).
+    #[test]
+    fn a_tiny_budget_reports_the_whole_probe() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                let p = [Predicate::new(
+                    "type",
+                    Op::Neq,
+                    vec![Value::Text("common".into())],
+                )];
+                let (_, _, stats) = count_matching_capped_stats(c, &JOBS, &p, 100)?;
+                let (n, _, spent) = count_matching_capped_steps(c, &JOBS, &p, 100, 1)?;
+                assert_eq!(n, 0);
+                assert!(spent > 2, "{spent}");
+                assert!(spent >= stats.vm_steps, "{spent} {stats:?}");
                 Ok(())
             })
             .unwrap();

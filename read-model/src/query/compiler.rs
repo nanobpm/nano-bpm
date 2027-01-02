@@ -1085,6 +1085,7 @@ pub(crate) fn compile_driven(
             order_by(KEY_ALIAS)
         )
     };
+    let (sql, params) = within_variable_limit(sql, params);
     Ok(CompiledQuery {
         sql,
         params,
@@ -1107,6 +1108,12 @@ fn number_placeholders(sql: &str, pred_count: usize, next: &mut usize) -> String
 /// `sql` with each anonymous `?` outside quoted spans given the next of
 /// `numbers`. A placeholder that has a number keeps it.
 fn renumber(sql: &str, numbers: &mut impl Iterator<Item = usize>) -> String {
+    map_placeholders(sql, |n| n.or_else(|| numbers.next()))
+}
+
+/// `sql` with the number of each placeholder outside quoted spans, `None` for an
+/// anonymous one, replaced by what `number` makes of it, in order.
+fn map_placeholders(sql: &str, mut number: impl FnMut(Option<usize>) -> Option<usize>) -> String {
     let mut out = String::with_capacity(sql.len() + 16);
     let mut quote: Option<char> = None;
     let mut chars = sql.chars().peekable();
@@ -1116,8 +1123,12 @@ fn renumber(sql: &str, numbers: &mut impl Iterator<Item = usize>) -> String {
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(ch),
-            (None, '?') if !chars.peek().is_some_and(char::is_ascii_digit) => {
-                if let Some(n) = numbers.next() {
+            (None, '?') => {
+                let mut digits = String::new();
+                while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                if let Some(n) = number(digits.parse().ok()) {
                     out.push_str(&n.to_string());
                 }
             }
@@ -1125,6 +1136,44 @@ fn renumber(sql: &str, numbers: &mut impl Iterator<Item = usize>) -> String {
         }
     }
     out
+}
+
+/// SQLite's default `SQLITE_MAX_VARIABLE_NUMBER`, which the builds used here keep.
+const MAX_VARIABLES: usize = 32_766;
+
+/// A statement and its bindings, as they are when SQLite takes that many, else
+/// with one binding per distinct value. So a filter that repeats its values is
+/// readable by every plan, not only by a driven one ([`drive`], #5173). What has
+/// too many distinct values too stays as it is, for SQLite to refuse. Only for a
+/// finished statement: a `LIMIT` may then share its binding with a filter value,
+/// so neither can be taken away from it.
+pub(crate) fn within_variable_limit(sql: String, params: Vec<Value>) -> (String, Vec<Value>) {
+    if params.len() <= MAX_VARIABLES {
+        return (sql, params);
+    }
+    let mut numbers: BTreeMap<&Value, usize> = BTreeMap::new();
+    let mut distinct: Vec<Value> = Vec::new();
+    // By the old number, less one.
+    let shared: Vec<usize> = params
+        .iter()
+        .map(|v| {
+            *numbers.entry(v).or_insert_with(|| {
+                distinct.push(v.clone());
+                distinct.len()
+            })
+        })
+        .collect();
+    if distinct.len() > MAX_VARIABLES {
+        return (sql, params);
+    }
+    // SQLite gives an anonymous placeholder the number after the largest so far.
+    let mut largest = 0_usize;
+    let sql = map_placeholders(&sql, |n| {
+        let n = n.unwrap_or_else(|| largest.saturating_add(1));
+        largest = largest.max(n);
+        shared.get(n.saturating_sub(1)).copied()
+    });
+    (sql, distinct)
 }
 
 /// The disjoint arms, in scan order, of "`col` lies strictly beyond `cursor`
