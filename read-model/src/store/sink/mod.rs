@@ -4,12 +4,23 @@
 pub(in crate::store) mod backfill;
 pub mod cursor;
 pub(in crate::store) mod outbox;
+pub mod receiver;
 pub mod record;
+pub mod replicas;
+pub mod sqlite;
 
 pub use backfill::{BACKFILL_START, BackfillPage};
 pub use cursor::{BadCursor, Cursor};
 pub use outbox::{OutboxBatch, parse_lines};
+pub use receiver::{
+    BackfillSubmission, PartitionState, Refusal, Submission, Target, TargetTx, Writer, backfill,
+    reserve, submit,
+};
 pub use record::{Body, RECORD_VERSION, Record, RecordError, Removed, Rows};
+pub use replicas::{Replica, ReplicaGate, ReplicaSettings, ReplicaVerdict};
+pub use sqlite::SqliteTarget;
 
+#[cfg(test)]
+mod receiver_tests;
 #[cfg(test)]
 mod tests;

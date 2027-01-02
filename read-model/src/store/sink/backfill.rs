@@ -55,7 +55,14 @@ impl ReadStore {
                 if tables.is_empty() {
                     continue;
                 }
-                let body = if key != 0 && partition_of(key) != partition {
+                let body = if key == 0 {
+                    // Decisions evaluated outside of an instance.
+                    Body::Patch {
+                        key,
+                        tables,
+                        removed: Vec::new(),
+                    }
+                } else if partition_of(key) != partition {
                     Body::Correlation { tables }
                 } else {
                     Body::Instance { key, tables }
@@ -102,7 +109,15 @@ fn next_instance(conn: &Connection, after: i64) -> rusqlite::Result<Option<i64>>
             codec::CORRELATIONS
         ))?
         .query_row([after], |r| r.get(0))?;
-    Ok(own.into_iter().chain(foreign).min())
+    let standalone = after < 0
+        && conn
+            .prepare_cached("SELECT 1 FROM decision_instances WHERE instance_key = 0 LIMIT 1")?
+            .exists([])?;
+    Ok(own
+        .into_iter()
+        .chain(foreign)
+        .chain(standalone.then_some(0))
+        .min())
 }
 
 /// Takes out of `_evict` every instance the sink does not have in full. A

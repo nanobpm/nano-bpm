@@ -9,11 +9,11 @@ use crate::store::ReadStore;
 
 const ALL: usize = usize::MAX;
 
-fn key(local: u64) -> Key {
+pub(super) fn key(local: u64) -> Key {
     compose_key(1, local)
 }
 
-fn created(k: Key, parent: Option<Key>) -> Event {
+pub(super) fn created(k: Key, parent: Option<Key>) -> Event {
     Event::ProcessInstanceCreated {
         instance_key: k,
         process_id: "p".to_string(),
@@ -28,22 +28,22 @@ fn created(k: Key, parent: Option<Key>) -> Event {
     }
 }
 
-fn completed(k: Key) -> Event {
+pub(super) fn completed(k: Key) -> Event {
     Event::ProcessInstanceCompleted { instance_key: k }
 }
 
-fn deleted(k: Key) -> Event {
+pub(super) fn deleted(k: Key) -> Event {
     Event::ProcessInstanceHistoryDeleted { instance_key: k }
 }
 
-fn updated(k: Key, to: i64) -> Event {
+pub(super) fn updated(k: Key, to: i64) -> Event {
     Event::VariablesUpdated {
         instance_key: k,
         variables: BTreeMap::from([("a".to_string(), Value::Int(to))]),
     }
 }
 
-fn entry(index: u64) -> Event {
+pub(super) fn entry(index: u64) -> Event {
     Event::RaftEntryApplied {
         index,
         raft_state: String::new(),
@@ -52,13 +52,13 @@ fn entry(index: u64) -> Event {
     }
 }
 
-fn stream() -> ReadStore {
+pub(super) fn stream() -> ReadStore {
     let store = ReadStore::open(None).unwrap();
     store.open_history_stream(1, true).unwrap();
     store
 }
 
-fn export(store: &ReadStore, events: &[Event]) {
+pub(super) fn export(store: &ReadStore, events: &[Event]) {
     store.export(&events.iter().collect::<Vec<_>>()).unwrap();
 }
 
@@ -180,37 +180,39 @@ fn an_instance_deleted_in_the_entry_that_ended_it_is_only_deleted() {
     assert_eq!(kinds(&store), [at("1.4.1", "delete")]);
 }
 
+/// A message of this partition that correlates to an instance of another one.
+pub(super) fn correlated() -> Vec<Event> {
+    let other = compose_key(2, 8);
+    vec![
+        Event::MessageSubscriptionCreated {
+            subscription_key: key(20),
+            instance_key: other,
+            element_instance_key: other + 1,
+            element_id: "e".into(),
+            message_name: "m".to_string(),
+            correlation_key: "c".to_string(),
+            kind: MessageSubscriptionKind::IntermediateCatch,
+            start_message_key: None,
+            process_id: None,
+        },
+        Event::RemoteMessageCorrelation {
+            subscription_key: key(20),
+            message_key: key(3),
+            instance_key: other,
+            element_instance_key: other + 1,
+            element_id: "e".into(),
+            kind: MessageSubscriptionKind::IntermediateCatch,
+            variables: BTreeMap::new(),
+            delivery_key: 0,
+            ack_partition: None,
+        },
+    ]
+}
+
 #[test]
 fn a_correlation_to_an_instance_of_another_partition_is_its_own_record() {
     let store = stream();
-    let other = compose_key(2, 8);
-    export(
-        &store,
-        &[
-            Event::MessageSubscriptionCreated {
-                subscription_key: key(20),
-                instance_key: other,
-                element_instance_key: other + 1,
-                element_id: "e".into(),
-                message_name: "m".to_string(),
-                correlation_key: "c".to_string(),
-                kind: MessageSubscriptionKind::IntermediateCatch,
-                start_message_key: None,
-                process_id: None,
-            },
-            Event::RemoteMessageCorrelation {
-                subscription_key: key(20),
-                message_key: key(3),
-                instance_key: other,
-                element_instance_key: other + 1,
-                element_id: "e".into(),
-                kind: MessageSubscriptionKind::IntermediateCatch,
-                variables: BTreeMap::new(),
-                delivery_key: 0,
-                ack_partition: None,
-            },
-        ],
-    );
+    export(&store, &correlated());
     let all = records(&store);
     let Body::Correlation { tables } = &all.last().unwrap().body else {
         panic!("not a correlation: {all:?}");

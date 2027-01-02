@@ -122,7 +122,7 @@ pub(super) fn delete_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<usi
 }
 
 /// `c` as a parameter.
-pub(super) fn value(c: &Cell) -> rusqlite::types::Value {
+pub(in crate::store) fn value(c: &Cell) -> rusqlite::types::Value {
     match c {
         Cell::Null => rusqlite::types::Value::Null,
         Cell::Int(v) => rusqlite::types::Value::Integer(*v),

@@ -96,7 +96,7 @@ fn set_cursor(conn: &Connection, name: &str, c: Cursor) -> rusqlite::Result<()> 
 }
 
 /// The columns of `table`'s primary key, in its order.
-fn id_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+pub(super) fn id_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare_cached("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?
         .query_map([table], |r| r.get(0))?
         .collect()
@@ -235,7 +235,8 @@ impl SinkBatch {
                     set(conn, "raft", 1)?;
                     self.raft = true;
                     if self.last != Cursor::START {
-                        self.last = open_epoch(conn, self.partition, self.last.epoch + 1)?;
+                        self.last =
+                            open_epoch(conn, self.partition, self.last.epoch + 1, self.last)?;
                     }
                 }
                 self.close(conn, *index)
@@ -304,9 +305,14 @@ fn append(
     Ok(())
 }
 
-/// Starts `epoch`. Its first record says where the stream was.
-fn open_epoch(conn: &Connection, partition: u64, epoch: u64) -> rusqlite::Result<Cursor> {
-    let continues = cursor(conn, "last")?;
+/// Starts `epoch`. Its first record says up to where the stream before it
+/// counts.
+fn open_epoch(
+    conn: &Connection,
+    partition: u64,
+    epoch: u64,
+    continues: Cursor,
+) -> rusqlite::Result<Cursor> {
     let at = Cursor::new(epoch, 0, 1);
     append(conn, partition, at, None, Body::Epoch { continues })?;
     set_cursor(conn, "last", at)?;
@@ -550,6 +556,10 @@ impl ReadStore {
     /// does not continue the positions it had. Returns whether it did: `epoch`
     /// not above the current one changes nothing.
     pub fn begin_history_epoch(&self, epoch: u64) -> rusqlite::Result<bool> {
+        self.start_epoch(epoch, None)
+    }
+
+    fn start_epoch(&self, epoch: u64, survived: Option<Cursor>) -> rusqlite::Result<bool> {
         self.with_sink(|conn| {
             let Some(partition) = control(conn, "partition")? else {
                 return Ok(false);
@@ -557,7 +567,17 @@ impl ReadStore {
             if epoch <= cursor(conn, "last")?.epoch {
                 return Ok(false);
             }
-            open_epoch(conn, partition as u64, epoch)?;
+            let continues = survived.map_or_else(|| cursor(conn, "last"), Ok)?;
+            // Unsent records of events that are lost must not be sent.
+            conn.execute(
+                "DELETE FROM sink_outbox WHERE (epoch, position, ordinal) > (?1, ?2, ?3)",
+                params![
+                    continues.epoch as i64,
+                    continues.position as i64,
+                    continues.ordinal
+                ],
+            )?;
+            open_epoch(conn, partition as u64, epoch, continues)?;
             Ok(true)
         })
     }
@@ -571,7 +591,11 @@ impl ReadStore {
             Ok(journal.then_some(cursor(conn, "last")?))
         })?;
         match last {
-            Some(last) if last.position > end => self.begin_history_epoch(last.epoch + 1),
+            // What came after `end` did not happen.
+            Some(last) if last.position > end => {
+                let survived = Cursor::new(last.epoch, end, u32::MAX);
+                self.start_epoch(last.epoch + 1, Some(survived))
+            }
             _ => Ok(false),
         }
     }
