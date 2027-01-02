@@ -1987,6 +1987,19 @@ fn read_rebase_floor(dir: &Path, partition: Option<u64>) -> io::Result<Option<Re
     Ok(Some(RebaseFloor { covered, id }))
 }
 
+/// The position at which the journal of `partition` last adopted another voter's
+/// state, 0 if it never did. The floor is that of the partition, or of a log that
+/// has only this one.
+fn adopted_at(dir: &Path, partition: u64) -> io::Result<u64> {
+    let mut adopted = 0;
+    for layout in [None, Some(partition)] {
+        if let Some(floor) = read_rebase_floor(dir, layout)? {
+            adopted = adopted.max(floor.covered);
+        }
+    }
+    Ok(adopted)
+}
+
 /// The base identity to stamp into a snapshot of `partition` covering
 /// `covered`: the floor's id when the snapshot sits exactly at the floor's
 /// boundary (the adopted base itself, or a later checkpoint of the same state,
@@ -6363,6 +6376,24 @@ pub fn restore_pending_reseeds_before_tail(
         .and_then(|()| prepare_split_catch_up(shard, floor, surviving))
         .map_err(io::Error::other)?;
     let pending = pending_reseed_entries(dir, partition)?;
+    // #4692 review: what an instance ran cannot be concluded across an adoption,
+    // whose state may hold a migration no event shows. A shard that was reset
+    // replays the events without the earlier adoptions, so what the journal does
+    // show is recorded before any of them is projected.
+    let adopted = adopted_at(dir, partition)?.max(pending.last().map_or(0, |&(fence, ..)| fence));
+    shard.set_adopted_at(adopted);
+    let reset = shard.exported_position() == 0
+        || (shard.exported_position() as u64) < floor
+        || shard.split_rebuilding().map_err(io::Error::other)?;
+    if reset && adopted > floor {
+        shard
+            .restore_surviving_definitions(
+                state.unwrap_or(&nanobpmn_engine_core::State::default()),
+                floor,
+                surviving,
+            )
+            .map_err(io::Error::other)?;
+    }
     // #4534 review: a shard that was reset replays the events after the first
     // fence at or above the floor (all of them when it needs no such fence),
     // across every later adoption, and those rebuild the instances they
@@ -6411,13 +6442,6 @@ pub fn restore_pending_reseeds_before_tail(
             // path does, then retract every deletion in the skipped interval
             // so the archive never resurrects history deleted there.
             let (skipped, _) = surviving.split_at(span(floor, to)?);
-            // #4692 review: as in `reseed_from_engine_state`. Not when events
-            // before the fence are gone: a migration may be among them.
-            if marker.fence <= end {
-                shard
-                    .restore_surviving_definitions(&marker.state, floor, skipped)
-                    .map_err(io::Error::other)?;
-            }
             restore_terminal_archive_below_floor(shard, at_end, skipped)
                 .map_err(io::Error::other)?;
         }
@@ -6871,6 +6895,13 @@ fn rebuild_from_surviving_tail(
         restore_terminal_archive_below_floor(shard, None, &[])?;
         shard.advance_exported(floor as usize)?;
     }
+    // #4692 review: the wipe took the mark that the tail crosses an adoption.
+    // There is no engine state here, so only what the events say is recorded.
+    shard.restore_surviving_definitions(
+        &nanobpmn_engine_core::State::default(),
+        floor,
+        surviving,
+    )?;
     if !surviving.is_empty() {
         shard.export(surviving).inspect_err(|e| {
             // Keep the operator-facing context the `expect` message carried,
@@ -13863,6 +13894,95 @@ pub(crate) mod tests {
             let recorded = definitions_after_store_loss(&dir, split, &journal, 3);
             assert_eq!(recorded, [], "split {split}");
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #4692 review: a journal adopted another voter's state, which holds a
+    /// migration no event here shows, and the store is lost. A consumption before
+    /// the adoption may have been under another definition, so it gets none; nor
+    /// does a later one whose instance only the events before it show.
+    #[test]
+    fn a_lost_store_concludes_no_definition_across_an_adoption() {
+        use nanobpmn_engine_core::{Engine, compose_key};
+
+        use crate::readstore::ReadStore;
+        use crate::split_history::{LogRange, SplitConfig};
+
+        let c = Consumer {
+            key: compose_key(1, 100),
+        };
+        let history = [
+            Consumer::deployed(21),
+            Consumer::deployed(22),
+            c.created(),
+            c.consumed(1),
+        ];
+        let adopted = Engine::replay(history.iter().cloned().chain([c.migrated(22)]));
+        let after = c.consumed(2);
+        let fence = history.len() as u64;
+        for split in [false, true] {
+            for (floor, pending, engine) in [
+                // The creation is in the journal, or compacted.
+                (0, true, true),
+                (0, false, true),
+                (0, false, false),
+                (2, true, true),
+                (2, false, true),
+                (2, false, false),
+                (3, true, true),
+                (3, false, true),
+                (4, false, true),
+            ] {
+                let case = format!("split {split}, floor {floor}, {pending}, {engine}");
+                if split && floor > 0 && !engine {
+                    // Refused without an engine state.
+                    continue;
+                }
+                let dir = temp_dir("4692-adopted");
+                fs::create_dir_all(&dir).unwrap();
+                write_rebase_floor(&dir, None, fence).unwrap();
+                if pending {
+                    let marker =
+                        mark_reseed_pending(&dir, 1, fence, adopted.state(), true).unwrap();
+                    confirm_reseed_based(&marker).unwrap();
+                }
+                let path = dir.join("o.sqlite");
+                let tail: Vec<&Event> = history[floor..].iter().chain([&after]).collect();
+                let floor = floor as u64;
+                let end = fence + 1;
+                let store = if split {
+                    let config = SplitConfig {
+                        partition: 1,
+                        accept_loss: true,
+                        ..Default::default()
+                    };
+                    let log = LogRange { floor, end };
+                    ReadStore::open_split(&path, config, log, 0, Box::new(|| None)).unwrap()
+                } else {
+                    ReadStore::open(Some(&path)).unwrap()
+                };
+                let state = engine.then_some(adopted.state());
+                restore_pending_reseeds_before_tail(
+                    &store,
+                    &dir,
+                    1,
+                    floor,
+                    &tail,
+                    TailRoute::Local,
+                    state,
+                )
+                .unwrap();
+                if engine || floor == 0 {
+                    catch_up_shard(&store, floor, &tail, state, TailRoute::Local).unwrap();
+                } else {
+                    rebuild_from_surviving_tail(&store, floor, &tail, "lossy").unwrap();
+                }
+                drop(store);
+                let recorded = Consumer::recorded(&path);
+                let expected: &[(i64, i64)] = if engine { &[(2, 22)] } else { &[] };
+                assert_eq!(recorded, expected, "{case}");
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
     }
 

@@ -232,7 +232,8 @@ pub(super) fn queue_answer(
 }
 
 /// Records the consumption at `position` when the instance is not here to say
-/// which definition it has. [`super::recovery`] answers it.
+/// which definition it has. [`super::recovery`] answers it, unless the replay
+/// crosses an adopted state: that can hold a migration the log does not show.
 pub(super) fn note_unresolved(
     conn: &Connection,
     message_key: Key,
@@ -242,14 +243,22 @@ pub(super) fn note_unresolved(
 ) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "INSERT OR IGNORE INTO split_unresolved \
-         SELECT ?1, ?2, ?3, ?4, \
-         (SELECT definition FROM split_unresolved_definitions WHERE instance_key = ?3), 0 \
+         SELECT ?1, ?2, ?3, ?4, CASE WHEN a.answered THEN NULL ELSE \
+         (SELECT definition FROM split_unresolved_definitions WHERE instance_key = ?3) END, \
+         a.answered FROM (SELECT ?4 <= COALESCE( \
+           (SELECT v FROM meta WHERE k = ?5), 0) AS answered) a \
          WHERE NOT EXISTS (SELECT 1 FROM message_correlation_definitions \
                            WHERE message_key = ?1 AND subscription_key = ?2) \
          AND NOT EXISTS (SELECT 1 FROM split_answers_out \
                          WHERE message_key = ?1 AND subscription_key = ?2)",
     )?
-    .execute([message_key, subscription_key, instance_key, position].map(|v| v as i64))?;
+    .execute(params![
+        message_key as i64,
+        subscription_key as i64,
+        instance_key as i64,
+        position as i64,
+        crate::store::CORRELATION_ANSWERED_KEY
+    ])?;
     Ok(())
 }
 
