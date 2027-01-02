@@ -963,10 +963,9 @@ fn count_on_trial(
     let (n, r, _) = count_rows(conn, &source, params, cap, steps, &mut cost)?;
     if r.is_break() {
         cost.planning_steps = cost.vm_steps;
-        allowed.charge(&QueryStats {
-            rows_scanned: 0,
-            ..cost.clone()
-        });
+        // The plan that serves the count reads them again.
+        cost.rows_scanned = 0;
+        allowed.charge(&cost);
     }
     stats.add(&cost);
     Ok(r.is_continue().then_some(n))

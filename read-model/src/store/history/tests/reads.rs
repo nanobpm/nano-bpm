@@ -2018,6 +2018,29 @@ fn the_row_allowance_is_shared_by_the_counts_of_two_stores() {
     assert!(n <= 3 && more, "{n} {more}");
 }
 
+/// The rows of a first trial that was given up are read again by the plan that
+/// serves the count, so they are charged once: an allowance for exactly the
+/// matches of two counts covers both (#5173).
+#[test]
+fn a_count_given_up_on_trial_charges_its_rows_once() {
+    let rig = jobs_in_two_files(300, "job_type = 'x', last_update_ms = 1, deadline_ms = 1");
+    let conn = rig.store().read_conn();
+    let of_type = Predicate::new("type", Op::Eq, vec![Sql::Text("x".into())]);
+    let not = Predicate::new("elementId", Op::Neq, vec![Sql::Text("none".into())]);
+    for rest in [vec![not], floors(&["lastUpdateTime", "deadline"])] {
+        let p = [vec![of_type.clone()], rest].concat();
+        let mut split = Allowance::for_rows(1_200);
+        for rows_left in [600, 0] {
+            let (n, capped, stats) =
+                count_matching_capped_within(&conn, &JOBS, &p, 10_000, &mut split).unwrap();
+            assert!(stats.planning_steps > 0, "no trial was given up: {stats:?}");
+            assert_eq!((n, capped), (600, false), "{p:?} {stats:?}");
+            assert_eq!(stats.rows_scanned, 600, "{p:?} {stats:?}");
+            assert_eq!(split.rows(), rows_left, "{p:?}");
+        }
+    }
+}
+
 /// Q4: what opening a segment reads is paid from the allowance of the request:
 /// the copies a newer one replaced, kept for an older reader, are examined by
 /// every reader and put back for that one.
