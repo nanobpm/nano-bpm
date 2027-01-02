@@ -236,6 +236,7 @@ struct ReadAnswer {
 enum PeerRequest {
     Copy(voter_copy::CopyRequest),
     Read(ReadRequest),
+    CorrelationDefinitions(correlation_peers::DefinitionsRequest),
 }
 
 /// Routes the reads of `app` when this node keeps voter read models.
@@ -392,6 +393,10 @@ impl ServerImpl {
                 .and_then(|c| serde_json::to_value(c).map_err(|e| e.to_string())),
             Ok(PeerRequest::Read(read)) => self
                 .answer_forwarded_read(read)
+                .await
+                .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string())),
+            Ok(PeerRequest::CorrelationDefinitions(asked)) => self
+                .answer_correlation_definitions(asked)
                 .await
                 .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string())),
         };

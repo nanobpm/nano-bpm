@@ -76,4 +76,4 @@ pub(crate) async fn read<T: Send + 'static>(
 
 #[cfg(test)]
 #[path = "store_read_tests.rs"]
-mod tests;
+pub(crate) mod tests;

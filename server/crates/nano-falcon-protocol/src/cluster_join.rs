@@ -712,6 +712,11 @@ pub const FEATURE_RAFT_PRE_VOTE: &str = "raft-pre-vote-v1";
 /// model, and a client read forwarded to a voter that can answer it. A peer
 /// that does not advertise it is never asked.
 pub const FEATURE_READ_MODEL_PEER: &str = "read-model-peer-v1";
+/// Definitions of consumed messages (#5302): this binary answers a
+/// `ReadModelPeer` request for the process definitions that correlations of an
+/// instance on its partitions were consumed under. A peer that does not
+/// advertise it is never asked, and the rows that need its answer wait.
+pub const FEATURE_CORRELATION_DEFINITIONS: &str = "correlation-definitions-v1";
 /// Replica lineage report (#4684): this binary answers the intra-cluster
 /// `ReplicaLineage` frame with how much of each partition it holds. A
 /// leader-durable node asks before it leads; a peer that does not advertise
@@ -951,6 +956,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RAFT_READ_INDEX,
     FEATURE_RAFT_PRE_VOTE,
     FEATURE_READ_MODEL_PEER,
+    FEATURE_CORRELATION_DEFINITIONS,
     FEATURE_LAYOUT_GROUP,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,

@@ -1,10 +1,12 @@
 //! Background read-model maintenance threads, started once the server is
 //! built: the archived-correlation orphan GC (#2291), the cold-job archiver
-//! (#3979) and the correlation attribution (#4692).
+//! (#3979) and the correlation attribution (#4692), here and from the nodes
+//! that own the other partitions (#5302).
 
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::readstore::{CorrelationAttribution, ReadModel};
+use crate::{cluster, correlation_peers, peer};
 
 /// Held by the server. When its last clone is dropped, every [`Pause`] ends at
 /// once: a thread that slept out its interval would outlive the server by
@@ -47,6 +49,11 @@ impl Pause {
             .unwrap_or_else(|e| e.into_inner());
         !*ended
     }
+
+    /// Whether the server is gone.
+    pub(crate) fn ended(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Starts every maintenance thread. Each holds only a weak reference to the
@@ -55,11 +62,14 @@ impl Pause {
 pub(crate) fn spawn(
     store: &Arc<ReadModel>,
     voter: Option<std::sync::Weak<ReadModel>>,
+    peers: &peer::PeerSet,
+    topology: &cluster::Topology,
     running: &Running,
 ) {
     spawn_cold_job_archiver(Arc::downgrade(store), running.pause());
     match correlation_attribution_interval() {
         Some(interval) => {
+            correlation_peers::spawn(store, voter.as_ref(), peers, topology, interval, running);
             spawn_correlation_attribution(Arc::downgrade(store), voter, interval, running.pause())
         }
         None => tracing::info!("correlation attribution: disabled"),
@@ -200,7 +210,7 @@ impl BacklogDrain {
 
 /// Unattributed correlations read per shard per page (#4692), and so the most
 /// rows one write transaction fills.
-const CORRELATION_ATTRIBUTION_BATCH: usize = 512;
+pub(crate) const CORRELATION_ATTRIBUTION_BATCH: usize = 512;
 
 /// Pages read per shard per attribution pass (#4692): a backlog (the first
 /// passes after the upgrade) drains over several passes.

@@ -330,8 +330,13 @@ process-instance search still loads every instance before filtering
   voter. Rows from before an upgrade are included if their process was recorded
   at the time. Rows that cannot be
   filled yet do not delay newer ones. Until then, a caller limited to certain processes does not see the
-  row and it is not counted. It stays that way while the answering node does
-  not host the instance's partition, and, on whichever partition the row is
+  row and it is not counted. If another node owns the instance's partition, that node
+  is asked (https://github.com/nanobpm/nano-bpm/issues/5302), so the row also
+  waits while that node cannot be reached or runs a release that cannot answer.
+  Such a row is shown from what it records, also after the history of its
+  instance was deleted on the other node
+  (see [history retention](../history-retention.md#archived-correlation-history-gc)).
+  The row stays hidden, on whichever partition it is
   held, for a correlation whose process was never recorded (stored before read-model
   schema 23, or not known after a recovery) or whose process definition
   was deleted before the row was filled, unless the instance still runs it, or if the instance's
