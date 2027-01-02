@@ -24,7 +24,8 @@
 //!   dir-fsync) on every [`save_vote`](RaftLogStorage::save_vote), because Raft
 //!   correctness requires a vote to be on disk before it is acted on.
 //! - `state.json` — the `last_purged` and `committed` markers, rewritten
-//!   atomically when either changes. The `last_purged` marker is the durable
+//!   atomically when either changes, and the evidence of an unfinished log copy
+//!   ([`CopyEvidence`]). The `last_purged` marker is the durable
 //!   record of a purge; physical segment deletion is best-effort and reconciled on
 //!   restart (entries at or below `last_purged` are filtered out on replay), so a
 //!   crash mid-purge never resurrects purged entries.
@@ -60,6 +61,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::log_io_watch::LogIoWatch;
 use crate::oraft::{Entry, EntryPayload, LogId, StorageError, StoredMembership, Vote, err_source};
+use crate::raft::replayed_vote::CopyEvidence;
 use crate::raft::{RaftConfig, sync_dir};
 
 /// Durability mode for the Raft log store, mirroring the engine journal
@@ -208,6 +210,9 @@ fn async_flush_from_env() -> AsyncFlush {
 struct PersistedState {
     last_purged: Option<LogId>,
     committed: Option<LogId>,
+    /// #5131. Absent in a file of an older version, which also ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<CopyEvidence>,
 }
 
 /// A log entry held in the in-memory index, tagged with its serialized on-disk
@@ -608,6 +613,8 @@ struct Inner {
     /// replayed after a crash, so its bytes must survive.
     purged_floor: Option<(u64, usize)>,
     committed: Option<LogId>,
+    /// What tells that the log is an unfinished copy of a leader's (#5131).
+    copy: Option<CopyEvidence>,
     vote: Option<Vote>,
     /// Durability mode (`sync`/`async`), fixed at open from the environment.
     mode: DurabilityMode,
@@ -773,6 +780,7 @@ impl Inner {
         PersistedState {
             last_purged: self.durable_purged,
             committed: self.committed,
+            copy: self.copy,
         }
     }
 
@@ -987,6 +995,43 @@ impl DeferredPurge {
     }
 }
 
+/// Reads and saves the [`CopyEvidence`] of one store (#5131). Holds the store
+/// weakly, so it never delays the store's drop.
+pub(crate) struct CopyEvidenceFile {
+    inner: Weak<Mutex<Inner>>,
+}
+
+impl CopyEvidenceFile {
+    pub(crate) fn read(&self) -> Option<CopyEvidence> {
+        let inner = self.inner.upgrade()?;
+        let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.copy
+    }
+
+    /// Returns once `copy` is on disk, whatever the durability mode.
+    pub(crate) async fn save(&self, copy: Option<CopyEvidence>) -> io::Result<()> {
+        let inner = self.inner.upgrade().ok_or_else(closed_error)?;
+        // The store mutex is held through an append's fsync (#4590).
+        tokio::task::spawn_blocking(move || {
+            let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.fence.is_stopped() {
+                return Err(closed_error());
+            }
+            inner.copy = copy;
+            inner.state_dirty = true;
+            inner.flush_async()
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+/// The [`CopyEvidence`] in the log directory `dir`, without opening the store.
+pub(crate) fn peek_copy_evidence(dir: &Path) -> io::Result<Option<CopyEvidence>> {
+    let state: Option<PersistedState> = read_json(&state_path(dir))?;
+    Ok(state.and_then(|s| s.copy))
+}
+
 fn log_path(dir: &Path) -> PathBuf {
     dir.join("log.ndjson")
 }
@@ -1147,6 +1192,13 @@ impl RaftLogStore {
     /// The stop-and-join handle of this store's background flusher (#4497).
     pub fn flusher_handle(&self) -> Arc<FlusherStop> {
         self.flusher.clone()
+    }
+
+    /// This store's [`CopyEvidenceFile`].
+    pub(crate) fn copy_evidence(&self) -> CopyEvidenceFile {
+        CopyEvidenceFile {
+            inner: Arc::downgrade(&self.inner),
+        }
     }
 
     /// Core append path shared by the openraft [`RaftLogStorage::append`] trait
@@ -1642,6 +1694,7 @@ impl RaftLogStore {
                 purge_gate: None,
                 purged_floor: None,
                 committed: state.committed,
+                copy: state.copy,
                 vote,
                 mode,
                 flush: async_flush_from_env(),
@@ -2445,6 +2498,7 @@ mod tests {
         let state = PersistedState {
             last_purged: last_purged.map(log_id),
             committed: None,
+            copy: None,
         };
         std::fs::write(state_path(dir), serde_json::to_vec(&state).unwrap()).unwrap();
     }

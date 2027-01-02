@@ -43,15 +43,8 @@ impl DurableHandBack {
             create_obs_on(leader, p).await;
             assert!(
                 eventually(|| {
-                    let last = |n: &ServerImpl| {
-                        let part = n.raft_registry().get(p).expect("member");
-                        let metrics = part.raft.metrics().borrow_watched().clone();
-                        (
-                            metrics.last_log_index,
-                            metrics.last_applied.map(|l| l.index),
-                        )
-                    };
-                    last(observer).1 == last(leader).0
+                    let member = |n: &ServerImpl| n.raft_registry().get(p).expect("member");
+                    member_applied_whole_log(&member(observer), &member(leader))
                 })
                 .await,
                 "the observer applies p{p}"

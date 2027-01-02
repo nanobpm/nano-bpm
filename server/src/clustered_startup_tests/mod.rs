@@ -25174,11 +25174,30 @@ async fn handoff_is_withheld_when_an_existing_receivers_reservation_fails() {
 /// fresh promotion before a restart) must not inherit the incumbent's
 /// epoch-1 group as `(2, owner)` again: it reserves past its own watermark,
 /// and the hand-off names that higher epoch on both sides.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
+///
+/// #5143: the promotion before it and the hand-off itself used to take almost
+/// all of a worker's default 2 MiB stack in a debug build, and sometimes more.
+/// Every step a peer's frame starts runs here on workers with a smaller stack,
+/// so a future that grows back into that margin aborts this test every time.
+#[test]
+fn handoff_steps_past_a_lineage_the_requester_already_formed() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(1536 * 1024)
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(hand_off_past_a_lineage_the_requester_already_formed());
+}
+
+async fn hand_off_past_a_lineage_the_requester_already_formed() {
     let (node0, node1, node2, mut handles, owner_addr) = boot_handoff_incumbent().await;
     node0.promotion_formed_epoch.lock().unwrap().insert(0, 2);
-    node1.handle_handoff_request(0, 0, owner_addr).await;
+    // On a worker, as for a `RequestHandoff` frame.
+    let incumbent = node1.clone();
+    tokio::spawn(async move { incumbent.handle_handoff_request(0, 0, owner_addr).await })
+        .await
+        .expect("the hand-off runs to its end");
     let mut leads = false;
     for _ in 0..300 {
         if node0.i_lead_raft(0) {

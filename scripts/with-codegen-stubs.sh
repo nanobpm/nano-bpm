@@ -5,13 +5,12 @@
 #   scripts/with-codegen-stubs.sh cargo check -p nano-server-net
 #
 # It reuses the parse-only codegen stubs of scripts/with-fmt-stubs.sh (created
-# only where missing, removed afterwards, real files never touched), and also:
+# only where missing, removed afterwards, real files never touched). That wrapper
+# also restores server/Cargo.lock when a generated crate is a stub. This one also:
 #
 #   - creates a placeholder index.html in console/dist and console/dist-observe
 #     when missing, so crates embedding the console (rust_embed) compile; it is
 #     removed afterwards. The binary built this way serves a placeholder page.
-#   - restores server/Cargo.lock if the command changed it (the stub crates
-#     resolve differently from the real generated ones).
 #   - refuses up front, naming `make generate`, when a `-p/--package` target
 #     depends on a generated crate: the stubs are empty, so such crates cannot
 #     type-check against them. That crate list is derived from `cargo metadata`,
@@ -61,9 +60,9 @@ usage() {
 if [ -z "${NANO_CODEGEN_STUBS_INNER:-}" ]; then
 	# Outer phase: hand over to with-fmt-stubs.sh, which takes the shared,
 	# reentrant stub lock and creates the codegen stubs. Everything else
-	# (lockfile backup, console placeholders, cleanup) runs in the inner phase
-	# below, i.e. while that lock is held, so overlapping invocations never
-	# restore each other's lockfile or remove each other's placeholders.
+	# (dependency check, console placeholders, cleanup) runs in the inner phase
+	# below, i.e. while that lock is held and server/Cargo.lock is backed up, so
+	# overlapping invocations never remove each other's placeholders.
 	[ "$#" -gt 0 ] || usage
 	state=$(cd "$repo_root" && git rev-parse --path-format=absolute --git-path fmt-stubs.created)
 	NANO_CODEGEN_STUBS_INNER=1 NANO_CODEGEN_STATE="$state" \
@@ -73,33 +72,18 @@ fi
 # Inner phase (under the stub lock). Never `exec "$@"` with no arguments:
 # bash's exec then returns and would fall through.
 [ "$#" -gt 0 ] || usage
-# Back up server/Cargo.lock first: the dependency check below runs `cargo
-# metadata`, which can rewrite it against the stubs.
-lock="$repo_root/server/Cargo.lock"
-lock_backup=$(mktemp)
-lock_existed=0
-if [ -f "$lock" ]; then
-	cp "$lock" "$lock_backup"
-	lock_existed=1
-fi
 # Both console asset profiles: `console` embeds console/dist and
 # `console-observe` embeds console/dist-observe.
 dists_created=()
 # shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
-	if [ "$lock_existed" = 1 ]; then
-		cmp -s "$lock_backup" "$lock" || cp "$lock_backup" "$lock"
-	else
-		rm -f "$lock"
-	fi
-	rm -f "$lock_backup"
 	for d in ${dists_created[@]+"${dists_created[@]}"}; do rm -rf "$d"; done
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# Listing runs `cargo metadata` too, so it goes through the lockfile backup
-# and cleanup above.
+# Listing runs `cargo metadata` too, which can rewrite server/Cargo.lock;
+# with-fmt-stubs.sh restores it.
 if [ "$1" = "--list-generated-dependents" ]; then
 	generated_dependents "$GENERATED_PKGS"
 	exit 0

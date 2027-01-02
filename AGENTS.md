@@ -110,8 +110,10 @@ scope and boundary decisions):
   Keep bounds small enough to fit a GitHub-hosted runner with headroom, record
   the harness in `formal/kani/README.md` (property, bound, cost), and run it with
   `formal/kani/check.sh <harness>`. Kani runs nightly and does not gate merges.
-  The cost guard (`formal/kani/cost-guard.sh`) does: a harness without a
-  measured peak RSS in the README fails a required check (#4228).
+  Two checks do: the harness crates must compile under Kani
+  (`formal/kani/check.sh --compile`, #5279), and the cost guard
+  (`formal/kani/cost-guard.sh`) fails a harness without a measured peak RSS in
+  the README (#4228).
   A harness that only passes sometimes is a defect in the harness bound.
 - **If proofs need a stand-in type** (a fixed-size array in place of a
   production collection), keep it out of production and tie it to production
@@ -163,7 +165,10 @@ codegen inputs must exist on disk first. `make fmt` / `make fmt-check` handle
 this themselves (#2222): they run through `scripts/with-fmt-stubs.sh`, which
 drops throwaway parse-only stubs (`scripts/fmt-stub-codegen.sh`) for any missing
 codegen file, never clobbers a real one, and removes exactly the stubs it
-created afterwards — so a fresh clone formats and is left clean. To format
+created afterwards — so a fresh clone formats and is left clean. While a
+generated crate is a stub, the wrapper also puts `server/Cargo.lock` back as it
+was before the command (#5289): cargo drops the real crate's dependencies from
+it. With real generated code, a lock change is kept. To format
 with bare `cargo fmt` in `server/`, create/remove the stubs by hand:
 
 ```bash
@@ -631,7 +636,7 @@ scripts/with-codegen-stubs.sh cargo check --manifest-path server/Cargo.toml -p n
 
 It creates the missing parse-only codegen stubs (never clobbering real files)
 and a placeholder `console/dist`, runs the command, then removes exactly what
-it created and restores `server/Cargo.lock` if cargo rewrote it. The command's
+it created and, if a generated crate was a stub, restores `server/Cargo.lock`. The command's
 exit code is kept, and `git status` stays clean. Never hand-run
 `fmt-stub-codegen.sh` for a build or add a temporary `[workspace]` table to a
 member crate: both leave a dirty lockfile behind.
@@ -808,6 +813,7 @@ merges it:
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (windows data-worker runtime test)", "reason": "Native Windows runtime test (#2611); needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
+    { "name": "kani (compile harness crates)", "reason": "Compiles the Kani harness crates without proving them (#5279); needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required by name: Mergify reads a leading @ as an app-qualified check (#1138). It is needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "nano-coder docs (live fetch)", "reason": "Fetches the docs of nano-coder's latest release, so a network failure must not block a merge (#5021); pages.yml fails the deploy on the same error." },
