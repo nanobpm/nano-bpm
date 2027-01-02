@@ -3301,16 +3301,36 @@ fn a_replica_lacks_the_entry_its_new_leader_has_not_applied() {
 /// Waits until `node`'s member of every partition applied `leader`'s log
 /// ([`applied_whole_log`]).
 async fn applies_every_log(node: &ServerImpl, leader: &ServerImpl) -> bool {
-    eventually(|| {
-        (0..3u64).all(|p| {
+    let t0 = std::time::Instant::now();
+    let mut next = 2.0;
+    let mut log = Vec::new();
+    loop {
+        let all = (0..3u64).all(|p| {
             let (Some(n), Some(l)) = (node.raft_registry().get(p), leader.raft_registry().get(p))
             else {
                 return false;
             };
             member_applied_whole_log(&n, &l)
-        })
-    })
-    .await
+        });
+        let el = t0.elapsed().as_secs_f64();
+        if all {
+            if el > 10.0 { eprintln!("DIAG SLOW ok after {el:.1}\n{}", log.join("\n")); }
+            return el <= 10.0;
+        }
+        if el > next {
+            next += 2.0;
+            for p in 0..3u64 {
+                let d = |x: &ServerImpl| x.raft_registry().get(p).map(|m| {
+                    let f = m.last_rpc_failed(0);
+                    let c = m.raft.metrics().borrow_watched().clone();
+                    format!("id={} t={} st={:?} ldr={:?} last={:?} app={:?} snap={:?} purged={:?} fail0={f} repl={:?} held={} vote={}", c.id, c.current_term, c.state, c.current_leader, c.last_log_index, c.last_applied.map(|l| l.to_string()), c.snapshot.map(|l| l.to_string()), c.purged.map(|l| l.to_string()), c.replication.map(|r| r.iter().map(|(k,v)| format!("{k}:{:?}", v.as_ref().map(|l| l.to_string()))).collect::<Vec<_>>()), !m.outbound_released(), c.vote)
+                });
+                log.push(format!("DIAG {el:.1} p{p} N[{:?}] L[{:?}]", d(node), d(leader)));
+            }
+        }
+        if el > 60.0 { eprintln!("DIAG STALL\n{}", log.join("\n")); return false; }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// [`applies_every_log`] for a `node` that refuses the snapshot `leader` holds

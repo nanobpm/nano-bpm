@@ -668,14 +668,22 @@ async fn crash_seeded(node: &ServerImpl, p: u64) -> std::path::PathBuf {
     let dir = node.raft_member_dir(p).expect("dir");
     let core = node.raft_registry().get(p).expect("core");
     core.raft.trigger().snapshot().await.expect("snapshot");
-    assert!(
-        eventually(|| matches!(
-            crate::raft::probe_handoff_target_dir(&dir),
-            Ok(crate::raft::HandoffTargetDir::Seeded(_))
-        ))
-        .await,
-        "the snapshot is published"
-    );
+    let t0 = std::time::Instant::now();
+    let mut n = 0;
+    loop {
+        let pr = crate::raft::probe_handoff_target_dir(&dir);
+        let el = t0.elapsed().as_secs_f64();
+        if matches!(pr, Ok(crate::raft::HandoffTargetDir::Seeded(_))) {
+            eprintln!("DIAG snap ok {el:.1}");
+            break;
+        }
+        if el > f64::from(n) * 2.0 {
+            n += 1;
+            eprintln!("DIAG snap {el:.1} {:?} {:?}", core.raft.metrics().borrow_watched(), std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+        }
+        assert!(el < 30.0, "the snapshot is published");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     drop(core);
     restart_member(node, p).await;
     dir
