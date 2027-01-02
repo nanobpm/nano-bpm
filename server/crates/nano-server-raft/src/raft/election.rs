@@ -76,21 +76,22 @@ impl ElectionTrigger {
         self.campaign(true)
     }
 
-    /// Campaigns if this member's vote is still `vote`, and returns once the core
-    /// has started the election. `false`: the vote is another one, or an RPC that
-    /// may change it is being handled. It does not wait for that RPC, because
-    /// others would queue behind it, and a snapshot can take long.
+    /// Campaigns if this member's vote is still `vote` and no election of its own
+    /// runs, and returns once the core has started the election. `false`: it did
+    /// not, or an RPC that may change the vote is being handled. It does not wait
+    /// for that RPC, because others would queue behind it, and a snapshot can
+    /// take long.
+    ///
+    /// The core can still count a vote between the look and the election. That is
+    /// harmless: it ignores the command once it leads.
     pub(super) async fn campaign_if_vote_is(&self, vote: Vote) -> anyhow::Result<bool> {
         let gate = VoteGate::of(&self.raft);
         let Ok(_no_rpc) = gate.0.try_write() else {
             return Ok(false);
         };
-        let unchanged = move |s: &RaftState| *s.vote_ref() == vote;
-        if !self.raft.with_raft_state(unchanged).await? {
-            return Ok(false);
-        }
-        elect(&self.raft, false).await?;
-        Ok(true)
+        let may =
+            move |s: &RaftState| *s.vote_ref() == vote && s.server_state != ServerState::Candidate;
+        elect(&self.raft, false, may).await
     }
 
     fn campaign(&self, pre_vote: bool) -> bool {
@@ -101,7 +102,7 @@ impl ElectionTrigger {
         let raft = self.raft.clone();
         tokio::spawn(async move {
             let _handled = handled;
-            if let Err(e) = elect(&raft, pre_vote).await {
+            if let Err(e) = elect(&raft, pre_vote, |s| !sole_voter_election_runs(s)).await {
                 tracing::warn!("could not trigger a raft election: {e}");
             }
         });
@@ -109,16 +110,25 @@ impl ElectionTrigger {
     }
 }
 
-/// Returns once the core has run the election command.
-async fn elect(raft: &Raft, pre_vote: bool) -> anyhow::Result<()> {
+/// Returns once the core has run the election command. `false`: `may` refused it,
+/// or the member is still copying its leader's log and does not lead from it
+/// (#5040).
+///
+/// `may` is judged under the copying lock. An append that outlives its caller
+/// holds only that lock, and no longer the [`VoteGate`] (#5282).
+async fn elect(
+    raft: &Raft,
+    pre_vote: bool,
+    may: impl FnOnce(&RaftState) -> bool + Send + 'static,
+) -> anyhow::Result<bool> {
     let elect = async {
-        if !raft.with_raft_state(sole_voter_election_runs).await? {
-            raft.trigger().elect(pre_vote).await?;
-            raft.with_raft_state(|_| ()).await?;
+        if !raft.with_raft_state(may).await? {
+            return Ok(false);
         }
-        Ok(())
+        raft.trigger().elect(pre_vote).await?;
+        raft.with_raft_state(|_| ()).await?;
+        Ok(true)
     };
-    // A member still copying its leader's log does not lead from it (#5040).
     super::replayed_vote::ReplayedVote::of(raft)
         .elect_unless_replaying(raft, elect)
         .await
