@@ -6,7 +6,8 @@
 //! step (C2), and the order is in one place.
 //!
 //! The kernels take dense inputs and are total. An exhaustive test covers every
-//! input for two members and two partitions.
+//! input for two members and two partitions, and Kani proves them for up to three
+//! of each (`proofs`).
 
 /// One step of a grow. `member` is an index into the members the change adds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -119,6 +120,165 @@ pub fn next_cancel_step(done: &GrowProgress<'_>, unsettled: Option<usize>) -> Gr
         partition += 1;
     }
     GrowStep::Close
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const PARTITIONS: usize = 3;
+    const MEMBERS: usize = 3;
+    /// One row per partition, so that no array is longer than the kernels' loops.
+    type Copies = [[bool; MEMBERS]; PARTITIONS];
+
+    /// The first `n` flags for any `n` the array can hold: also a slice that is
+    /// too short for the members and partitions.
+    fn any_prefix(flags: &[bool]) -> &[bool] {
+        let n: usize = kani::any();
+        kani::assume(n <= flags.len());
+        &flags[..n]
+    }
+
+    /// [`next_grow_step`] is total, and names exactly the first step that is not
+    /// finished. `p` and `m` stand for every partition and every member, so an
+    /// assertion on them holds for all: the layout group votes before any
+    /// partition changes, a partition votes only when every new member follows
+    /// it, and no copy is projected before every partition votes.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn next_grow_step_is_the_first_unfinished_step() {
+        let follows_layout: [bool; MEMBERS] = kani::any();
+        let follows: Copies = kani::any();
+        let votes: [bool; PARTITIONS] = kani::any();
+        let projects: Copies = kani::any();
+        let done = GrowProgress {
+            members: kani::any(),
+            follows_layout: any_prefix(&follows_layout),
+            votes_layout: kani::any(),
+            follows: any_prefix(follows.as_flattened()),
+            votes: any_prefix(&votes),
+            projects: any_prefix(projects.as_flattened()),
+        };
+        kani::assume(done.members <= MEMBERS);
+        let n = done.members;
+        let (p, m): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(p < PARTITIONS && m < MEMBERS);
+        let is_partition = p < done.votes.len();
+        let is_copy = is_partition && m < n;
+        let has = |flags: &[bool], p: usize, m: usize| flags.get(p * n + m) == Some(&true);
+
+        let step = next_grow_step(&done);
+        match step {
+            GrowStep::FollowLayout { member } => {
+                assert!(!done.votes_layout && member < n);
+                assert!(!has(done.follows_layout, 0, member));
+                assert!(m >= member || has(done.follows_layout, 0, m));
+            }
+            GrowStep::VoteLayout => {
+                assert!(!done.votes_layout);
+                assert!(m >= n || has(done.follows_layout, 0, m));
+            }
+            GrowStep::Follow { partition, member } => {
+                assert!(done.votes_layout && member < n);
+                assert!(done.votes.get(partition) == Some(&false));
+                assert!(p >= partition || done.votes[p]);
+                assert!(!has(done.follows, partition, member));
+                assert!(m >= member || has(done.follows, partition, m));
+            }
+            GrowStep::Vote { partition } => {
+                assert!(done.votes_layout);
+                assert!(done.votes.get(partition) == Some(&false));
+                assert!(p >= partition || done.votes[p]);
+                assert!(m >= n || has(done.follows, partition, m));
+            }
+            GrowStep::Project { partition, member } => {
+                assert!(done.votes_layout && partition < done.votes.len() && member < n);
+                assert!(!is_partition || done.votes[p]);
+                assert!(!has(done.projects, partition, member));
+                let is_earlier = p < partition || (p == partition && m < member);
+                assert!(!is_copy || !is_earlier || has(done.projects, p, m));
+            }
+            GrowStep::Close => {
+                assert!(done.votes_layout);
+                assert!(!is_partition || done.votes[p]);
+                assert!(!is_copy || has(done.projects, p, m));
+            }
+            GrowStep::Settle { .. } | GrowStep::Unfollow { .. } => {
+                panic!("a step of a cancel");
+            }
+        }
+        // The last step of each kind, so every loop runs to its bound.
+        let (last_p, last_m) = (PARTITIONS - 1, MEMBERS - 1);
+        kani::cover!(step == GrowStep::FollowLayout { member: last_m });
+        kani::cover!(step == GrowStep::VoteLayout && n == MEMBERS);
+        kani::cover!(
+            step == GrowStep::Follow {
+                partition: last_p,
+                member: last_m
+            }
+        );
+        kani::cover!(step == GrowStep::Vote { partition: last_p } && n == MEMBERS);
+        kani::cover!(
+            step == GrowStep::Project {
+                partition: last_p,
+                member: last_m
+            }
+        );
+        kani::cover!(step == GrowStep::Close && n == MEMBERS && done.votes.len() == PARTITIONS);
+    }
+
+    /// [`next_cancel_step`] is total. It settles exactly the unsettled partition,
+    /// then names the first follower of a partition that does not vote, so it
+    /// never removes a voter. It closes exactly when no such follower is left.
+    /// `p` and `m` stand for every partition and every member, as above.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn next_cancel_step_never_removes_a_voter() {
+        let follows: Copies = kani::any();
+        let votes: [bool; PARTITIONS] = kani::any();
+        // A cancel must not depend on these, so they can be anything.
+        let follows_layout: [bool; MEMBERS] = kani::any();
+        let projects: Copies = kani::any();
+        let done = GrowProgress {
+            members: kani::any(),
+            follows_layout: any_prefix(&follows_layout),
+            votes_layout: kani::any(),
+            follows: any_prefix(follows.as_flattened()),
+            votes: any_prefix(&votes),
+            projects: any_prefix(projects.as_flattened()),
+        };
+        kani::assume(done.members <= MEMBERS);
+        let n = done.members;
+        let unsettled: Option<usize> = kani::any();
+        let (p, m): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(p < PARTITIONS && m < MEMBERS);
+        let is_copy = p < done.votes.len() && m < n;
+        let has = |p: usize, m: usize| done.follows.get(p * n + m) == Some(&true);
+        let must_go = is_copy && !done.votes[p] && has(p, m);
+
+        let step = next_cancel_step(&done, unsettled);
+        match step {
+            GrowStep::Settle { partition } => assert!(unsettled == Some(partition)),
+            GrowStep::Unfollow { partition, member } => {
+                assert!(unsettled.is_none() && member < n);
+                assert!(done.votes.get(partition) == Some(&false));
+                assert!(has(partition, member));
+                let is_earlier = p < partition || (p == partition && m < member);
+                assert!(!is_earlier || !must_go);
+            }
+            GrowStep::Close => assert!(unsettled.is_none() && !must_go),
+            _ => panic!("a step of a grow"),
+        }
+        kani::cover!(matches!(step, GrowStep::Settle { .. }) && must_go);
+        kani::cover!(
+            step == GrowStep::Unfollow {
+                partition: PARTITIONS - 1,
+                member: MEMBERS - 1
+            }
+        );
+        // A voter keeps its copy when the cancel closes.
+        kani::cover!(step == GrowStep::Close && is_copy && done.votes[p] && has(p, m));
+    }
 }
 
 #[cfg(test)]

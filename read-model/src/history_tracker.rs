@@ -75,9 +75,45 @@ const NODE_LOCAL_COLUMNS: &[(i64, &str, &str)] = &[
     (61, "decision_instances", "decision_instance_key"),
 ];
 
-/// The plan two live nodes compare: [`DigestPlan::between`] without the
-/// bookkeeping both releases leave out ([`NODE_LOCAL_COLUMNS`]). `None` when
-/// their schemas are incomparable.
+/// The version that added [`UNSENT_COLUMNS`], and nothing else to the history.
+const UNSENT_SINCE: i64 = 62;
+
+/// Columns a live node keeps out of the schema it compares with
+/// ([`live_schema`]): the process of a correlation, copied from the shard that
+/// owns the instance at each node's own pace (#4692), and a journal position as
+/// in [`NODE_LOCAL_COLUMNS`].
+const UNSENT_COLUMNS: &[(&str, &str)] = &[
+    ("correlated_message_subscriptions", "process_definition_id"),
+    ("correlated_message_subscriptions", "process_definition_key"),
+    (
+        "correlated_message_subscriptions",
+        "process_definition_version",
+    ),
+    ("message_correlation_definitions", "event_position"),
+];
+
+/// The schema a live node compares its history by, and sends to its peer.
+///
+/// [`NODE_LOCAL_COLUMNS`] cannot leave out the columns of [`UNSENT_COLUMNS`]
+/// when an older release was rolled back onto a store that has them: it does
+/// not know they are node-local, so it compares every column both schemas
+/// name. They are therefore not named, and the version is the one before them,
+/// whose tables these are. A peer refuses equal versions with unequal tables.
+pub fn live_schema(mut schema: SchemaInfo) -> SchemaInfo {
+    if schema.version == UNSENT_SINCE {
+        schema.version = UNSENT_SINCE - 1;
+    }
+    for (table, column) in UNSENT_COLUMNS {
+        if let Some(columns) = schema.tables.get_mut(*table) {
+            columns.remove(*column);
+        }
+    }
+    schema
+}
+
+/// The plan two live nodes compare, given the [`live_schema`] of each:
+/// [`DigestPlan::between`] without the bookkeeping both releases leave out
+/// ([`NODE_LOCAL_COLUMNS`]). `None` when their schemas are incomparable.
 ///
 /// The exclusions follow what each node's *release* knows
 /// ([`SchemaInfo::release_version`]), not the version stored in its file: a

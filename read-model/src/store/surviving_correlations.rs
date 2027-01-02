@@ -6,13 +6,13 @@
 //! records go through the live projector into a scratch store in memory, and the
 //! rows it makes that the read model lacks are copied over.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use nanobpmn_engine_core::{Event, Key, MessageSubscription, State};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use super::{
-    CORRELATION_PENDING_DDL, ReadStore, entry_instant, is_non_interrupting,
+    CORRELATION_PENDING_DDL, REPLACE_CORRELATION, ReadStore, entry_instant, is_non_interrupting,
     is_tracked_message_wait, project_event, wait_host_key,
 };
 
@@ -25,8 +25,6 @@ struct Tail {
     opened: BTreeSet<Key>,
     /// The `(subscription, message)` pairs it correlates or acknowledges.
     correlated: BTreeSet<(Key, Key)>,
-    /// How often it migrates each instance.
-    migrated: BTreeMap<Key, usize>,
     /// Whether it starts an instance by message.
     starts: bool,
 }
@@ -69,9 +67,6 @@ impl Tail {
                 Event::MessageStartEventCorrelated { instance_key, .. } => {
                     tail.starts = true;
                     tail.instances.insert(*instance_key);
-                }
-                Event::ProcessInstanceMigrated { instance_key, .. } => {
-                    *tail.migrated.entry(*instance_key).or_default() += 1;
                 }
                 _ => {}
             }
@@ -121,7 +116,7 @@ pub(super) fn replay(
             })
             .collect();
         for key in tail.instances.difference(&created) {
-            seed_instance(&tx, store, state, *key, tail.migrated.get(key).copied())?;
+            seed_instance(&tx, store, state, *key)?;
         }
         for (sub, message_key) in older {
             seed_wait(&tx, sub, message_key)?;
@@ -129,19 +124,6 @@ pub(super) fn replay(
         let instants = entry_instant::entry_instants(events, super::now_ms());
         for ((event, now_ms), position) in events.iter().zip(instants).zip(floor + 1..) {
             match event {
-                Event::ProcessInstanceMigrated {
-                    instance_key,
-                    target_process_definition_key,
-                    ..
-                } => {
-                    tx.execute(
-                        "UPDATE process_instances SET process_definition_key = ?2 WHERE key = ?1",
-                        params![
-                            *instance_key as i64,
-                            target_process_definition_key.to_string()
-                        ],
-                    )?;
-                }
                 Event::ProcessInstanceCreated { instance_key, .. }
                 | Event::ProcessInstanceBusinessIdAssigned { instance_key, .. }
                     if !tail.instances.contains(instance_key) => {}
@@ -163,61 +145,37 @@ pub(super) fn replay(
     Ok(Some(scratch))
 }
 
-/// Gives the scratch store an instance created below the floor, as it was there:
-/// before the `migrations` of the tail. Its definition is empty if no one knows
-/// it any more, and [`copy`] leaves that out.
+/// Gives the scratch store an instance created below the floor, for its business
+/// id. What it ran when it consumed a message is not known here, and not copied.
 fn seed_instance(
     tx: &Transaction,
     store: &ReadStore,
     state: &State,
     key: Key,
-    migrations: Option<usize>,
 ) -> rusqlite::Result<()> {
-    let row: Option<(String, String, i32, Option<String>)> = {
+    let row: Option<(String, Option<String>)> = {
         let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT process_id, process_definition_key, version, business_id \
-             FROM process_instances WHERE key = ?1",
+            "SELECT process_id, business_id FROM process_instances WHERE key = ?1",
             params![key as i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
     };
-    // An adoption restores the instances it runs only after this. No correlation
-    // row has the version.
+    // An adoption restores the instances it runs only after this.
     let row = row.or_else(|| {
         let instance = state.instances.get(&key)?;
-        let definition = instance.process_definition_key;
-        Some((
-            instance.process_id.clone(),
-            definition.to_string(),
-            0,
-            instance.business_id.clone(),
-        ))
+        Some((instance.process_id.clone(), instance.business_id.clone()))
     });
-    let Some((process_id, current, version, business_id)) = row else {
+    let Some((process_id, business_id)) = row else {
         // It runs on another partition.
         return Ok(());
-    };
-    let definition = match migrations {
-        None => current,
-        Some(migrations) => state
-            .instances
-            .get(&key)
-            .and_then(|instance| {
-                let log = &instance.migrations;
-                log.get(log.len().checked_sub(migrations)?)
-            })
-            .map(|first| first.source_process_definition_key)
-            .filter(|source| *source != 0)
-            .map(|source| source.to_string())
-            .unwrap_or_default(),
     };
     tx.execute(
         "INSERT OR IGNORE INTO process_instances (key, process_id, process_definition_id, \
          process_definition_key, version, state, start_date_ms, has_incident, tags, business_id) \
-         VALUES (?1, ?2, ?2, ?3, ?4, 0, 0, 0, '', ?5)",
-        params![key as i64, process_id, definition, version, business_id],
+         VALUES (?1, ?2, ?2, '', 0, 0, 0, 0, '', ?3)",
+        params![key as i64, process_id, business_id],
     )
     .map(|_| ())
 }
@@ -257,35 +215,36 @@ fn seed_wait(
     .map(|_| ())
 }
 
-/// Copies the correlation history of the scratch store `from` that `to` lacks,
-/// and queues it for the archive.
+/// Copies the correlation history of the scratch store `from` to `to`, and queues
+/// it for the archive. A row `to` has stays if it is of the same instance. If not,
+/// it is of an event the journal lost, whose keys were given out again.
 pub(super) fn copy(from: &Connection, to: &Transaction) -> rusqlite::Result<()> {
-    copy_rows(from, to, "correlated_message_subscriptions", "true")?;
     copy_rows(
         from,
         to,
-        "message_correlation_definitions",
-        "process_definition_key != ''",
+        "correlated_message_subscriptions",
+        &format!(
+            "{REPLACE_CORRELATION} \
+             WHERE correlated_message_subscriptions.instance_key <> excluded.instance_key"
+        ),
     )?;
     from.execute_batch(CORRELATION_PENDING_DDL)?;
     to.execute_batch(CORRELATION_PENDING_DDL)?;
-    copy_rows(from, to, "_correlation_pending", "true")
+    copy_rows(from, to, "_correlation_pending", "ON CONFLICT DO NOTHING")
 }
 
 fn copy_rows(
     from: &Connection,
     to: &Transaction,
     table: &str,
-    which: &str,
+    on_conflict: &str,
 ) -> rusqlite::Result<()> {
-    let mut select = from.prepare(&format!(
-        "SELECT * FROM {table} WHERE {which} ORDER BY rowid"
-    ))?;
+    let mut select = from.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
     let columns = select.column_names().collect::<Vec<_>>().join(", ");
     let count = select.column_count();
     let places = vec!["?"; count].join(", ");
     let mut insert = to.prepare(&format!(
-        "INSERT OR IGNORE INTO {table} ({columns}) VALUES ({places})"
+        "INSERT INTO {table} ({columns}) VALUES ({places}) {on_conflict}"
     ))?;
     let mut rows = select.query([])?;
     while let Some(row) = rows.next()? {

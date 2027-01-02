@@ -152,6 +152,8 @@ ALL_HARNESSES=(
   first_layout_voters_only_from_an_agreeing_majority
   may_vote_only_from_the_known_directory
   identity_at_start_never_takes_another_members_directory
+  next_grow_step_is_the_first_unfinished_step
+  next_cancel_step_never_removes_a_voter
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -171,7 +173,8 @@ harness_crate() {
     takeover_never_two_leaders | decide_takeover_planned_needs_fence_proof | \
       genesis_voter_slots_are_distinct | genesis_placement_is_total | may_start_on_layout_runs_only_on_the_first_generation | \
       first_layout_voters_only_from_an_agreeing_majority | \
-      may_vote_only_from_the_known_directory | identity_at_start_never_takes_another_members_directory) echo server/crates/nano-server-runtime ;;
+      may_vote_only_from_the_known_directory | identity_at_start_never_takes_another_members_directory | \
+      next_grow_step_is_the_first_unfinished_step | next_cancel_step_never_removes_a_voter) echo server/crates/nano-server-runtime ;;
     *) echo engine-core ;;
   esac
 }
