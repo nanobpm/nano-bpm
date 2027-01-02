@@ -234,12 +234,25 @@ function runTlc(jar, dir, model, cfg, violating) {
 // function outside its domain): the mutant changed behaviour, so it is killed.
 const EVAL_ERROR = /^Error: (?:Attempted to|The (?:first|second) argument|TLC threw an unexpected exception|Evaluating )|^Error: .*(?:not in the domain|is not enumerable|was not a)/m;
 
-/** 'invalid' | 'eval' | null — null means the error says nothing about the mutant. */
+// An action that can now be taken without assigning every variable (e.g.
+// `Done == completed \/ UNCHANGED vars`): the mutant's next-state relation is
+// no longer the spec's, so it is killed.
+const UNSPECIFIED = /^Error: Successor state is not completely specified by action /m;
+
+/** 'invalid' | 'unspecified' | 'eval' | null — null means the error says nothing about the mutant. */
 export function classifyError(log) {
   if (INVALID.test(log)) return 'invalid';
+  if (UNSPECIFIED.test(log)) return 'unspecified';
   if (EVAL_ERROR.test(log)) return 'eval';
   return null;
 }
+
+/**
+ * TLC gave no verdict on ONE mutant (an unclassified error, out of memory). The
+ * run still fails, but only after the remaining mutants have been tried. Any
+ * other exception is a harness defect and stops the run.
+ */
+export class MutantError extends Error {}
 
 const INVALID = /\*\*\* Parse Error \*\*\*|Semantic errors:|Unknown operator|Parsing or semantic analysis failed/;
 
@@ -275,7 +288,7 @@ async function runMutant(jar, work, mutant, families, tier2 = null) {
       // A resource failure says nothing about the mutant: fail the run
       // rather than count it as a kill.
       if (/ran out of memory|OutOfMemoryError/.test(log)) {
-        throw new Error(`TLC ran out of memory on ${m.model} for mutant ${mutant.id}`);
+        throw new MutantError(`TLC ran out of memory on ${m.model} for mutant ${mutant.id}`);
       }
       // A `pass` model runs without -continue, so TLC stops at the first
       // violation (the queue is not drained): any violation is a kill.
@@ -285,7 +298,7 @@ async function runMutant(jar, work, mutant, families, tier2 = null) {
         if (!cls) {
           // Warning-only output, a JVM killed before a verdict, a truncated
           // -continue run: none says anything about the mutant.
-          throw new Error(`unclassified TLC error on ${m.model} for mutant ${mutant.id}:\n${log.slice(-2000)}`);
+          throw new MutantError(`unclassified TLC error on ${m.model} for mutant ${mutant.id}:\n${log.slice(-2000)}`);
         }
         return { killed: true, by: cls === 'invalid' ? 'invalid' : `${m.model}(${cls})`, got };
       }
@@ -304,8 +317,37 @@ async function pool(items, limit, fn) {
   }));
 }
 
-/** Compare survivors against the justification list; returns problem strings. */
-export function judge(survivors, allIds, equivalent) {
+/**
+ * Try every mutant with `run`, `limit` at a time. A `MutantError` is collected
+ * in `errors` so that one mutant cannot hide the results of the others.
+ */
+export async function runAll(selected, limit, run, log = console.log) {
+  const survivors = [];
+  const errors = [];
+  let invalid = 0;
+  let done = 0;
+  await pool(selected, limit, async (m) => {
+    try {
+      const r = await run(m);
+      if (process.env.MUTATE_VERBOSE) log(`${m.id}: ${r.killed ? `killed by ${r.by} (${r.got})` : 'SURVIVED'}`);
+      if (!r.killed) survivors.push(m);
+      else if (r.by === 'invalid') invalid++;
+    } catch (e) {
+      if (!(e instanceof MutantError)) throw e;
+      errors.push({ id: m.id, message: e.message });
+    }
+    if (++done % 25 === 0) log(`  ${done}/${selected.length} mutants`);
+  });
+  const byId = (a, b) => (a.id < b.id ? -1 : 1);
+  return { survivors: survivors.sort(byId), errors: errors.sort(byId), invalid };
+}
+
+/**
+ * Compare survivors against the justification list; returns problem strings.
+ * `errored` holds the ids of the mutants without a verdict: they are reported
+ * separately and say nothing about a justification.
+ */
+export function judge(survivors, allIds, equivalent, errored = new Set()) {
   const problems = [];
   const justified = new Map(equivalent.map((e) => [e.id, e]));
   for (const s of survivors) {
@@ -315,7 +357,7 @@ export function judge(survivors, allIds, equivalent) {
   for (const e of equivalent) {
     if (!e.reason || !e.reason.trim()) problems.push(`equivalent.json entry ${e.id} has no reason`);
     if (!allIds.has(e.id)) problems.push(`stale equivalent.json entry ${e.id}: no such mutant`);
-    else if (!surv.has(e.id)) problems.push(`stale equivalent.json entry ${e.id}: the mutant is now killed (delete the entry)`);
+    else if (!surv.has(e.id) && !errored.has(e.id)) problems.push(`stale equivalent.json entry ${e.id}: the mutant is now killed (delete the entry)`);
   }
   return problems;
 }
@@ -386,32 +428,31 @@ async function main(argv) {
     console.log(`  tier 2: ${models.length} bounded-exhaustive model(s) baselined`);
     return models;
   })());
-  const survivors = [];
-  let invalid = 0;
-  let done = 0;
   const t0 = Date.now();
+  let result;
   try {
-    await pool(selected, Math.max(1, Math.floor(os.availableParallelism() / 2)), async (m) => {
-      const r = await runMutant(jar, work, m, m.families.map((f) => families[f]), tier2);
-      if (process.env.MUTATE_VERBOSE) console.log(`${m.id}: ${r.killed ? `killed by ${r.by} (${r.got})` : 'SURVIVED'}`);
-      if (!r.killed) survivors.push(m);
-      else if (r.by === 'invalid') invalid++;
-      if (++done % 25 === 0) console.log(`  ${done}/${selected.length} mutants`);
-    });
+    result = await runAll(selected, Math.max(1, Math.floor(os.availableParallelism() / 2)),
+      (m) => runMutant(jar, work, m, m.families.map((f) => families[f]), tier2));
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
-  survivors.sort((a, b) => (a.id < b.id ? -1 : 1));
+  const { survivors, errors, invalid } = result;
   console.log(`${selected.length} mutant(s) in ${Math.round((Date.now() - t0) / 1000)}s: ` +
-    `${selected.length - survivors.length} killed (${invalid} rejected by TLC), ${survivors.length} survived`);
+    `${selected.length - survivors.length - errors.length} killed (${invalid} rejected by TLC), ` +
+    `${survivors.length} survived, ${errors.length} without a verdict`);
   const equivalent = JSON.parse(fs.readFileSync(EQUIVALENT, 'utf8')).mutants;
   for (const s of survivors) {
     const e = equivalent.find((x) => x.id === s.id);
     console.log(`${e ? 'equivalent' : 'SURVIVED  '} ${s.id}  L${s.line}: ${s.before}  ==>  ${s.after}`);
   }
-  if (only) return survivors.some((s) => !equivalent.find((x) => x.id === s.id)) ? 1 : 0;
-  const problems = judge(survivors, new Set(mutants.map((m) => m.id)), equivalent);
+  for (const e of errors) console.error(`ERROR ${e.id}: ${e.message}`);
+  if (only) {
+    if (errors.length) return 2;
+    return survivors.some((s) => !equivalent.find((x) => x.id === s.id)) ? 1 : 0;
+  }
+  const problems = judge(survivors, new Set(mutants.map((m) => m.id)), equivalent, new Set(errors.map((e) => e.id)));
   for (const p of problems) console.error(`FAIL ${p}`);
+  if (errors.length) return 2;
   if (!problems.length) console.log('ok    every surviving mutant is justified as equivalent');
   return problems.length ? 1 : 0;
 }

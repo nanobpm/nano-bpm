@@ -59,6 +59,9 @@ exclude_re = [
 # (`cargo nextest run --features serde`): several inline engine tests build only
 # under it, and cargo-mutants builds the whole lib test harness.
 features = ["serde"]
+# nextest stops at the first failing test, so a killed mutant costs seconds
+# instead of a full run of the slow inline tests (#5296).
+test_tool = "nextest"
 # `--lib` adds the inline engine tests (src/engine/tests/: join_scopes,
 # execution_order, …) — the replay corpus only has parallel-diamond traces, so
 # without them nothing exercises the inclusive-join path of

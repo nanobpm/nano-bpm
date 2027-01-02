@@ -750,9 +750,9 @@ impl Engine {
 
     /// The escalation boundary attached to `activity_id` that catches
     /// `escalation_code` in the **exact** pass (`exact`: its code equals
-    /// `escalation_code`) or the **catch-all** pass (its code is empty, only
-    /// for a non-empty thrown code — an empty thrown code already matched the
-    /// catch-alls exactly). Among equal matches the lexicographically smallest
+    /// `escalation_code`) or the **catch-all** pass (its code is empty). For an
+    /// empty thrown code both passes select the same boundaries, so the
+    /// catch-all pass never finds more than the exact one did. Among equal matches the lexicographically smallest
     /// boundary id wins for determinism. Returns the boundary id and whether it
     /// is interrupting.
     pub(crate) fn find_escalation_boundary(
@@ -762,9 +762,6 @@ impl Engine {
         escalation_code: &str,
         exact: bool,
     ) -> Option<(ElementId, bool)> {
-        if !exact && escalation_code.is_empty() {
-            return None;
-        }
         let process = self.process_of_instance(instance_key)?;
         process
             .elements

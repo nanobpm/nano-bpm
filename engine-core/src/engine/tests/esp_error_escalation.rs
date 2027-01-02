@@ -620,6 +620,31 @@ fn catch_all_esp_inside_a_multi_instance_child_beats_an_exact_escalation_boundar
     assert!(!engine.is_completed(inst));
 }
 
+/// A multi-instance body hosts no event sub-process of its own: an error
+/// re-thrown by the child's running handler goes to the body's boundary, not
+/// back to the same event sub-process on the body.
+#[test]
+fn error_rethrown_by_a_multi_instance_childs_handler_reaches_the_body_boundary() {
+    let mut engine = Engine::new();
+    let b = sub_task()
+        .with_multi_instance("sub", mi_spec())
+        .error_boundary_event("bnd", "sub", "E1")
+        .end_event("bnd_end")
+        .connect("bnd", "bnd_end");
+    let def = with_esp(b, "esp", err(None), true, Some("sub"))
+        .build()
+        .unwrap();
+    let (inst, _) = create_with_items(&mut engine, def);
+    throw_error(&mut engine, "E1", BTreeMap::new());
+    let handler = engine.activate_jobs("esp", "w", 1, 60_000, 0)[0].key;
+    let events = engine
+        .apply_command(Command::throw_job_error(handler, "E1", "boom"))
+        .unwrap();
+    assert!(activated(&events, "bnd"), "the body boundary catches");
+    assert!(!activated(&events, "esp"), "the handler does not restart");
+    assert!(engine.is_completed(inst));
+}
+
 #[test]
 fn error_reaching_a_multi_instance_body_boundary_tears_down_the_whole_loop() {
     let mut engine = Engine::new();

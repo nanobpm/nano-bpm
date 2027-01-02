@@ -1113,6 +1113,105 @@ fn legacy_unbound_wait_completes_when_its_handlers_finish() {
     assert!(engine.is_completed(instance_key));
 }
 
+/// Two pre-#897 waits in one scope, each on a DIFFERENT handler: without
+/// handler-instance keys a completion is matched by element id and scope, so it
+/// must resume the throw waiting on that handler, not the oldest one.
+#[test]
+fn legacy_unbound_waits_resume_the_throw_waiting_on_the_completed_handler() {
+    let branch = |b: ProcessBuilder, n: &str| {
+        let (book, comp, throw, done, cancel) = (
+            format!("book{n}"),
+            format!("comp{n}"),
+            format!("throw{n}"),
+            format!("done{n}"),
+            format!("cancel{n}"),
+        );
+        b.service_task(&book, &book)
+            .compensation_boundary_event(comp, &book, &cancel)
+            .compensation_throw_event(&throw)
+            .end_event(&done)
+            .service_task(&cancel, &cancel)
+            .connect("split", &book)
+            .connect(&book, &throw)
+            .connect(&throw, &done)
+    };
+    // The newer throw's handler completes first, whichever branch that is.
+    for (older, newer) in [("A", "B"), ("B", "A")] {
+        let b = ProcessBuilder::new("comp-legacy-two")
+            .start_event("s")
+            .parallel_gateway("split")
+            .connect("s", "split");
+        let def = branch(branch(b, "A"), "B").build().unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let instance_key = create_instance_key(&mut engine, "comp-legacy-two");
+        complete_one(&mut engine, &format!("book{older}"));
+        complete_one(&mut engine, &format!("book{newer}"));
+        let instance = engine.state.instances.get_mut(&instance_key).unwrap();
+        for wait in instance.compensation_waits.values_mut() {
+            wait.pending_handler_keys.clear();
+        }
+        let waiting = |engine: &Engine| -> Vec<String> {
+            let waits = &engine.instance(instance_key).unwrap().compensation_waits;
+            waits.values().map(|w| w.throw_element_id.clone()).collect()
+        };
+        assert_eq!(
+            waiting(&engine),
+            [format!("throw{older}"), format!("throw{newer}")]
+        );
+        complete_one(&mut engine, &format!("cancel{newer}"));
+        assert_eq!(waiting(&engine), [format!("throw{older}")]);
+        complete_one(&mut engine, &format!("cancel{older}"));
+        assert!(engine.is_completed(instance_key));
+    }
+}
+
+/// A subscription recorded before #1635 names no boundary: the throw resolves
+/// the activity's boundary by its handler and journals that one's lifecycle.
+#[test]
+fn legacy_subscription_without_a_boundary_id_resolves_it_by_handler() {
+    let def = ProcessBuilder::new("comp-legacy-boundary")
+        .start_event("s")
+        .service_task("book", "book")
+        .compensation_boundary_event("compA", "book", "cancelA")
+        .compensation_boundary_event("compB", "book", "cancelB")
+        .service_task("hold", "hold")
+        .compensation_throw_event("throw")
+        .end_event("done")
+        .service_task("cancelA", "cancelA")
+        .service_task("cancelB", "cancelB")
+        .connect("s", "book")
+        .connect("book", "hold")
+        .connect("hold", "throw")
+        .connect("throw", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let instance_key = create_instance_key(&mut engine, "comp-legacy-boundary");
+    complete_one(&mut engine, "book");
+    // Keep only compB's subscription, in its pre-#1635 shape.
+    let instance = engine.state.instances.get_mut(&instance_key).unwrap();
+    let legacy: Vec<_> = instance
+        .compensable
+        .iter()
+        .filter(|c| c.handler == "cancelB")
+        .cloned()
+        .map(|mut c| {
+            c.boundary_id = String::new();
+            c
+        })
+        .collect();
+    assert_eq!(legacy.len(), 1);
+    instance.compensable = legacy.into();
+    let hold = engine.activate_jobs("hold", "w", 1, 60_000, 0)[0].key;
+    let events = engine.apply_command(Command::complete_job(hold)).unwrap();
+    assert_boundary_lifecycles_journaled(&engine, instance_key, &events, &["compB"]);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ElementActivated { element_id, .. } if element_id == "compA")));
+}
+
 /// One throw waiting on TWO handlers of the same element id, keyed by handler
 /// element-instance key (#897): completing them in REVERSE activation order
 /// must retire exactly the completed instance's key each time — the throw stays

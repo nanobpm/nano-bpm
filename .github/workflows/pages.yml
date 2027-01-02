@@ -123,12 +123,15 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RESULT: ${{ (needs.build.result == 'success' && needs.deploy.result == 'success') && 'success' || 'failure' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      LABEL: pages-deploy-failure
+      SUBJECT: nanobpm.io Pages deploy
+      IMPACT: nanobpm.io is not receiving merged changes until this is fixed.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts/pages-deploy-alert.sh
+          sparse-checkout: scripts/failure-alert.sh
           sparse-checkout-cone-mode: false
       - name: Open, update or close the tracking issue
-        # Logic lives in the script so scripts/pages-deploy-alert.test.mjs can
+        # Logic lives in the script so scripts/failure-alert.test.mjs can
         # exercise every branch with a stubbed gh.
-        run: scripts/pages-deploy-alert.sh
+        run: scripts/failure-alert.sh

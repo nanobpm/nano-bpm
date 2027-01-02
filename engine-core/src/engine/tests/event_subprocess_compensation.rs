@@ -58,6 +58,44 @@ fn assert_no_wait(run: &Run) {
     assert!(instance.compensation_waits.is_empty());
 }
 
+/// Each triggered handler records the scope its own subscription was created
+/// in: the process for `undo-host`, the event sub-process for `undo-C`.
+fn assert_handler_scopes_match_their_subscriptions(run: &Run) {
+    let subscribed: BTreeMap<&str, Key> = run
+        .log
+        .iter()
+        .filter_map(|e| match e {
+            Event::CompensationSubscriptionCreated { handler, scope, .. } => {
+                Some((handler.as_str(), *scope))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_ne!(subscribed["undo-host"], subscribed["undo-C"]);
+    let recorded: Vec<(&str, Key)> = run
+        .log
+        .iter()
+        .filter_map(|e| match e {
+            Event::CompensationTriggered {
+                handlers,
+                handler_scopes,
+                ..
+            } => Some(
+                handlers
+                    .iter()
+                    .map(String::as_str)
+                    .zip(handler_scopes.iter().copied()),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        recorded,
+        ["undo-host", "undo-C"].map(|handler| (handler, subscribed[handler]))
+    );
+}
+
 /// The issue's example: `start -> host (handler) -> next -> end`.
 #[test]
 fn at_process_level_it_compensates_the_process() {
@@ -90,6 +128,7 @@ fn both_scopes_are_compensated_in_completion_order() {
             run.signal();
             run.complete("C");
             assert_eq!(triggered(&run), [["undo-host", "undo-C"]]);
+            assert_handler_scopes_match_their_subscriptions(&run);
             run.complete("undo-C");
             assert!(!run
                 .engine

@@ -1,7 +1,7 @@
 // Tests for the spec guard-mutation generator (#1248).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyError, isAssignmentLhs, mutantsOf, selectMutants, verdict } from './mutate.mjs';
+import { MutantError, classifyError, isAssignmentLhs, judge, mutantsOf, runAll, selectMutants, verdict } from './mutate.mjs';
 
 const lhs = (t) => isAssignmentLhs(t, t.indexOf('= '));
 
@@ -69,4 +69,43 @@ test('an unmatched --only filter is a defect, not an empty success', () => {
   // having run zero mutants.
   assert.throws(() => selectMutants(mutants, 'InclusiveRedy'), /--only "InclusiveRedy" matched no mutant/);
   assert.throws(() => selectMutants(mutants, 'InclusiveRedy'), /Closest: TokenFlow\.tla:InclusiveReady:eq->neq#1/);
+});
+
+test('an incompletely specified next state is a kill (#5296)', () => {
+  // TLC 2.19 on `Done == completed \\/ UNCHANGED vars` (TokenFlow.tla:Done:and->or#1).
+  const log = `Error: Successor state is not completely specified by action Done of the next-state relation. The following variables are not assigned: completed, fireCount, joinOpen, joinTokens, pending, premature, waiting.
+
+Error: The behavior up to this point is:
+State 12: <Done line 308, col 8 to line 308, col 11 of module TokenFlow>
+/\\ completed = null
+32 states generated, 15 distinct states found, 0 states left on queue.`;
+  assert.equal(verdict(log, ['Spec'], 12, true), 'error');
+  assert.equal(classifyError(log), 'unspecified');
+  // Only TLC's own message counts, not any trace with a null in it.
+  assert.equal(classifyError('State 12: <Done>\n/\\ completed = null'), null);
+});
+
+test('a mutant without a verdict is reported after the remaining mutants have run (#5296)', async () => {
+  const tried = [];
+  const mutants = ['a', 'b', 'c', 'd'].map((id) => ({ id }));
+  const r = await runAll(mutants, 1, async ({ id }) => {
+    tried.push(id);
+    if (id === 'b') throw new MutantError('unclassified TLC error');
+    return id === 'd' ? { killed: false } : { killed: true, by: id === 'c' ? 'invalid' : 'M', got: 'x' };
+  }, () => {});
+  assert.deepEqual(tried, ['a', 'b', 'c', 'd']);
+  assert.deepEqual(r.errors, [{ id: 'b', message: 'unclassified TLC error' }]);
+  assert.deepEqual(r.survivors.map((m) => m.id), ['d']);
+  assert.equal(r.invalid, 1);
+});
+
+test('a harness defect still stops the run', async () => {
+  await assert.rejects(
+    runAll([{ id: 'a' }], 1, async () => { throw new TypeError('boom'); }, () => {}), /boom/);
+});
+
+test('a justification is not stale because its mutant had no verdict', () => {
+  const entry = [{ id: 'a', reason: 'equivalent' }];
+  assert.deepEqual(judge([], new Set(['a']), entry, new Set(['a'])), []);
+  assert.match(judge([], new Set(['a']), entry)[0], /stale/);
 });
