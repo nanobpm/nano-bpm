@@ -163,7 +163,10 @@ codegen inputs must exist on disk first. `make fmt` / `make fmt-check` handle
 this themselves (#2222): they run through `scripts/with-fmt-stubs.sh`, which
 drops throwaway parse-only stubs (`scripts/fmt-stub-codegen.sh`) for any missing
 codegen file, never clobbers a real one, and removes exactly the stubs it
-created afterwards — so a fresh clone formats and is left clean. To format
+created afterwards — so a fresh clone formats and is left clean. While a
+generated crate is a stub, the wrapper also puts `server/Cargo.lock` back as it
+was before the command (#5289): cargo drops the real crate's dependencies from
+it. With real generated code, a lock change is kept. To format
 with bare `cargo fmt` in `server/`, create/remove the stubs by hand:
 
 ```bash
@@ -631,7 +634,7 @@ scripts/with-codegen-stubs.sh cargo check --manifest-path server/Cargo.toml -p n
 
 It creates the missing parse-only codegen stubs (never clobbering real files)
 and a placeholder `console/dist`, runs the command, then removes exactly what
-it created and restores `server/Cargo.lock` if cargo rewrote it. The command's
+it created and, if a generated crate was a stub, restores `server/Cargo.lock`. The command's
 exit code is kept, and `git status` stays clean. Never hand-run
 `fmt-stub-codegen.sh` for a build or add a temporary `[workspace]` table to a
 member crate: both leave a dirty lockfile behind.

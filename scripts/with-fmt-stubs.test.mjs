@@ -2,12 +2,13 @@
 // no codegen and leave the tree clean. They run through
 // scripts/with-fmt-stubs.sh, which must (a) provide the parse-only stubs while
 // the command runs, (b) remove exactly the stubs it created afterwards, even
-// when the command fails, (c) never touch a real generated file, and (d) be
-// re-entrant under an outer owner (the pre-push hook / CI job).
+// when the command fails, (c) never touch a real generated file, (d) be
+// re-entrant under an outer owner (the pre-push hook / CI job), and (e) restore
+// server/Cargo.lock when cargo resolved it against a stub crate (#5289).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,7 +80,6 @@ test('nested call under a wrapper leaves the stubs for the outer cleanup', () =>
 test('overlapping independent invocations never remove stubs the other still needs', async () => {
   const dir = freshRepo();
   try {
-    const { spawn } = await import('node:child_process');
     const check = `for p in ${STUBS.join(' ')}; do [ -f "$p" ] || exit 7; done`;
     const go = (cmd) => new Promise((res) => {
       const c = spawn(join(dir, 'scripts', 'with-fmt-stubs.sh'), ['sh', '-c', cmd], { cwd: dir });
@@ -107,11 +107,10 @@ test('a lock left by a killed holder never blocks a later caller', () => {
 test('the perl fallback serializes overlapping callers when flock(1) is absent', async () => {
   const dir = freshRepo();
   try {
-    const { spawn } = await import('node:child_process');
     const bin = join(dir, 'nobin');
     mkdirSync(bin);
     // A PATH holding every tool the scripts need except flock.
-    for (const tool of ['bash', 'sh', 'git', 'perl', 'cat', 'mkdir', 'rm', 'sleep', 'printf', 'dirname', 'mv', 'touch', 'grep', 'sed']) {
+    for (const tool of ['bash', 'sh', 'git', 'perl', 'cat', 'mkdir', 'rm', 'sleep', 'printf', 'dirname', 'mv', 'touch', 'grep', 'sed', 'cp', 'cmp']) {
       const p = spawnSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
       if (p) execFileSync('ln', ['-s', p, join(bin, tool)]);
     }
@@ -126,3 +125,83 @@ test('the perl fallback serializes overlapping callers when flock(1) is absent',
     assert.deepEqual(stubsPresent(dir), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// --- server/Cargo.lock (#5289): cargo resolves against the stub crates, which
+// have fewer dependencies than the real ones, and rewrites the lock file.
+const LOCK = 'server/Cargo.lock';
+const readLock = (dir) => readFileSync(join(dir, LOCK), 'utf8');
+function realCrates(dir, ...crates) {
+  for (const c of crates) {
+    mkdirSync(join(dir, c, 'src'), { recursive: true });
+    writeFileSync(join(dir, c, 'Cargo.toml'), 'real\n');
+    writeFileSync(join(dir, c, 'src', 'lib.rs'), 'pub mod apis;\n');
+  }
+}
+function withRepo(fn) {
+  return async () => {
+    const dir = freshRepo();
+    try { await fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+}
+
+for (const status of [0, 3]) {
+  test(`server/Cargo.lock is restored when the command exits ${status}, keeping earlier uncommitted changes`, withRepo((dir) => {
+    writeFileSync(join(dir, LOCK), 'committed\n');
+    execFileSync('git', ['add', LOCK], { cwd: dir });
+    writeFileSync(join(dir, LOCK), 'edited before the run\n');
+    const r = run(dir, `echo reduced > ${LOCK}; exit ${status}`);
+    assert.equal(r.status, status, r.stderr);
+    assert.equal(readLock(dir), 'edited before the run\n');
+    assert.deepEqual(stubsPresent(dir), []);
+    assert.deepEqual(readdirSync(join(dir, '.git')).filter((f) => f.includes('Cargo.lock')), [], 'no backup left behind');
+  }));
+}
+
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  test(`server/Cargo.lock is restored when the run is interrupted by ${signal}`, withRepo(async (dir) => {
+    writeFileSync(join(dir, LOCK), 'original\n');
+    // Own process group, signalled as a whole, as a terminal or harness does.
+    const c = spawn(join(dir, 'scripts', 'with-fmt-stubs.sh'),
+      ['sh', '-c', `echo reduced > ${LOCK}; touch started; sleep 30`], { cwd: dir, detached: true, stdio: 'ignore' });
+    const done = new Promise((res) => c.on('exit', (code, sig) => res({ code, sig })));
+    while (!existsSync(join(dir, 'started'))) await new Promise((r) => setTimeout(r, 20));
+    process.kill(-c.pid, signal);
+    const { code } = await done;
+    assert.notEqual(code, 0);
+    assert.equal(readLock(dir), 'original\n');
+    assert.deepEqual(stubsPresent(dir), []);
+  }));
+}
+
+test('server/Cargo.lock is restored after the command deleted it, and removed if it did not exist', withRepo((dir) => {
+  assert.equal(run(dir, `echo new > ${LOCK}`).status, 0);
+  assert.equal(existsSync(join(dir, LOCK)), false);
+  writeFileSync(join(dir, LOCK), 'original\n');
+  assert.equal(run(dir, `rm ${LOCK}`).status, 0);
+  assert.equal(readLock(dir), 'original\n');
+}));
+
+test('a lock change made against the real generated crates is kept', withRepo((dir) => {
+  realCrates(dir, 'generated', 'generated-console');
+  writeFileSync(join(dir, LOCK), 'original\n');
+  // server/src/stub_impls.rs is still stubbed; it does not affect the resolve.
+  assert.equal(run(dir, `echo updated > ${LOCK}`).status, 0);
+  assert.equal(readLock(dir), 'updated\n');
+}));
+
+for (const real of ['generated', 'generated-console']) {
+  test(`server/Cargo.lock is restored when only ${real} is real`, withRepo((dir) => {
+    realCrates(dir, real);
+    writeFileSync(join(dir, LOCK), 'original\n');
+    assert.equal(run(dir, `echo reduced > ${LOCK}`).status, 0);
+    assert.equal(readLock(dir), 'original\n');
+  }));
+}
+
+test('server/Cargo.lock is restored when the stubs were created externally', withRepo((dir) => {
+  execFileSync(join(dir, 'scripts', 'fmt-stub-codegen.sh'), { cwd: dir });
+  writeFileSync(join(dir, LOCK), 'original\n');
+  assert.equal(run(dir, `echo reduced > ${LOCK}`).status, 0);
+  assert.equal(readLock(dir), 'original\n');
+  assert.deepEqual(stubsPresent(dir), STUBS);
+}));

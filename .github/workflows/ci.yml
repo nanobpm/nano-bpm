@@ -796,7 +796,8 @@ jobs:
           node --test scripts/assert-json-body-consumer.test.mjs
       - name: make fmt works in a fresh clone and leaves the tree clean (#2222)
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
-        # it created (even on failure), and defer to an outer owner.
+        # it created (even on failure), defer to an outer owner, and restore
+        # server/Cargo.lock when cargo resolved it against a stub (#5289).
         run: node --test scripts/with-fmt-stubs.test.mjs
       - name: with-codegen-stubs.sh keeps the tree clean (#3390)
         # Stubs, console/dist placeholder and server/Cargo.lock are restored and
