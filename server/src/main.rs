@@ -21085,12 +21085,11 @@ impl ServerImpl {
         // Read the dead core's last-known leader BEFORE the swap: a live peer
         // leader means we rejoin as its receiver (fresh log); anything else
         // (we lead, or no leader is known) means we resume our own lineage.
-        let peer_leads = self
+        let peer_leader = self
             .raft
             .get(p)
             .and_then(|old| crate::raft::named_leader(&old.raft.metrics().borrow_watched()))
-            .map(|l| l != me)
-            .unwrap_or(false);
+            .filter(|l| *l != me);
         // #4303 review: a resumed log keeps the hand-off registration of the
         // shut-down core it replaces (read before the swap).
         let predecessor_was_receiver = self
@@ -21120,7 +21119,7 @@ impl ServerImpl {
             adopted_receiver,
             disposable,
             i_own,
-            peer_leads,
+            peer_leader.is_some(),
             durable_voter,
         );
         // A DIVERGED quorum voter cannot be resynced in place: the fresh-receiver
@@ -21212,6 +21211,9 @@ impl ServerImpl {
         } else {
             None
         };
+        if fresh_durable_dir.is_some() && !self.keep_copy_before_recovery(p, peer_leader).await {
+            return false;
+        }
         let replacement_durable = log_dir.is_some() || fresh_durable_dir.is_some();
         let handoff_receiver = crate::adopted_lineage_guard::recovered_core_is_handoff_receiver(
             fresh_durable_dir.is_some(),

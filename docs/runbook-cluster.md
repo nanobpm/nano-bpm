@@ -891,7 +891,9 @@ every replica of the partition: an older one may delete the copy.
 
 A returning node also keeps its copy when the current leader cannot say whether data
 was given up, for example because it does not answer at that moment or runs an older
-release. Such a copy may hold nothing that is missing: compare it, then delete it.
+release. The same holds when the node rebuilds a stopped member, and when it stopped
+halfway through taking a partition back. Such a copy may hold nothing that is missing:
+compare it, then delete it.
 
 - **Bring a missing node back at its old address.** To move it, wait until all are
   caught up and use the full stop.

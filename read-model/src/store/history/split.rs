@@ -13,6 +13,8 @@ use super::{
     HeldUnit, HistoryError, HistoryStore, HistoryView, Narrow, Ownership, Scope, Unit, UnitId,
     codec, hot,
 };
+#[cfg(feature = "native")]
+use crate::store::{InstanceCounter, counter_on};
 use crate::store::{ReadStore, evictable_terminal_predicate};
 
 /// The part of the log that exists: positions in `(floor, end]`.
@@ -138,9 +140,24 @@ pub struct Split {
     /// Microseconds the projection waited for the store's locks since the mover
     /// last looked; see [`ReadStore::move_completed_sharing`].
     pub(super) projection_waited_us: AtomicU64,
+    /// The mover's own connection, which reads what it copies.
+    pub(super) reader: Mutex<Option<Connection>>,
+    /// See [`MoverStats`].
+    pub(super) moved: AtomicU64,
+    pub(super) locked_ns: AtomicU64,
     /// Test-only: called at every step of a move or removal.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) on_step: Mutex<Option<StepHook>>,
+}
+
+/// What the mover did since the store was opened (#4975).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MoverStats {
+    /// Units handed to the history.
+    pub moved: u64,
+    /// How long the mover held the store's write lock or connection, which the
+    /// projection needs. Includes the batches that were refused.
+    pub locked: std::time::Duration,
 }
 
 /// See [`Split::step`].
@@ -175,6 +192,9 @@ impl Split {
             deferred: Mutex::default(),
             replaying: AtomicBool::new(false),
             projection_waited_us: AtomicU64::new(0),
+            reader: Mutex::default(),
+            moved: AtomicU64::new(0),
+            locked_ns: AtomicU64::new(0),
             mover: Mutex::new(()),
             confirmed: AtomicU64::new(0),
             log: Mutex::new(log),
@@ -227,14 +247,20 @@ pub struct SplitView {
     own: Ownership,
 }
 
-/// Opens views; keeps no lock.
-fn open_hot(path: &Path) -> rusqlite::Result<Connection> {
+/// A connection that only reads the hot store; takes no lock of the store.
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+/// Opens views; keeps no lock.
+fn open_hot(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = open_reader(path)?;
     // The first read pins the snapshot.
     conn.execute_batch("BEGIN; SELECT v FROM split_control LIMIT 1;")?;
     Ok(conn)
@@ -335,7 +361,7 @@ impl SplitView {
 
     /// Reads one unit, wherever it is.
     pub fn read(&self, id: UnitId) -> Result<Option<(Place, Unit)>, HistoryError> {
-        if let Some(unit) = read_hot(&self.hot, id)? {
+        if let Some((unit, _)) = read_hot(&self.hot, id)? {
             return Ok(Some((Place::Hot, unit)));
         }
         for h in self.history.find(id)? {
@@ -462,40 +488,54 @@ pub(super) fn count(work: &'static str) {
 #[cfg(not(test))]
 pub(super) fn count(_work: &'static str) {}
 
-/// Reads a unit from the hot store; `None` when it is not there.
-pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, HistoryError> {
+/// What an instance has in the hot store besides its rows; `None` when it is not
+/// there. Also `None` for a correlation, which has its only row in hand.
+pub(super) fn read_hot_head(conn: &Connection, id: UnitId) -> Result<Option<Unit>, HistoryError> {
+    let UnitId::Instance(k) = id else {
+        return Ok(None);
+    };
+    let Some(end_ms) = conn
+        .prepare_cached("SELECT COALESCE(end_date_ms, 0) FROM process_instances WHERE key = ?1")?
+        .query_row([k as i64], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let (created, revision): (i64, i64) = conn
+        .prepare_cached("SELECT created, revision FROM split_instances WHERE key = ?1")?
+        .query_row([k as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or((0, 0));
+    Ok(Some(Unit {
+        id,
+        instance_key: k,
+        ancestors: hot::ancestors(conn, k)?,
+        epoch: hot::control(conn, "epoch")? as u64,
+        revision: revision as u64,
+        created: created as u64,
+        end_ms,
+        definition: None,
+        rows: Vec::new(),
+    }))
+}
+
+/// Reads a unit from the hot store, and which rows it is made of; `None` when it
+/// is not there.
+pub(super) fn read_hot(
+    conn: &Connection,
+    id: UnitId,
+) -> Result<Option<(Unit, codec::RowIds)>, HistoryError> {
     count("unit read from hot");
-    let epoch = hot::control(conn, "epoch")? as u64;
     match id {
-        UnitId::Instance(k) => {
-            let Some(end_ms) = conn
-                .prepare_cached(
-                    "SELECT COALESCE(end_date_ms, 0) FROM process_instances WHERE key = ?1",
-                )?
-                .query_row([k as i64], |r| r.get(0))
-                .optional()?
-            else {
+        UnitId::Instance(_) => {
+            let Some(head) = read_hot_head(conn, id)? else {
                 return Ok(None);
             };
-            let (created, revision): (i64, i64) = conn
-                .prepare_cached("SELECT created, revision FROM split_instances WHERE key = ?1")?
-                .query_row([k as i64], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?
-                .unwrap_or((0, 0));
-            Ok(Some(Unit {
-                id,
-                instance_key: k,
-                ancestors: hot::ancestors(conn, k)?,
-                epoch,
-                revision: revision as u64,
-                created: created as u64,
-                end_ms,
-                definition: None,
-                rows: codec::read_rows(conn, id)?,
-            }))
+            let (rows, ids) = codec::read_rows_with_ids(conn, id)?;
+            Ok(Some((Unit { rows, ..head }, ids)))
         }
         UnitId::Correlation(m, s) => {
-            let rows = codec::read_rows(conn, id)?;
+            let (rows, ids) = codec::read_rows_with_ids(conn, id)?;
             let int = |c| match codec::cell(&rows, codec::CORRELATIONS, c) {
                 Some(super::Cell::Int(v)) => Some(*v),
                 _ => None,
@@ -521,17 +561,18 @@ pub(super) fn read_hot(conn: &Connection, id: UnitId) -> Result<Option<Unit>, Hi
                 .query_row(params![m as i64, s as i64], |r| r.get::<_, i64>(0))
                 .optional()?
                 .unwrap_or(0) as u64;
-            Ok(Some(Unit {
+            let unit = Unit {
                 id,
                 instance_key: instance as Key,
                 ancestors: super::sqlite::split_keys(&ancestors),
-                epoch,
+                epoch: hot::control(conn, "epoch")? as u64,
                 revision: position,
                 created: position,
                 end_ms: 0,
                 definition,
                 rows,
-            }))
+            };
+            Ok(Some((unit, ids)))
         }
     }
 }
@@ -576,9 +617,54 @@ impl ReadStore {
         }
     }
 
+    /// Runs `body` on one new snapshot of the hot store, on the mover's own
+    /// connection: the projection does not wait for it.
+    pub(super) fn read_beside<T>(
+        &self,
+        split: &Split,
+        body: impl FnOnce(&Connection) -> Result<T, HistoryError>,
+    ) -> Result<T, HistoryError> {
+        let mut slot = split.reader.lock().unwrap_or_else(|e| e.into_inner());
+        // Put back only after success: a new one is without the error's traces.
+        let conn = match slot.take() {
+            Some(conn) => conn,
+            None => {
+                let conn = open_reader(self.split_on()?.1)?;
+                crate::backend::size_statement_cache(&conn);
+                conn
+            }
+        };
+        conn.execute_batch("BEGIN")?;
+        let out = body(&conn)?;
+        conn.execute_batch("COMMIT")?;
+        *slot = Some(conn);
+        Ok(out)
+    }
+
     /// Whether this store was opened with the split.
     pub fn is_split(&self) -> bool {
         self.split.is_some()
+    }
+
+    /// How many completed instances are still in the hot store, where the mover
+    /// has to take them from; `None` when the split is off. Includes those that
+    /// may not move yet. Reads a counter, whatever the size of the backlog.
+    #[cfg(feature = "native")]
+    pub fn split_backlog(&self) -> rusqlite::Result<Option<u64>> {
+        if self.split.is_none() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let (waiting, _) = counter_on(&conn, InstanceCounter::Evictable)?;
+        Ok(Some(waiting as u64))
+    }
+
+    /// What the mover did so far; `None` when the split is off.
+    pub fn mover_stats(&self) -> Option<MoverStats> {
+        self.split.as_ref().map(|split| MoverStats {
+            moved: split.moved.load(Ordering::Relaxed),
+            locked: std::time::Duration::from_nanos(split.locked_ns.load(Ordering::Relaxed)),
+        })
     }
 
     /// Opens a consistent view of both stores. Fails, naming the segment, when

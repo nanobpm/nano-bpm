@@ -181,6 +181,15 @@ if [[ "${1:-}" == --list ]]; then
   printf '%s\n' "${ALL_HARNESSES[@]}"
   exit 0
 fi
+# `--compile` builds every harness crate the way `cargo kani` does, without
+# proving anything (#5279). Kani replaces std's assert macros, so code that is
+# clean under rustc can still break its `-D warnings` build; ci.yml runs this on PRs.
+COMPILE_ONLY=0
+if [[ "${1:-}" == --compile ]]; then
+  [[ $# -eq 1 ]] || { echo "usage: check.sh --compile" >&2; exit 2; }
+  COMPILE_ONLY=1
+  shift
+fi
 if [[ $# -gt 0 ]]; then
   for h in "$@"; do
     [[ " ${ALL_HARNESSES[*]} " == *" $h "* ]] || { echo "unknown harness: $h" >&2; exit 2; }
@@ -229,9 +238,38 @@ if [[ ! -d "$HOME/.kani" ]] || [[ -n "$(find "$HOME/.kani" -xtype l -print -quit
   NET_RETRY_BEFORE='rm -rf "$HOME/.kani"' net_retry 4 5 cargo kani setup || setup_failed "cargo kani setup failed"
 fi
 
+# engine-core and server/ are separate workspaces that build engine-core with
+# different features. In one shared CARGO_TARGET_DIR Kani links the wrong copy
+# into the other workspace, so a set one is split per workspace (#5279).
+shared_target="${CARGO_TARGET_DIR:-}"
+enter_crate() { # crate
+  cd "$root/$1"
+  [[ -z "$shared_target" ]] || export CARGO_TARGET_DIR="$shared_target/kani-${1%%/*}"
+}
+
+if [[ $COMPILE_ONLY -eq 1 ]]; then
+  crates="$(for h in "${HARNESSES[@]}"; do harness_crate "$h"; done | sort -u)"
+  failed=()
+  for crate in $crates; do
+    wrap=()
+    [[ "$crate" == server/* ]] && wrap=("$root/scripts/with-fmt-stubs.sh")
+    echo "::group::kani compile $crate"
+    rc=0
+    (enter_crate "$crate" && "${wrap[@]}" cargo kani --only-codegen) || rc=$?
+    echo "::endgroup::"
+    if [[ $rc -ne 0 ]]; then
+      echo "::error::$crate does not compile under Kani (exit $rc)"
+      failed+=("$crate")
+    fi
+  done
+  [[ ${#failed[@]} -eq 0 ]] || exit 1
+  echo "kani compile: every harness crate builds"
+  exit 0
+fi
+
 for h in "${HARNESSES[@]}"; do
   crate="$(harness_crate "$h")"
-  cd "$root/$crate"
+  enter_crate "$crate"
   wrap=()
   [[ "$crate" == server/* ]] && wrap=("$root/scripts/with-fmt-stubs.sh")
   echo "::group::kani $h"

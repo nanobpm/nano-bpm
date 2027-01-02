@@ -39,6 +39,7 @@ pub mod split;
 pub mod sqlite;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::fmt;

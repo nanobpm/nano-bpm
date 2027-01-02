@@ -481,7 +481,7 @@ impl RaftPartition {
             outbound_open.clone(),
         );
         let failed_targets = network.failed_targets();
-        let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+        let raft = start_raft(node_id, config, network, log_store, None, state_machine).await?;
         let snapshot_cadence = spawn_snapshot_cadence(
             &raft,
             snapshot_logs_for_partition(partition_id),
@@ -574,6 +574,7 @@ impl RaftPartition {
         let log_bytes = log_store.bytes_handle();
         let log_probe = log_store.bytes_probe();
         let log_flusher = Some(log_store.flusher_handle());
+        let copy = Some(log_store.copy_evidence());
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
         let state_machine = Arc::new(PartitionStateMachine::new(
@@ -608,7 +609,7 @@ impl RaftPartition {
             crate::log_io_watch::hung_after(config.election_timeout_max),
         );
         let failed_targets = network.failed_targets();
-        let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+        let raft = start_raft(node_id, config, network, log_store, copy, state_machine).await?;
         let snapshot_cadence = spawn_snapshot_cadence(
             &raft,
             snapshot_logs_for_partition(partition_id),
@@ -978,11 +979,13 @@ impl RaftPartition {
                 let log_bytes = log_store.bytes_handle();
                 let log_probe = log_store.bytes_probe();
                 let log_flusher = Some(log_store.flusher_handle());
+                let copy = Some(log_store.copy_evidence());
                 let network = network.silent_when_log_hangs(
                     log_store.io_watch(),
                     crate::log_io_watch::hung_after(config.election_timeout_max),
                 );
-                let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+                let raft =
+                    start_raft(node_id, config, network, log_store, copy, state_machine).await?;
                 let snapshot_cadence = spawn_snapshot_cadence(
                     &raft,
                     snapshot_logs_for_partition(partition_id),
@@ -992,7 +995,8 @@ impl RaftPartition {
             }
             None => {
                 let log_store = MemLogStore::default();
-                let raft = start_raft(node_id, config, network, log_store, state_machine).await?;
+                let raft =
+                    start_raft(node_id, config, network, log_store, None, state_machine).await?;
                 let snapshot_cadence = spawn_snapshot_cadence(
                     &raft,
                     snapshot_logs_for_partition(partition_id),
@@ -2359,11 +2363,13 @@ impl RaftPartition {
 /// the log store and the state machine inline in its future, about 100 KiB in a
 /// debug build, and it runs at the end of the promotion and hand-off call
 /// chains, where a worker thread's 2 MiB stack is already deep.
+/// `copy`: where a log on disk keeps the evidence of an unfinished copy (#5131).
 async fn start_raft<LS>(
     node_id: NodeId,
-    config: Arc<openraft::Config>,
+    mut config: Arc<openraft::Config>,
     network: PartitionNetwork,
     mut log_store: LS,
+    copy: Option<crate::raft_logstore::CopyEvidenceFile>,
     mut state_machine: Arc<PartitionStateMachine>,
 ) -> anyhow::Result<openraft::Raft<RaftConfig, Arc<PartitionStateMachine>>>
 where
@@ -2374,6 +2380,12 @@ where
     if let Some(floor) = vote_covering_applied(vote, applied) {
         log_store.save_vote(&floor).await?;
     }
+    // The core may elect as soon as it runs, so a member whose log may be an
+    // unfinished copy starts with its elections off.
+    let hold_elections = config.enable_elect && copy.as_ref().is_some_and(|c| c.read().is_some());
+    if hold_elections {
+        Arc::make_mut(&mut config).enable_elect = false;
+    }
     let raft = Box::pin(openraft::Raft::new(
         node_id,
         config,
@@ -2382,6 +2394,11 @@ where
         state_machine,
     ))
     .await?;
+    if let Some(copy) = copy {
+        super::replayed_vote::ReplayedVote::of(&raft)
+            .resume(&raft, copy, hold_elections)
+            .await?;
+    }
     Ok(raft)
 }
 

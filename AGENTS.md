@@ -110,8 +110,10 @@ scope and boundary decisions):
   Keep bounds small enough to fit a GitHub-hosted runner with headroom, record
   the harness in `formal/kani/README.md` (property, bound, cost), and run it with
   `formal/kani/check.sh <harness>`. Kani runs nightly and does not gate merges.
-  The cost guard (`formal/kani/cost-guard.sh`) does: a harness without a
-  measured peak RSS in the README fails a required check (#4228).
+  Two checks do: the harness crates must compile under Kani
+  (`formal/kani/check.sh --compile`, #5279), and the cost guard
+  (`formal/kani/cost-guard.sh`) fails a harness without a measured peak RSS in
+  the README (#4228).
   A harness that only passes sometimes is a defect in the harness bound.
 - **If proofs need a stand-in type** (a fixed-size array in place of a
   production collection), keep it out of production and tie it to production
@@ -262,6 +264,26 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   server must release its threads and stores
   (`server/src/server_release_tests.rs`): a thread that an engine or the read
   model feeds holds a weak handle to it, never a strong one.
+- **Compile the gateway crate once at a time** (#5236). One `rustc` for
+  `nanobpm-gateway-rest-server` needs 6-9 GB, and the crate compiles twice for a
+  full test run: the plain binary the e2e tests spawn, and the unit-test binary.
+  `cargo test` / `cargo nextest run` with `--workspace` or
+  `-p nanobpm-gateway-rest-server` and no target selection compiles both at once;
+  a name filter does not change that. That takes 11 GB or more, and agent runs
+  are killed at 12 GB. Use:
+
+  | To | Run | Peak from a clean target |
+  |---|---|---|
+  | type-check / lint | `cargo check`, `cargo clippy` | 4 GB |
+  | build the binary | `cargo build -p nanobpm-gateway-rest-server` | 6 GB |
+  | run gateway unit tests | `cargo nextest run -p nanobpm-gateway-rest-server --bin nanobpm-gateway-rest-server <filter>` | 9 GB |
+  | run one gateway e2e file | `cargo nextest run -p nanobpm-gateway-rest-server --test <file> <filter>` | 6 GB |
+  | compile / run the full suite | `make server-test-build` / `make server-test` | 9 GB |
+  | optimized binary | `cargo build --release -p nanobpm-gateway-rest-server` | 9 GB |
+
+  Run only one of these at a time. Do not run `make server-test-release` under a
+  12 GB limit: it compiles the binary and the unit tests together with fat LTO,
+  and the binary alone needs 9 GB.
 - **Keep the full log.** Write long output to a file and read the end
   (`cargo nextest run > /tmp/test.log 2>&1; echo "exit $?"; tail -40 /tmp/test.log`)
   rather than `| tail`, so a failure can be inspected without re-running.
@@ -273,14 +295,15 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
   way, #1705). Benchmarks are long commands too: run them scoped, with a
   bounded iteration count.
 - **Scope tests to the changed crate and test:** `cargo test -p <crate> <filter>`
-  (or `cargo nextest run -p <crate> <filter>`), from the right workspace
+  (or `cargo nextest run -p <crate> <filter>`; for the gateway crate add `--bin` or
+  `--test`, see the table above), from the right workspace
   directory (see the crate table below). Exact package names matter — a guessed
   name fails with `package ID specification … did not match any packages`.
 - **Anything that may outlast the bash timeout (e.g. nano-coder's 1800 s) goes
   through the harness `process` tool, not one blocking bash call.** That covers
-  any full-workspace build or test (`cargo nextest run --workspace`, a cold `server`
+  any full-workspace build or test (`make server-test`, a cold `server`
   build, a full `cargo nextest run`). Start it with `process` `start`
-  (`cd server && cargo nextest run --workspace > /tmp/test.log 2>&1`), then poll with
+  (`make server-test > /tmp/test.log 2>&1`), then poll with
   `wait_for` (a short `interval`, e.g. `until` on the exit) or `process` `tail`
   — each poll produces output, so the idle watchdog stays fed, unlike a bare
   `sleep`. Read the log file at the end.
@@ -330,7 +353,8 @@ with `-p`. There is no `nano-server`, `nano-bpm-server` or `nanobpmn-server`.
 Canonical server commands (after `make bootstrap`):
 
 - Build: `cd server && cargo build -p nanobpm-gateway-rest-server`
-- Test one crate: `cd server && cargo test -p <package> <filter>`
+- Test one crate: `cd server && cargo test -p <package> <filter>` (the gateway
+  crate also needs `--bin nanobpm-gateway-rest-server` or `--test <file>`, #5236)
 - Test all (long — use `process`): `make server-test`
 - Run: `make run` (or `cd server && cargo run --bin nanobpm-gateway-rest-server`;
   `PORT` overrides the default 8080)
@@ -540,8 +564,7 @@ is barely smaller either: the clone itself is free, but our own crates' output,
 mostly their ~4.5 GB incremental cache, is written fresh in every worktree.
 
 The seed is only as warm as the main checkout. After pulling `main`, run
-`cargo test --workspace --no-run` in its `server/` so new worktrees inherit
-current dependencies. Never copy `generated/` between worktrees: copied files get
+`make server-test-build` in it so new worktrees inherit current dependencies. Never copy `generated/` between worktrees: copied files get
 fresh mtimes, so Make would skip regenerating them on a branch whose spec differs.
 
 ## Building from a fresh clone (agent workspaces)
@@ -634,21 +657,18 @@ the `nanobpm-gateway-rest-server` binary crate (`server/` itself),
 - **A disk-full build leaves corrupted artifacts**, for example a bogus E0277 or
   "multiple versions of crate `serde_core`". Delete the target dir and rebuild.
 - **A checkout path containing a space** (macOS agent workspaces under
-  `~/Library/Application Support/…`) is supported for `make fmt` /
-  `make fmt-check` / `make console-wasm` (#1716). The guard is
-  `scripts/spaced-path-guard.sh`, run in CI. Invoke make as `make -C <dir>` or
+  `~/Library/Application Support/…`) is supported (#1716). The guards are
+  `scripts/spaced-path-guard.sh` and `scripts/server-test-build.test.mjs`, run in
+  CI. Invoke make as `make -C <dir>` or
   `cd <dir> && make`, not `make -f <spaced path>/Makefile`.
   `tikv-jemalloc-sys`'s configure still can't take a spaced target dir, so the
   Makefile and `scripts/new-worktree.sh` redirect `CARGO_TARGET_DIR` to a
   space-free path. Scripts that need build artifacts must resolve the
   *effective* target dir through `scripts/lib-cargo-target-dir.sh` (or its
-  `.mjs` twin), never a hard-coded `<crate>/target`. The generated-file rules
-  (`$(GENERATED_DIR)/Cargo.toml` et al., reached via the targets that carry
-  them as prerequisites — `make all`, `make build`, `make release`, …) still
-  cannot run from a spaced path, because GNU make can't express one in a
-  prerequisite. The phony targets carry no such prerequisites and invoke the
-  generation scripts directly, so `make generate` — and `make setup`, which
-  delegates to it — work from a spaced path.
+  `.mjs` twin), never a hard-coded `<crate>/target`. In the Makefile, name the
+  files in targets and prerequisites relative to the checkout
+  (`generated/Cargo.toml`), never through `$(PROJECT_ROOT)`: GNU make splits an
+  absolute path at the space.
 
 ## The wasm32 surface-parity gate: every new `Command`/`ReadQuery` needs an arm
 
@@ -790,6 +810,7 @@ merges it:
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (windows data-worker runtime test)", "reason": "Native Windows runtime test (#2611); needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
+    { "name": "kani (compile harness crates)", "reason": "Compiles the Kani harness crates without proving them (#5279); needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required by name: Mergify reads a leading @ as an app-qualified check (#1138). It is needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "nano-coder docs (live fetch)", "reason": "Fetches the docs of nano-coder's latest release, so a network failure must not block a merge (#5021); pages.yml fails the deploy on the same error." },

@@ -1040,7 +1040,7 @@ impl ServerImpl {
         };
         let me = u64::from(self.engine.topology().node_id);
         // From the record on, boot discards the directory (#4684).
-        if !self.mark_newer_copy_kept(p, epoch) {
+        if !self.mark_newer_copy_kept(p, (epoch, leader_node), epoch) {
             return false;
         }
         match adopted_lineage::record_adoption(&root, me, p, epoch, leader_node) {

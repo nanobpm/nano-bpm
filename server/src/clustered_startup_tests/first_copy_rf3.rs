@@ -20,6 +20,8 @@ struct Cluster {
     roots: [tempfile::TempDir; 3],
     /// Every acknowledged instance of partition 0.
     keys: Vec<u64>,
+    /// The partition 0 rebuild lock of a node, from [`Cluster::keep_rebuilding`].
+    rebuilding: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Cluster {
@@ -44,6 +46,7 @@ impl Cluster {
             handles,
             roots,
             keys,
+            rebuilding: None,
         };
         c.catch_up(0, &[1, 2]).await;
         c
@@ -63,7 +66,25 @@ impl Cluster {
         }
     }
 
-    /// Ticks until `followers` hold and applied all that `leader` has.
+    /// Node `n` is busy with an announcement: until the next `catch_up` has seen
+    /// all entries arrive, its ticks cannot look at whom it follows.
+    async fn keep_rebuilding(&mut self, n: usize) {
+        let lock = self.nodes[n].partition_rebuild_lock(0);
+        self.rebuilding = Some(lock.lock_owned().await);
+    }
+
+    /// Why node `n` does not lead partition 0, if it says so.
+    fn reason(&self, n: usize) -> Option<String> {
+        let status = self.nodes[n].held_lineage_debug();
+        let mut lines = status.lines();
+        lines
+            .find(|l| l.contains("partition=0 "))
+            .map(str::to_string)
+    }
+
+    /// Ticks until `followers` hold and applied all that `leader` has, and none
+    /// of them says any more why it does not lead. Only a tick withdraws that,
+    /// and the entries can arrive without one that did (#5273).
     async fn catch_up(&mut self, leader: usize, followers: &[usize]) {
         let mut all = followers.to_vec();
         all.push(leader);
@@ -78,7 +99,10 @@ impl Cluster {
                     && self.caught_up(n).await;
             }
             if whole {
-                return;
+                self.rebuilding = None;
+                if all.iter().all(|&n| self.reason(n).is_none()) {
+                    return;
+                }
             }
             tokio::time::sleep(WAIT).await;
         }
@@ -87,7 +111,8 @@ impl Cluster {
             let node = &self.nodes[n];
             let whole = holds_all(node, &self.keys).await;
             let report = node.replica_lineage_report(None).await;
-            each.push((n, progress(node), whole, report["partitions"]["0"].clone()));
+            let report = report["partitions"]["0"].clone();
+            each.push((n, progress(node), whole, report, self.reason(n)));
         }
         panic!("nodes {followers:?} did not catch up with node {leader}: {each:?}");
     }
@@ -240,11 +265,7 @@ async fn leader_lost_during_the_first_copy() -> (Cluster, u64) {
             assert!(!leads(&c.nodes[n], n as u64), "partial node {n} leads");
         }
     }
-    let status = c.nodes[1].held_lineage_debug();
-    let line = status
-        .lines()
-        .find(|l| l.contains("partition=0 "))
-        .expect("node 1 says why");
+    let line = c.reason(1).expect("node 1 says why");
     for said in [
         format!("({part} of {all} log entries)"),
         "node 0, which may".to_string(),
@@ -286,15 +307,32 @@ async fn a_restarted_follower_reports_the_lineage_it_follows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_partition_waits_for_the_leader_it_lost_during_the_first_copy() {
+    the_lost_leader_returns(false).await;
+}
+
+/// #5273: the same while node 1 is busy with an announcement. It receives all
+/// entries before a tick of its own could see that its leader is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_busy_follower_stops_waiting_for_the_leader_that_returned() {
+    the_lost_leader_returns(true).await;
+}
+
+async fn the_lost_leader_returns(busy_follower: bool) {
     let (mut c, _) = leader_lost_during_the_first_copy().await;
+    if busy_follower {
+        c.keep_rebuilding(1).await;
+    }
     c.start_again(0).await;
     c.cut(1, None);
     c.cut(2, None);
     c.wait_leads(0, &[0, 1, 2]).await;
     assert!(holds_all(&c.nodes[0], &c.keys).await, "work is lost");
     c.write(0, 1).await;
+    if busy_follower {
+        assert!(c.reason(1).is_some(), "no tick could withdraw it yet");
+    }
     c.catch_up(0, &[1, 2]).await;
-    assert!(!c.nodes[1].held_lineage_debug().contains("partition=0 "));
+    assert_eq!(c.reason(1), None, "it follows node 0 again");
     c.end().await;
 }
 
@@ -421,8 +459,7 @@ async fn a_follower_that_caught_up_once_takes_over_at_once() {
     c.cut(2, None);
     for _ in 0..500 {
         c.tick(&[1]).await;
-        let status = c.nodes[1].held_lineage_debug();
-        assert!(!status.contains("partition=0 "), "it waited: {status}");
+        assert_eq!(c.reason(1), None, "it waited");
         if leads(&c.nodes[1], 1) {
             break;
         }
@@ -765,6 +802,186 @@ async fn a_newer_lineage_of_the_same_leader_does_not_relabel_the_old_log() {
         assert_eq!(after, before, "announced: {announced}");
         node.peers.heal_node(0).await;
     }
+    c.end().await;
+}
+
+/// #5109: node 1 is the durable receiver of a hand-off from node 0 and had no
+/// recovery tick since. Node 0 reports a newer lineage, which that receiver
+/// does not hold: what the newer one gave up is not recorded for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_newer_lineage_does_not_relabel_a_reserved_handoff() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    assert!(receiver.has_durable_log());
+    let follows =
+        || crate::raft::named_leader(&receiver.raft.metrics().borrow_watched()) == Some(0);
+    assert!(eventually(follows).await, "node 0 sends it the copy");
+    // No announcement named the lineage that the incumbent hands over.
+    node.promotion_epoch.lock().expect("register").remove(&0);
+    let told = c.reported_loss(1).await;
+    assert_ne!(told, GaveUp::Lost(9));
+
+    let newer = serde_json::json!({"partitions": {"0": {
+        "leads": true,
+        "history": {"epoch": 9, "term": 1, "entries": 3},
+        "caught_up": true,
+        "gave_up": {"Lost": 9},
+    }}});
+    node.peers.fail_node(0).await;
+    let view = node.lineage_view().await.expect("the gate applies");
+    node.track_lineage(0, Some(0), &view.with_report(0, newer))
+        .await;
+    assert_eq!(c.reported_loss(1).await, told);
+    assert!(node.stamp_transferred_epoch(0, &receiver), "stamped");
+    let dir = node.raft_member_dir(0).expect("dir");
+    let (epoch, loss) = crate::self_promotion::recorded(&dir).expect("readable");
+    assert_eq!(epoch, Some(2), "the reserved epoch");
+    assert_ne!(loss, GaveUp::Lost(9), "another lineage's loss");
+    drop(receiver);
+    c.end().await;
+}
+
+/// #5109: node 1 holds what node 0 handed it so far, and reserves a hand-off
+/// at an epoch node 0 does not lead at, so nobody vouches for that copy. Its
+/// member stops before the hand-off replaces it, and the recovery builds an
+/// empty receiver in the same directory: the copy there was marked, so it is
+/// set aside and not deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_after_a_reserved_handoff_keeps_the_marked_copy() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    let whole = || progress(node) == progress(&c.nodes[0]);
+    assert!(eventually(whole).await, "node 0 sends it the copy");
+    let dir = node.raft_member_dir(0).expect("dir");
+
+    assert!(node.keep_copy_before_handoff(0, Some(0), 7).await);
+    assert!(dir.with_extension("keep.json").exists(), "it is marked");
+    node.reserve_handoff_epoch(0, 8, Some(0)).expect("reserved");
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    receiver.raft.shutdown().await.expect("stopped");
+    drop(receiver);
+    assert!(node.recover_shutdown_partition(0).await, "recovered");
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    assert!(receiver.has_durable_log(), "built in the same directory");
+    drop(receiver);
+    let kept = std::fs::read_dir(dir.parent().expect("raft"))
+        .expect("listing")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("p0.diverged-"))
+        .count();
+    assert_eq!(kept, 1);
+    c.end().await;
+}
+
+/// #5109: the member that a hand-off from node 0 built stops, and its copy is
+/// not marked. The recovery deletes it only if node 0 says that its lineage
+/// carries it. When node 0 leads another lineage by now, the copy is set aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_deletes_a_copy_only_if_its_leader_vouches_for_it() {
+    for moved_on in [false, true] {
+        let c = Cluster::boot().await;
+        let node = &c.nodes[1];
+        node.handle_handoff_ack(0, 1, true, Some(0)).await;
+        let whole = || progress(node) == progress(&c.nodes[0]);
+        assert!(eventually(whole).await, "node 0 sends it the copy");
+        let dir = node.raft_member_dir(0).expect("dir");
+        assert!(!dir.with_extension("keep.json").exists(), "not marked");
+        // The leader vouched at the hand-off: only what it says now counts.
+        let receiver = node.raft_registry().get(0).expect("a receiver");
+        receiver.raft.shutdown().await.expect("stopped");
+        drop(receiver);
+        if moved_on {
+            let mut register = c.nodes[0].promotion_epoch.lock().expect("register");
+            register.insert(0, (9, 0));
+        }
+        assert!(node.recover_shutdown_partition(0).await, "recovered");
+        let kept = std::fs::read_dir(dir.parent().expect("raft"))
+            .expect("listing")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("p0.diverged-"))
+            .count();
+        assert_eq!(kept, usize::from(moved_on), "moved_on: {moved_on}");
+        c.end().await;
+    }
+}
+
+/// #5109: the member that a hand-off from node 0 built stops after node 2's
+/// lineage was announced, whose installation failed before node 2 was asked.
+/// Node 0 still vouches for its own lineage, which is not the one that the
+/// recovery installs: the copy is set aside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_recovery_does_not_take_the_former_leaders_word() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    let whole = || progress(node) == progress(&c.nodes[0]);
+    assert!(eventually(whole).await, "node 0 sends it the copy");
+    let dir = node.raft_member_dir(0).expect("dir");
+    let receiver = node.raft_registry().get(0).expect("a receiver");
+    receiver.raft.shutdown().await.expect("stopped");
+    assert_eq!(
+        crate::raft::named_leader(&receiver.raft.metrics().borrow_watched()),
+        Some(0),
+        "it still names its former leader"
+    );
+    drop(receiver);
+    let register = &node.promotion_epoch;
+    register.lock().expect("register").insert(0, (9, 2));
+    let pending = &node.promotion_adoption_pending;
+    pending.lock().expect("pending").insert(0, 1);
+    assert!(node.recover_shutdown_partition(0).await, "recovered");
+    let kept = std::fs::read_dir(dir.parent().expect("raft"))
+        .expect("listing")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("p0.diverged-"))
+        .count();
+    assert_eq!(kept, 1);
+    c.end().await;
+}
+
+/// #5109: node 0 vouches for the copy of node 1. That says nothing about the
+/// lineage of another leader at the same epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_leaders_word_does_not_count_for_another_one_at_the_same_epoch() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    let whole = || progress(node) == progress(&c.nodes[0]);
+    assert!(eventually(whole).await, "node 0 sends it the copy");
+    let mark = node
+        .raft_member_dir(0)
+        .expect("dir")
+        .with_extension("keep.json");
+    assert!(node.learn_what_was_given_up(0, 0, 1).await.is_some());
+    assert!(node.mark_newer_copy_kept(0, (1, 0), 1));
+    assert!(!mark.exists(), "node 0 vouches for it");
+    assert!(node.mark_newer_copy_kept(0, (1, 2), 1));
+    assert!(mark.exists(), "node 2 was not asked");
+    c.end().await;
+}
+
+/// #5109: node 1 received nothing yet when it asks, and nobody can say what
+/// the lineage gave up. Entries arrive before the copy is looked at again: the
+/// answer is not one about them, so the copy is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_answer_about_an_empty_copy_does_not_cover_what_arrives_later() {
+    let c = Cluster::boot().await;
+    let node = &c.nodes[1];
+    c.cut(1, Some(0));
+    node.handle_handoff_ack(0, 1, true, Some(0)).await;
+    assert_eq!(progress(node), (None, None), "it holds nothing");
+    // Node 0 does not lead at epoch 7, so it cannot vouch for that lineage.
+    let told = node.learn_what_was_given_up(0, 0, 7).await;
+    assert_eq!(told, Some(GaveUp::Unknown));
+    c.cut(1, None);
+    let whole = || progress(node) == progress(&c.nodes[0]);
+    assert!(eventually(whole).await, "node 0 sends it the copy");
+    assert!(node.mark_newer_copy_kept(0, (7, 0), 7));
+    let dir = node.raft_member_dir(0).expect("dir");
+    assert!(dir.with_extension("keep.json").exists(), "it is marked");
     c.end().await;
 }
 

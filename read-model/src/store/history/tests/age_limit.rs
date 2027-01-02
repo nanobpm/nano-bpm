@@ -914,8 +914,8 @@ fn a_steady_stream_into_one_window_does_not_starve_another() {
     }
 }
 
-/// A backlog of many windows reads each instance to copy it and to check it,
-/// not once more for every window before its own.
+/// A backlog of many windows reads each instance once, to copy it, and not once
+/// more for every window before its own.
 #[test]
 fn a_backlog_of_many_windows_reads_only_what_moves() {
     const N: u64 = 30;
@@ -925,7 +925,7 @@ fn a_backlog_of_many_windows_reads_only_what_moves() {
     }
     let done = work(|| while a.rig.store().move_completed().unwrap().moved > 0 {});
     assert_eq!(a.rig.files("segment").len() as u64, N);
-    assert_eq!(done["unit read from hot"] as u64, 2 * N);
+    assert_eq!(done["unit read from hot"] as u64, N);
     // Nor does a new file look at the sizes of all others.
     assert!(done["file size read"] as u64 <= 3 * N, "{done:?}");
 }

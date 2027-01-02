@@ -565,11 +565,12 @@ fn partial_indexes_match_a_guard() {
     assert_eq!(NO_RETRIES_LEFT_WHERE, NO_RETRIES_LEFT_GUARD.sql(retries));
     // A nullable text field's partial index holds its non-NULL rows: every
     // value comparison implies `IS NOT NULL`, so SQLite proves it unaided.
-    let not_null: Vec<String> = JOBS
+    // Its other one holds the rest, for a sole `IS NULL` (#4194).
+    let null_tests: Vec<String> = JOBS
         .fields
         .iter()
         .filter(|f| f.ops.contains(&Op::IsNull) && f.ty == ColumnType::Text)
-        .map(|f| format!("{} IS NOT NULL", f.column))
+        .flat_map(|f| ["IS NOT NULL", "IS NULL"].map(|t| format!("{} {t}", f.column)))
         .collect();
     let partial: Vec<_> = INDEXES
         .iter()
@@ -581,7 +582,7 @@ fn partial_indexes_match_a_guard() {
             matches!(i.where_clause, Some(w) if w == OPEN_WHERE || w == CLOSED_WHERE
                 || w == NOT_CLOSED_WHERE
                 || w == RETRIES_LEFT_WHERE || w == NO_RETRIES_LEFT_WHERE
-                || not_null.iter().any(|n| n == w)),
+                || null_tests.iter().any(|n| n == w)),
             "{}",
             i.name
         );
@@ -1825,4 +1826,269 @@ fn a_probe_that_finds_no_driver_leaves_the_ordinary_plan_its_budget() {
             Ok(())
         })
         .unwrap();
+}
+
+/// The null-testable job fields of #4194.
+const NULLABLE: [&str; 5] = [
+    "lastUpdateTime",
+    "deadline",
+    "priority",
+    "errorCode",
+    "errorMessage",
+];
+
+/// `n` jobs in `table`; those `present` picks have every [`NULLABLE`] column
+/// set, to the least value of its type for every second one.
+fn seed_nullable(c: &Connection, table: &str, n: i64, present: impl Fn(i64) -> bool) {
+    for k in 1..=n {
+        let least = k % 2 == 0;
+        let int = present(k).then_some(if least { i64::MIN } else { k });
+        let text = present(k).then(|| {
+            if least {
+                String::new()
+            } else {
+                format!("E{k}")
+            }
+        });
+        c.prepare_cached(&format!(
+            "INSERT INTO {table} (key, instance_key, element_instance_key, element_id, \
+             job_type, state, retries, process_definition_id, process_definition_key, \
+             created_at_ms, last_update_ms, deadline_ms, priority, error_code, error_message) \
+             VALUES (?1, 1, 1, 'e', 't', 4, 0, 'p', '1', 1, ?2, ?2, ?2, ?3, ?3)"
+        ))
+        .unwrap()
+        .execute(rusqlite::params![k, int, text])
+        .unwrap();
+    }
+}
+
+/// The keys of a page of `predicates`, and the VM steps it took.
+fn null_test_page(
+    c: &Connection,
+    table: &ResourceDecl,
+    predicates: Vec<Predicate>,
+    limit: usize,
+) -> (Vec<i64>, u64) {
+    use crate::query::{ReadOptions, RowBudget, select_page};
+    let spec = QuerySpec {
+        predicates,
+        limit,
+        ..QuerySpec::default()
+    };
+    let opts = ReadOptions {
+        budget: RowBudget(1_000_000),
+        explain: false,
+        split: None,
+    };
+    let (page, stats) = select_page(
+        c,
+        table,
+        &spec,
+        opts,
+        |_, _, _| Ok(true),
+        |_, k| Ok(k.to_vec()),
+    )
+    .unwrap();
+    (page.items, stats.vm_steps)
+}
+
+/// #4194: however a null test is planned, it selects exactly the jobs with (or
+/// without) a value, the least one of its type included, hot and cold. An
+/// empty `NOT IN` is a presence test too, and another operator on the field
+/// decides beside one.
+#[test]
+fn null_tests_select_exactly_their_jobs() {
+    use crate::query::read::count_matching;
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            let present = |k: i64| k > 1_990;
+            for table in [&JOBS, &JOBS_COLD] {
+                seed_nullable(c, table.table, 2_000, present);
+                for field in NULLABLE {
+                    let text = field.starts_with("error");
+                    let is = |op| Predicate::new(field, op, Vec::new());
+                    let one = if text {
+                        Value::Text("E1995".into())
+                    } else {
+                        Value::Int(1_995)
+                    };
+                    let all = |want: bool| -> Vec<i64> {
+                        (1..=2_000).filter(|k| present(*k) == want).collect()
+                    };
+                    let mut cases = vec![
+                        (vec![is(Op::IsNull)], all(false)),
+                        (vec![is(Op::IsNotNull)], all(true)),
+                        (vec![is(Op::IsNotNull), is(Op::IsNotNull)], all(true)),
+                        (vec![is(Op::IsNotNull), is(Op::IsNull)], vec![]),
+                        (
+                            vec![
+                                is(Op::IsNotNull),
+                                Predicate::new(field, Op::Eq, vec![one.clone()]),
+                            ],
+                            vec![1_995],
+                        ),
+                        (
+                            vec![Predicate::new(field, Op::Neq, vec![one]), is(Op::IsNotNull)],
+                            all(true).into_iter().filter(|k| *k != 1_995).collect(),
+                        ),
+                    ];
+                    if text {
+                        cases.push((vec![is(Op::NotIn)], all(true)));
+                    }
+                    for (predicates, want) in cases {
+                        assert_eq!(
+                            count_matching(c, table, &predicates)?,
+                            want.len() as u64,
+                            "{} {predicates:?}",
+                            table.name
+                        );
+                        let (keys, _) = null_test_page(c, table, predicates.clone(), 2_000);
+                        assert_eq!(keys, want, "{} {predicates:?}", table.name);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// #4194: a presence test that nearly every job passes keeps the key order
+/// walk, for every page size: it never sorts the whole match set.
+#[test]
+fn a_dense_presence_test_does_not_sort_its_matches() {
+    let steps = |n: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_nullable(c, "jobs", n, |_| true);
+                let mut out = Vec::new();
+                for field in NULLABLE {
+                    for limit in [1, 5, 20, 50] {
+                        let p = Predicate::new(field, Op::IsNotNull, Vec::new());
+                        out.push((field, limit, null_test_page(c, &JOBS, vec![p], limit).1));
+                    }
+                }
+                Ok(out)
+            })
+            .unwrap()
+    };
+    assert_eq!(steps(200), steps(3_000));
+}
+
+/// #4194: a count of more present values than a driven read may sort still
+/// reads only those, not the jobs without one.
+#[test]
+fn a_presence_count_does_not_scale_with_absent_history() {
+    use crate::query::negation::SPARSE_ROWS;
+    use crate::query::read::count_matching_stats;
+    let matches = i64::try_from(SPARSE_ROWS).unwrap() + 200;
+    let steps = |absent: i64| {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                seed_nullable(c, "jobs", absent + matches, |k| k > absent);
+                NULLABLE
+                    .iter()
+                    .map(|field| {
+                        let p = Predicate::new(*field, Op::IsNotNull, Vec::new());
+                        let (n, stats) = count_matching_stats(c, &JOBS, &[p])?;
+                        assert_eq!(i64::try_from(n).unwrap(), matches);
+                        Ok((*field, stats.vm_steps))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+    };
+    assert_eq!(steps(200), steps(4_000));
+}
+
+/// #4194: the indexes of the jobs without an error text serve that filter on
+/// its own, hot and cold, also in a store written before they existed. Nearly
+/// every job is in them, so they never displace another filter's index, nor
+/// the order of a sort.
+#[test]
+fn no_error_indexes_serve_only_their_own_filter() {
+    use crate::query::read::{count_sql, explain};
+    let new = [
+        "qx_jobs_no_error_code",
+        "qx_jobs_no_error_message",
+        "qx_jobs_cold_no_error_code",
+        "qx_jobs_cold_no_error_message",
+    ];
+    let (store, dir) = super::super::tests::reopen_without_indexes("4194", &new);
+    store
+        .with_read_conn(|c| {
+            let plans = |table: &ResourceDecl, spec: &QuerySpec| {
+                let (sql, params, _) = count_sql(c, table, &spec.predicates).unwrap();
+                [
+                    explain_spec(c, table, spec).unwrap(),
+                    explain(c, &sql, &params).unwrap(),
+                ]
+            };
+            for (i, index) in new.into_iter().enumerate() {
+                let table = if i < 2 { &JOBS } else { &JOBS_COLD };
+                let absent = ["errorCode", "errorMessage"][i % 2];
+                let absent = Predicate::new(absent, Op::IsNull, Vec::new());
+                let spec = QuerySpec {
+                    predicates: vec![absent.clone()],
+                    limit: 20,
+                    ..QuerySpec::default()
+                };
+                for plan in plans(table, &spec) {
+                    assert!(
+                        plan_uses_index(&plan, index)
+                            && !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                        "{plan:?}"
+                    );
+                }
+                for f in table.fields.iter().filter(|f| f.name != absent.field) {
+                    let values = match f.name {
+                        "state" => [OPEN_STATES, CLOSED_STATES]
+                            .concat()
+                            .into_iter()
+                            .map(Value::Int)
+                            .collect(),
+                        "hasFailedWithRetriesLeft" => vec![Value::Int(1)],
+                        _ => samples(f)[..1].to_vec(),
+                    };
+                    for v in values {
+                        let spec = QuerySpec {
+                            predicates: vec![
+                                absent.clone(),
+                                Predicate::new(f.name, Op::Eq, vec![v]),
+                            ],
+                            limit: 20,
+                            ..QuerySpec::default()
+                        };
+                        for plan in plans(table, &spec) {
+                            assert!(!plan_uses_index(&plan, index), "{spec:?}: {plan:?}");
+                        }
+                    }
+                    if !f.sortable || f.name == "jobKey" {
+                        continue;
+                    }
+                    for descending in [false, true] {
+                        let spec = QuerySpec {
+                            predicates: vec![absent.clone()],
+                            sort: vec![Sort {
+                                field: f.name.to_owned(),
+                                descending,
+                            }],
+                            limit: 20,
+                            ..QuerySpec::default()
+                        };
+                        let plan = explain_spec(c, table, &spec)?;
+                        assert!(
+                            !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                            "{spec:?}: {plan:?}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

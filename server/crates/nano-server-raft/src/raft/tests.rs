@@ -15642,9 +15642,11 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
                 prev: Option<u64>,
                 entries: Vec<Entry>,
                 commit: Option<u64>| async move {
-        let own = raft.metrics().borrow_watched().vote.leader_id().term;
+        // Node 1 leads in the term of its entries throughout. A leader of a
+        // newer term would send an entry of its own after them (#5131).
+        let term = if sender == 1 { TERM } else { TERM + 1 };
         let req = AppendEntriesRequest {
-            vote: Vote::new_committed(own.max(TERM) + 1, sender),
+            vote: Vote::new_committed(term, sender),
             prev_log_id: prev.map(lid),
             entries,
             leader_commit: commit.map(lid),

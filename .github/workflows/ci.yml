@@ -802,6 +802,10 @@ jobs:
         # Stubs, console/dist placeholder and server/Cargo.lock are restored and
         # the exit status kept; the live cargo check runs in server (clippy).
         run: node --test scripts/with-codegen-stubs.test.mjs
+      - name: make server-test-build keeps the gateway's two compiles apart (#5236)
+        # One rustc for the gateway needs 6-9 GB; two at once exceed an agent
+        # run's 12 GB limit.
+        run: node --test scripts/server-test-build.test.mjs
       - name: Rust toolchain pin (every workflow uses rust-toolchain.toml)
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
@@ -2728,10 +2732,37 @@ jobs:
   # always(): a skipped required check counts as passed, so this must never
   # skip. If `changes` died before deciding the tier, `full` is empty and the
   # job fails under the required name.
+  kani-compile:
+    # Kani replaces std's assert macros, so code that is clean under rustc can
+    # fail its `-D warnings` build. The proofs run nightly, so such a change
+    # reached main and broke 12 harnesses at once (#5279). This only compiles
+    # the harness crates; it proves nothing.
+    name: kani (compile harness crates)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *code_gate
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Resolve pinned Kani version
+        id: kani
+        run: echo "version=$(sed -n 's/^KANI_VERSION="\(.*\)"$/\1/p' formal/kani/check.sh)" >> "$GITHUB_OUTPUT"
+      # Restore only (#3087): kani-nightly.yml saves this entry on main.
+      - name: Restore Kani toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-${{ steps.kani.outputs.version }}
+      - name: Compile the harness crates under Kani
+        run: formal/kani/check.sh --compile
+
   merge-gates:
     name: ${{ needs.changes.outputs.full == 'false' && 'merge-gates (draft, quick checks only)' || 'merge-gates (CI job classification)' }}
     runs-on: ubuntu-24.04
-    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness, schemas, website-snippet, ai-assert-npm, dap-adapter, server-windows-test]
+    needs: [changes, workflow-guards, fmt, engine-core, engine-wasm-ffi-dist, engine-wasm-read-model, engine-testkit-npm, server, nano-bernd-npm, nano-bernd-jvm, console-ts, console, console-e2e, formal, parity-coverage-nano, determinism, site, spec-app, intermittent-tests-gate, server-clippy, server-build, upgrade-harness, schemas, website-snippet, ai-assert-npm, dap-adapter, server-windows-test, kani-compile]
     if: ${{ always() }}
     permissions:
       contents: read
@@ -2744,4 +2775,4 @@ jobs:
         # `job?` also accepts `skipped`: the job did not apply to this run.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness? schemas website-snippet ai-assert-npm? dap-adapter? server-windows-test?
+        run: node scripts/ci-needs-gate.mjs changes workflow-guards fmt? engine-core? engine-wasm-ffi-dist? engine-wasm-read-model? engine-testkit-npm? server? nano-bernd-npm? nano-bernd-jvm? console-ts? console? console-e2e? formal? parity-coverage-nano? determinism? site? spec-app? intermittent-tests-gate? server-clippy? server-build? upgrade-harness? schemas website-snippet ai-assert-npm? dap-adapter? server-windows-test? kani-compile?
