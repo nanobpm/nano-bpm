@@ -310,11 +310,19 @@ fn ordered_clauses(
             Op::In if n == 0 => "0".to_owned(),
             Op::In => in_term(c, n),
             Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
-            // SQLite `GLOB` stops at an embedded NUL, so it disagrees with
-            // the reference matcher on valid text: `$like` is always
-            // residual (the in-memory matcher decides it).
+            // Seeks the pattern's literal prefix (#4208). Only a pattern with
+            // more after it than `*` also needs the in-memory matcher.
             Op::Like => {
-                residual.push(p.clone());
+                let Some(Value::Text(pattern)) = p.values.first() else {
+                    continue;
+                };
+                let seek = LikeSeek::of(pattern);
+                if !seek.exact {
+                    residual.push(p.clone());
+                }
+                let (terms, values) = seek.terms(c, range);
+                clauses.extend(terms);
+                params.extend(values);
                 continue;
             }
             // An index of the absent values may hold nearly every row, so only
@@ -336,6 +344,13 @@ fn ordered_clauses(
             for g in resource.guards.iter().filter(|g| g.field == f.name) {
                 if g.implied_by(&p.values) && (sole || !g.sole) {
                     clauses.push(g.sql(c));
+                }
+                // One value outside a guard that seeks both sides seeks the
+                // complement's partial index, which the field leads (#4208).
+                // Only a sole filter read in key order: beside others, or in
+                // another order, that index would displace theirs.
+                if sole && g.seeks_both_sides && g.excludes_one(&p.values) {
+                    clauses.push(g.complement_sql(c));
                 }
             }
         }
@@ -1284,24 +1299,104 @@ pub fn value_cmp(ty: ColumnType, a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-/// Camunda wildcard match (`*` any run, `?` one character, `\` escapes).
-pub fn like_matches(pattern: &str, text: &str) -> bool {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Tok {
-        Any,
-        One,
-        Lit(char),
-    }
+/// One token of a Camunda wildcard pattern.
+#[derive(Clone, Copy, PartialEq)]
+enum LikeToken {
+    /// `*`: any run.
+    Any,
+    /// `?`: one character.
+    One,
+    /// A literal character, unescaped. A trailing lone `\` is itself.
+    Lit(char),
+}
+
+fn like_tokens(pattern: &str) -> Vec<LikeToken> {
     let mut toks = Vec::new();
     let mut it = pattern.chars();
     while let Some(c) = it.next() {
         toks.push(match c {
-            '\\' => Tok::Lit(it.next().unwrap_or('\\')),
-            '*' => Tok::Any,
-            '?' => Tok::One,
-            o => Tok::Lit(o),
+            '\\' => LikeToken::Lit(it.next().unwrap_or('\\')),
+            '*' => LikeToken::Any,
+            '?' => LikeToken::One,
+            o => LikeToken::Lit(o),
         });
     }
+    toks
+}
+
+/// The literal prefix every match of the `$like` pattern starts with.
+pub fn like_prefix(pattern: &str) -> String {
+    like_tokens(pattern)
+        .iter()
+        .map_while(|t| match t {
+            LikeToken::Lit(c) => Some(*c),
+            LikeToken::Any | LikeToken::One => None,
+        })
+        .collect()
+}
+
+/// The least string greater than every string starting with `prefix` (in
+/// SQLite's BINARY order, which for UTF-8 is code-point order): the prefix
+/// with its last character incremented, carrying past `char::MAX`. `None`
+/// when no such bound exists (an empty or all-`char::MAX` prefix).
+pub fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let next = (u32::from(last) + 1..=u32::from(char::MAX)).find_map(char::from_u32);
+        if let Some(n) = next {
+            chars.push(n);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// What SQL decides of a `$like` pattern (#4208). Plain comparisons, not
+/// `GLOB` or `LIKE`: those stop at an embedded NUL or fold case.
+struct LikeSeek {
+    prefix: String,
+    /// The pattern has no wildcard: it matches `prefix` only.
+    whole: bool,
+    /// The terms select exactly the matches: nothing but `*` follows the
+    /// prefix. Otherwise they select a superset.
+    exact: bool,
+}
+
+impl LikeSeek {
+    fn of(pattern: &str) -> Self {
+        let prefix = like_prefix(pattern);
+        let toks = like_tokens(pattern);
+        let rest = toks.get(prefix.chars().count()..).unwrap_or_default();
+        Self {
+            whole: rest.is_empty(),
+            exact: rest.iter().all(|t| *t == LikeToken::Any),
+            prefix,
+        }
+    }
+
+    /// The `WHERE` terms on column `c` and their values; `range` spells
+    /// `c <op> ?`.
+    fn terms(self, c: &str, range: impl Fn(&str) -> String) -> (Vec<String>, Vec<Value>) {
+        if self.whole {
+            return (vec![format!("{c} = ?")], vec![Value::Text(self.prefix)]);
+        }
+        if self.prefix.is_empty() {
+            return (vec![format!("{c} IS NOT NULL")], Vec::new());
+        }
+        let upper = prefix_upper_bound(&self.prefix);
+        let mut terms = vec![range(">=")];
+        let mut values = vec![Value::Text(self.prefix)];
+        if let Some(upper) = upper {
+            terms.push(range("<"));
+            values.push(Value::Text(upper));
+        }
+        (terms, values)
+    }
+}
+
+/// Camunda wildcard match (`*` any run, `?` one character, `\` escapes).
+pub fn like_matches(pattern: &str, text: &str) -> bool {
+    let toks = like_tokens(pattern);
     let text: Vec<char> = text.chars().collect();
     // Greedy backtracking with a remembered `*` position: linear for patterns
     // without `*`, O(pattern * text) only in the worst `*` case.
@@ -1309,17 +1404,17 @@ pub fn like_matches(pattern: &str, text: &str) -> bool {
     let mut star: Option<(usize, usize)> = None;
     while ti < text.len() {
         match toks.get(pi) {
-            Some(Tok::Any) => {
+            Some(LikeToken::Any) => {
                 star = Some((pi, ti));
                 pi += 1;
                 continue;
             }
-            Some(Tok::One) => {
+            Some(LikeToken::One) => {
                 pi += 1;
                 ti += 1;
                 continue;
             }
-            Some(Tok::Lit(c)) if text.get(ti) == Some(c) => {
+            Some(LikeToken::Lit(c)) if text.get(ti) == Some(c) => {
                 pi += 1;
                 ti += 1;
                 continue;
@@ -1335,7 +1430,7 @@ pub fn like_matches(pattern: &str, text: &str) -> bool {
             None => return false,
         }
     }
-    while toks.get(pi) == Some(&Tok::Any) {
+    while toks.get(pi) == Some(&LikeToken::Any) {
         pi += 1;
     }
     pi == toks.len()

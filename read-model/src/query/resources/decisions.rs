@@ -25,8 +25,8 @@ const ORD_OPS: &[Op] = &[
     Op::Lt,
     Op::Lte,
 ];
-/// Text columns additionally accept wildcard `$like`, which the layer
-/// evaluates as a residual over index-narrowed candidates.
+/// Text columns additionally accept wildcard `$like`, which seeks the
+/// pattern's literal prefix; what follows it is a residual.
 const TEXT_OPS: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn, Op::Like];
 
 const fn field(
@@ -774,92 +774,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
 
 /// This family's entries of the cost-scaling allow-list (#3982); see
 /// [`Family::cost_gaps`](super::Family::cost_gaps).
-pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_definitions",
-        shape: "filter decisionDefinitionId Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_definitions",
-        shape: "filter name Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_definitions",
-        shape: "filter decisionRequirementsId Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_definitions",
-        shape: "filter decisionRequirementsName Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_requirements",
-        shape: "filter decisionRequirementsId Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_requirements",
-        shape: "filter decisionRequirementsName Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_requirements",
-        shape: "filter resourceName Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter state Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter evaluationFailure Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter decisionDefinitionId Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter decisionDefinitionName Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter decisionDefinitionType Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter tenantId Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-    crate::query::cost_scaling::CostGap {
-        resource: "decision_instances",
-        shape: "filter businessId Like",
-        reason: "a residual predicate is decided in memory: paging traverses non-matching history",
-        issue: "https://github.com/nanobpm/nano-bpm/issues/4208",
-    },
-];
+pub const COST_GAPS: &[crate::query::cost_scaling::CostGap] = &[];
 
 /// This family's entries of the two-field cost ratchet (#3982); see
 /// [`Family::pair_cost_ratchet`](super::Family::pair_cost_ratchet).
@@ -919,7 +834,7 @@ mod tests {
     use crate::ReadStore;
     use crate::query::testing::{differential_walk, spec_matches};
     use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
-    use crate::query::{Predicate, QuerySpec, Sort, Value};
+    use crate::query::{Predicate, QuerySpec, ReadOptions, RowBudget, Sort, Value, select_page};
 
     fn sample(ty: ColumnType) -> Value {
         match ty {
@@ -1184,6 +1099,49 @@ mod tests {
             },
             _ => vec![a],
         }
+    }
+
+    /// #4208: a `$like` with more after its literal prefix reads the prefix's
+    /// rows only, each decided by the matcher.
+    #[test]
+    fn a_like_with_an_inner_wildcard_scans_its_prefix_only() {
+        let store = ReadStore::open(None).unwrap();
+        let (defs, ..) = seed(&store);
+        let Value::Text(id) = value_of(&defs[1], "decisionDefinitionId") else {
+            panic!("a text field");
+        };
+        let spec = QuerySpec {
+            predicates: vec![Predicate::new(
+                "decisionDefinitionId",
+                Op::Like,
+                vec![Value::Text(format!("{id}*?"))],
+            )],
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let in_prefix = defs
+            .iter()
+            .filter(|r| matches!(value_of(r, "decisionDefinitionId"), Value::Text(t) if t.starts_with(&id)))
+            .count() as u64;
+        assert!(in_prefix > 0 && in_prefix < defs.len() as u64);
+        let opts = ReadOptions {
+            budget: RowBudget(10_000),
+            explain: false,
+            split: None,
+        };
+        let (_, stats) = store
+            .with_read_conn(|c| {
+                select_page(
+                    c,
+                    &DECISION_DEFINITIONS,
+                    &spec,
+                    opts,
+                    |_, _, _| Ok(true),
+                    |_, keys| Ok(keys.to_vec()),
+                )
+            })
+            .unwrap();
+        assert_eq!(stats.rows_scanned, in_prefix);
     }
 
     /// Differential (ADR 0073): for every declared field, every declared
