@@ -147,6 +147,7 @@ The three `state` harnesses declare `#[kani::unwind(4)]` (capacity-3 array loops
 ```bash
 formal/kani/check.sh            # every harness; installs the pinned kani-verifier on first use
 formal/kani/check.sh <harness>  # just that harness
+formal/kani/check.sh --compile  # build every harness crate under Kani, prove nothing
 ```
 
 `check.sh` is **Linux-only**: its hard memory cap (`memguard.sh`) reads
@@ -160,6 +161,13 @@ Kani is **not** a PR gate. `.github/workflows/kani-nightly.yml` runs every
 harness nightly (and on `workflow_dispatch`, and on PRs that touch the harnesses
 as a non-required preview) on a GitHub-hosted `ubuntu-24.04` runner, one matrix
 leg per harness. It is never a required check.
+
+The harness crates must still **compile** under Kani on every code PR: the
+`kani (compile harness crates)` job in `ci.yml` runs `check.sh --compile`, and
+the required `merge-gates` job fails when it fails (#5279). Kani replaces std's
+assert macros and drops a message that only uses inline captures, so a parameter
+used only as `{what}` in such a message is an unused variable there. Pass it as
+an explicit argument: `assert!(cond, "{} failed", what)`.
 
 The **cost guard** (`formal/kani/cost-guard.sh`) does gate merges: it only reads
 text, and the required `engine-wasm-ffi (dist + verify)` CI job runs it. A new

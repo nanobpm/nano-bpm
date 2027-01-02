@@ -260,3 +260,55 @@ test('the workflow report uses report-entries, and its body blames no harness fo
     assert.doesNotMatch(b, /defect in its bound|check\.sh (cost-guard|harness-list)/);
   }
 });
+
+// `check.sh --compile` (#5279): the PR gate that builds every harness crate
+// under Kani. It must visit each crate the harness map names, build without
+// proving, and fail when any crate fails to build.
+test('check.sh --compile builds every harness crate and fails on a broken one (#5279)', { skip: process.platform !== 'linux' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kani-compile-'));
+  try {
+    const bin = join(dir, 'bin');
+    const log = join(dir, 'log');
+    mkdirSync(bin);
+    mkdirSync(join(dir, '.kani'));
+    writeFileSync(
+      join(bin, 'cargo'),
+      '#!/bin/sh\n[ "$2" = --version ] && { echo "cargo-kani $KANI_V"; exit 0; }\n' +
+        'echo "${PWD#"$ROOT"/} $*" >> "$LOG"\ncase "$PWD" in *"$BROKEN") exit 1;; esac\n',
+      { mode: 0o755 },
+    );
+    const script = readFileSync(join(root, 'formal/kani/check.sh'), 'utf8');
+    const crates = [...new Set([...script.matchAll(/\becho (engine-core|server\/crates\/[\w-]+) ;;/g)].map((m) => m[1]))].sort();
+    assert.ok(crates.length > 1);
+    const run = (broken) => {
+      writeFileSync(log, '');
+      const env = {
+        PATH: `${bin}:${process.env.PATH}`,
+        HOME: dir,
+        ROOT: root,
+        LOG: log,
+        BROKEN: broken,
+        KANI_V: script.match(/^KANI_VERSION="(.*)"$/m)[1],
+      };
+      let rc = 0;
+      try {
+        execFileSync('bash', [join(root, 'formal/kani/check.sh'), '--compile'], { env, stdio: 'ignore' });
+      } catch (e) {
+        rc = e.status;
+      }
+      return { rc, built: readFileSync(log, 'utf8').trim().split('\n').sort() };
+    };
+    const built = crates.map((c) => `${c} kani --only-codegen`);
+    assert.deepEqual(run('no-such-crate'), { rc: 0, built });
+    // One broken crate fails the run but does not hide the others.
+    for (const c of crates) assert.deepEqual(run(c), { rc: 1, built });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ci.yml compiles the harness crates on PRs, and the merge gate needs it (#5279)', () => {
+  const ci = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ci, /\n  kani-compile:\n[\s\S]*?\n        run: formal\/kani\/check\.sh --compile\n/);
+  assert.match(ci, /needs: \[changes, [^\]]*\bkani-compile\b/);
+});

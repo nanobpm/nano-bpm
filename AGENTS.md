@@ -110,8 +110,10 @@ scope and boundary decisions):
   Keep bounds small enough to fit a GitHub-hosted runner with headroom, record
   the harness in `formal/kani/README.md` (property, bound, cost), and run it with
   `formal/kani/check.sh <harness>`. Kani runs nightly and does not gate merges.
-  The cost guard (`formal/kani/cost-guard.sh`) does: a harness without a
-  measured peak RSS in the README fails a required check (#4228).
+  Two checks do: the harness crates must compile under Kani
+  (`formal/kani/check.sh --compile`, #5279), and the cost guard
+  (`formal/kani/cost-guard.sh`) fails a harness without a measured peak RSS in
+  the README (#4228).
   A harness that only passes sometimes is a defect in the harness bound.
 - **If proofs need a stand-in type** (a fixed-size array in place of a
   production collection), keep it out of production and tie it to production
@@ -808,6 +810,7 @@ merges it:
     { "name": "read-model (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "rust-worker (clippy + test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (windows data-worker runtime test)", "reason": "Native Windows runtime test (#2611); needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
+    { "name": "kani (compile harness crates)", "reason": "Compiles the Kani harness crates without proving them (#5279); needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required by name: Mergify reads a leading @ as an app-qualified check (#1138). It is needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Needed by the required 'merge-gates (CI job classification)', which fails when it fails (#5021)." },
     { "name": "nano-coder docs (live fetch)", "reason": "Fetches the docs of nano-coder's latest release, so a network failure must not block a merge (#5021); pages.yml fails the deploy on the same error." },
