@@ -1,5 +1,5 @@
 //! Seeking a filter that may match most rows or almost none: a negation
-//! (#4180) or a presence floor (#5072).
+//! (#4180), a presence floor (#5072) or the prefix of a `$like` (#4208).
 //!
 //! SQLite cannot seek `col <> ?`, so a `$neq`/`$notIn` whose matches are few
 //! walks every excluded row. The matches *are* seekable as the open ranges
@@ -22,8 +22,10 @@
 //! ([`trial_plan`]). A page that must run to its end seeks, as before.
 //!
 //! A presence test (`col IS NOT NULL`, see [`presence_range`]) is a floor too: the
-//! range of every value of its column (#4194). "Floor" means either
-//! below, but only a presence floor is ever [`scoped`].
+//! range of every value of its column (#4194). So is a `$like`: the range of its
+//! literal prefix, which one letter can make most of the table. What the pattern
+//! asks beyond the prefix is tested on each row either way. "Floor" means any of
+//! these below, but only a presence floor is ever [`scoped`].
 //!
 //! Neither plan is right for both cases and nothing in the query tells them
 //! apart, so [`choose`] looks at the [`candidates`]: it reads at most
@@ -54,7 +56,7 @@ use rusqlite::Connection;
 use super::ReadModelError;
 use super::compiler::{
     FloorPlan, GroupIndex, Predicate, ROWID, indexes_behind_equality, is_presence_floor,
-    is_presence_test, operand, presence_range,
+    is_presence_test, like_range, operand, presence_range,
 };
 use super::field::{ColumnType, FieldDecl, Op, ResourceDecl, Value};
 use super::resources::indexes_on;
@@ -97,9 +99,15 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    /// The `FROM` source: `CROSS JOIN` pins the driver as the outer loop.
+    /// The `FROM` source: `CROSS JOIN` pins the driver as the outer loop. Where the
+    /// key is no primary key but has an index of its own, that index is named:
+    /// SQLite could else serve another filter for every key, which costs the square
+    /// of the matches (#4208).
     pub(crate) fn source_sql(&self, resource: &ResourceDecl) -> String {
-        format!("({}) CROSS JOIN {}", self.sql, resource.table)
+        let by_key = indexes_on(resource.table)
+            .find(|i| i.where_clause.is_none() && i.columns == [resource.key_column])
+            .map_or_else(String::new, |i| format!(" INDEXED BY {}", i.name));
+        format!("({}) CROSS JOIN {}{by_key}", self.sql, resource.table)
     }
 
     /// The `WHERE` term joining the table to the driver. The `+` keeps a
@@ -130,7 +138,7 @@ fn floor_term(f: &FieldDecl, floor: &Predicate) -> Option<String> {
 }
 
 /// The ranges `predicate` selects, or `None` when it is not a negation or a
-/// presence floor the field pushes down. The arms are disjoint, so no key repeats, and like the
+/// floor the field pushes down. The arms are disjoint, so no key repeats, and like the
 /// negation itself none of them matches NULL.
 fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
     let f = resource.field(&predicate.field)?;
@@ -154,6 +162,16 @@ fn ranges(resource: &ResourceDecl, predicate: &Predicate) -> Option<Driver> {
             scoped: false,
             sql: arm(resource, &term),
             params: Vec::new(),
+        });
+    }
+    if predicate.op == Op::Like {
+        let (term, params) = like_range(&operand(f.column), predicate)?;
+        return Some(Driver {
+            table: resource.table,
+            negation: false,
+            scoped: false,
+            sql: arm(resource, &term),
+            params,
         });
     }
     if !matches!(predicate.op, Op::Neq | Op::NotIn) {
@@ -433,9 +451,10 @@ pub(crate) fn candidates(
         .iter()
         .copied()
         .partition(|p| matches!(p.op, Op::Neq | Op::NotIn) && !is_presence_test(p));
-    // The compiler spells a count's only presence test as a range.
+    // The compiler spells a count's only presence test or `$like` as a range.
     let sought = |p: &Predicate| {
-        (is_presence_test(p) && predicates.len() == 1) || index_seeks(resource, &useful, p)
+        ((is_presence_test(p) || p.op == Op::Like) && predicates.len() == 1)
+            || index_seeks(resource, &useful, p)
     };
     let floors = floors
         .into_iter()
@@ -707,6 +726,53 @@ mod tests {
         choose(c, &mut of, Floors::UpTo(SPARSE_ROWS), u64::MAX, u64::MAX)
             .unwrap()
             .0
+    }
+
+    /// #4208 review: a driven read looks each row up by its key. An index that
+    /// also seeks the driver's own range behind another filter would be read anew
+    /// for every match, in a page and in a count.
+    #[test]
+    fn a_driven_like_looks_rows_up_by_key() {
+        use crate::query::resources::decisions::DECISION_DEFINITIONS;
+        let predicates = vec![
+            Predicate::new("name", Op::Like, vec![Value::Text("m*".into())]),
+            Predicate::new("version", Op::Eq, vec![Value::Int(1)]),
+        ];
+        let mut of = candidates(&DECISION_DEFINITIONS, &predicates, Purpose::Count);
+        assert_eq!(of.len(), 1);
+        let driver = of.pop();
+        let spec = QuerySpec {
+            predicates: predicates.clone(),
+            ..QuerySpec::default()
+        };
+        let page = compile_driven(
+            &DECISION_DEFINITIONS,
+            &spec,
+            None,
+            21,
+            driver.as_ref(),
+            FloorPlan::Page,
+        )
+        .unwrap();
+        let mut w = crate::query::predicate_clauses(&DECISION_DEFINITIONS, &predicates).unwrap();
+        let from = crate::query::compiler::drive(
+            &DECISION_DEFINITIONS,
+            driver.as_ref(),
+            &mut w.clauses,
+            &mut w.params,
+        );
+        let count = format!(
+            "SELECT COUNT(*) FROM {from} WHERE {}",
+            w.clauses.join(" AND ")
+        );
+        let store = ReadStore::open(None).unwrap();
+        for (sql, params) in [(&page.sql, &page.params), (&count, &w.params)] {
+            let plan = store.with_read_conn(|c| explain(c, sql, params)).unwrap();
+            assert!(
+                plan.iter().any(|l| l.contains("(decision_key=?)")),
+                "{sql}: {plan:#?}"
+            );
+        }
     }
 
     /// Every set of stored state codes, one unknown to this build included,

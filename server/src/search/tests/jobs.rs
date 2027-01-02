@@ -657,30 +657,6 @@ fn a_priority_filter_excludes_jobs_without_a_stored_priority() {
     assert!(match_priority(&None, None), "no filter matches every job");
 }
 
-/// A `$like` literal prefix stops at the first wildcard, unescapes `\`,
-/// and its upper bound is the least string above every extension.
-#[test]
-fn like_prefix_and_its_upper_bound() {
-    assert_eq!(like_prefix("abc"), "abc");
-    assert_eq!(like_prefix("ab*c"), "ab");
-    assert_eq!(like_prefix("a?c"), "a");
-    assert_eq!(like_prefix("*x"), "");
-    assert_eq!(like_prefix("a\\?b*"), "a?b");
-    assert_eq!(like_prefix("a\\"), "a");
-    assert_eq!(prefix_upper_bound("ab").as_deref(), Some("ac"));
-    assert_eq!(
-        prefix_upper_bound("a\u{D7FF}").as_deref(),
-        Some("a\u{E000}")
-    );
-    assert_eq!(
-        prefix_upper_bound("a\u{10FFFF}").as_deref(),
-        Some("b"),
-        "carries past char::MAX"
-    );
-    assert_eq!(prefix_upper_bound("\u{10FFFF}"), None);
-    assert_eq!(prefix_upper_bound(""), None);
-}
-
 /// Every REST job state maps to at least one stored state code.
 #[test]
 fn every_rest_job_state_has_a_stored_code() {

@@ -160,7 +160,8 @@ pub struct LiteralGuard {
     /// The field has no full index, but a pair of partial ones led by its
     /// column: one `WHERE` [`LiteralGuard::sql`], one `WHERE`
     /// [`LiteralGuard::complement_sql`]. A negated filter seeks its matches
-    /// on both sides (#4180).
+    /// on both sides (#4180), and a sole equality with a value outside the
+    /// guard's set seeks the second (#4208).
     pub seeks_both_sides: bool,
 }
 
@@ -195,6 +196,12 @@ impl LiteralGuard {
     pub fn complement_sql(&self, column: &str) -> String {
         let vs: Vec<String> = self.values.iter().map(i64::to_string).collect();
         format!("{column} NOT IN ({})", vs.join(", "))
+    }
+
+    /// Whether `values` is a single integer outside the guard's set, so
+    /// [`complement_sql`](Self::complement_sql) is implied by it.
+    pub fn excludes_one(&self, values: &[Value]) -> bool {
+        matches!(values, [Value::Int(i)] if !self.values.contains(i))
     }
 
     /// Whether `values` are all integers inside the guard's set (and there
