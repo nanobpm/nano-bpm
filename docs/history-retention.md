@@ -604,6 +604,15 @@ compaction failed" for the second). The journal grows until a round succeeds; th
 next round goes on from there. A missing archive file is created again, and filled
 from the read model, when the server restarts.
 
+These checks do not cover losing both copies. If an archive is replaced by an
+older one after the new snapshot has passed its last check, and the read model's
+file is also lost before the next round has filled that archive again, then the
+completed instances that neither the archive nor the snapshot has are lost, also
+when the journal was kept: recovery starts from the new snapshot and does not
+rebuild them from older records. Nor do they cover instances that were already
+evicted, as described above. So restore the archive only together with its read
+model.
+
 "Not in its archive" only proves the instance is gone because eviction is
 gated on the terminal archive: the capture is deferred and best-effort, so
 the pruner keeps live any terminal instance the archive still does not hold (or

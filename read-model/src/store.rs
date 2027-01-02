@@ -6820,12 +6820,18 @@ fn unfinished_captures(conn: &Connection, epoch: i64, keys: &[i64]) -> rusqlite:
     Ok(left)
 }
 
-/// The `meta` key holding the capture epoch in which every evictable instance
-/// was found to have a capture row ([`ReadStore::queue_untracked_captures`]).
-/// The triggers keep it so until the epoch changes: when tracking was off, the
-/// epoch is forgotten ([`ensure_terminal_capture`]).
+/// The `meta` key holding the capture epoch in which the evictable instances up
+/// to [`TERMINAL_CAPTURE_TRACKED_TO_KEY`] were found to have a capture row
+/// ([`ReadStore::queue_untracked_captures`]). The triggers keep it so until the
+/// epoch changes: when tracking was off, the epoch is forgotten
+/// ([`ensure_terminal_capture`]).
 #[cfg(feature = "native")]
 const TERMINAL_CAPTURE_TRACKED_KEY: &str = "terminal_capture_tracked";
+
+/// The `meta` key holding the instance key up to which that was checked:
+/// `i64::MAX` once it was for all of them.
+#[cfg(feature = "native")]
+const TERMINAL_CAPTURE_TRACKED_TO_KEY: &str = "terminal_capture_tracked_to";
 
 /// Most instances one step of [`ReadStore::queue_untracked_captures`] visits.
 #[cfg(feature = "native")]
@@ -11357,25 +11363,17 @@ impl ReadStore {
         // The epoch in which everything waited for was archived.
         let mut archived_in = None;
         loop {
-            self.queue_untracked_captures(&in_time)?;
             in_time()?;
             // Also with no capture row left: an instance evicted since takes
             // its row with it, and then only the archive has it.
             require_archive(archive)?;
             self.run_capture_holds(1, Some(&[]))?;
-            let epoch = {
-                let _write = lock_for_capture(&self.write_lock);
-                let conn = lock_for_capture(&self.conn);
-                let epoch = live_capture_epoch(&conn)?;
-                if let Some(epoch) = epoch
-                    && capture_meta_in(&conn, "main", TERMINAL_CAPTURE_TRACKED_KEY)? != Some(epoch)
-                {
-                    set_capture_meta(&conn, "main", &[(TERMINAL_CAPTURE_TRACKED_KEY, epoch)])?;
-                }
-                epoch
-            };
+            let epoch = live_capture_epoch(&lock_for_capture(&self.conn))?;
             // `None`: forgotten again since the hold. Start over.
             let Some(epoch) = epoch else { continue };
+            if !self.queue_untracked_captures(epoch, &in_time)? {
+                continue;
+            }
             if archived_in == Some(epoch) {
                 return Ok(());
             }
@@ -11396,44 +11394,60 @@ impl ReadStore {
 
     /// Queues a capture for every evictable instance that has no capture row,
     /// for example one an older build restored from the archive (#4520).
-    /// Nothing would notice that the archive lost such an instance. Once done,
-    /// it is not repeated in the same capture epoch.
+    /// Nothing would notice that the archive lost such an instance. Each step
+    /// saves how far it got in `epoch`, so a call whose time is up is not
+    /// repeated from the start, and a finished one not at all. `false` if the
+    /// capture epoch is no longer `epoch`: all of them must be checked again.
     #[cfg(feature = "native")]
     fn queue_untracked_captures(
         &self,
+        epoch: i64,
         in_time: &dyn Fn() -> rusqlite::Result<()>,
-    ) -> rusqlite::Result<()> {
-        let mut after = i64::MIN;
+    ) -> rusqlite::Result<bool> {
         loop {
             in_time()?;
             let _write = lock_for_capture(&self.write_lock);
             let conn = lock_for_capture(&self.conn);
             ensure_terminal_capture(&conn)?;
-            let epoch = live_capture_epoch(&conn)?;
-            let tracked = capture_meta_in(&conn, "main", TERMINAL_CAPTURE_TRACKED_KEY)?;
-            let page = if epoch.is_some() && tracked == epoch {
-                Vec::new()
+            if live_capture_epoch(&conn)? != Some(epoch) {
+                return Ok(false);
+            }
+            let saved = |key| capture_meta_in(&conn, "main", key);
+            let after = if saved(TERMINAL_CAPTURE_TRACKED_KEY)? == Some(epoch) {
+                saved(TERMINAL_CAPTURE_TRACKED_TO_KEY)?.unwrap_or(i64::MIN)
             } else {
-                rowids_page(
-                    &conn,
-                    &evictable_sql("key", "key > ?1 ORDER BY key"),
-                    params![after],
-                    TRACK_CAPTURES_PAGE,
-                )?
+                i64::MIN
             };
-            let Some(&last) = page.last() else {
-                return Ok(());
-            };
-            conn.prepare_cached(&format!(
-                "INSERT INTO main.terminal_capture (key, stage, cursor) {}",
-                evictable_sql(
-                    "key, 0, NULL",
-                    "key > ?1 AND key <= ?2 \
-                     AND key NOT IN (SELECT c.key FROM main.terminal_capture c)"
-                )
-            ))?
-            .execute(params![after, last])?;
-            after = last;
+            if after == i64::MAX {
+                return Ok(true);
+            }
+            let page = rowids_page(
+                &conn,
+                &evictable_sql("key", "key > ?1 ORDER BY key"),
+                params![after],
+                TRACK_CAPTURES_PAGE,
+            )?;
+            if let Some(&last) = page.last() {
+                conn.prepare_cached(&format!(
+                    "INSERT INTO main.terminal_capture (key, stage, cursor) {}",
+                    evictable_sql(
+                        "key, 0, NULL",
+                        "key > ?1 AND key <= ?2 \
+                         AND key NOT IN (SELECT c.key FROM main.terminal_capture c)"
+                    )
+                ))?
+                .execute(params![after, last])?;
+            }
+            // After the rows: a crash in between only repeats this step.
+            let to = page.last().copied().unwrap_or(i64::MAX);
+            set_capture_meta(
+                &conn,
+                "main",
+                &[
+                    (TERMINAL_CAPTURE_TRACKED_KEY, epoch),
+                    (TERMINAL_CAPTURE_TRACKED_TO_KEY, to),
+                ],
+            )?;
         }
     }
 
@@ -54752,6 +54766,63 @@ mod terminal_capture_tests {
             store.archive_pending_captures(None).unwrap();
             assert_eq!(archived_of_version(&store, 2), 1, "{older_build}");
         }
+    }
+
+    /// #4520: the search for instances without a capture row goes on where the
+    /// last one ran out of time, so it ends however short each one is. In a new
+    /// epoch it checks all of them again.
+    #[test]
+    fn the_search_for_untracked_instances_goes_on_after_a_timeout() {
+        let d = dir("await-sweep");
+        let _no_auto = NoAutoHolds::new();
+        let store = ReadStore::open(Some(&d.0.join("read-model.sqlite"))).unwrap();
+        let count = 2 * super::TRACK_CAPTURES_PAGE as i64 + 10;
+        let events: Vec<Event> = (1..=count as u64).flat_map(completes).collect();
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let untrack = || {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("DELETE FROM terminal_capture").unwrap();
+        };
+        let tracked = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            let sql = "SELECT COUNT(*) FROM terminal_capture";
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let current_epoch = || {
+            store.run_capture_holds(1, Some(&[])).unwrap();
+            super::live_capture_epoch(&store.conn.lock().unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        // Each search has time for a single step.
+        let search = |epoch| {
+            let steps = std::cell::Cell::new(0);
+            store.queue_untracked_captures(epoch, &|| {
+                steps.set(steps.get() + 1);
+                if steps.get() > 1 {
+                    return Err(super::captures_out_of_time());
+                }
+                Ok(())
+            })
+        };
+        untrack();
+        let first = current_epoch();
+        for _ in 0..4 {
+            assert!(search(first).is_err());
+        }
+        assert!(search(first).unwrap(), "it starts over every time");
+        assert_eq!(tracked(), count);
+
+        untrack();
+        assert!(search(first).unwrap(), "not repeated in the same epoch");
+        assert_eq!(tracked(), 0);
+        super::invalidate_terminal_captures(&store.conn.lock().unwrap()).unwrap();
+        assert!(!search(first).unwrap());
+        let second = current_epoch();
+        assert_ne!(second, first);
+        assert!(!search(first).unwrap(), "the epoch is another one");
+        store.queue_untracked_captures(second, &|| Ok(())).unwrap();
+        assert_eq!(tracked(), count);
     }
 
     /// #4520: likewise a missing archive, which must not be created empty.
