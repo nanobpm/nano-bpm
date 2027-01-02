@@ -2623,12 +2623,12 @@ impl Engine {
             .state
             .timers_on(element_instance_key)
             .filter(|t| {
-                t.state == state::TimerState::Created
-                    && matches!(
-                        t.kind,
-                        state::TimerKind::InterruptingBoundary { .. }
-                            | state::TimerKind::NonInterruptingBoundary { .. }
-                    )
+                // Only armed timers rest on an element.
+                matches!(
+                    t.kind,
+                    state::TimerKind::InterruptingBoundary { .. }
+                        | state::TimerKind::NonInterruptingBoundary { .. }
+                )
             })
             .collect();
         timers
