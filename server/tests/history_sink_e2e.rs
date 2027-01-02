@@ -25,7 +25,7 @@ mod server_guard;
 
 use std::collections::BTreeSet;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -45,15 +45,6 @@ struct Target {
     guard: Option<ServerGuard>,
 }
 
-fn exporter_bin() -> PathBuf {
-    std::env::var_os("NEXTEST_BIN_EXE_nano-exporter")
-        .filter(|p| !p.is_empty())
-        .map_or_else(
-            || PathBuf::from(env!("CARGO_BIN_EXE_nano-exporter")),
-            PathBuf::from,
-        )
-}
-
 impl Target {
     fn new() -> Self {
         let [port] = ports::reserve_node_ports::<1>();
@@ -67,7 +58,7 @@ impl Target {
     }
 
     fn start(&mut self) {
-        let child = Command::new(exporter_bin())
+        let child = Command::new(common::exporter_bin())
             .env("NANO_EXPORTER_BIND", format!("127.0.0.1:{}", self.port))
             .env("NANO_EXPORTER_SECRET", SECRET)
             .env("NANO_EXPORTER_HISTORY_DIR", self.dir.path())

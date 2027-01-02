@@ -31,12 +31,24 @@ pub fn server_bin() -> std::path::PathBuf {
     ))
 }
 
+/// [`server_bin`] for nano-exporter.
+#[allow(dead_code, reason = "not every harness starts one")]
+pub fn exporter_bin() -> std::path::PathBuf {
+    resolve_bin(
+        std::env::var_os("NEXTEST_BIN_EXE_nano-exporter"),
+        env!("CARGO_BIN_EXE_nano-exporter"),
+    )
+}
+
 /// Pure resolution kernel for [`server_bin`] (testable without env mutation).
 pub fn resolve_server_bin(nextest: Option<std::ffi::OsString>) -> std::path::PathBuf {
-    match nextest {
-        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
-        _ => std::path::PathBuf::from(env!("CARGO_BIN_EXE_nanobpm-gateway-rest-server")),
-    }
+    resolve_bin(nextest, env!("CARGO_BIN_EXE_nanobpm-gateway-rest-server"))
+}
+
+fn resolve_bin(nextest: Option<std::ffi::OsString>, baked: &str) -> std::path::PathBuf {
+    nextest
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| baked.into(), Into::into)
 }
 
 /// Builds a `Command` for the server binary with the shared spawn defaults every
