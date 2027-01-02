@@ -39,6 +39,11 @@ set -euo pipefail
 
 TLA_VERSION="1.7.4"
 TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+# The exit statuses with which TLC ends a run that gives a verdict: success (also
+# used after invariant violations with -continue), and a deadlock, safety or
+# liveness violation. Any other status is a failure of TLC, whatever the log
+# lists. corpus/exhaustive.mjs reads this line.
+TLC_VERDICT_EXITS="0 11 12 13"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
@@ -253,19 +258,39 @@ run_spec() { # spec_file [model...]
   # shellcheck disable=SC2064
   trap "rm -rf '$metadir'" RETURN
 
+  run_tlc() { # model workers heap-flag [TLC flag...] -> writes $metadir/<model>.{cfg,log,code}
+    local m="$1" workers="$2" heap="$3" code=0; shift 3
+    write_cfg "$metadir/$m.cfg"
+    # TLC unpacks its standard modules to fixed names in java.io.tmpdir and
+    # deletes them on exit, so processes that share it break each other's parse.
+    mkdir "$metadir/$m.tmp"
+    ( cd "$modeldir" && java -XX:+UseParallelGC ${heap:+"$heap"} "-Djava.io.tmpdir=$metadir/$m.tmp" -cp "$jar" tlc2.TLC -workers "$workers" -cleanup -coverage 60 \
+        "$@" -metadir "$metadir/$m" -config "$metadir/$m.cfg" "$m.tla" ) >"$metadir/$m.log" 2>&1 || code=$?
+    echo "$code" >"$metadir/$m.code"
+  }
+
+  # A `violates:` model prints a trace for each violation, which TLC reads back
+  # from its trace file. The pinned TLC reads some records wrong, depending on
+  # their offsets in the file, and can then crash. With several workers the
+  # offsets differ from run to run, so the check would fail at random. One
+  # worker gives the same offsets every time. To save time, these models run next
+  # to each other instead, one per core, each with a bounded heap.
+  local jobs pids=()
+  jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
+  for m in "${models[@]}"; do
+    [[ "$(expected_outcome "$m")" == violates:* ]] || continue
+    [[ ${#pids[@]} -lt $jobs ]] || wait "${pids[${#pids[@]} - jobs]}"
+    run_tlc "$m" 1 -Xmx2g -continue -deadlock &
+    pids+=("$!")
+  done
+  wait
+
   for m in "${models[@]}"; do
     local want log cfg code violated want_set got matches states
-    local continue_flag=()
     want="$(expected_outcome "$m")"
     log="$metadir/$m.log"; cfg="$metadir/$m.cfg"
-    write_cfg "$cfg"
-    if [[ "$want" == violates:* ]]; then continue_flag=(-continue -deadlock); fi
-    set +e
-    ( cd "$modeldir" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -cleanup -coverage 60 \
-        ${continue_flag[@]+"${continue_flag[@]}"} \
-        -metadir "$metadir/$m" -config "$cfg" "$m.tla" ) >"$log" 2>&1
-    code=$?
-    set -e
+    [[ "$want" == violates:* ]] || run_tlc "$m" auto ""
+    code="$(cat "$metadir/$m.code")"
 
     violated="$(
       {
@@ -286,7 +311,9 @@ run_spec() { # spec_file [model...]
     matches=false
     if [[ "$want" == pass ]]; then
       if [[ "$got" == pass ]]; then matches=true; fi
-    elif [[ "$got" == "violates:$want_set" ]] && grep -q ' 0 states left on queue' "$log"; then
+    elif [[ " $TLC_VERDICT_EXITS " != *" $code "* ]] || ! grep -q ' 0 states left on queue' "$log"; then
+      got="$got, but TLC did not finish (exit $code)"
+    elif [[ "$got" == "violates:$want_set" ]]; then
       matches=true
     fi
 

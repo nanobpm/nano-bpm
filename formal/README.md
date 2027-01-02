@@ -14,7 +14,9 @@ formal/
 │   ├── ZMC*.tla              # GENERATED process graphs for ZeebeTokenFlow (from formal/corpus)
 │   ├── raft/                 # RaftHandoff spec family (#1228): leadership handoff + reclaim
 │   │   ├── RaftHandoff.tla   # fence-epoch register (ADR 0019), anchored to nano-server-raft::fence
-│   │   └── RH*.tla           # models: fenced pass + a no-fencing split-brain violation
+│   │   ├── RH*.tla           # models: fenced pass + a no-fencing split-brain violation
+│   │   ├── LayoutGrow.tla    # growing a cluster of one to three voters (#4337, ADR 0076): layout group + one partition
+│   │   └── LG*.tla           # models: the shipped rules pass; each other one drops a rule and must fail
 │   ├── snapshot/             # SnapshotReplay family: snapshot/compaction/replay-migration recovery
 │   │   ├── SnapshotReplay.tla  # durable-world model of recovery (NoSilentRewind + FailClosed, #1229)
 │   │   └── MCSnapReplay*.tla   # the shipped fail-closed recovery vs. the historical naive one
@@ -55,7 +57,7 @@ You need Java 11+ (CI uses Temurin 21). Nothing else to install: on first run,
 `~/.cache/nanobpm-formal/` and verifies its SHA-256.
 
 ```bash
-formal/tla/check.sh                      # every model (a few seconds)
+formal/tla/check.sh                      # every model (about 10 minutes, mostly LayoutGrow)
 formal/tla/check.sh MCChainedInclusive   # one model
 ```
 
@@ -237,7 +239,11 @@ properties TLC must report as violated. Every property not listed is thereby
 proven to hold for that model. A `violates:` model runs with TLC's `-continue
 -deadlock`, so TLC explores the whole state space whatever order it reaches
 violations in (a stuck state still shows up, as `NoStuckInstance` and
-`Termination`). A `violates:` entry records one of two things:
+`Termination`). It runs with one worker, because the pinned TLC can crash when
+it reads a trace back, depending on how several workers wrote it. Several such
+models run at once instead. A run counts only when TLC empties its queue and exits
+with a verdict status (`TLC_VERDICT_EXITS` in `check.sh`), so a crash always
+fails. A `violates:` entry records one of two things:
 
 - **A known engine defect** the model reproduces, linked to its issue. The spec
   models the engine **as it is**, defects included. A PR that fixes the defect

@@ -311,8 +311,8 @@ pub(super) const LEADER_LOG_COMMIT_WAIT: std::time::Duration = std::time::Durati
 /// `true` when `e` is openraft 0.10's `UncommittedLeaderLog`: the leader has
 /// not yet committed the blank log of its own term, so it refuses any
 /// membership change. This is transient right after an election, not a fault.
-pub(super) fn is_uncommitted_leader_log(
-    e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>,
+pub(super) fn is_uncommitted_leader_log<C: openraft::RaftTypeConfig>(
+    e: &RaftError<C, ClientWriteError<C>>,
 ) -> bool {
     matches!(
         e,
@@ -328,12 +328,13 @@ pub(super) fn is_uncommitted_leader_log(
 /// so callers that change membership right after an election do not each have
 /// to know about the window. Bounded by [`LEADER_LOG_COMMIT_WAIT`]; after that
 /// the last error is returned.
-pub(super) async fn retry_while_leader_log_uncommitted<T, F, Fut>(
+pub(crate) async fn retry_while_leader_log_uncommitted<C, T, F, Fut>(
     mut op: F,
-) -> Result<T, RaftError<RaftConfig, ClientWriteError<RaftConfig>>>
+) -> Result<T, RaftError<C, ClientWriteError<C>>>
 where
+    C: openraft::RaftTypeConfig,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, RaftError<RaftConfig, ClientWriteError<RaftConfig>>>>,
+    Fut: std::future::Future<Output = Result<T, RaftError<C, ClientWriteError<C>>>>,
 {
     let deadline = tokio::time::Instant::now() + LEADER_LOG_COMMIT_WAIT;
     loop {

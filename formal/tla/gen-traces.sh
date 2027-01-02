@@ -79,7 +79,9 @@ EOF
   # -workers 1 keeps BFS deterministic, so the shortest counterexample (and thus
   # the fixture) is stable. -deadlock disables deadlock checking so only the
   # witness invariant preempts. tool mode frames each state for the parser.
-  ( cd "$work" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -tool -deadlock \
+  # A private java.io.tmpdir: see run_tlc in check.sh.
+  mkdir -p "$work/tmp"
+  ( cd "$work" && java -XX:+UseParallelGC "-Djava.io.tmpdir=$work/tmp" -cp "$jar" tlc2.TLC -workers 1 -tool -deadlock \
       -cleanup -config "$wit.cfg" "$wit.tla" ) >"$work/tlc.out" 2>&1 || true
   node "$here/trace/parse.mjs" --spec "$sname" --model "$model" <"$work/tlc.out" >"$out"
 }

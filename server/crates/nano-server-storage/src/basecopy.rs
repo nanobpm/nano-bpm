@@ -301,7 +301,7 @@ fn split_disposition(file: SplitFile) -> Disposition {
 
 /// A file only the other layout writes: such a directory was run both with
 /// one partition and with several, and its copy would leave data behind.
-fn is_other_layout(name: &str, partitioned: bool) -> bool {
+pub(crate) fn is_other_layout(name: &str, partitioned: bool) -> bool {
     // A sidecar left without its database belongs to that database's layout.
     let name = ["-wal", "-shm", "-journal"]
         .iter()

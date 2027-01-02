@@ -34,7 +34,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseDefs } from './coverage.mjs';
-import { resolveBound } from '../corpus/exhaustive.mjs';
+import { isVerdictExit, resolveBound } from '../corpus/exhaustive.mjs';
 import { enumerateGraphs, artifactsFor } from '../corpus/enumerate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -193,7 +193,7 @@ export function verdict(log, properties, code, stopsAtFirst = false) {
   for (const m of log.matchAll(/Invariant ([A-Za-z0-9_]+) is violated/g)) v.add(m[1]);
   if (/Temporal properties were violated/.test(log)) v.add(properties[0]);
   if (/Deadlock reached/.test(log)) v.add('Deadlock');
-  if (/^Warning/m.test(log)) return 'error';
+  if (/^Warning/m.test(log) || !isVerdictExit(code)) return 'error';
   if (v.size) return stopsAtFirst || /\b0 states left on queue/.test(log) ? `violates:${[...v].sort().join(',')}` : 'error';
   if (code === 0 && /Model checking completed\. No error has been found\./.test(log)) return 'pass';
   return 'error';

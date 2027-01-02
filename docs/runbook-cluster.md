@@ -8,6 +8,7 @@ machine is lost. It stops accepting writes when two are lost.
 |---|---|
 | Is the cluster healthy? May I touch the next node? | [Check that every node has caught up](#check-that-every-node-has-caught-up) |
 | Reboot or service one machine | [Take one node down and up](#take-one-node-down-and-up) |
+| Turn a single node into a cluster | [Grow a single node to three](#grow-a-single-node-to-three) |
 | Install a new release | [Rolling upgrade](#rolling-upgrade) |
 | A machine lost its disk or data directory | [Replace a node that lost its data](#replace-a-node-that-lost-its-data) |
 | A machine gets a new name or address | [Change a machine's address](#change-a-machines-address) |
@@ -30,8 +31,8 @@ the machine you run them on. You need `c8ctl-plugin-nano` 1.147.0 or later.
 For the first start, follow
 [Multi-host clusters](https://github.com/jwulf/c8ctl-plugin-nano#multi-host-clusters-one-node-per-machine)
 in the plugin README. It covers the shared secret, the listen address, the
-firewall and TLS. An existing single node cannot be turned into a cluster yet
-([#4337](https://github.com/nanobpm/nano-bpm/issues/4337)).
+firewall and TLS. If you already have a single node with data, follow
+[Grow a single node to three](#grow-a-single-node-to-three) instead.
 
 ### Use quorum replication
 
@@ -52,6 +53,126 @@ mode of a cluster that already has data.
 
 This runbook assumes `quorum`. If your cluster runs `leader-durable`, read
 [If the cluster runs leader-durable](#if-the-cluster-runs-leader-durable) first.
+
+## Grow a single node to three
+
+This turns a single node with data into a cluster of three nodes, and keeps its
+running instances and its history. The node restarts once. After that it takes
+work while the two new nodes copy its data. The number of partitions stays the same.
+
+**How this was tested.** With three real server processes on one computer, under
+load, and with each node killed before and after every step. No confirmed work was
+lost. It was not run on three machines
+([#4866](https://github.com/nanobpm/nano-bpm/issues/4866)), nor through
+`c8ctl nano`, so the steps below use the server's own settings.
+
+### Before you grow
+
+- **Back up the single node** as in [Back up](#back-up). There is no way back to a
+  single node without a backup, and an older release cannot open the data afterwards.
+- All three nodes run the same release, and it has this feature.
+- The two new nodes have **empty** data directories, that of `NANOBPMN_READ_DB`
+  included, each with more free space than
+  the existing node's data takes.
+- **Documents are not copied.** If the node keeps them in a directory, all three
+  nodes must mount that one directory, not copies of it (see [Document storage](#document-storage)).
+  The growth does not start otherwise. Documents kept in memory are lost at the
+  restart, as at any restart.
+- Decide on `NANOBPMN_READ_MODEL_REPLICAS`. **Set it to `voters`** unless you accept
+  the loss described here:
+
+  | Value | After the growth, when the first node is lost |
+  |---|---|
+  | `voters` | Work continues, and searches find the full history on every node. Every node needs the disk space for all of it |
+  | `owner` (the default) | Work continues, but **searches and history are gone** until the first node returns. If its disk is lost, its history is lost for good |
+
+  `voters` has conditions of its own: see
+  [Keep searches working when a node is lost](#keep-searches-working-when-a-node-is-lost).
+- If the node has a history archive directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`), all three
+  nodes can use that same directory. With `voters`, also set
+  `NANOBPMN_HISTORY_RETENTION=off` on all three: an archive directory turns on the
+  deletion of archived history, and a node with `voters` refuses to start with that.
+  The files already in the archive stay.
+
+### Grow
+
+1. Set the same values on all three machines. The existing node must be the
+   **first** in the list:
+
+   ```bash
+   export NANOBPMN_GROW=1
+   export NANOBPMN_NODES=http://a.example.com:8080,http://b.example.com:8080,http://c.example.com:8080
+   export NANOBPMN_RF=3
+   export NANOBPMN_RAFT=on
+   export NANOBPMN_REPLICATION=quorum
+   export NANOBPMN_DURABILITY=sync
+   export NANOBPMN_READ_MODEL_REPLICAS=voters
+   export NANOBPMN_CLUSTER_SECRET=...   # the same on every machine
+   export NANOBPM_API_TOKEN=...         # the same on every machine
+   ```
+
+   Set `NANOBPMN_NODE_ID` to `0` on the existing node, and to `1` and `2` on the new
+   ones. Keep the number of partitions of the existing node on all three.
+2. Stop the existing node and start it with these settings and its own data
+   directory. It converts its data and then takes work again, as a cluster of one.
+   If it stops while it converts, start it again.
+   A start that is refused for one of these settings has changed nothing.
+3. Start the two new nodes. The growth starts by itself when both have answered.
+4. Watch it on any node:
+
+   ```bash
+   curl -s -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/debug/layout
+   ```
+
+   It is finished when `layout.change` is gone and every entry of
+   `layout.partitions` has the `voters` 0, 1 and 2. With `voters`, `projectors` lists
+   all three nodes too. If it does not move, read `waitingFor`.
+5. Remove `NANOBPMN_GROW` from the settings when you like. It has no effect any more.
+   Keep all others.
+
+**A node of a grown cluster cannot yet come back with an empty data directory, or without
+one**, whatever `NANOBPMN_GROW` says. The other two keep working, but that node gets no
+vote and no data. See [Replace a node that lost its data](#replace-a-node-that-lost-its-data).
+
+**Until each partition has three voters**, the first node is still the only one
+that must not be lost: if its disk is lost before that, so is its data. Its history
+is safe only when the growth is finished. Any node may be restarted at any time, and
+the growth then continues.
+
+**All partitions stay with the first node** as their preferred leader. The other two
+take over when it is lost, but the load is not spread.
+
+| `waitingFor`, or the start error | What to do |
+|---|---|
+| `member 1 was not started with NANOBPMN_GROW=1, …` | Set it on that node, or upgrade the node, and restart it |
+| `member 1 has other settings: …` or `has another NANOBPMN_READ_MODEL_REPLICAS` | Give all three nodes the same values |
+| `does not have the same document directory as member 0` | Mount the shared directory on that node. A copy of the directory is not enough. If it is the same directory, wait: each node looks for the files the others leave in it (`.nano-mark-*`) every 30 seconds |
+| `has … bytes of free disk space, and the data of member 0 needs …` | Free or add disk space |
+| `needs a data directory` | Set `NANOBPMN_DATA_DIR` on that node |
+| `NANOBPMN_GROW needs NANOBPMN_RAFT=1, …` | Set it on that node, and keep it after the growth |
+| `has no data of a single node` | Node 0 must be the existing node, with its own data directory |
+| `member 0: its data is not measured: …` | Nothing if the measurement has not finished yet. For any other reason, make the data directory of that node readable. It measures again after 30 seconds |
+| `cannot use its document directory: …` | Make the document directory readable and writable for that node. If member 0 is named, do it there |
+| `a cluster reads only …journal.jsonl, not the journal …` | The node ran with an unsegmented journal under another name. Rename that file as the message says, or move it away if it is out of date |
+| `NANOBPMN_PARTITIONS is …, but the data in … has …` | Set the number of partitions the existing node has, on all three nodes |
+| `already has data` | A new node needs an empty data directory, and an empty one for `NANOBPMN_READ_DB` if that is separate. The message names a file it found |
+| `is from a member of another cluster` | Node 0 has old `read-model.voter.*` files beside its read model. Move them away |
+
+### Cancel
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/debug/layout/cancel
+```
+
+This stops the growth where it is. **It does not undo it**: a partition that already
+has three voters keeps them, and then needs two of the three nodes. All other
+partitions stay on the first node alone. The same holds for the group that stores
+the layout: `voters` in the answer of `/debug/layout` shows whether the new nodes
+vote in it.
+
+To go on, send the same request to `/debug/layout/grow`. Only the node that leads
+the layout group takes these requests. Another one answers `409` and names the
+leader.
 
 ## Check that every node has caught up
 
@@ -323,6 +444,13 @@ address**.
 > lost node's partition were gone. To keep that history you need a backup
 > ([ADR 0075](adr/0075-hot-and-history-read-stores.md)).
 
+**This does not work in a cluster that [grew from a single node](#grow-a-single-node-to-three).**
+Its layout knows the data directory of each node, and an empty one is refused: the node
+gets no vote and no data, and its `waitingFor` in `/debug/layout` says `the cluster layout
+knows another data directory for this member`. The other two nodes keep working, but
+**must both stay up**. Replacing a node there is a later step of
+[ADR 0076](adr/0076-persisted-versioned-cluster-layout.md).
+
 1. Check that **the other two nodes are up**. Look at `/debug/raft` on one of them:
 
    ```bash
@@ -380,6 +508,7 @@ curl -s -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://a.example.com:8080/
 |---|---|
 | `layout` | The stored layout, or `null` until the nodes have agreed |
 | `waitingFor` | What the layout still waits for, or `null` |
+| `layout.change` | The change in progress, such as a [growth](#grow-a-single-node-to-three). Missing if there is none |
 | `settingsDiffer` | Settings of this node that differ from the layout |
 | `leader` | `null` on a node that sees no leader of the layout group |
 | `millisSinceQuorumAck` | Keeps growing on a leader that lost the majority of the `voters` |

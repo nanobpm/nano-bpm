@@ -31,7 +31,7 @@
 //! When `NANOBPMN_NODES` is unset (or one entry) the topology is single-node and
 //! every partition is local — byte-for-byte today's behaviour.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::cluster_layout::{Layout, MemberRole, PartitionPlacement, genesis_placement};
 
@@ -263,8 +263,14 @@ pub struct Topology {
     /// Observers never own or lead a partition and are learners of every
     /// partition's group.
     pub observers: Vec<u32>,
-    /// Where each partition is, indexed by partition id.
-    partitions: Arc<[PartitionPlacement]>,
+    /// Where each partition is, indexed by partition id. Every clone shares it,
+    /// so a committed layout change reaches all holders at once
+    /// ([`follow_layout`](Self::follow_layout)).
+    partitions: Arc<RwLock<Arc<[PartitionPlacement]>>>,
+}
+
+fn shared(partitions: Vec<PartitionPlacement>) -> Arc<RwLock<Arc<[PartitionPlacement]>>> {
+    Arc::new(RwLock::new(partitions.into()))
 }
 
 impl Topology {
@@ -298,7 +304,7 @@ impl Topology {
             num_partitions,
             replication_factor,
             observers,
-            partitions: partitions.into(),
+            partitions: shared(partitions),
         }
     }
 
@@ -321,17 +327,83 @@ impl Topology {
                 .filter(|m| m.role == MemberRole::Observer)
                 .map(|m| m.id)
                 .collect(),
-            partitions: layout.partitions.into(),
+            partitions: shared(layout.hosted_placement()),
         }
+    }
+
+    /// The placement of a cluster that is about to grow from its first member
+    /// (#4337) before a stored layout lists the others: the first member of
+    /// `settings` has every partition, and the others host a learner of each.
+    pub fn growing(settings: ClusterSettings) -> Self {
+        let first = Self::genesis(ClusterSettings::single(settings.num_partitions));
+        let joining: Vec<u32> = (1u32..)
+            .zip(settings.peers.iter().skip(1))
+            .map(|(id, _)| id)
+            .collect();
+        let partitions = first
+            .placement()
+            .iter()
+            .cloned()
+            .map(|mut place| {
+                place.learners.clone_from(&joining);
+                place
+            })
+            .collect();
+        Self {
+            node_id: settings.node_id,
+            peers: settings.peers,
+            num_partitions: first.num_partitions,
+            replication_factor: 1,
+            observers: Vec::new(),
+            partitions: shared(partitions),
+        }
+    }
+
+    /// Whether every node hosts every partition, as a voter or as a member that
+    /// is about to be one, and none only observes.
+    pub fn every_node_hosts_every_partition(&self) -> bool {
+        let nodes = self.peers.len();
+        self.observers.is_empty()
+            && self
+                .placement()
+                .iter()
+                .all(|p| p.voters.len().saturating_add(p.learners.len()) >= nodes)
     }
 
     /// Where partition `p` is. A key can name a partition the cluster does not
     /// have; every node then looks at the same existing one, which does not
     /// know the key.
-    fn placement(&self, p: u64) -> Option<&PartitionPlacement> {
-        let len = u64::try_from(self.partitions.len()).ok()?;
+    fn at<T>(&self, p: u64, read: impl FnOnce(&PartitionPlacement) -> T) -> Option<T> {
+        let partitions = self.placement();
+        let len = u64::try_from(partitions.len()).ok()?;
         let index = usize::try_from(p.checked_rem(len)?).ok()?;
-        self.partitions.get(index)
+        partitions.get(index).map(read)
+    }
+
+    /// Where every partition is now, by partition id.
+    pub fn placement(&self) -> Arc<[PartitionPlacement]> {
+        let current = self.partitions.read();
+        Arc::clone(&current.unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Takes over the placement of a newer committed layout, in this value and
+    /// all its clones. `false`, and nothing changes, when it has another number
+    /// of partitions or another preferred leader: the engines and journals of
+    /// the partitions this node owns are opened once, at start.
+    pub fn follow_layout(&self, partitions: &[PartitionPlacement]) -> bool {
+        let mut current = self
+            .partitions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let same_owners = current.len() == partitions.len()
+            && current
+                .iter()
+                .zip(partitions)
+                .all(|(a, b)| a.preferred_leader == b.preferred_leader);
+        if same_owners {
+            *current = partitions.into();
+        }
+        same_owners
     }
 
     /// Number of nodes in the cluster.
@@ -372,7 +444,7 @@ impl Topology {
     /// The id of the node that owns partition `p`: its preferred leader in the
     /// layout, never an observer.
     pub fn owner_of(&self, partition: u64) -> u32 {
-        self.placement(partition).map_or(0, |p| p.preferred_leader)
+        self.at(partition, |p| p.preferred_leader).unwrap_or(0)
     }
 
     /// Whether this node owns partition `p`.
@@ -396,7 +468,7 @@ impl Topology {
 
     /// The largest number of voters a partition has.
     pub fn effective_rf(&self) -> u32 {
-        let voters = self.partitions.iter().map(|p| p.voters.len()).max();
+        let voters = self.placement().iter().map(|p| p.voters.len()).max();
         voters.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX))
     }
 
@@ -405,7 +477,7 @@ impl Topology {
     /// leader→replica cleanup signal (retirement digests, watermarks), so an
     /// RF=1 cluster with observers still reaps its observers' replica state.
     pub fn has_remote_replicas(&self) -> bool {
-        self.partitions
+        self.placement()
             .iter()
             .any(|p| p.voters.len() > 1 || !p.learners.is_empty())
     }
@@ -414,18 +486,14 @@ impl Topology {
     /// the first is the preferred leader. An observer is never one of them (it
     /// is a learner instead, see [`learners_of`](Self::learners_of)).
     pub fn replicas_of(&self, p: u64) -> Vec<u32> {
-        self.placement(p)
-            .map(|p| p.voters.clone())
-            .unwrap_or_default()
+        self.at(p, |p| p.voters.clone()).unwrap_or_default()
     }
 
     /// The nodes that join partition `p`'s Raft group as non-voting learners:
     /// the observers (ADR 0072). Disjoint from
     /// [`replicas_of`](Self::replicas_of).
     pub fn learners_of(&self, p: u64) -> Vec<u32> {
-        self.placement(p)
-            .map(|p| p.learners.clone())
-            .unwrap_or_default()
+        self.at(p, |p| p.learners.clone()).unwrap_or_default()
     }
 
     /// Every node that hosts a member of partition `p`'s group: the replica set
@@ -585,6 +653,27 @@ mod tests {
             assert_eq!(t.check_holds_a_partition(false).is_ok(), without, "{case}");
         }
         assert!(Topology::single(1).check_holds_a_partition(false).is_ok());
+    }
+
+    /// #4337: until the new members vote, the first one decides alone, and they
+    /// host a member of every partition so that nothing has to be opened later.
+    #[test]
+    fn a_growing_cluster_keeps_the_first_node_as_the_only_voter() {
+        let nodes = Some("http://a,http://b,http://c");
+        for id in 0..3u32 {
+            let settings =
+                ClusterSettings::try_from_config(2, nodes, Some(&id.to_string()), "", Some("3"))
+                    .expect("valid");
+            let t = Topology::growing(settings);
+            assert_eq!(t.hosted_partitions(), [0, 1]);
+            assert_eq!(t.replica_partitions().is_empty(), id != 0);
+            assert_eq!((t.replicas_of(1), t.learners_of(1)), (vec![0], vec![1, 2]));
+            assert_eq!((t.leader_of(1), t.effective_rf()), (0, 1));
+            assert!(t.every_node_hosts_every_partition());
+        }
+        assert!(!from_config(2, nodes, None, "", Some("2")).every_node_hosts_every_partition());
+        assert!(from_config(2, nodes, None, "", Some("3")).every_node_hosts_every_partition());
+        assert!(!from_config(2, nodes, None, "2", Some("2")).every_node_hosts_every_partition());
     }
 
     #[test]
@@ -822,5 +911,34 @@ mod tests {
         assert_eq!(node(1).local_partitions(), vec![0]);
         assert_eq!(node(2).replica_partitions(), vec![0, 1]);
         assert_eq!(node(3).hosted_partitions(), vec![0]);
+    }
+
+    /// #4337: a node that grows to three voters tells every holder of its
+    /// topology, and keeps the partitions it owns.
+    #[test]
+    fn every_clone_follows_a_newer_layout() {
+        let t = Topology::genesis(ClusterSettings {
+            node_id: 0,
+            peers: (0..3).map(|i| format!("http://n{i}.example.com")).collect(),
+            num_partitions: 1,
+            replication_factor: 1,
+            observers: Vec::new(),
+        });
+        let held = t.clone();
+        assert_eq!(held.replicas_of(0), [0]);
+
+        let mut grown = t.placement().to_vec();
+        grown[0].voters = vec![0, 1, 2];
+        assert!(t.follow_layout(&grown));
+        assert_eq!(held.replicas_of(0), [0, 1, 2]);
+        assert_eq!(held.effective_rf(), 3);
+        assert!(held.has_remote_replicas());
+        assert_eq!(held.local_partitions(), [0]);
+
+        let mut moved = grown.clone();
+        moved[0].preferred_leader = 1;
+        assert!(!t.follow_layout(&moved));
+        assert!(!t.follow_layout(&[]));
+        assert_eq!(*held.placement(), *grown);
     }
 }
