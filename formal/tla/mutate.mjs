@@ -21,7 +21,8 @@
 // A mutant that survives every registered model is then run against the CI
 // bound's bounded-exhaustive graphs (formal/corpus/exhaustive.mjs — the only
 // models with event-based gateways), killed when any graph's verdict differs
-// from the unmodified spec's verdict on it.
+// from the unmodified spec's verdict on it. EXTRA_SKELETONS adds the few graphs
+// a guard needs that are larger than that bound.
 //
 // A survivor must either be killed by a new model, or be recorded in
 // formal/tla/mutation/equivalent.json with the reason it is EQUIVALENT (no
@@ -35,7 +36,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseDefs } from './coverage.mjs';
 import { isVerdictExit, resolveBound } from '../corpus/exhaustive.mjs';
-import { enumerateGraphs, artifactsFor } from '../corpus/enumerate.mjs';
+import { enumerateGraphs, artifactsFor, materialize } from '../corpus/enumerate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const EQUIVALENT = path.join(here, 'mutation', 'equivalent.json');
@@ -307,6 +308,22 @@ export async function checkMutant(mutant, order, tlc) {
   return { killed: false };
 }
 
+/**
+ * Graphs beyond the CI bound that a guard needs, in enumerate.mjs's skeleton form.
+ * S -> and -> {evt -> {msg, msg} -> E, E}: the event gateway can wait while the
+ * other flow of the split is still queued. No graph within the bound has an
+ * event gateway next to a queued activation, so only this one shows that a
+ * correlation waits for a settled instance (#5296).
+ */
+export const EXTRA_SKELETONS = [
+  { kinds: ['and', 'evt'], edges: [[0, 1, 'direct'], [1, 2, 'direct'], [1, 3, 'direct'], [2, 3, 'msg'], [2, 3, 'msg']] },
+];
+
+/** The tier 2 graphs: the extra ones first, then every graph within the CI bound. */
+export function tier2Graphs(bound = resolveBound({ bound: 'ci' })) {
+  return [...EXTRA_SKELETONS.map(materialize), ...enumerateGraphs(bound).map(({ graph }) => graph)];
+}
+
 async function runMutant(jar, work, mutant, families, tier2 = null) {
   const dir = fs.mkdtempSync(path.join(work, 'm-'));
   try {
@@ -430,11 +447,11 @@ async function main(argv) {
   const jar = tlaJar();
   const families = Object.fromEntries(['TokenFlow', 'ZeebeTokenFlow'].map((f) => [f, readExpected(f)]));
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'nanobpm-mutate-'));
-  // Tier 2 (lazy, computed once): every CI-bound exhaustive graph model with
+  // Tier 2 (lazy, computed once): every tier2Graphs() model with
   // the UNMUTATED spec's verdict as its oracle.
   let tier2Promise = null;
   const tier2 = () => (tier2Promise ??= (async () => {
-    const entries = enumerateGraphs(resolveBound({ bound: 'ci' })).map(({ graph }) => ({ graph, art: artifactsFor(graph) }));
+    const entries = tier2Graphs().map((graph) => ({ graph, art: artifactsFor(graph) }));
     const models = entries.flatMap(({ graph, art }) => ['ZeebeTokenFlow', 'TokenFlow'].map((family) => ({
       family, model: graph.families[family].module, src: art.tla[family], stopsAtFirst: false,
       evt: Object.values(graph.nodes).includes('evt'),

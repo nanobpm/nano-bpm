@@ -1,7 +1,8 @@
 // Tests for the spec guard-mutation generator (#1248).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MutantError, checkMutant, classifyError, isAssignmentLhs, judge, mutantsOf, runAll, safetyWant, selectMutants, verdict } from './mutate.mjs';
+import { MutantError, checkMutant, classifyError, isAssignmentLhs, judge, mutantsOf, runAll, safetyWant, selectMutants, tier2Graphs, verdict, EXTRA_SKELETONS } from './mutate.mjs';
+import { wellFormed } from '../corpus/enumerate.mjs';
 
 const lhs = (t) => isAssignmentLhs(t, t.indexOf('= '));
 
@@ -151,4 +152,10 @@ test('a mutant every model finishes without noticing survives', async () => {
   const seen = [];
   assert.deepEqual(await checkMutant({ id: 'x' }, [model('M1')], scripted({ 'M1/full': PASS }, seen)), { killed: false });
   assert.deepEqual(seen, ['M1/full']);
+});
+
+test('the extra graphs are well-formed and not already within the CI bound (#5296)', () => {
+  for (const s of EXTRA_SKELETONS) assert.ok(wellFormed(s.kinds, s.edges));
+  const ids = tier2Graphs().map((g) => g.id);
+  assert.equal(new Set(ids).size, ids.length);
 });
