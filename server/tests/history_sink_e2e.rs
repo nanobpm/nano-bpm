@@ -24,9 +24,8 @@ mod raft_cluster;
 mod server_guard;
 
 use std::collections::BTreeSet;
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use raft_cluster::{Cluster, request, service_task_bpmn, wait_for};
@@ -58,7 +57,7 @@ impl Target {
     }
 
     fn start(&mut self) {
-        let child = Command::new(common::exporter_bin())
+        let child = common::server_command_for(&common::exporter_bin())
             .env("NANO_EXPORTER_BIND", format!("127.0.0.1:{}", self.port))
             .env("NANO_EXPORTER_SECRET", SECRET)
             .env("NANO_EXPORTER_HISTORY_DIR", self.dir.path())
@@ -66,7 +65,6 @@ impl Target {
             .env_remove("NANO_EXPORTER_ARCHIVE_DIR")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
             .spawn()
             .unwrap();
         self.guard = Some(ServerGuard::new(child));
