@@ -403,9 +403,26 @@ fn terminal_pins(conn: &Connection) -> rusqlite::Result<(bool, Option<i64>)> {
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread is in [`check_terminal_pins`], which a release build
+    /// does not have: a test that counts work leaves it out.
+    pub(super) static IN_DEBUG_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Compares the indexed answer in [`ownership`] with the rows themselves.
 #[cfg(debug_assertions)]
 fn check_terminal_pins(conn: &Connection) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    IN_DEBUG_CHECK.set(true);
+    let result = compare_terminal_pins(conn);
+    #[cfg(test)]
+    IN_DEBUG_CHECK.set(false);
+    result
+}
+
+#[cfg(debug_assertions)]
+fn compare_terminal_pins(conn: &Connection) -> rusqlite::Result<()> {
     let scanned: (bool, Option<i64>) = conn.query_row(
         &format!(
             "SELECT COUNT(*) > COUNT(i.pin), MIN(i.pin) FROM process_instances p \

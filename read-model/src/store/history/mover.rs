@@ -11,8 +11,12 @@ use rusqlite::{Connection, params};
 use super::split::{Split, audit_settled, is_movable, is_owned, read_hot};
 use super::{
     Batch, Cell, HandOff, HistoryError, Ownership, PurgeReason, Scope, Segment, Unit, UnitId,
-    age_clock, codec, hot, ranges,
+    age_clock,
+    codec::{self, RowIds},
+    hot, ranges,
+    watch::Watch,
 };
+use crate::hold::held_by_this_thread;
 use crate::store::{ReadStore, evictable_terminal_predicate, now_ms};
 
 /// The window of the open segment, see [`window`], and the span it is of.
@@ -214,21 +218,32 @@ impl ReadStore {
     pub fn move_completed(&self) -> Result<MoveSummary, HistoryError> {
         let (split, _) = self.split_on()?;
         let _mover = split.mover.lock().unwrap_or_else(|e| e.into_inner());
-        self.age_now(split)?;
-        self.apply_queued_changes(split)?;
-        self.move_completed_locked(split)
+        let before = held_by_this_thread();
+        let result = self
+            .age_now(split)
+            .and_then(|_| self.apply_queued_changes(split))
+            .and_then(|()| self.move_completed_locked(split));
+        let locked = held_by_this_thread().saturating_sub(before).as_nanos();
+        let locked = u64::try_from(locked).unwrap_or(u64::MAX);
+        split.locked_ns.fetch_add(locked, Ordering::Relaxed);
+        if let Ok(done) = &result {
+            split.moved.fetch_add(done.moved as u64, Ordering::Relaxed);
+        }
+        result
     }
 
     pub(super) fn move_completed_locked(&self, split: &Split) -> Result<MoveSummary, HistoryError> {
         let mut waiting = split.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let span = split.limits().age_span();
         let span = span.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
-        let found = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if hot::control(&conn, "rebuilding")? != 0 {
-                return Ok(MoveSummary::default());
+        let found = self.read_beside(split, |conn| {
+            if hot::control(conn, "rebuilding")? != 0 {
+                return Ok(None);
             }
-            candidates(&conn, split)?
+            Ok(Some(candidates(conn, split)?))
+        })?;
+        let Some(found) = found else {
+            return Ok(MoveSummary::default());
         };
         if found.is_empty() {
             *waiting = Waiting::default();
@@ -261,15 +276,24 @@ impl ReadStore {
         }
         // Whole units only of the window that moves: a backlog can have many.
         let in_window = |end: i64| span.is_none_or(|span| window(end, span) == start);
-        let units: Vec<Unit> = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut units = Vec::new();
-            for (id, _) in found.iter().filter(|(_, end)| in_window(*end)) {
-                // It may have changed since; the release looks once more.
-                units.extend(read_hot(&conn, *id)?.filter(|u| in_window(u.end_ms)));
-            }
-            units
+        let ids: Vec<UnitId> = found
+            .iter()
+            .filter(|(_, end)| in_window(*end))
+            .map(|(id, _)| *id)
+            .collect();
+        // Watched before they are read, so no write falls in between.
+        let watch = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            Watch::start(&mut conn)?
         };
+        let (units, rowids): (Vec<Unit>, Vec<RowIds>) = self.read_beside(split, |conn| {
+            let mut read = Vec::new();
+            for id in ids {
+                // It may have changed since; the release looks once more.
+                read.extend(read_hot(conn, id)?.filter(|(u, _)| in_window(u.end_ms)));
+            }
+            Ok(read.into_iter().unzip())
+        })?;
         if units.is_empty() {
             return Ok(MoveSummary {
                 moved: 0,
@@ -330,9 +354,13 @@ impl ReadStore {
             units,
         };
         let moved = batch.units.len();
+        let mut watch = Some(watch);
         let handed = split.store.hand_off(&batch, version, &mut || {
             split.step("copy synced, hot still owns")?;
-            self.release(&batch, ran)
+            let watch = watch.take().ok_or_else(|| {
+                HistoryError::Database("a batch is released only once".to_string())
+            })?;
+            self.release(&batch, &rowids, watch, ran)
         })?;
         if handed == HandOff::Released {
             waiting.0.remove(&start);
@@ -355,15 +383,23 @@ impl ReadStore {
 
     /// The commit that moves ownership. Declines when a unit is no longer what
     /// was copied.
-    fn release(&self, batch: &Batch, ran: Option<u64>) -> Result<bool, HistoryError> {
+    fn release(
+        &self,
+        batch: &Batch,
+        rowids: &[RowIds],
+        watch: Watch,
+        ran: Option<u64>,
+    ) -> Result<bool, HistoryError> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        hot::durably(&mut conn, |tx| {
+        let mut other_rows = false;
+        let released = hot::durably(&mut conn, |tx| {
             if hot::control(tx, "rebuilding")? != 0 {
                 return Ok(false);
             }
-            for u in &batch.units {
-                if !is_movable(tx, u.id)? || read_hot(tx, u.id)?.as_ref() != Some(u) {
+            let seen = watch.finish(tx)?;
+            for (u, ids) in batch.units.iter().zip(rowids) {
+                if !is_movable(tx, u.id)? || !seen.unchanged(tx, u, ids)? {
                     return Ok(false);
                 }
             }
@@ -390,8 +426,14 @@ impl ReadStore {
                 )?;
                 hot::set(tx, k, minted.max(hot::control(tx, k)?))?;
             }
-            for u in &batch.units {
-                codec::delete_rows(tx, u.id)?;
+            for (u, ids) in batch.units.iter().zip(rowids) {
+                if !seen.delete(tx, u.id, ids)? {
+                    other_rows = true;
+                    // Rolls back what is deleted already.
+                    return Err(HistoryError::Database(
+                        "a unit changed while it was copied".to_string(),
+                    ));
+                }
                 match u.id {
                     UnitId::Instance(k) => {
                         hot::forget(tx, k)?;
@@ -418,7 +460,8 @@ impl ReadStore {
             hot::set(tx, OPENED_SEQ, batch.seq as i64)?;
             hot::set(tx, "committed_seq", batch.seq as i64)?;
             Ok(true)
-        })
+        });
+        if other_rows { Ok(false) } else { released }
     }
 
     /// The segment that takes the next batch; `None` when it must be created.

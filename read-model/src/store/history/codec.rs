@@ -28,15 +28,31 @@ pub(super) fn parts_of(id: UnitId) -> Vec<(&'static str, String, Vec<i64>)> {
 /// Tracking of the tokens that wait at a join (#4207). An ended instance has
 /// none waiting, and the row keys are only unique within one store, so a row
 /// that moved could not always come back. It is deleted, never moved.
-const NOT_MOVED: &str = "join_waiting_flows";
+pub(super) const NOT_MOVED: &str = "join_waiting_flows";
+
+/// The ascending rowids of a unit's rows, by table, as [`read_rows_with_ids`]
+/// found them. Only of use for the file they were read from.
+pub(super) type RowIds = Vec<(&'static str, Vec<i64>)>;
 
 /// Every row of `id` in `conn` that moves; tables without one are left out.
 pub(super) fn read_rows(conn: &Connection, id: UnitId) -> rusqlite::Result<Vec<TableRows>> {
-    let mut out = Vec::new();
+    Ok(read_rows_with_ids(conn, id)?.0)
+}
+
+/// [`read_rows`], and which rows these are.
+pub(super) fn read_rows_with_ids(
+    conn: &Connection,
+    id: UnitId,
+) -> rusqlite::Result<(Vec<TableRows>, RowIds)> {
+    let (mut out, mut ids) = (Vec::new(), Vec::new());
     for part in parts_of(id).into_iter().filter(|(t, ..)| *t != NOT_MOVED) {
-        out.extend(read_part(conn, part)?);
+        let table = part.0;
+        if let Some((rows, rowids)) = read_part(conn, part)? {
+            out.push(rows);
+            ids.push((table, rowids));
+        }
     }
-    Ok(out)
+    Ok((out, ids))
 }
 
 /// The rows of `id` in `table`, if it has any there.
@@ -46,7 +62,7 @@ pub(super) fn read_table(
     table: &str,
 ) -> rusqlite::Result<Option<TableRows>> {
     match parts_of(id).into_iter().find(|(t, ..)| *t == table) {
-        Some(part) => read_part(conn, part),
+        Some(part) => Ok(read_part(conn, part)?.map(|(rows, _)| rows)),
         None => Ok(None),
     }
 }
@@ -54,7 +70,7 @@ pub(super) fn read_table(
 fn read_part(
     conn: &Connection,
     (table, filter, params): (&'static str, String, Vec<i64>),
-) -> rusqlite::Result<Option<TableRows>> {
+) -> rusqlite::Result<Option<(TableRows, Vec<i64>)>> {
     // Searches name and order correlations by the rowid, so it moves too.
     let rowid = if table == CORRELATIONS {
         "rowid AS rowid, "
@@ -62,14 +78,14 @@ fn read_part(
         ""
     };
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {rowid}* FROM main.{table} WHERE {filter} ORDER BY rowid"
+        "SELECT rowid, {rowid}* FROM main.{table} WHERE {filter} ORDER BY rowid"
     ))?;
-    let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().skip(1).map(|c| c.to_string()).collect();
     let mut rows = stmt.query(params_from_iter(params))?;
-    let mut found = Vec::new();
+    let (mut found, mut rowids) = (Vec::new(), Vec::new());
     while let Some(r) = rows.next()? {
         let mut cells = Vec::with_capacity(columns.len());
-        for i in 0..columns.len() {
+        for i in 1..=columns.len() {
             cells.push(match r.get_ref(i)? {
                 ValueRef::Null => Cell::Null,
                 ValueRef::Integer(v) => Cell::Int(v),
@@ -79,11 +95,15 @@ fn read_part(
             });
         }
         found.push(cells);
+        rowids.push(r.get(0)?);
     }
-    Ok((!found.is_empty()).then(|| TableRows {
-        table: table.to_string(),
-        columns,
-        rows: found,
+    Ok((!found.is_empty()).then(|| {
+        let rows = TableRows {
+            table: table.to_string(),
+            columns,
+            rows: found,
+        };
+        (rows, rowids)
     }))
 }
 
