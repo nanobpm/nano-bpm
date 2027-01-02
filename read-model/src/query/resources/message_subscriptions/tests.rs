@@ -393,15 +393,17 @@ fn only_equality_operators_are_pushed() {
 fn correlation_definitions_read_the_snapshots_by_primary_key() {
     with_seeded(|c| {
         c.execute(
-            "INSERT INTO message_correlation_definitions VALUES (7, 8, 9, '42'), (7, 10, 9, '43')",
+            "INSERT INTO message_correlation_definitions VALUES (7, 8, 9, '42', 0), (7, 10, 9, '43', 0)",
             [],
         )?;
-        let got = correlation_definitions(c, &[(7, 8), (7, 9), (7, 10)])?;
+        let got = correlation_definitions(c, &[(9, 7, 8), (9, 7, 9), (9, 7, 10)])?;
         assert_eq!(got.len(), 2);
         assert_eq!(got.get(&(7, 8)).map(String::as_str), Some("42"));
         assert_eq!(got.get(&(7, 10)).map(String::as_str), Some("43"));
-        // More pairs than one chunk binds.
-        let many: Vec<(u64, u64)> = (0..(FETCH_CHUNK as u64)).map(|i| (7, i)).collect();
+        // The snapshot of another instance is not this correlation's.
+        assert!(correlation_definitions(c, &[(1, 7, 8)])?.is_empty());
+        // More correlations than one chunk binds.
+        let many: Vec<_> = (0..(FETCH_CHUNK as u64)).map(|i| (9, 7, i)).collect();
         assert_eq!(correlation_definitions(c, &many)?.len(), 2);
         Ok(())
     });
@@ -885,11 +887,12 @@ fn ordered_correlation_reads_reject_residual_predicates() {
     });
 }
 
-/// #4126: [`CorrelationOrder::seek_params`] is exactly what a cursor walk
-/// binds, so a caller that reserves it (plus the `LIMIT`) never selects a
-/// walk whose later chunk or cursor page fails with too many values.
+/// #4126, #4692 review: a cursor walk binds its filter's values one by one
+/// while [`CorrelationOrder::seek_params`] and the `LIMIT` leave room, and as
+/// one list beyond that, so no chunk or cursor page of a search fails with too
+/// many values.
 #[test]
-fn seek_params_is_exactly_what_a_cursor_walk_binds() {
+fn a_cursor_walk_accepts_every_filter_a_search_accepts() {
     with_seeded(|c| {
         let from = correlations(c, vec![], 10_000, false)?[0].clone();
         let keys = |n: usize| {
@@ -926,10 +929,16 @@ fn seek_params_is_exactly_what_a_cursor_walk_binds() {
                 )
             };
             assert!(read(room).is_ok(), "{field}: {room} values fit");
+            // More are bound as one list, up to what any search accepts.
+            for n in [room + 1, MAX_CANDIDATE_PARAMS - 1] {
+                assert!(read(n).is_ok(), "{field}: {n} values are folded");
+            }
             assert!(
-                matches!(read(room + 1), Err(ReadModelError::InvalidValue { .. })),
-                "{field}: {} values overflow",
-                room + 1
+                matches!(
+                    read(MAX_CANDIDATE_PARAMS),
+                    Err(ReadModelError::InvalidValue { .. })
+                ),
+                "{field}: too many values"
             );
         }
         Ok(())
@@ -1434,10 +1443,9 @@ fn open_ordered_halves_follow_an_index_without_sorting() {
 }
 
 /// R9309 (#4136): the visibility restriction resolves each correlation's
-/// process id in the same SQL read (definition snapshot first, then the
-/// owning instance), before tie grouping and the budget: a hidden tie group
-/// larger than the group budget is never read, rows without a projected
-/// instance are hidden, and the unrestricted read still fails on it.
+/// process id in the same SQL read, before tie grouping and the budget: a
+/// hidden tie group larger than the group budget is never read, rows without a
+/// projected instance are hidden, and the unrestricted read still fails on it.
 #[test]
 fn visibility_is_resolved_in_sql_before_the_group_budget() {
     with_seeded(|c| {
@@ -1461,7 +1469,13 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
         // One of instance 11's correlations consumed under the visible
         // definition (#2045 snapshot): it is visible.
         c.execute(
-            "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70')",
+            "INSERT INTO message_correlation_definitions VALUES (9000, 9000, 11, '70', 0)",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO message_correlation_definitions \
+             SELECT message_key, subscription_key, instance_key, '70', 0 \
+             FROM correlated_message_subscriptions WHERE instance_key = 10",
             [],
         )?;
         let visible = vec!["vis".to_owned()];
@@ -1515,6 +1529,14 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
             ),
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
+        // #4692 review: a recovery can record no definition, and a snapshot can
+        // outlive its definition. What the instance runs now proves nothing.
+        c.execute(
+            "INSERT INTO message_correlation_definitions VALUES (9001, 9001, 11, '99', 0)",
+            [],
+        )?;
+        let hidden = vec!["hid".to_owned()];
+        assert!(correlations_visible(c, vec![], 20, false, Some(&hidden))?.is_empty());
         // No visible process: nothing is read.
         assert!(correlations_visible(c, vec![], 20, false, Some(&[]))?.is_empty());
         Ok(())
@@ -1525,7 +1547,8 @@ fn visibility_is_resolved_in_sql_before_the_group_budget() {
 /// snapshot's instance) is not projected on this shard, as when the message
 /// and the instance are on different partitions, is hidden from a caller
 /// limited to certain processes and is not counted, but is visible to a
-/// caller who may read every process.
+/// caller who may read every process. Once its process is recorded on the row
+/// (#4692), it is visible to the readers of that process.
 #[test]
 fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
     with_seeded(|c| {
@@ -1537,7 +1560,8 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
              INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
                instance_key, element_instance_key, element_id, message_name, correlation_key, \
                correlation_time_ms, partition_id) VALUES \
-               (8000, 8000, 10, 1, 'e', 'm', 'k', 0, 1);",
+               (8000, 8000, 10, 1, 'e', 'm', 'k', 0, 1);
+             INSERT INTO message_correlation_definitions VALUES (8000, 8000, 10, '70', 0);",
         )?;
         let visible = vec!["vis".to_owned()];
         let all_before = correlations(c, vec![], 10_000, false)?.len();
@@ -1547,7 +1571,7 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
             "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
                instance_key, element_instance_key, element_id, message_name, correlation_key, \
                correlation_time_ms, partition_id) VALUES (8001, 8001, 999, 1, 'e', 'm', 'k', 0, 1);
-             INSERT INTO message_correlation_definitions VALUES (8001, 8001, 999, '70');",
+             INSERT INTO message_correlation_definitions VALUES (8001, 8001, 999, '70', 0);",
         )?;
         let has = |rows: &[CorrelatedMessageSubscriptionRow], k: u64| {
             rows.iter().any(|r| r.message_key == k)
@@ -1559,6 +1583,19 @@ fn cross_shard_correlation_is_hidden_from_a_limited_caller_only() {
         assert!(has(&limited, 8000));
         assert!(!has(&limited, 8001));
         assert_eq!(limited.len(), limited_before);
+        // #4692: once its process is recorded, the row is judged by it alone.
+        let hid = vec!["hid".to_owned()];
+        for (process, sees, not) in [("vis", &visible, &hid), ("hid", &hid, &visible)] {
+            c.execute(
+                "UPDATE correlated_message_subscriptions SET process_definition_id = ?1 \
+                 WHERE message_key IN (8000, 8001)",
+                [process],
+            )?;
+            let read = |to| correlations_visible(c, vec![], 10_000, false, Some(to));
+            let (seen, unseen) = (read(sees)?, read(not)?);
+            assert!(has(&seen, 8000) && has(&seen, 8001), "{process}");
+            assert!(!has(&unseen, 8000) && !has(&unseen, 8001), "{process}");
+        }
         Ok(())
     });
 }
@@ -1591,7 +1628,7 @@ fn high_bit_snapshot_definition_key_is_attributed() {
                    correlation_time_ms, partition_id) VALUES (8100, 8100, 11, 1, 'e', 'm', 'k', 0, 1);",
             )?;
             c.execute(
-                "INSERT INTO message_correlation_definitions VALUES (8100, 8100, 11, ?1)",
+                "INSERT INTO message_correlation_definitions VALUES (8100, 8100, 11, ?1, 0)",
                 [def_key.to_string()],
             )?;
             let pa = vec!["pa".to_owned()];
@@ -1728,4 +1765,65 @@ fn a_folded_list_keeps_the_latest_correlation_seek() {
         );
         Ok(())
     });
+}
+
+/// #4692: an allowance over every store pays for the work on one that is not
+/// split, also when the read finds no row; another does not.
+#[test]
+fn an_allowance_over_every_store_pays_for_a_read_without_rows() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for i in 0..3_000 {
+                c.execute(
+                    "INSERT INTO correlated_message_subscriptions (message_key, \
+                     subscription_key, instance_key, element_instance_key, element_id, \
+                     message_name, correlation_key, correlation_time_ms, partition_id) \
+                     VALUES (?1, ?1, 10, 11, 'e', 'm', 'k', 0, 1)",
+                    [i],
+                )?;
+            }
+            let every = [Predicate::new(
+                "elementId",
+                Op::Eq,
+                vec![Value::Text("e".into())],
+            )];
+            let hidden = ["no".to_string()];
+            let few = || {
+                let mut left = Allowance::for_rows(10);
+                left.charge(&QueryStats {
+                    vm_steps: left.steps() - 2_000,
+                    ..QueryStats::default()
+                });
+                left
+            };
+            let order = (CorrelationOrder::MessageKey, false, false);
+            let both = |left: &mut Allowance| {
+                let mut again = *left;
+                let by_row = correlations_by_row(c, &every, None, 5, Some(&hidden), left);
+                let sorted = correlations_in_order_visible(
+                    c,
+                    &every,
+                    order,
+                    None,
+                    (5, 100),
+                    Some(&hidden),
+                    &mut again,
+                );
+                [(by_row, *left), (sorted, again)]
+            };
+            for (read, left) in both(&mut few()) {
+                assert!(read.unwrap().is_empty());
+                assert_eq!(left, few());
+            }
+            for (read, left) in both(&mut few().over_every_store()) {
+                assert!(matches!(
+                    read,
+                    Err(ReadModelError::RowBudgetExceeded { budget: 10 })
+                ));
+                assert!(left.is_spent());
+            }
+            Ok(())
+        })
+        .unwrap();
 }

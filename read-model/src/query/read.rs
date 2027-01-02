@@ -68,6 +68,8 @@ pub struct Allowance {
     budget: usize,
     rows: usize,
     steps: u64,
+    /// Whether reads of a store that is not split are paid from it too.
+    every_store: bool,
     /// For trials and probes, over every store: as much as `steps` at first,
     /// which many segments cannot multiply. Without it the ordinary plan runs.
     planning: u64,
@@ -82,6 +84,27 @@ impl Allowance {
         }
     }
 
+    /// The same allowance, from which reads of a store that is not split are
+    /// paid as well: for a request that has no other bound on its work there.
+    #[must_use]
+    pub fn over_every_store(mut self) -> Self {
+        self.every_store = true;
+        self
+    }
+
+    /// Runs a `read` of a store that is not split, paid only by an allowance
+    /// [`Self::over_every_store`].
+    pub(crate) fn pay_unsplit<T>(
+        &mut self,
+        read: impl FnOnce(&mut QueryStats) -> Result<T, ReadModelError>,
+    ) -> Result<T, ReadModelError> {
+        if self.every_store {
+            self.pay(read)
+        } else {
+            read(&mut QueryStats::default())
+        }
+    }
+
     /// `steps` instructions for any number of rows.
     pub(crate) fn for_steps(steps: u64) -> Self {
         Self {
@@ -89,6 +112,7 @@ impl Allowance {
             rows: usize::MAX,
             steps,
             planning: steps,
+            every_store: false,
         }
     }
 
